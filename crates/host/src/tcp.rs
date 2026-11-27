@@ -27,6 +27,9 @@ pub struct Tcp {
     stream: TcpStream,
     /// Bytes read past the last whole line.
     partial: Vec<u8>,
+    /// How much of `partial` is known to hold no newline: a line of megabytes
+    /// arrives in many reads, and each must scan only what it added.
+    scanned: usize,
 }
 
 impl Tcp {
@@ -34,7 +37,7 @@ impl Tcp {
     pub fn new(stream: TcpStream) -> std::io::Result<Tcp> {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-        Ok(Tcp { stream, partial: Vec::new() })
+        Ok(Tcp { stream, partial: Vec::new(), scanned: 0 })
     }
 
     /// Dial `addr`, waiting up to `timeout` for it to accept.
@@ -45,7 +48,7 @@ impl Tcp {
 
     /// A second handle on the same stream, for another thread to send on.
     pub fn try_clone(&self) -> std::io::Result<Tcp> {
-        Ok(Tcp { stream: self.stream.try_clone()?, partial: Vec::new() })
+        Ok(Tcp { stream: self.stream.try_clone()?, partial: Vec::new(), scanned: 0 })
     }
 
     /// The other end's address.
@@ -65,8 +68,13 @@ impl Tcp {
 
     /// The next whole line already read, without its newline.
     fn take_line(&mut self) -> Option<Vec<u8>> {
-        let at = self.partial.iter().position(|b| *b == b'\n')?;
+        let Some(off) = self.partial[self.scanned..].iter().position(|b| *b == b'\n') else {
+            self.scanned = self.partial.len();
+            return None;
+        };
+        let at = self.scanned + off;
         let mut line: Vec<u8> = self.partial.drain(..=at).collect();
+        self.scanned = 0;
         line.pop();
         Some(line)
     }

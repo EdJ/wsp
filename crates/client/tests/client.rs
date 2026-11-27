@@ -471,7 +471,13 @@ fn rows_whole_on_a_store_past_the_line_come_back_every_one_through_the_pages() {
         })
         .collect();
     apply(&store, put, vec![], "big");
-    let server = start(Arc::new(store.handle()), &d);
+    // A long beat: the server drops a client silent for three beats, and a debug
+    // build on a loaded box reads 24 MB of pages slower than three 150 ms beats
+    // (the connection closed mid-page: Lost(Closed)).
+    let mut cfg = Config::new(&d);
+    cfg.port = 0;
+    cfg.beat = Duration::from_secs(10);
+    let server = Server::start(Arc::new(store.handle()), cfg).unwrap();
     let mut c = dial(&d);
     c.set_timeout(WAIT);
 
