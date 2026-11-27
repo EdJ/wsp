@@ -263,8 +263,19 @@ fn a_row_spoke_a_adds_is_a_head_in_spoke_bs_ls_within_two_turns_and_whole_once_i
     let from = rig.b.turns();
     // In `ls`, and readable by `show`: under load a line `ls` prints can name the row
     // a moment before the turn that brings it has written it.
-    rig.b.wait("the row in B's ls", Duration::from_secs(30), |s| s.ls().contains(&id) && s.run(&["show", &id]).0);
-    let took = rig.b.turns() - from;
+    // The turn count is read before the `ls` that finds the row, not after: under load
+    // the `ls` and `show` processes take whole turns of their own, and a count read
+    // after them measures the box, not how soon the row came.
+    let mut seen = from;
+    rig.b.wait("the row in B's ls", Duration::from_secs(30), |s| {
+        let before = s.turns();
+        let found = s.ls().contains(&id) && s.run(&["show", &id]).0;
+        if found {
+            seen = before;
+        }
+        found
+    });
+    let took = seen - from;
     assert!(took <= 2, "the row took {took} of B's turns to reach its ls");
 
     // A head: `show` says so, and the prose is not there.

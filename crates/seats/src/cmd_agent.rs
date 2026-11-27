@@ -8855,6 +8855,10 @@ mod tests {
 
         // The same facts in the orders machine and the fold.
         let opened = crate::refusals::tests::open(&store, &["w1:p1", "w2:p1", "w3:p1"]);
+        // A clock read before the order is typed is never later than its stamp,
+        // however long a loaded box takes between the two: "this tick" is then
+        // a fact, not a race against ORDER_TICK_MS of wall time.
+        let before_typed = now_ms();
         typed_order(&opened.0, "w2:p1");
         failed_order(&opened.0, "w1:p1", true, "no prompt came up");
         folded_stall(&store, "w3:p1", 400, now);
@@ -8864,7 +8868,7 @@ mod tests {
         assert_eq!(cols.unsent, BTreeSet::from(["w2:p1".to_string()]), "typed two ticks ago");
         assert_eq!(cols.dropped, BTreeSet::from(["w1:p1".to_string()]), "a failed first order");
         assert!(cols.refusing.is_empty(), "a failed first order is not refusing: {:?}", cols.refusing);
-        assert!(DeliveryColumns::read(&reads, None, now_ms()).unsent.is_empty(), "typed this tick is not unsent yet");
+        assert!(DeliveryColumns::read(&reads, None, before_typed).unsent.is_empty(), "typed this tick is not unsent yet");
 
         let mut stored = wip_world();
         // The same rows, not a second build's: its stamps can be a second later.
