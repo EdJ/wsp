@@ -84,7 +84,10 @@ fn row_json(store: &Store, id: &str, policy: Option<String>, now: i64) -> Value 
         (Some(_), None) => true,
         _ => false,
     };
-    let state = if status == Status::Done {
+    // A landing is a fact that outlives what came before it: a `wsp: landed`
+    // line on the row clears an earlier stuck mark whatever status the row is
+    // left at.
+    let state = if status == Status::Done || crate::repair::landed(&t).is_some() {
         LANDED
     } else if status == Status::Blocked || (failed_after_claim && matches!(status, Status::Doing | Status::Review | Status::Blocked)) {
         STUCK
@@ -170,12 +173,14 @@ pub fn feed(store: &Store, i: &Initiative, spend: &Value, now: i64) -> Value {
                 queued += q;
                 row_ids.extend(g.members.iter().cloned());
                 let done = l == rows.len();
+                // Past its barrier: the verdict opens with the instant it was passed.
+                let passed = g.verdict.split_whitespace().next().is_some_and(util::is_stamp);
                 if !done && running.is_none() {
                     running = Some((inc.map(|k| k + 1), gi + 1, w.id.clone()));
                 }
                 json!({
                     "id": g.id, "ordinal": gi + 1, "kind": g.kind,
-                    "state": if done { LANDED } else if wk + st > 0 || l > 0 { WORKING } else { QUEUED },
+                    "state": if passed && done { "passed" } else if done { LANDED } else if wk + st > 0 || l > 0 { WORKING } else { QUEUED },
                     "rows": rows,
                 })
             })
@@ -416,6 +421,32 @@ mod tests {
         assert_eq!(stuck["retries"]["attempts"], json!(2));
         assert_eq!(stuck["retries"]["retries"], json!(1));
         assert_eq!(v["lists"][1]["groups"][0]["rows"][0]["state"], json!("queued"));
+    }
+
+    #[test]
+    fn a_row_stuck_then_retried_then_landed_reads_landed_and_its_passed_group_passed() {
+        let store = crate::testkit::store("initiative-run-landed");
+        let mut prod = Project::new("compound");
+        prod.kind = "product".into();
+        store.save_project(&prod).unwrap();
+        let run = |rest: &[&str], flags: &[(&str, &str)]| crate::cmd_initiative::initiative(&store, &Args::synth("initiative", rest, flags));
+        assert_eq!(run(&["add", "Build"], &[("product", "compound")]), 0);
+        let fail = "\n## Verification\n- 2026-11-20T10:00:00Z checked failed · read 55c4839abcde · 141s\n  ✗ layering · cargo test · 100s · exit 101\n";
+        let landed = format!("{}{}", "- 2026-11-20T09:00:00Z claimed by pane cpd-1\n- 2026-11-20T09:30:00Z → review\n- 2026-11-20T11:00:00Z claimed by pane cpd-2\n", "- 2026-11-20T11:30:00Z wsp: landed 1234567abc\n");
+        row(&store, "l-1", Status::Review, &landed, fail);
+        row(&store, "l-2", Status::Review, &landed, "");
+        let g = |m: &[&str]| Group { members: m.iter().map(|s| s.to_string()).collect(), ..Group::default() };
+        let mut one = g(&["l-1", "l-2"]);
+        one.verdict = "2026-11-20T11:45:00Z passes".into();
+        let mut w = Worklist::new("pc", "List C");
+        w.set_groups(&[one]);
+        store.save_worklist(&w).unwrap();
+        assert_eq!(run(&["increment", "add", "init-1", "First"], &[("list", "pc")]), 0);
+        let i = find(&store, "init-1").unwrap();
+        let v = feed(&store, &i, &json!({}), util::epoch_of(NOW));
+        assert_eq!(v["counts"]["text"], json!("2 of 2 landed · 0 working · 0 stuck"), "{v}");
+        assert_eq!(v["lists"][0]["groups"][0]["state"], json!("passed"), "{v}");
+        assert!(v["lists"][0]["groups"][0]["rows"].as_array().unwrap().iter().all(|r| r["state"] == json!("landed")), "{v}");
     }
 
     #[test]
