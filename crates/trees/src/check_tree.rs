@@ -508,7 +508,10 @@ fn runner_above(mut at: u32, runners: &[u32], table: &[(u32, u32, String)]) -> O
             return Some(at);
         }
         let &(_, up, ref exe) = table.iter().find(|(q, _, _)| *q == at)?;
-        if host_named(exe).is_some() {
+        // A `wsp` between a step and its check's root (`wsp sandbox exec cargo`,
+        // `wsp-827`) is part of the check's tree, not its edge: the climb goes
+        // on through it. Any other host (a pane's tmux, a login shell) ends it.
+        if host_named(exe).is_some() && base_of(exe) != "wsp" {
             return None;
         }
         at = up;
@@ -1715,6 +1718,30 @@ mod tests {
         for pid in [70, 71] {
             assert_eq!(judged(pid, &all, &table), Verdict::Stop, "{pid}: a node only under a pane's backend is still the tree's");
         }
+    }
+
+    /// `wsp-827`: a check's step runs under a `wsp` below the check's root
+    /// (`sh` job leader, `wsp sandbox exec`, cargo, rustc). The whole tree under
+    /// the running check is spared; a stray cargo with no check above is stopped.
+    #[test]
+    fn what_runs_under_a_running_check_is_spared_through_a_wsp_and_a_stray_is_not() {
+        let tree = Path::new("/r/.worktrees/c-1");
+        let table = [
+            proc(60, 1, "/opt/homebrew/bin/tmux"),
+            proc(61, 60, "/bin/zsh"),
+            proc(80, 1, "/usr/local/bin/wsp-manager"),
+            proc(81, 80, "sh"),
+            proc(82, 81, "/usr/local/bin/wsp"),
+            proc(83, 82, "cargo"),
+            proc(84, 83, "rustc"),
+            proc(90, 61, "cargo"),
+        ];
+        let in_tree = [83, 84, 90];
+        for pid in [83, 84] {
+            let v = judge_among(pid, tree, &in_tree, &[81], &table, true);
+            assert!(matches!(&v, Verdict::Spare(why) if why.contains("running check's")), "{pid}: {v:?}");
+        }
+        assert_eq!(judge_among(90, tree, &in_tree, &[81], &table, true), Verdict::Stop);
     }
 
     /// `wsp-426`: wsp-307's verifier ran `wsp check` from outside the row's
