@@ -44,6 +44,7 @@ use wsp_store_contract::{EventId, IdentityState, Refusal, SharedName, State, Tok
 
 use wsp_engine::base::args::Args;
 use wsp_engine::store::Store;
+use wsp_engine::sender;
 use wsp_engine::util;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -203,7 +204,14 @@ fn issue(client: &mut Client, user: &str) -> Result<Minted, Said> {
 /// `hub.user.add`, then (unless `no_token`) `hub.token.issue`: the hub takes
 /// them as two commands, so a person who will log in with GitHub is added
 /// with no token at all (`--no-token`) and their first GitHub login is theirs.
+///
+/// A name that is a lookalike of one the hub has had ([`lookalike`]) is refused
+/// here, before the hub is asked: the hub refuses it too (wsp-997).
 fn user_add(client: &mut Client, name: &str, admin: bool, no_token: bool) -> Result<Done, Said> {
+    let (state, _, _) = state(client)?;
+    if let Some(said) = lookalike(name, state.users.keys().map(|u| u.0.as_str())) {
+        return Err(said);
+    }
     send(client, Command::HubUserAdd { name: UserName(name.to_string()), admin })?;
     let kind = if admin { "admin " } else { "" };
     if no_token {
@@ -211,6 +219,22 @@ fn user_add(client: &mut Client, name: &str, admin: bool, no_token: bool) -> Res
     }
     let token = issue(client, name).map_err(|why| why.after(&format!("{name} was added, but its token was not issued (`wsp hub token {name}` issues one)")))?;
     Ok(Done { lines: vec![format!("{kind}user {name} added")], token: Some(token), ..Done::default() })
+}
+
+/// The refusal of `name` where it is a lookalike of one of `existing`: the same
+/// after case folding, with punctuation stripped, under Unicode's confusable
+/// skeleton ([`wsp_engine::sender::lookalike`]). Both names are shown escaped,
+/// so the sentence itself shows how they differ.
+fn lookalike<'a>(name: &str, existing: impl IntoIterator<Item = &'a str>) -> Option<Said> {
+    let like = sender::lookalike(name, existing)?;
+    let (shown, like_shown) = (sender::escape(name), sender::escape(like));
+    let mut said = Said::new(
+        "invalid",
+        format!("{shown} looks like {like_shown}, a name the hub has had (the same after case folding, with punctuation stripped, under Unicode's confusable skeleton): pick a name no one could take for another"),
+    );
+    said.fields.insert("name".into(), json!(name));
+    said.fields.insert("like".into(), json!(like));
+    Some(said)
 }
 
 fn user_ls(client: &mut Client) -> Result<Done, Said> {
@@ -1321,5 +1345,38 @@ mod tests {
         assert!(!value_flags(&["lease", "release", "r1"]).iter().any(|f| b.given(f) && !b.valued.contains(*f)));
         let c = parse(&["hub", "events", "--person"]);
         assert!(value_flags(&["events"]).iter().any(|f| c.given(f) && !c.valued.contains(*f)));
+    }
+
+    /// A lookalike of a name the hub has had is refused in a sentence that shows both names escaped.
+    #[test]
+    fn a_lookalike_name_is_refused_with_both_names_shown() {
+        let have = ["root", "ed"];
+        for name in ["Ed", "Ed.", "\u{415}D", "e_d"] {
+            let why = lookalike(name, have).unwrap_or_else(|| panic!("{name:?} is a lookalike of ed"));
+            assert_eq!((why.code.as_str(), why.json()["error"]["like"].clone(), why.json()["error"]["name"].clone()), ("invalid", json!("ed"), json!(name)));
+        }
+        let why = lookalike("\u{415}D", have).unwrap();
+        assert!(why.message.starts_with("\\u{415}D looks like ed, a name the hub has had (the same after case folding, with punctuation stripped, under Unicode's confusable skeleton)"), "{}", why.message);
+        assert!(lookalike("r00t", have).is_some());
+        assert!(lookalike("bo", have).is_none() && lookalike("ed", have).is_none());
+    }
+
+    /// At the hub: a lookalike of a user, a revoked one included, is refused and nothing is added.
+    #[test]
+    fn a_confusable_user_name_is_refused_at_add() {
+        let Some(hub) = Hub::start("lookalike") else { return };
+        let mut root = hub.dial(&hub.root).unwrap();
+        w(&mut root, &["user", "add", "ed"]).unwrap();
+        w(&mut root, &["user", "add", "cy"]).unwrap();
+        w(&mut root, &["user", "revoke", "cy"]).unwrap();
+        for name in ["Ed.", "\u{415}d", "CY"] {
+            let why = w(&mut root, &["user", "add", name]).unwrap_err();
+            assert_eq!(why.code, "invalid", "{name:?}: {why:?}");
+            assert!(why.message.contains(" looks like "), "{}", why.message);
+        }
+        let users = doc(&w(&mut root, &["user", "ls"]).unwrap())["users"].clone();
+        let names: Vec<&str> = users.as_array().unwrap().iter().filter_map(|u| u["name"].as_str()).collect();
+        assert_eq!(names.len(), 3, "nothing more was added: {names:?}");
+        w(&mut root, &["user", "add", "edna"]).expect("a name no one could take for another is added");
     }
 }
