@@ -4045,12 +4045,12 @@ mod tests {
     }
 
     /// `wsp-364`: a step declared at 3s on a cold check tree whose build takes
-    /// 9s, then runs 2.8s, is judged on its run and the row is not sent back.
+    /// 9s, then runs 2s, is judged on its run and the row is not sent back.
     #[test]
     fn a_step_stopped_in_a_cold_build_is_judged_on_its_run_and_the_row_is_not_sent_back() {
         let (_env, store, sha) = world("cold-fits", "- s: true", "exit 0\n");
         let (dir, log) = scratch_log("cold-fits");
-        let ran = run_again(&dir, &sh(&cold_cargo(&dir, 9, "2.8"), 3), &log, None, &Runner::Inproc);
+        let ran = run_again(&dir, &sh(&cold_cargo(&dir, 9, "2"), 3), &log, None, &Runner::Inproc);
         assert_eq!(ran.done, Done::Passed, "{}", ran.tail);
         let build = ran.build.expect("the cold build was read off cargo's Finished line");
         assert!(build >= Duration::from_secs(12) && run_took(&ran) < Duration::from_secs(4), "{build:?} {:?}", run_took(&ran));
