@@ -31,7 +31,7 @@
 //! `wsp checkout --sweep --all-roots` is the same member-tree sweep by hand
 //! across every project root.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::check_tree;
 use crate::cmd_checkout::{self, Tree};
@@ -158,6 +158,7 @@ pub fn finish(store: &Store, w: &mut Worklist) -> Swept {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::model::{Group, Project, Status, Task};
     use wsp_base::calls::Command;
 
