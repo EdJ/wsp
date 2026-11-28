@@ -507,13 +507,11 @@ fn runner_above(mut at: u32, runners: &[u32], table: &[(u32, u32, String)]) -> O
         if runners.contains(&at) {
             return Some(at);
         }
-        let &(_, up, ref exe) = table.iter().find(|(q, _, _)| *q == at)?;
-        // A `wsp` between a step and its check's root (`wsp sandbox exec cargo`,
-        // `wsp-827`) is part of the check's tree, not its edge: the climb goes
-        // on through it. Any other host (a pane's tmux, a login shell) ends it.
-        if host_named(exe).is_some() && base_of(exe) != "wsp" {
-            return None;
-        }
+        let &(_, up, _) = table.iter().find(|(q, _, _)| *q == at)?;
+        // Nothing between a step and its check's root ends the climb: not a
+        // `wsp` (`wsp sandbox exec cargo`, `wsp-827`), not a process spared by
+        // working directory alone, not a host (`wsp-834`). A stray has no
+        // runner above it, so the climb reaches the top and finds none.
         at = up;
     }
     None
@@ -1742,6 +1740,28 @@ mod tests {
             assert!(matches!(&v, Verdict::Spare(why) if why.contains("running check's")), "{pid}: {v:?}");
         }
         assert_eq!(judge_among(90, tree, &in_tree, &[81], &table, true), Verdict::Stop);
+    }
+
+    /// `wsp-834`: check root -> wsp -> a process spared by cwd alone -> nextest.
+    #[test]
+    fn nextest_under_a_cwd_only_process_under_a_wsp_under_a_check_is_spared() {
+        let tree = Path::new("/r/.worktrees/c-1");
+        let table = [
+            proc(60, 1, "/opt/homebrew/bin/tmux"),
+            proc(61, 60, "/bin/zsh"),
+            proc(81, 1, "sh"),
+            proc(82, 81, "/usr/local/bin/wsp"),
+            proc(83, 82, "/usr/bin/some-runner"),
+            proc(84, 83, "/usr/local/bin/cargo-nextest"),
+            proc(90, 61, "/usr/local/bin/cargo-nextest"),
+        ];
+        let in_tree = [83, 84, 90];
+        for pid in [83, 84] {
+            let v = judge_among(pid, tree, &in_tree, &[81], &table, false);
+            assert!(matches!(&v, Verdict::Spare(why) if why.contains("running check's")), "{pid}: {v:?}");
+        }
+        let v = judge_among(90, tree, &in_tree, &[81], &table, true);
+        assert!(!matches!(&v, Verdict::Spare(why) if why.contains("running check's")), "{v:?}");
     }
 
     /// `wsp-426`: wsp-307's verifier ran `wsp check` from outside the row's
