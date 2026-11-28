@@ -2941,7 +2941,8 @@ pub mod tests {
         let _ = check.wait();
         let _ = std::fs::remove_dir_all(&root);
         let log = log_of(&store, &row);
-        assert!(yes_alive.is_empty(), "the orphaned yes {yes} was stopped: {log}");
+        // wsp-833: while this row's check runs, the sweep stops nothing in its tree, the orphaned yes included.
+        assert_eq!(yes_alive, vec![yes], "the orphaned yes {yes} is left alone while the check runs: {log}");
         let mut want = ran.clone();
         want.sort();
         assert_eq!(ran_alive, want, "the check's cargo survives the sweep: {log}");
@@ -3190,7 +3191,8 @@ pub mod tests {
         let done = ran.join().unwrap().done;
         let _ = std::fs::remove_dir_all(&root);
         let log = log_of(&store, &row);
-        assert!(yes_alive.is_empty(), "the orphaned yes {yes} was stopped: {log}");
+        // wsp-833: while this row's check runs, the sweep stops nothing in its tree, the orphaned yes included.
+        assert_eq!(yes_alive, vec![yes], "the orphaned yes {yes} is left alone while the check runs: {log}");
         assert_eq!(npm_alive, found, "the in-process check's npm survives the sweep: {log}");
         assert!(!log.contains("npm"), "and is not named as stopped: {log}");
         assert_ne!(done, crate::check::Done::Passed, "the step ended by this test's KILL");
@@ -3294,8 +3296,9 @@ pub mod tests {
         let _ = run.wait();
         let _ = std::fs::remove_dir_all(&root);
         let log = log_of(&store, &row);
-        assert!(yes_alive.is_empty(), "the orphaned yes {yes} was stopped: {log}");
-        assert!(plain_alive.is_empty(), "the plain npm {plain:?}, no job's, was stopped: {log}");
+        // wsp-833: while this row's check runs, the sweep stops nothing in its tree, the orphaned yes included.
+        assert_eq!(yes_alive, vec![yes], "the orphaned yes {yes} is left alone while the check runs: {log}");
+        assert_eq!(plain_alive, plain, "the plain npm {plain:?}, no job's, is left alone while the check runs: {log}");
         assert_eq!(step_alive, step, "the manager's check step's npm survives the sweep: {log}");
         assert!(!log.contains(&format!("{} `", step[0])), "and is not named as stopped: {log}");
     }
