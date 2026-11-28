@@ -216,7 +216,6 @@ impl Client<'_> {
             }
             match conn.recv_line(left.min(beat)) {
                 Ok(Some(line)) => {
-                    heard = Instant::now();
                     if !self.answer_line(&line) {
                         return "closed, a reply could not be written".into();
                     }
