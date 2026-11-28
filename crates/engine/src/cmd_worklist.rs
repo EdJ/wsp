@@ -3012,7 +3012,10 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     group before's, or claude. Joining one,
                                     it is those members' own line instead.
                                     --caption "…" names a new group; without
-                                    one, its first member's caption names it"##,
+                                    one, its first member's caption names it.
+                                    A step only the person can do is its own
+                                    row, in a `--agent manual` group closing the
+                                    list, never part of a row a seat works"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Worklists,
