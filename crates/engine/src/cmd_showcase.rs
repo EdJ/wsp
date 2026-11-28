@@ -8,6 +8,7 @@
 //! wsp initiative showcase <id> [I<n>] [--json]
 //! wsp initiative showcase add <id> I<n> --kind K --criterion C<n> --row <id> --minutes N --file F
 //! wsp initiative showcase seen <id> <item> [--clear]
+//! wsp initiative showcase run <id> <item> [--confirm]
 //! ```
 //!
 //! The pure functions take the folder explicitly, so a test never touches the
@@ -20,7 +21,7 @@ use crate::base::args::Args;
 use crate::store::Store;
 
 pub const KINDS: [&str; 5] = ["screenshot", "recording", "walkthrough", "script", "summary"];
-const USAGE: &str = "wsp initiative showcase <id> [I<n>] [--json] | add <id> I<n> --kind screenshot|recording|walkthrough|script|summary --criterion C<n> --row <id> --minutes N --file F | seen <id> <item> [--clear]";
+const USAGE: &str = "wsp initiative showcase <id> [I<n>] [--json] | add <id> I<n> --kind screenshot|recording|walkthrough|script|summary --criterion C<n> --row <id> --minutes N --file F | seen <id> <item> [--clear] | run <id> <item> [--confirm]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -33,12 +34,16 @@ pub struct Item {
     /// Relative to the initiative's artefacts folder.
     pub file: String,
     pub seen: bool,
+    /// Who ran a script item in a pane, and when (empty until it has been run).
+    pub ran_by: String,
+    pub ran_at: String,
 }
 
 impl Item {
     fn json(&self) -> Value {
         json!({ "id": self.id, "increment": self.increment, "kind": self.kind, "criterion": self.criterion,
-                "row": self.row, "minutes": self.minutes, "file": self.file, "seen": self.seen })
+                "row": self.row, "minutes": self.minutes, "file": self.file, "seen": self.seen,
+                "ran_by": self.ran_by, "ran_at": self.ran_at })
     }
     fn from_json(inc: &str, v: &Value) -> Item {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
@@ -51,6 +56,8 @@ impl Item {
             minutes: v["minutes"].as_u64().unwrap_or(0),
             file: s("file"),
             seen: v["seen"].as_bool().unwrap_or(false),
+            ran_by: s("ran_by"),
+            ran_at: s("ran_at"),
         }
     }
 }
@@ -133,7 +140,7 @@ pub fn add(dir: &Path, criteria: &[String], inc: &str, kind: &str, criterion: &s
     let file = inside(dir, &inc_dir(dir, &inc), file)?;
     let mut items = read_index(dir, &inc);
     let n = items.iter().filter_map(|i| i.id.strip_prefix('s').and_then(|x| x.parse::<u64>().ok())).max().unwrap_or(0) + 1;
-    let item = Item { id: format!("s{n}"), increment: inc.clone(), kind: kind.into(), criterion, row: row.into(), minutes, file, seen: false };
+    let item = Item { id: format!("s{n}"), increment: inc.clone(), kind: kind.into(), criterion, row: row.into(), minutes, file, seen: false, ran_by: String::new(), ran_at: String::new() };
     items.push(item.clone());
     write_index(dir, &inc, &items)?;
     Ok(item)
@@ -164,6 +171,67 @@ pub fn mark(dir: &Path, item: &str, seen: bool) -> Result<Item, String> {
         }
         _ => Err(format!("wsp: `{item}` is in more than one increment — say I<n>/{want}")),
     }
+}
+
+/// A script item and its text. Only a `script` item runs; any other kind is refused.
+pub fn script_of(dir: &Path, item: &str) -> Result<(Item, PathBuf, String), String> {
+    let want = item.rsplit('/').next().unwrap_or(item);
+    let want = if want.starts_with('s') { want.to_string() } else { format!("s{want}") };
+    let only = item.split_once('/').and_then(|(i, _)| norm_inc(i));
+    let incs = match only {
+        Some(i) => vec![i],
+        None => incs_on_disk(dir),
+    };
+    let mut hits: Vec<Item> = incs.iter().flat_map(|i| read_index(dir, i)).filter(|x| x.id == want).collect();
+    if hits.len() > 1 {
+        return Err(format!("wsp: `{item}` is in more than one increment — say I<n>/{want}"));
+    }
+    let it = hits.pop().ok_or_else(|| format!("wsp: no showcase item `{item}`"))?;
+    if it.kind != "script" {
+        return Err(format!("wsp: {}/{} is a {}, not a script — only a script runs", it.increment, it.id, it.kind));
+    }
+    let path = dir.join(&it.file);
+    let body = std::fs::read_to_string(&path).map_err(|e| format!("wsp: {}: {e}", path.display()))?;
+    Ok((it, path, body))
+}
+
+/// The whole script and what it says it touches (`# touches: …` lines).
+pub fn show_script(it: &Item, path: &Path, body: &str) -> String {
+    let touches: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix("# touches:")).map(|t| t.trim()).collect();
+    let mut o = format!("script {}/{} ({}) — {}\n----\n{}", it.increment, it.id, it.file, path.display(), body);
+    if !body.ends_with('\n') {
+        o.push('\n');
+    }
+    o.push_str("----\n");
+    if touches.is_empty() {
+        o.push_str("touches: it says nothing about what it touches\n");
+    } else {
+        o.push_str(&format!("touches: {}\n", touches.join("; ")));
+    }
+    o
+}
+
+/// Open one new terminal pane through `place`, run the script in it, and record who and when on the item.
+pub fn run_script(dir: &Path, item: &str, place: &dyn crate::place::Place, who: &str) -> Result<Item, String> {
+    let (it, path, _) = script_of(dir, item)?;
+    let order = crate::place::Order {
+        label: format!("showcase {}/{}", it.increment, it.id),
+        cwd: Some(dir.display().to_string()),
+        show: true,
+        ..Default::default()
+    };
+    let seat = place.open(&order).map_err(|e| format!("wsp: no pane: {e:?}"))?;
+    let q = path.display().to_string().replace('\'', "'\\''");
+    place.tell(&seat, &format!("sh '{q}'")).map_err(|e| format!("wsp: the pane would not take the script: {e:?}"))?;
+    let mut items = read_index(dir, &it.increment);
+    let mut out = it.clone();
+    if let Some(x) = items.iter_mut().find(|x| x.id == it.id) {
+        x.ran_by = who.to_string();
+        x.ran_at = crate::util::now_iso();
+        out = x.clone();
+    }
+    write_index(dir, &it.increment, &items)?;
+    Ok(out)
 }
 
 pub fn summary(dir: &Path, criteria: &[String], inc: Option<&str>) -> Value {
@@ -213,6 +281,7 @@ pub fn showcase(store: &Store, args: &Args) -> i32 {
     let (verb, at) = match word {
         Some("add") => ("add", 2),
         Some("seen") => ("seen", 2),
+        Some("run") => ("run", 2),
         _ => ("show", 1),
     };
     let Some(needle) = args.rest.get(at) else {
@@ -247,6 +316,29 @@ pub fn showcase(store: &Store, args: &Args) -> i32 {
                     } else {
                         println!("{}/{} added", it.increment, it.id);
                     }
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "run" => {
+            let Some(item) = args.rest.get(3) else {
+                eprintln!("usage: {USAGE}");
+                return 2;
+            };
+            let (it, path, body) = match script_of(&dir, item) {
+                Ok(t) => t,
+                Err(e) => return fail(e),
+            };
+            print!("{}", show_script(&it, &path, &body));
+            if !args.has("confirm") {
+                eprintln!("wsp: nothing was run — read the script above, then add --confirm to run it in a new pane");
+                return 1;
+            }
+            let [place] = crate::place::local_backends();
+            match run_script(&dir, item, place.as_ref(), &crate::cmd_whoami::person()) {
+                Ok(it) => {
+                    println!("{}/{} run in a new pane by {} at {}", it.increment, it.id, it.ran_by, it.ran_at);
                     0
                 }
                 Err(e) => fail(e),
@@ -341,5 +433,66 @@ mod tests {
         assert!(add(&dir, &crit, "I1", "script", "C9", "wsp-3", 1, "a.png").is_err());
         assert_eq!(summary(&dir, &crit, Some("I1"))["count"], 2);
         assert_eq!(summary(&dir, &crit, Some("I2"))["count"], 0);
+    }
+
+    struct Pane {
+        opened: std::cell::RefCell<Vec<String>>,
+        told: std::cell::RefCell<Vec<String>>,
+    }
+    impl crate::place::Place for Pane {
+        fn open(&self, o: &crate::place::Order) -> crate::place::Result<crate::place::Seat> {
+            self.opened.borrow_mut().push(o.label.clone());
+            Ok(crate::place::Seat::new("p1"))
+        }
+        fn here(&self) -> Option<crate::place::Seat> {
+            None
+        }
+        fn start(&self, _: &crate::place::Seat, _: &crate::place::Agent) -> crate::place::Result<()> {
+            unreachable!()
+        }
+        fn tell(&self, _: &crate::place::Seat, t: &str) -> crate::place::Result<crate::place::Delivery> {
+            self.told.borrow_mut().push(t.to_string());
+            Ok(crate::place::Delivery::Unconfirmed)
+        }
+        fn stop(&self, _: &crate::place::Seat) -> crate::place::Result<()> {
+            unreachable!()
+        }
+        fn state(&self, _: &crate::place::Seat) -> crate::place::Result<crate::place::State> {
+            unreachable!()
+        }
+        fn census(&self) -> crate::place::Result<crate::place::Census> {
+            unreachable!()
+        }
+        fn watch(&self, _: &mut dyn FnMut(crate::place::Event) -> bool) -> crate::place::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_script_item_is_shown_in_full_and_runs_in_one_pane_only_once_confirmed() {
+        let dir = tmp("run");
+        let crit: Vec<String> = vec!["C1".into()];
+        std::fs::create_dir_all(dir.join("showcase-I1")).unwrap();
+        std::fs::write(dir.join("showcase-I1/go.sh"), "# touches: /tmp/x\necho hi\n").unwrap();
+        std::fs::write(dir.join("showcase-I1/a.png"), "x").unwrap();
+        add(&dir, &crit, "I1", "script", "C1", "wsp-1", 1, "go.sh").unwrap();
+        add(&dir, &crit, "I1", "screenshot", "C1", "wsp-1", 1, "a.png").unwrap();
+
+        let (it, path, body) = script_of(&dir, "s1").unwrap();
+        let shown = show_script(&it, &path, &body);
+        assert!(shown.contains("echo hi") && shown.contains("touches: /tmp/x"), "{shown}");
+
+        assert!(script_of(&dir, "s2").unwrap_err().contains("not a script"));
+        let pane = Pane { opened: Default::default(), told: Default::default() };
+        assert!(run_script(&dir, "s2", &pane, "person").is_err());
+        assert!(pane.opened.borrow().is_empty(), "a non-script starts nothing");
+
+        let ran = run_script(&dir, "s1", &pane, "person:ed").unwrap();
+        assert_eq!(pane.opened.borrow().len(), 1);
+        assert_eq!(pane.told.borrow().len(), 1);
+        assert_eq!(ran.ran_by, "person:ed");
+        assert!(!ran.ran_at.is_empty());
+        assert_eq!(read_index(&dir, "I1")[0].ran_by, "person:ed");
+        assert!(read_index(&dir, "I1")[1].ran_by.is_empty());
     }
 }
