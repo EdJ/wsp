@@ -2371,6 +2371,15 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
         }
         out
     });
+    if matches!(state, RunState::Passed | RunState::Failed) {
+        if let Some(t) = store.find_task(id) {
+            if let Some(l) = crate::cycle::list_of(store, &t) {
+                let recorded: Vec<(String, String, bool)> = ran.iter().filter(|r| matches!(r.done, Done::Passed | Done::Failed { .. })).map(|r| (r.step.name.clone(), r.step.command.clone(), matches!(r.done, Done::Passed))).collect();
+                let commit = v::runs(&t).into_iter().find(|r| r.at == at).and_then(|r| r.read).unwrap_or_default();
+                crate::cmd_initiative::record_checks(store, &t.id, &l.id, &t.body, &recorded, &commit, &util::now_iso());
+            }
+        }
+    }
     let word = state.as_str();
     let steps: Vec<_> = ran.iter().map(|r| serde_json::json!({ "name": r.step.name, "secs": secs(r.took), "reused": r.reused.is_some(), "build": r.build.map(secs) })).collect();
     let mut event = serde_json::json!({ "id": id, "state": word, "steps": ran.len(), "took": took.as_secs(), "step_secs": steps });

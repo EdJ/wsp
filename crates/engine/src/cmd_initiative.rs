@@ -115,7 +115,46 @@ pub struct Rec {
     pub by: String,
     /// Criteria only: the checks recorded against it (`--check`), what the
     /// align reads as `covered`.
-    pub checks: Vec<String>,
+    pub checks: Vec<Check>,
+    /// Criteria only: when its text, source or status was last set; a check
+    /// older than this does not cover it.
+    pub edited: String,
+}
+
+/// A check recorded against a criterion (`wsp-823`): by a row of the increment
+/// when its check ran (`row` set), or typed by a person with `--check` (no row).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Check {
+    pub row: String,
+    pub label: String,
+    pub command: String,
+    /// `passed` or `failed` for a row's; `recorded` for a manual one.
+    pub result: String,
+    pub commit: String,
+    pub at: String,
+}
+
+impl Check {
+    fn manual(command: &str) -> Check {
+        Check { command: command.to_string(), label: command.to_string(), result: "recorded".into(), ..Default::default() }
+    }
+    fn json(&self) -> serde_json::Value {
+        json!({ "row": self.row, "label": self.label, "command": self.command, "result": self.result, "commit": self.commit, "at": self.at })
+    }
+    fn from_json(v: &serde_json::Value) -> Option<Check> {
+        if let Some(s) = v.as_str() {
+            return Some(Check::manual(s));
+        }
+        let g = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        v.is_object().then(|| Check { row: g("row"), label: g("label"), command: g("command"), result: g("result"), commit: g("commit"), at: g("at") })
+    }
+    /// Whether it counts toward covering a criterion last edited at `edited`.
+    fn covers(&self, edited: &str) -> bool {
+        if self.row.is_empty() {
+            return true;
+        }
+        self.result == "passed" && (edited.is_empty() || util::epoch_of(&self.at) >= util::epoch_of(edited))
+    }
 }
 
 pub const CRITERIA_STATUS: [&str; 2] = ["draft", "confirmed"];
@@ -192,7 +231,11 @@ impl Rec {
     fn json(&self) -> serde_json::Value {
         let mut v = json!({ "id": self.id, "text": self.text, "source": self.source, "status": self.status, "effect": self.effect, "by": self.by });
         if !self.checks.is_empty() {
-            v["checks"] = json!(self.checks);
+            // A manual check stays the plain string it always was.
+            v["checks"] = json!(self.checks.iter().map(|c| if c.row.is_empty() { json!(c.command) } else { c.json() }).collect::<Vec<_>>());
+        }
+        if !self.edited.is_empty() {
+            v["edited"] = json!(self.edited);
         }
         v
     }
@@ -210,7 +253,8 @@ impl Initiative {
                 status: v["status"].as_str().unwrap_or("").into(),
                 effect: v["effect"].as_u64().map(|n| n as u32),
                 by: v["by"].as_str().unwrap_or("").into(),
-                checks: v["checks"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                checks: v["checks"].as_array().map(|a| a.iter().filter_map(Check::from_json).collect()).unwrap_or_default(),
+                edited: v["edited"].as_str().unwrap_or("").into(),
             })
             .collect()
     }
@@ -694,7 +738,8 @@ fn records(store: &Store, args: &Args, criteria: bool) -> i32 {
                 status: status.unwrap_or_else(|| statuses[0].to_string()),
                 effect,
                 by,
-                checks: args.all("check").into_iter().filter(|c| c != "true" && !c.trim().is_empty()).collect(),
+                checks: args.all("check").into_iter().filter(|c| c != "true" && !c.trim().is_empty()).map(|c| Check::manual(&c)).collect(),
+                edited: util::now_iso(),
             });
             what = format!("{noun} {id} added");
         }
@@ -723,6 +768,7 @@ fn records(store: &Store, args: &Args, criteria: bool) -> i32 {
                 _ => {
                     let text = util::fold(&args.text(4));
                     let r = &mut recs[pos];
+                    let before_edit = (r.text.clone(), r.source.clone(), r.status.clone());
                     if !text.is_empty() {
                         r.text = text;
                     }
@@ -739,9 +785,12 @@ fn records(store: &Store, args: &Args, criteria: bool) -> i32 {
                         r.by = by;
                     }
                     for c in args.all("check").into_iter().filter(|c| c != "true" && !c.trim().is_empty()) {
-                        if !r.checks.contains(&c) {
-                            r.checks.push(c);
+                        if !r.checks.iter().any(|k| k.row.is_empty() && k.command == c) {
+                            r.checks.push(Check::manual(&c));
                         }
+                    }
+                    if !text_was_kept(&before_edit, r) {
+                        r.edited = util::now_iso();
                     }
                     what = format!("{noun} {rid} edited");
                 }
@@ -1548,6 +1597,66 @@ pub fn align_hold(store: &Store, list: &str) -> Option<String> {
     None
 }
 
+fn text_was_kept(before: &(String, String, String), r: &Rec) -> bool {
+    before.0 == r.text && before.1 == r.source && before.2 == r.status
+}
+
+/// The criteria a row's done-when names: the `C<n>` words of its `True when:`
+/// lines, up to the `Checked by:` line.
+pub fn criteria_named(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut on = false;
+    for l in body.lines() {
+        let t = l.trim();
+        if let Some(r) = t.strip_prefix("True when:") {
+            on = true;
+            names_in(r, &mut out);
+        } else if t.starts_with("Checked by:") || t.is_empty() {
+            on = false;
+        } else if on {
+            names_in(t, &mut out);
+        }
+    }
+    out
+}
+
+fn names_in(text: &str, out: &mut Vec<String>) {
+    let b: Vec<char> = text.chars().collect();
+    for k in 0..b.len() {
+        if b[k] == 'C' && (k == 0 || !b[k - 1].is_alphanumeric()) {
+            let n: String = b[k + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
+            if !n.is_empty() && !out.contains(&format!("C{n}")) {
+                out.push(format!("C{n}"));
+            }
+        }
+    }
+}
+
+/// A row's check ran (`wsp-823`): append each step's result to the criteria its
+/// done-when names, where the row's list is in an increment that delivers them.
+/// A row outside every increment records nothing.
+pub fn record_checks(store: &Store, row: &str, list: &str, done_when: &str, steps: &[(String, String, bool)], commit: &str, at: &str) {
+    let named = criteria_named(done_when);
+    if named.is_empty() || steps.is_empty() {
+        return;
+    }
+    for mut i in all(store) {
+        let served: Vec<String> = i.increments().iter().filter(|n| n.lists.iter().any(|l| l == list)).flat_map(|n| n.criteria.clone()).filter(|c| named.contains(c)).collect();
+        if served.is_empty() {
+            continue;
+        }
+        let mut recs = i.criteria();
+        for r in recs.iter_mut().filter(|r| served.contains(&r.id)) {
+            for (label, command, ok) in steps {
+                r.checks.retain(|k| !(k.row == row && &k.label == label && k.commit == commit));
+                r.checks.push(Check { row: row.into(), label: label.clone(), command: command.clone(), result: if *ok { "passed" } else { "failed" }.into(), commit: commit.into(), at: at.into() });
+            }
+        }
+        i.put_recs(CRIT_SEC, &recs);
+        let _ = save(store, &i);
+    }
+}
+
 /// A short stamp of the criteria an increment delivers, text and checks: it
 /// changes when either does, so a record says which criteria it was said on.
 fn criteria_version(i: &Initiative, inc: &Increment) -> String {
@@ -1585,7 +1694,7 @@ pub fn align_json(store: &Store, i: &Initiative, inc: &Increment) -> serde_json:
         .criteria
         .iter()
         .map(|c| match crit.iter().find(|r| &r.id == c) {
-            Some(r) => json!({ "id": r.id, "text": r.text, "status": r.status, "checks": r.checks, "covered": !r.checks.is_empty() }),
+            Some(r) => json!({ "id": r.id, "text": r.text, "status": r.status, "checks": r.checks.iter().map(Check::json).collect::<Vec<_>>(), "covered": r.checks.iter().any(|k| k.covers(&r.edited)) }),
             None => json!({ "id": c, "text": null, "status": "missing", "checks": [], "covered": false }),
         })
         .collect();
@@ -1629,7 +1738,11 @@ fn align_text(a: &serde_json::Value) -> String {
         let mark = if c["covered"] == json!(true) { "covered" } else { "not covered" };
         o.push_str(&format!("\n  - {}  {}  [{mark}]", s(&c["id"]), s(&c["text"])));
         for k in c["checks"].as_array().into_iter().flatten() {
-            o.push_str(&format!("\n      check: {}", s(k)));
+            if s(&k["row"]).is_empty() {
+                o.push_str(&format!("\n      check: {}", s(&k["command"])));
+            } else {
+                o.push_str(&format!("\n      check: {} {} {} at {}", s(&k["row"]), s(&k["label"]), s(&k["result"]), s(&k["commit"]).chars().take(10).collect::<String>()));
+            }
         }
     }
     for l in a["lists"].as_array().into_iter().flatten() {
@@ -2096,13 +2209,55 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_check_is_recorded_against_the_criteria_its_done_when_names() {
+        let store = two_increments("rec-checks", false);
+        let dw = "Phase 2.\nTrue when: align lists C2 as covered.\nChecked by: cargo test";
+        let step = |ok: bool| vec![("unit".to_string(), "cargo test x".to_string(), ok)];
+        let cov = |store: &Store| {
+            let i = find(store, "init-1").unwrap();
+            align_json(store, &i, &i.increments()[0])
+        };
+        // A failing check is recorded and does not cover.
+        record_checks(&store, "q-1", "n1", dw, &step(false), "abc1234", "2999-01-01T00:00:00Z");
+        let a = cov(&store);
+        assert_eq!(a["criteria"][1]["checks"][0]["result"], json!("failed"), "{a}");
+        assert_eq!(a["criteria"][1]["checks"][0]["row"], json!("q-1"));
+        assert_eq!(a["criteria"][1]["covered"], json!(false), "{a}");
+        // C1 is not named: untouched, and its manual check still reads.
+        assert_eq!(a["criteria"][0]["checks"][0]["command"], json!("cargo test works"));
+        assert_eq!(a["criteria"][0]["checks"].as_array().unwrap().len(), 1);
+        assert_eq!(a["criteria"][0]["covered"], json!(true));
+        // A passing one covers.
+        record_checks(&store, "q-1", "n1", dw, &step(true), "def5678", "2999-01-01T00:00:01Z");
+        let a = cov(&store);
+        assert_eq!(a["criteria"][1]["covered"], json!(true), "{a}");
+        assert_eq!(a["criteria"][1]["checks"][1]["commit"], json!("def5678"));
+        // A criterion edited after the check is not covered by it.
+        assert_eq!(run(&store, &["criterion", "edit", "init-1", "C2", "it is quick"], &[]), 0);
+        let mut i = find(&store, "init-1").unwrap();
+        let mut recs = i.criteria();
+        recs[1].edited = "3000-01-01T00:00:00Z".into();
+        i.put_recs(CRIT_SEC, &recs);
+        save(&store, &i).unwrap();
+        assert_eq!(cov(&store)["criteria"][1]["covered"], json!(false));
+        // A row of a list outside the increment records nothing.
+        record_checks(&store, "q-2", "n2", dw, &step(true), "zzz", "3001-01-01T00:00:00Z");
+        assert_eq!(cov(&store)["criteria"][1]["checks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn criteria_named_reads_the_true_when_lines_only() {
+        assert_eq!(criteria_named("C6/C7 header\nTrue when: C3 and (C4)\n  more C5\nChecked by: C9"), vec!["C3", "C4", "C5"]);
+    }
+
+    #[test]
     fn align_show_reads_the_stop_list_the_lists_and_the_state_and_pass_is_refused_while_running() {
         let store = two_increments("align-show", false);
         let i = find(&store, "init-1").unwrap();
         let a = align_json(&store, &i, &i.increments()[0]);
         assert_eq!(a["state"], json!("running"), "{a}");
         assert_eq!(a["criteria"][0]["covered"], json!(true), "{a}");
-        assert_eq!(a["criteria"][0]["checks"], json!(["cargo test works"]));
+        assert_eq!(a["criteria"][0]["checks"][0]["command"], json!("cargo test works"));
         assert_eq!(a["criteria"][1]["covered"], json!(false), "{a}");
         assert_eq!(a["lists"][0]["complete"], json!(false));
         assert_eq!(align_hold(&store, "n2").as_deref(), Some("align I1 of init-1"));
