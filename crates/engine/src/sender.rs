@@ -9,8 +9,13 @@
 //! [`lookalike`] is the rule `wsp hub user add` refuses a name by, the same on the hub (wsp-997): **two names are
 //! lookalikes when they are the same after case folding, with punctuation stripped, under Unicode's confusable
 //! skeleton.** The skeleton here is the part of UTS #39's `confusables.txt` that reaches a user name: the Cyrillic
-//! and Greek letters drawn like Latin ones, the fullwidth forms, `0`/`O`, `1`/`l`/`I`/`|`, `rn`/`m`, `cl`/`d`,
-//! `vv`/`w`; marks, format characters and every other non-alphanumeric character are stripped as punctuation.
+//! and Greek letters drawn like Latin ones (Greek `ι` is `i`, as UTS #39 has it; `ԁ` is `d`; `Ё` and `Ї` are `E` and
+//! `I`, their dots a mark), the fullwidth forms, `0`/`O`, `1`/`l`/`I`/`|`, `rn`/`m`, `cl`/`d`, `vv`/`w`; marks,
+//! format characters and every other non-alphanumeric character are stripped as punctuation. A precomposed Latin
+//! letter with a mark (`é`) is kept as it is, as UTS #39 keeps it: the table has no Unicode decomposition.
+//!
+//! The hub's check (wsp-997) carries the same rule, and the test list `tests::SHARED` word for word, so that the
+//! barrier can check both sides give the same answer for each name.
 
 use wsp_store_contract::{MachineName, Principal, SeatId, UserName};
 
@@ -83,18 +88,20 @@ fn prototype(c: char) -> String {
         '\u{ff01}'..='\u{ff5e}' => return prototype(char::from_u32(c as u32 - 0xfee0).unwrap_or(c)),
         '0' | 'Ο' | 'О' | 'ο' | 'о' | 'ᴏ' => "o",
         'O' => "o",
-        '1' | 'I' | 'l' | '|' | 'ǀ' | 'Ι' | 'І' | 'Ӏ' | 'ӏ' | 'ℓ' | 'ι' => "l",
+        // A capital `Ι` (Greek) or `І` (Cyrillic) is drawn as `I`, so it is `l` here and folds to `i` (`ι`, `і`),
+        // as the Latin `I` does: it meets both, by [`keys`].
+        '1' | 'I' | 'l' | '|' | 'ǀ' | 'Ι' | 'І' | 'Ӏ' | 'ӏ' | 'ℓ' => "l",
         'm' | 'M' | 'М' | 'Μ' => "rn",
-        'd' => "cl",
+        'd' | 'ԁ' => "cl",
         'w' | 'W' | 'ԝ' | 'Ԝ' | 'ѡ' => "vv",
         'А' | 'Α' | 'а' | 'α' => "a",
-        'В' | 'Β' => "b",
+        'В' | 'Β' | 'Ь' | 'ь' => "b",
         'С' | 'с' | 'ϲ' | 'Ϲ' => "c",
-        'Е' | 'Ε' | 'е' | 'ε' => "e",
+        'Е' | 'Ε' | 'е' | 'ε' | 'Ё' | 'ё' => "e",
         'Ɡ' | 'ɡ' => "g",
         'Н' | 'Η' | 'һ' | 'Һ' => "h",
-        'і' | 'ı' => "i",
-        'Ј' | 'ј' => "j",
+        'і' | 'ı' | 'ι' | 'Ї' | 'ї' => "i",
+        'Ј' | 'ј' | 'Ϳ' | 'ϳ' => "j",
         'К' | 'Κ' | 'κ' => "k",
         'Ν' => "n",
         'Р' | 'Ρ' | 'р' | 'ρ' => "p",
@@ -146,6 +153,48 @@ mod tests {
         assert_eq!(line(&Principal::Person("ed\nJesper".into())), "Ed\\u{a}Jesper (person:ed\\u{a}Jesper)");
         assert_eq!(escape("a\\u{41}"), "a\\\\u{41}");
         assert_eq!(escape("zero\u{200b}width"), "zero\\u{200b}width");
+    }
+
+    /// The names both sides are tested on (wsp-992 here, wsp-997 on the hub, word for word): each name, the user
+    /// it is refused beside among [`SHARED_HAVE`], or `None` where it is added.
+    pub(super) const SHARED_HAVE: [&str; 6] = ["ed", "jesper", "william", "ann", "iris", "dan"];
+    pub(super) const SHARED: &[(&str, Option<&str>)] = &[
+        ("Ed", Some("ed")),
+        ("ED", Some("ed")),
+        ("Ed.", Some("ed")),
+        ("e-d", Some("ed")),
+        ("\u{415}d", Some("ed")),         // Cyrillic Е
+        ("\u{435}d", Some("ed")),         // Cyrillic е
+        ("\u{401}d", Some("ed")),         // Cyrillic Ё
+        ("e\u{501}", Some("ed")),         // Cyrillic ԁ
+        ("\u{3b5}d", Some("ed")),         // Greek ε
+        ("e\u{301}d", Some("ed")),        // a combining mark
+        ("e\u{200b}d", Some("ed")),       // a zero-width space
+        ("\u{ff45}\u{ff44}", Some("ed")), // fullwidth
+        ("j\u{435}sper", Some("jesper")),
+        ("wi11iam", Some("william")),
+        ("wIlliam", Some("william")),
+        ("w\u{399}lliam", Some("william")), // Greek capital Ι
+        ("w\u{3b9}lliam", Some("william")), // Greek small ι
+        ("w\u{406}lliam", Some("william")), // Cyrillic І
+        ("vvilliarn", Some("william")),
+        ("wi|liam", Some("william")),
+        ("Ann_", Some("ann")),
+        ("\u{3b9}ris", Some("iris")), // Greek small ι
+        ("\u{399}ris", Some("iris")), // Greek capital Ι
+        ("clan", Some("dan")),
+        ("\u{501}an", Some("dan")), // Cyrillic ԁ
+        ("jesp3r", None),
+        ("anne", None),
+        ("bo", None),
+        ("ed", None), // the same name is the hub's own refusal, not a lookalike
+    ];
+
+    #[test]
+    fn the_shared_list_gets_the_same_answer_here() {
+        for (name, refused) in SHARED {
+            assert_eq!(lookalike(name, SHARED_HAVE), *refused, "{name:?} ({})", escape(name));
+        }
     }
 
     #[test]
