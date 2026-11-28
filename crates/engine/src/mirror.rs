@@ -655,6 +655,10 @@ pub fn asks(messages: &BTreeMap<String, Message>, flags: &BTreeMap<String, serde
                 text: m.text.clone(),
                 state: ask_state(m.state()),
                 answer,
+                deliver: Default::default(),
+                leg: Default::default(),
+                answered_by: None,
+                re: None,
                 fields: f,
             };
             // `wsp-096`: an open question for the person needs you.
@@ -689,6 +693,10 @@ pub fn asks(messages: &BTreeMap<String, Message>, flags: &BTreeMap<String, serde
             text,
             state: AskState::Raised,
             answer: None,
+            deliver: Default::default(),
+            leg: Default::default(),
+            answered_by: None,
+            re: None,
             fields: f,
         })
     }));
@@ -1214,6 +1222,9 @@ pub fn project_of(store: &Store, about: &About) -> Option<String> {
 
 /// What an item holds: the list and group it unblocks, or the row.
 pub fn unblocks(store: &Store, q: &Message) -> Option<String> {
+    if crate::lapse::is_standing_notice(q) {
+        return None;
+    }
     match &q.about {
         About::Group { scope, group } => Some(format!("{scope} group {group}")),
         About::Scope(s) => Some(s.clone()),

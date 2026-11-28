@@ -7,13 +7,15 @@
 //! ([`crate::cmd_burn`]), dated by `ended`. A session is one ledger line; a seat
 //! still up is in no day yet (`wsp burn` has it).
 //!
-//! **Each line is placed by the seat that spent it**, by the join
+//! **Each line is placed by the entry whose session it is**, by the join
 //! `wsp attempts --cost` and `wsp worklist cost` make ([`crate::cmd_cost`]): a
 //! list's governor and barrier-check seats, a row's verifier passes, then a
-//! row's attempts (claims and legs), first one wins. A row is in the first list
-//! that holds it; its project is its own, else its list's home. A seat none of
-//! those name is `unplaced`. Only rows written since the window opened are
-//! read, which is what keeps this under a second on a store of thousands.
+//! row's attempts (claims and legs), first one wins. Seat ids are handed out
+//! again, so an entry holds the session [`Sessions::reading`] reads for it, not
+//! every line of its id (`wsp-932`). A row is in the first list that holds it;
+//! its project is its own, else its list's home. A line no entry reads is
+//! `unplaced`. Only the passes and attempts of rows written since the window
+//! opened are asked after.
 //!
 //! **A landed row** is one with a verifier's `holds` decided in the 30 days;
 //! the cost per landed row is the 30 days' cost over them.
@@ -24,6 +26,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::cmd_attempts::attempts_of;
+use crate::cmd_cost::Sessions;
 use crate::store::Store;
 pub use wsp_view::spend::{Line, Place};
 use crate::util::{self, Paint};
@@ -33,9 +36,9 @@ const DAY: i64 = 86_400;
 const WINDOW: i64 = 30;
 
 pub fn ledger(state: &Path) -> Vec<Line> {
-    let text = std::fs::read_to_string(state.join(crate::place_super::SPENT_FILE)).unwrap_or_default();
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    let (lines, _) = crate::cmd_burn::read_ledger(state, None);
+    lines
+        .into_iter()
         .filter_map(|v| {
             let n = |k: &str| v[k].as_u64().unwrap_or(0);
             Some(Line {
@@ -54,9 +57,38 @@ pub fn ledger(state: &Path) -> Vec<Line> {
         .collect()
 }
 
-/// Every seat the store can place, by seat id (the order is in the module
-/// docs), and the rows with a `holds` decided at or after `since`.
-fn places(store: &Store, since: i64) -> (HashMap<String, Place>, usize) {
+/// What a session is placed under: its seat id alone names every seat that has
+/// had it.
+fn session_key(seat: &str, ended: i64) -> String {
+    format!("{seat}@{ended}")
+}
+
+/// The sessions the store's entries have placed so far.
+struct Placer {
+    sessions: Sessions,
+    /// The latest of the lines to place, by seat id: an entry opened after it
+    /// read none of them, and is not asked after.
+    latest: HashMap<String, i64>,
+    out: HashMap<String, Place>,
+}
+
+impl Placer {
+    /// The session of the entry that opened on `pane` at `at` is `place`'s,
+    /// unless an entry before it holds it.
+    fn put(&mut self, pane: &str, at: &str, place: impl FnOnce() -> Place) {
+        let opened = util::epoch_of(at);
+        if self.latest.get(pane).is_none_or(|t| *t < opened) {
+            return;
+        }
+        let Some(ended) = self.sessions.reading(pane, opened).and_then(|r| r["ended"].as_str().map(util::epoch_of)) else { return };
+        self.out.entry(session_key(pane, ended)).or_insert_with(place);
+    }
+}
+
+/// The place of every session of `lines` an entry reads, by [`session_key`]
+/// (the order is in the module docs), and the rows with a `holds` decided at or
+/// after `since`.
+fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>, usize) {
     let heads = store.task_heads();
     let lists = store.worklists();
     let index = crate::resolve::Index::new(store.projects());
@@ -66,7 +98,12 @@ fn places(store: &Store, since: i64) -> (HashMap<String, Place>, usize) {
         .map(|w| (w.id.clone(), crate::worklist::home_with(w, &index, |id| project_of.get(id).map(|p| (*p).clone())).map(|h| h.project)))
         .collect();
     let at_list = |id: &str| Place { list: Some(id.to_string()), project: home.get(id).cloned().flatten() };
-    let mut out: HashMap<String, Place> = HashMap::new();
+    let mut latest: HashMap<String, i64> = HashMap::new();
+    for l in lines {
+        let t = latest.entry(l.seat.clone()).or_default();
+        *t = (*t).max(l.ended);
+    }
+    let mut placer = Placer { sessions: Sessions::of(store), latest, out: HashMap::new() };
 
     // A governor's seat: a list's when the scope is a list (the seats
     // `cmd_cost::governors` counts for it, which reads the log once a list),
@@ -75,7 +112,7 @@ fn places(store: &Store, since: i64) -> (HashMap<String, Place>, usize) {
     for e in events.lines().filter(|l| l.contains("\"governor-set\"")).filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         let (Some(p), Some(ws)) = (e["data"]["project"].as_str(), e["data"]["workspace"].as_str()) else { continue };
         let place = if home.contains_key(p) { at_list(p) } else { Place { list: None, project: Some(p.to_string()) } };
-        out.entry(ws.to_string()).or_insert(place);
+        placer.put(ws, e["ts"].as_str().unwrap_or(""), || place);
     }
     let mut list_of: HashMap<String, String> = HashMap::new();
     for w in &lists {
@@ -83,8 +120,10 @@ fn places(store: &Store, since: i64) -> (HashMap<String, Place>, usize) {
         for m in groups.iter().flat_map(|g| g.members.iter()) {
             list_of.entry(m.clone()).or_insert_with(|| w.id.clone());
         }
-        for pane in groups.iter().flat_map(|g| g.checks.iter()).filter_map(|c| c.pane.clone()) {
-            out.entry(pane).or_insert_with(|| at_list(&w.id));
+        for c in groups.iter().flat_map(|g| g.checks.iter()) {
+            if let Some(pane) = c.pane.as_deref() {
+                placer.put(pane, &c.at, || at_list(&w.id));
+            }
         }
     }
 
@@ -106,16 +145,18 @@ fn places(store: &Store, since: i64) -> (HashMap<String, Place>, usize) {
         }) {
             landed += 1;
         }
-        for pane in passes.into_iter().filter_map(|p| p.pane) {
-            out.entry(pane).or_insert_with(|| row(t));
+        for pass in passes {
+            if let Some(pane) = pass.pane.as_deref() {
+                placer.put(pane, &pass.at, || row(t));
+            }
         }
     }
     for t in &tasks {
         for a in attempts_of(t).into_iter().filter(|a| !a.never_took() && !a.pane.is_empty()) {
-            out.entry(a.pane).or_insert_with(|| row(t));
+            placer.put(&a.pane, &a.at, || row(t));
         }
     }
-    (out, landed)
+    (placer.out, landed)
 }
 
 /// The report as of `now`, in the shape compound draws.
@@ -128,12 +169,30 @@ pub fn report(store: &Store, now: i64) -> Value {
 pub fn reading(store: &Store, now: i64) -> wsp_view::reading::Spend {
     let today = now - now.rem_euclid(DAY);
     let since = today - (WINDOW - 1) * DAY;
-    let lines: Vec<Line> = ledger(&store.state).into_iter().filter(|l| l.ended >= since && l.ended < today + DAY).collect();
-    let (places, landed) = places(store, since);
+    let mut lines: Vec<Line> = ledger(&store.state).into_iter().filter(|l| l.ended >= since && l.ended < today + DAY).collect();
+    let (places, landed) = places(store, &lines, since);
+    // A placed line goes out under its session's key, which is what `places`
+    // is keyed by.
+    for l in &mut lines {
+        let key = session_key(&l.seat, l.ended);
+        if places.contains_key(&key) {
+            l.seat = key;
+        }
+    }
     wsp_view::reading::Spend { lines, places: places.into_iter().collect(), landed }
 }
 
+/// What `wsp spend` says of the ledger lines it could not read, if any.
+fn unreadable_note(state: &Path) -> Option<String> {
+    let n = crate::cmd_burn::read_ledger(state, None).1;
+    (n > 0).then(|| format!("{n} unreadable ledger lines in {} are not counted (left as they are)", crate::place_super::SPENT_FILE))
+}
+
 pub fn spend(store: &Store, args: &Args) -> i32 {
+    // On stderr, so `--json` stays the document compound reads.
+    if let Some(note) = unreadable_note(&store.state) {
+        eprintln!("{note}");
+    }
     let r = report(store, util::epoch_secs());
     if args.json() {
         println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
@@ -210,6 +269,7 @@ mod tests {
             t.body = format!("## Log\n{log}");
             if id == "m-1" {
                 let mut p = crate::verification::Pass::opened(None, None);
+                p.at = "2026-11-03T00:00:00Z".into();
                 p.pane = Some("cpd-4".into());
                 p.state = crate::verification::State::Holds;
                 p.decided = Some("2026-11-03T00:00:00Z".into());
@@ -276,6 +336,103 @@ mod tests {
         assert_eq!(r["projects"][1]["id"], "unplaced");
         assert_eq!(r["lists"][0], json!({ "slug": "pass-9", "project": "compounding", "cost": 6.5, "today": 0.0, "output": 650, "sessions": 4 }));
         assert_eq!(r["rows"], json!({ "landed_30d": 1, "cost_per_landed_row": 6.75 }));
+    }
+
+    #[test]
+    fn a_line_held_twice_counts_once_and_the_unreadable_lines_are_counted() {
+        let env = util::isolated("spend-twice");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let st = env.state();
+        assert_eq!(unreadable_note(&st), None);
+        line(&st, "cpd-1", "2026-11-17T09:00:00Z", "claude-opus-5-5", 3_000_000, 100);
+        line(&st, "cpd-1", "2026-11-17T09:00:00Z", "claude-opus-5-5", 3_000_000, 100);
+        // The other banking path's copy, a second later.
+        line(&st, "cpd-1", "2026-11-17T09:00:01Z", "claude-opus-5-5", 3_000_000, 100);
+        let mut held = std::fs::read(st.join("spent.jsonl")).unwrap();
+        held.extend_from_slice(b"{\"seat\":\"cpd-2{\"seat\":\n\xff\n\n\"cost\"\n");
+        std::fs::write(st.join("spent.jsonl"), held).unwrap();
+        let t = report(&store, util::epoch_of(NOW))["totals"]["30d"].clone();
+        assert_eq!((t["sessions"].as_u64(), t["cost"].as_f64()), (Some(1), Some(3.0)), "{t}");
+        assert!(unreadable_note(&st).unwrap().starts_with("3 unreadable ledger lines"), "{:?}", unreadable_note(&st));
+    }
+
+    /// wsp-865: a line banked from a burn record that names its model is
+    /// filed under that model's family; one that names none is "other".
+    #[test]
+    fn a_banked_line_with_a_model_is_filed_under_its_family() {
+        let env = util::isolated("spend-model");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let st = env.state();
+        for (seat, model, cost) in [("cpd-1", "claude-sonnet-5-5", 2_000_000), ("cpd-2", "", 1_000_000)] {
+            let dir = st.join("seats").join(seat);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rec = json!({ "session_id": format!("s-{seat}"), "transcript": format!("/t/{seat}.jsonl"), "model": model,
+                              "turns": 2, "input": 10, "output": 100, "cost": cost, "epoch": 1 });
+            std::fs::write(dir.join(crate::host::BURN_FILE), rec.to_string()).unwrap();
+            crate::host::bank_burn(&dir);
+        }
+        let r = report(&store, util::epoch_secs());
+        let today = r["daily"].as_array().unwrap().last().unwrap()["by_model"].clone();
+        assert_eq!((today["sonnet"]["sessions"].as_u64(), today["sonnet"]["cost"].as_f64()), (Some(1), Some(2.0)), "{today}");
+        assert_eq!((today["other"]["sessions"].as_u64(), today["other"]["cost"].as_f64()), (Some(1), Some(1.0)), "{today}");
+    }
+
+    /// wsp-864: a seat's name comes round again and its burn record has no
+    /// session id, so a later seat of the name erases and hides nothing.
+    #[test]
+    fn two_seats_of_one_name_and_no_session_id_are_two_lines_and_both_count() {
+        let env = util::isolated("spend-name-again");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let st = env.state();
+        let dir = st.join("seats").join("cpd-243");
+        for cost in [2_000_000, 5_000_000] {
+            std::fs::create_dir_all(&dir).unwrap();
+            let rec = json!({ "turns": 2, "input": 10, "output": 100, "cost": cost, "epoch": 1 });
+            std::fs::write(dir.join(crate::host::BURN_FILE), rec.to_string()).unwrap();
+            crate::host::bank_burn(&dir);
+            // As `stop()` leaves it: the next seat of the name has a new one.
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(st.join("spent.jsonl")).unwrap().lines().count(), 2);
+        let t = report(&store, util::epoch_secs())["totals"]["30d"].clone();
+        assert_eq!((t["sessions"].as_u64(), t["cost"].as_f64()), (Some(2), Some(7.0)), "{t}");
+    }
+
+    /// `wsp-932`: a barrier check's seat id handed out again, days later, to
+    /// another row's seat: each line counts where its own session ran.
+    #[test]
+    fn a_reused_seat_id_places_each_session_with_its_own_entry() {
+        let env = util::isolated("spend-reused");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let mut t = Task::new("m-2", "m-2");
+        t.project = Some("other".into());
+        t.body = "## Log\n- 2026-11-10T10:00:00Z claimed by pane cpd-7\n- 2026-11-10T10:40:00Z → review\n".into();
+        store.save_task(&t).unwrap();
+        let mut check = crate::barrier::Check::opened(None, None);
+        check.at = "2026-11-02T10:00:00Z".into();
+        check.pane = Some("cpd-7".into());
+        let mut w = Worklist::new("early", "early");
+        w.set_groups(&[Group { checks: vec![check], ..Group::default() }]);
+        store.save_worklist(&w).unwrap();
+        let mut w = Worklist::new("later", "later");
+        w.set_groups(&[Group { members: vec!["m-2".into()], ..Group::default() }]);
+        store.save_worklist(&w).unwrap();
+        let st = env.state();
+        line(&st, "cpd-7", "2026-11-02T10:30:00Z", "claude-opus-5-5", 1_000_000, 100);
+        line(&st, "cpd-7", "2026-11-10T10:30:00Z", "claude-opus-5-5", 9_000_000, 900);
+        let lists = |r: &Value| -> Vec<(String, f64)> {
+            r["lists"].as_array().unwrap().iter().map(|l| (l["slug"].as_str().unwrap().to_string(), l["cost"].as_f64().unwrap())).collect()
+        };
+        let r = report(&store, util::epoch_of(NOW));
+        assert_eq!(lists(&r), [("later".to_string(), 9.0), ("early".to_string(), 1.0)]);
+        // The check's own line lost: the later seat's is not read for it.
+        std::fs::remove_file(st.join("spent.jsonl")).unwrap();
+        line(&st, "cpd-7", "2026-11-10T10:30:00Z", "claude-opus-5-5", 9_000_000, 900);
+        assert_eq!(lists(&report(&store, util::epoch_of(NOW))), [("later".to_string(), 9.0)]);
     }
 
     #[test]

@@ -67,6 +67,19 @@ fn usd(micros: Option<u64>) -> String {
     micros.map_or("unmeasured".into(), |m| format!("${:.2}", m as f64 / 1_000_000.0))
 }
 
+/// A total's cost: whole, or `at least` what was read where a seat's is
+/// missing, with why; never `$0.00` for what was not read.
+fn total_usd(micros: &Value, floor: &Value, why: &Value) -> String {
+    if floor != true {
+        return usd(micros.as_u64());
+    }
+    let why = why.as_str().unwrap_or("a seat's cost is missing");
+    match micros.as_u64() {
+        Some(m) => format!("at least {} ({why})", usd(Some(m))),
+        None => format!("unmeasured ({why})"),
+    }
+}
+
 /// A figure, or "not measured" where it is null: never a 0 for what was not read.
 fn or_unread(v: &Value, f: &dyn Fn(u64) -> String) -> String {
     v.as_u64().map_or_else(|| "not measured".to_string(), f)
@@ -116,6 +129,8 @@ fn fill_from_seat(f: &mut crate::timeline::RowFigures, total: Option<&Value>) ->
 /// transcript's calls without a time on them — has its idle named for that, not
 /// "none recorded" (`wsp-313`): a seat that wrote 13k tokens for 28 minutes
 /// read as idle with nothing said, and the figure saying so was the wrong one.
+/// A seat named as not found is counted in `transcripts_missing` (`wsp-900`),
+/// whether or not a session was recorded for it.
 fn name_untimed(f: &mut crate::timeline::RowFigures, seat_filled: bool) {
     let why = match (seat_filled, f.untimed > 0) {
         (true, _) => crate::wallbuckets::NO_TRANSCRIPT,
@@ -126,6 +141,9 @@ fn name_untimed(f: &mut crate::timeline::RowFigures, seat_filled: bool) {
         *m = why.to_string();
     }
     f.markers.insert(0, (i64::MIN, why.to_string()));
+    if seat_filled {
+        f.missing = f.missing.max(1);
+    }
 }
 
 /// [`effort`] with the timeline figures of a row handed in, so that a test can
@@ -158,6 +176,8 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     let mut fixed_tests = 0i64;
     let mut group_starts: Vec<(i64, i64)> = Vec::new();
     let passes = passes_of(store, &w.id);
+    // Group 1 has no pass before it: its window opens at the list's start.
+    let started = crate::timeline::start_in(&crate::timeline::list_events(store, &["worklist-go"]), &w.id);
     // The stretches a person parked the whole list: every second in one is
     // `parked` in the wall buckets and in no other (`compounding-464`).
     let parks: Vec<(i64, i64, String)> = crate::timeline::list_parks(store, &w.id).into_iter().map(|p| (p.start, p.end, p.words())).collect();
@@ -169,7 +189,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     let cut = util::epoch_secs();
 
     for (gi, g) in groups.iter().enumerate() {
-        let (mut gwall, mut gmodel, mut gtool) = (0i64, 0i64, 0i64);
+        let (mut gmodel, mut gtool) = (0i64, 0i64);
         let mut gsuites = 0u64;
         let mut members: Vec<Value> = Vec::new();
         let mut sweep: Vec<crate::wallbuckets::MemberIn> = Vec::new();
@@ -178,8 +198,15 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         // it out of the members and put it back once per group (`wsp-390`).
         let mut shared: Option<crate::timeline::RowFigures> = None;
         let (mut gstart, mut glast, mut gend) = (0i64, 0i64, 0i64);
+        let open = if gi == 0 { started } else { passes.get(&(gi as u64)).copied() };
         for m in &g.members {
             let mut f = figures(m);
+            // A member that started before its window opened is read from the
+            // window on, as the buckets read it (`wsp-857`: read-api's wsp-373
+            // spawned days ahead, and the list's wall ran 102 h for 9 h).
+            if let Some(o) = open.filter(|o| f.end > *o) {
+                f.start = f.start.max(o);
+            }
             let seat_filled = fill_from_seat(&mut f, cost["groups"].get(gi).and_then(|c| c["members"].as_array()).and_then(|ms| ms.iter().find(|x| x["task"] == m.as_str())).map(|x| &x["total"]));
             name_untimed(&mut f, seat_filled);
             sweep.push(crate::wallbuckets::MemberIn { id: m.clone(), spans: f.spans.clone(), active: f.active.clone(), blocked: f.blocked.clone(), measured: f.measured, markers: f.markers.clone(), shells: f.shells.clone() });
@@ -193,11 +220,11 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             if shared.as_ref().is_none_or(|s| f.shared > s.shared) {
                 shared = Some(crate::timeline::RowFigures { shared: f.shared, shared_gap: f.shared_gap, shared_waits: f.shared_waits.clone(), ..Default::default() });
             }
-            let suites = crate::throttle::full_suite_runs(&store.state, m);
+            // A run is filed under the id the seat had (`wsp-900`).
+            let suites: u64 = store.ids_had(m).iter().map(|id| crate::throttle::full_suite_runs(&store.state, id)).sum();
             gsuites += suites;
             suites_total += suites;
             let tool: i64 = f.tools.values().sum();
-            gwall += f.wall - f.shared;
             gmodel += f.model_secs;
             gtool += tool;
             model += f.model_secs;
@@ -213,7 +240,9 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             idle += (f.wall - f.shared - f.model_secs - tool - legs_only - f.between_attempts).max(0);
             missing_sessions += f.missing;
             if f.end > 0 {
-                start = start.min(f.start);
+                // A member over before its window opened adds nothing ahead of
+                // it to the list's wall.
+                start = start.min(open.map_or(f.start, |o| f.start.max(o)));
                 end = end.max(f.end);
             }
             for (k, v) in &f.waits {
@@ -225,7 +254,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             for (k, v) in &f.tools {
                 *tools.entry(k.clone()).or_insert(0) += v;
             }
-            if let Some(t) = store.task(m) {
+            if let Ok(t) = crate::timeline::read_row(store, m) {
                 for a in crate::cmd_attempts::attempts_of(&t) {
                     use crate::cmd_attempts::Outcome;
                     let counts = match a.outcome {
@@ -272,7 +301,6 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             fixed_held.extend(f.verdict_to_despawn);
         }
         if let Some(sh) = shared {
-            gwall += sh.shared;
             gap += sh.shared_gap;
             idle += sh.shared;
             for (k, v) in &sh.shared_waits {
@@ -280,7 +308,6 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             }
         }
         group_starts.push((gstart, glast));
-        let open = if gi == 0 { None } else { passes.get(&(gi as u64)).copied() };
         // The last group has no window after it to take the seconds between
         // its pass and its barrier's last stretch, which the pass line is
         // written a moment before (`compounding-217`: 4 s unattributed).
@@ -305,7 +332,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             }
         }
         group_json.push(json!({
-            "group": gi + 1, "wall_seconds": gwall, "model_seconds": gmodel, "tool_seconds": gtool,
+            "group": gi + 1, "model_seconds": gmodel, "tool_seconds": gtool,
             "cost": gcost, "full_suite_runs": gsuites, "members": members,
             "kind": g.kind, "barrier_scope": note.as_ref().map(|n| n.json()).unwrap_or(Value::Null),
             "wall_buckets": walls.last().and_then(|x| x.as_ref()).map_or(Value::Null, wall_json),
@@ -328,12 +355,18 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         group_json[li]["wall_buckets"] = gw.as_ref().map_or(Value::Null, wall_json);
         walls[li] = gw;
     }
+    // A group's wall is its window, not its members' walls added up: they run
+    // side by side (`wsp-854`). Read after the cut above, so a list still
+    // running reads one figure here and in the buckets. Not started: 0.
+    for (gj, gw) in group_json.iter_mut().zip(&walls) {
+        gj["wall_seconds"] = json!(gw.as_ref().map_or(0, |g| g.close - g.open));
+    }
     let wall = if end > start { end - start } else { 0 };
     // The buckets tile the windows from the first group's open to the last
     // pass, which runs past the last member's verdict where a pass is given
     // late (a manual group's, by a person). The list's wall is that stretch:
-    // `wall_seconds` here and in the buckets is one figure, first spawn to the
-    // last pass; `last_verdict_wall_seconds` is the stretch to the last verdict.
+    // `wall_seconds` here and in the buckets is one figure, first spawn (the
+    // list's start, where one is recorded) to the last pass; `last_verdict_wall_seconds` is the stretch to the last verdict.
     let reach = {
         let (lo, hi) = walls.iter().flatten().fold((i64::MAX, 0i64), |(lo, hi), g| (lo.min(g.open), hi.max(g.close)));
         if hi > lo { hi - lo } else { 0 }
@@ -361,7 +394,16 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     let gsum = |f: &dyn Fn(&crate::timeline::GovernorWindow) -> i64| if govs.is_empty() { Value::Null } else { json!(govs.iter().map(|g| f(g)).sum::<i64>()) };
     let seats = standing_seats(store, w, &cost);
     let held: i64 = gov.iter().flatten().map(|x| x.last - x.pass).sum();
-    let followups: Vec<Value> = crate::cmd_worklist::followups(w).into_iter().map(|(row, ids)| json!({ "by": row, "rows": ids })).collect();
+    let followups: Vec<Value> = crate::cmd_worklist::follow_up_records(w)
+        .into_iter()
+        .map(|f| {
+            let mut v = json!({ "by": f.by, "rows": f.rows });
+            if !f.named.is_empty() {
+                v["named"] = json!(f.named);
+            }
+            v
+        })
+        .collect();
     let mut wait_list: Vec<(String, i64)> = waits.into_iter().collect();
     wait_list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let tool_total: i64 = tools.values().sum();
@@ -374,12 +416,13 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         "generated": util::now_iso(),
         "status": w.status().as_str(),
         "scope": {
-            "cost": "whole row: every seat — members, verifiers, barrier checks, governors",
+            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why)",
             "full_suite": "full_suite_runs: full-suite `cargo test` runs started in a member's or verifier's seat (the shim's note, wsp-389), by row and group. The barrier's own run is one per group and is not counted here; the aim is zero in seats.",
             "barrier_scope": "groups[].barrier_scope: the barrier's run scoped to what the group touched (wsp-431) — scoped or full and why, the targets it ran, shared paths that widened it, its seconds against the last full run's, and net_red: scoped barriers a red full run stood behind, which is what scoping let through",
             "governor_wall": "groups[].governor_wall: between a group's barrier pass and the next group's first and last member start (wsp-398) — the seconds to each, the cycle-log line saying why a member waited (held_by), and the governor's turns, model and tool seconds and idle in each window, with the turns that only looked (a watch, a listing) and the model seconds they held, which is what a governor that skips a turn when nothing needs judgement would give back. Totals are over the windows to the last start: governor_wall_windows is how many there were and governor_wall_windows_unread how many had no governor transcript read; the governor_* sums are over the windows read, and null (not measured, never 0) where none was. A window is null where no group follows or no pass is found; the governor figures are null where its transcript is not found; its transcript is the one the seat's burn.json names, for each pane `governor-set` seated, clipped to the stretch it held the slot; burn.json holds only a seat's latest session and goes when the seat stops, and then the session ids the ledger (spent.jsonl) banked at each stop are read, so the figures are a floor",
             "standing_seats": "totals.standing_seats (wsp-066): each governor and barrier check seat — what a seat costs while it waits on the run — with its group, seated seconds (a governor's: the stretches it held the slot; a check's: its transcript's first stamp, else the check's opening, to its stop), turns and cost as the cost block reads them, and memory: its resident memory over its seated time from the daemon's samples (seat-memory.json, one per minute): MB-minutes, mean and peak MB, the seconds and number of samples; a check seat opened with no check to go on and ended (wsp-089) is one too, with \"orphaned\": true, its seconds from its opening to its ending and no turns. Any figure not read is null and not 0 — seconds or turns where the seat was never read (counted in unmeasured_seats), memory where the seat was never sampled (it ran before the daemon sampled, or on a machine it does not). governor_seconds, check_seconds and their mb_minutes are the sums over the seats read, null where none was",
-            "wall_buckets": "totals.wall_buckets and groups[].wall_buckets (wsp-470): every second of the list's wall in one bucket, by what the run as a whole was doing at that second — working (some member's seat in a model call or a tool, or one of its legs running, or a check or a verifier running; legs_running_seconds is the part of working where only legs were — a member whose legs run has no call of its own then, and wsp-218 stopped calling that its seat idle), waiting (nobody working, some member started and not moving: blocked from the moment it blocks, an unclaimed or slow start, a named gap, a seat idle), serialised (nobody started, a member behind the cap or an `after`), barrier_run, check_seat (less any stretch the list stood held inside it, from worklist-held, or from the check seat's stop where the seat that wrote the hold stayed open past it, to the go or resume that took it back: that is a person's step, waiting, named 'the barrier waits: held for a person's step — barrier <n> of <list> …' with the hold's reason, wsp-090), between_groups (a pass to the group's first start, where the run starts the group; a manual group's is a person's wait for a hand to start it, so it is waiting, named 'waiting for a hand to start'), parked (a person parked the whole list, worklist-parked to worklist-resumed: every second inside it is parked and in no other bucket, the barrier's wait and its run included, so barrier_run is the run and its own waits and never a park; parked_by names who, when and why; wall_without_parked_seconds is the wall less it, the working wall a retro attributes). A group's window runs from the previous group's pass to its own, so they tile the wall: a member that started before its window opened (a row cut from the previous group and started again) is read from the pass on, and attributed_seconds equals wall_seconds. between_attempts_seconds (totals, and per member) is the stretch between a row's attempts (compounding-217): a row released and started again is two seats, each with its own spawn → release or review span, and what lay between them is named for what it was — the row parked or waiting to be restarted (with the row it waited on when its `after` names one), or reviewed, sent back and reopened (rework; the row's attempt is booked in rework.attempts), or, from where a decision in force on the row says it holds for the person (to the next seat) or a question its seat put to the person stood unanswered (to the answer), a person's step and not rework, named 'the row waits for a person's step — <the decision or the question>' (wsp-311) — and is neither the seat finishing nor the seat idle, nor in idle_seconds. gap_seconds and idle_seconds above are member-seconds read per row, kept beside it: a stall inside a seat is not a gap there. seat_idle_seconds and seat_idle_by_reason (wsp-559), beside waiting_by in each group's wall_buckets and in the totals: the waiting that was a seat idle, split by what the row's log says it waited on from the moment it was written — sent back (the verdict given, the tell not delivered or delivered, the verdict with the governor), reopened, a rebase refused, a hand-off to another row, owed to another (an after), a block, waiting on the governor's or a person's answer to a question it asked (named with the question's id, from the question to its answer), the seat's own shells, the check and the verifier's hand-off, the verdict read — and 'none recorded' where no line precedes the second; where the seat's calls were not timed, 'no call timing: …' says why in its place (no transcript found for the seat, its tokens the cost table's, or a transcript with no timestamps on its calls, wsp-313)",
+            "wall_buckets": "totals.wall_buckets and groups[].wall_buckets (wsp-470): every second of the list's wall in one bucket, by what the run as a whole was doing at that second — working (some member's seat in a model call or a tool, or one of its legs running, or a check or a verifier running; legs_running_seconds is the part of working where only legs were — a member whose legs run has no call of its own then, and wsp-218 stopped calling that its seat idle), waiting (nobody working, some member started and not moving: blocked from the moment it blocks, an unclaimed or slow start, a named gap, a seat idle), serialised (nobody started, a member behind the cap or an `after`), barrier_run (the barrier's runs and the hand-off or daemon tick before a step; a longer stretch with no run and no seat in it is waiting, under what the log says held it or 'nothing the logs name', wsp-852), check_seat (less any stretch the list stood held inside it, from worklist-held, or from the check seat's stop where the seat that wrote the hold stayed open past it, to the go or resume that took it back: that is a person's step, waiting, named 'the barrier waits: held for a person's step — barrier <n> of <list> …' with the hold's reason, wsp-090), between_groups (a pass to the group's first start, where the run starts the group; a manual group's is a person's wait for a hand to start it, so it is waiting, named 'waiting for a hand to start'), parked (a person parked the whole list, worklist-parked to worklist-resumed: every second inside it is parked and in no other bucket, the barrier's wait and its run included, so barrier_run is the run and its own waits and never a park; parked_by names who, when and why; wall_without_parked_seconds is the wall less it, the working wall a retro attributes). A group's window runs from the previous group's pass to its own (the first group's from the list's start, the worklist-go that says started, or from its first member's start where none is recorded), so they tile the wall: a member that started before its window opened (a row cut from the previous group and started again) is read from the pass on, and attributed_seconds equals wall_seconds. between_attempts_seconds (totals, and per member) is the stretch between a row's attempts (compounding-217): a row released and started again is two seats, each with its own spawn → release or review span, and what lay between them is named for what it was — the row parked or waiting to be restarted (with the row it waited on when its `after` names one), or reviewed, sent back and reopened (rework; the row's attempt is booked in rework.attempts), or, from where a decision in force on the row says it holds for the person (to the next seat) or a question its seat put to the person stood unanswered (to the answer), a person's step and not rework, named 'the row waits for a person's step — <the decision or the question>' (wsp-311) — and is neither the seat finishing nor the seat idle, nor in idle_seconds. gap_seconds and idle_seconds above are member-seconds read per row, kept beside it: a stall inside a seat is not a gap there. seat_idle_seconds and seat_idle_by_reason (wsp-559), beside waiting_by in each group's wall_buckets and in the totals: the waiting that was a seat idle, split by what the row's log says it waited on from the moment it was written — sent back (the verdict given, the tell not delivered or delivered, the verdict with the governor), reopened, a rebase refused, a hand-off to another row, owed to another (an after), a block, waiting on the governor's or a person's answer to a question it asked (named with the question's id, from the question to its answer), the seat's own shells, the check and the verifier's hand-off, the verdict read — and 'none recorded' where no line precedes the second; where the seat's calls were not timed, 'no call timing: …' says why in its place (no transcript found for the seat, its tokens the cost table's, or a transcript with no timestamps on its calls, wsp-313)",
+            "notes": "notes: what the figures say of themselves (wsp-857) — where more than 1 % of the list's wall is in no bucket (totals.wall_buckets.unattributed_seconds), a line saying how much and that the buckets and waits do not add up to the wall. A member's phases are read from its group window's start (the previous group's pass; for the first group the list's start), as the buckets read it, so a row spawned or given legs days before its window books those days to no gap of this one",
             "time": "per member row, spawn to verdict (wall, gaps); the seat's model and tool time are its own transcript calls inside those phases, legs only where run-leg timings exist",
         },
         "totals": {
@@ -399,6 +442,8 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             "turns": total["turns"],
             "usd_micros": total["usd_micros"],
             "unmeasured_seats": total["unmeasured"],
+            "usd_floor": total["floor"],
+            "usd_why": total["why"],
             "transcripts_missing": missing_sessions,
             "full_suite_runs": suites_total,
             "pass_to_last_start_seconds": held,
@@ -445,12 +490,27 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     } else {
         Value::Null
     };
+    v["notes"] = json!(unattributed_note(&v["totals"]["wall_buckets"]).into_iter().collect::<Vec<_>>());
     v["totals"]["legs_running_seconds"] = json!(legs_total);
     v["totals"]["between_attempts_seconds"] = json!(between);
     if let Some(b) = baseline {
         v["baseline"] = against(&v, b);
     }
     v
+}
+
+/// The note effort.json carries where more than 1 % of the list's wall is in
+/// no bucket (`wsp-857`): the wall is the first spawn to the last pass and the
+/// buckets tile the group windows, so a gap between them is a member's span
+/// read outside every window, and the figures are not to be read as whole.
+fn unattributed_note(wb: &Value) -> Option<String> {
+    let (wall, un) = (wb["wall_seconds"].as_i64().unwrap_or(0), wb["unattributed_seconds"].as_i64().unwrap_or(0));
+    (wall > 0 && un * 100 > wall).then(|| {
+        format!(
+            "unattributed: {un} s of the {wall} s wall ({:.1} %) is in no bucket — the wall runs from the first spawn to the last pass and the buckets tile the group windows, so a member's span lies outside every window; the buckets and waits do not add up to the wall",
+            un as f64 * 100.0 / wall as f64
+        )
+    })
 }
 
 /// A group's wall with the wait for its pass named by its group (so two
@@ -722,24 +782,41 @@ fn governor_wall_with(
 fn standing_seats(store: &Store, w: &Worklist, cost: &Value) -> Value {
     let groups = w.groups();
     // The stretch each seat was seated, for its memory: a governor's tenure,
-    // a check's opening to its stop.
-    let mut held: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    // a check's opening to its own session's stop.
+    let mut tenures: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     for g in crate::cmd_cost::governors(store, &w.id, groups.len()) {
         let from = g.spans.iter().map(|s| s.0).min().unwrap_or(0);
         let to = if g.spans.iter().any(|s| s.1 == 0) { 0 } else { g.spans.iter().map(|s| s.1).max().unwrap_or(0) };
-        held.insert(g.seat, (from, to));
+        tenures.insert(g.seat, (from, to));
     }
-    for c in groups.iter().flat_map(|g| g.checks.iter()) {
-        let Some(pane) = c.pane.as_deref() else { continue };
-        let ended = crate::cmd_burn::reading_in(&store.state, pane).and_then(|r| r["ended"].as_str().map(util::epoch_of)).unwrap_or(0);
-        held.entry(pane.to_string()).or_insert((util::epoch_of(&c.at), ended));
-    }
+    // Per group, in the order of the cost block's `barrier` entries: pane ids
+    // are handed out again, so each check has its own window. A session never
+    // read has none; a live one has no end yet (0).
+    let sessions = crate::cmd_cost::Sessions::of(store);
+    let checked: Vec<Vec<Option<(i64, i64)>>> = groups
+        .iter()
+        .map(|g| {
+            g.checks
+                .iter()
+                .filter_map(|c| {
+                    let opened = util::epoch_of(&c.at);
+                    let reading = sessions.reading(c.pane.as_deref()?, opened);
+                    Some(reading.map(|r| (opened, r["ended"].as_str().map(util::epoch_of).unwrap_or(0))))
+                })
+                .collect()
+        })
+        .collect();
     let mut seats: Vec<Value> = Vec::new();
     for g in cost["groups"].as_array().into_iter().flatten() {
         for (role, key) in [("governor", "governor"), ("check", "barrier")] {
-            for e in g[key].as_array().into_iter().flatten().filter(|e| e["shared"] != true) {
+            for (nth, e) in g[key].as_array().into_iter().flatten().enumerate().filter(|(_, e)| e["shared"] != true) {
                 let seat = e["seat"].as_str().unwrap_or("");
-                let memory = held.get(seat).and_then(|&(from, to)| crate::memory::seat_memory(&store.state, seat, from, to));
+                let window = if role == "check" {
+                    g["group"].as_u64().and_then(|n| checked.get((n as usize).checked_sub(1)?)?.get(nth).copied().flatten())
+                } else {
+                    tenures.get(seat).copied()
+                };
+                let memory = window.and_then(|(from, to)| crate::memory::seat_memory(&store.state, seat, from, to));
                 seats.push(json!({
                     "role": role, "group": g["group"], "seat": seat,
                     "seconds": e["seconds"], "turns": e["turns"], "usd_micros": e["usd_micros"], "measured": e["measured"],
@@ -795,6 +872,15 @@ fn against(now: &Value, slug: &str) -> Value {
         let (a, b) = (n(&now["totals"], k), n(&then["totals"], k));
         json!({ "now": a, "baseline": b, "ratio": (b > 0).then(|| (a as f64 / b as f64 * 100.0).round() / 100.0) })
     };
+    // A cost not read is null and not 0, and a ratio over a floor says so.
+    let mut cost = ratio("usd_micros");
+    for (k, side) in [("now", now), ("baseline", &then)] {
+        if side["totals"]["usd_micros"].is_null() {
+            cost[k] = Value::Null;
+            cost["ratio"] = Value::Null;
+        }
+    }
+    cost["floor"] = json!(now["totals"]["usd_floor"] == true || then["totals"]["usd_floor"] == true);
     let wait_sum = |v: &Value| -> u64 { v["waits"].as_array().map_or(0, |a| a.iter().map(|w| n(w, "seconds")).sum()) };
     let (wa, wb) = (wait_sum(now), wait_sum(&then));
     json!({
@@ -803,7 +889,7 @@ fn against(now: &Value, slug: &str) -> Value {
         "idle_seconds": ratio("idle_seconds"), "gap_seconds": ratio("gap_seconds"),
         "input_tokens": ratio("input_tokens"), "output_tokens": ratio("output_tokens"),
         "cache_read_tokens": ratio("cache_read_tokens"), "cache_write_tokens": ratio("cache_write_tokens"),
-        "turns": ratio("turns"), "usd_micros": ratio("usd_micros"), "full_suite_runs": ratio("full_suite_runs"),
+        "turns": ratio("turns"), "usd_micros": cost, "full_suite_runs": ratio("full_suite_runs"),
         "spawn_to_first_line_median_seconds": ratio("spawn_to_first_line_median_seconds"),
         "verifier_spawn_to_first_line_median_seconds": ratio("verifier_spawn_to_first_line_median_seconds"),
         "verifier_test_seconds": ratio("verifier_test_seconds"),
@@ -854,7 +940,7 @@ pub fn effort_html(v: &Value) -> String {
             vec!["cache read".into(), n(t, "cache_read_tokens").to_string()],
             vec!["cache write".into(), n(t, "cache_write_tokens").to_string()],
             vec!["turns".into(), n(t, "turns").to_string()],
-            vec!["USD".into(), usd(t["usd_micros"].as_u64())],
+            vec!["USD".into(), total_usd(&t["usd_micros"], &t["usd_floor"], &t["usd_why"])],
             vec!["unmeasured seats".into(), n(t, "unmeasured_seats").to_string()],
             vec!["transcripts not found".into(), n(t, "transcripts_missing").to_string()],
             vec!["full suites run in member or verifier seats".into(), n(t, "full_suite_runs").to_string()],
@@ -951,7 +1037,7 @@ pub fn effort_html(v: &Value) -> String {
     b.push_str("<h2>3 · Per group, then per member</h2>");
     for g in v["groups"].as_array().into_iter().flatten() {
         let c = &g["cost"];
-        b.push_str(&format!("<h3>group {} · wall {} · model {} · tools {} · {} · {} turns · {} full suite(s) in seats</h3>", g["group"], hms(n(g, "wall_seconds") as i64), hms(n(g, "model_seconds") as i64), hms(n(g, "tool_seconds") as i64), usd(c["usd_micros"].as_u64()), n(c, "turns"), n(g, "full_suite_runs")));
+        b.push_str(&format!("<h3>group {} · wall {} · model {} · tools {} · {} · {} turns · {} full suite(s) in seats</h3>", g["group"], hms(n(g, "wall_seconds") as i64), hms(n(g, "model_seconds") as i64), hms(n(g, "tool_seconds") as i64), esc(&total_usd(&c["usd_micros"], &c["floor"], &c["why"])), n(c, "turns"), n(g, "full_suite_runs")));
         let rows: Vec<Vec<String>> = g["members"].as_array().into_iter().flatten().map(|m| vec![m["task"].as_str().unwrap_or("").into(), hms(n(m, "wall_seconds") as i64), hms(n(m, "model_seconds") as i64), hms(n(m, "gap_seconds") as i64), n(m, "tokens_in").to_string(), n(m, "tokens_out").to_string(), n(m, "full_suite_runs").to_string()]).collect();
         b.push_str(&table(&["member", "wall", "model", "gaps", "tokens in", "tokens out", "full suites"], &rows));
         let gw = &g["governor_wall"];
@@ -977,7 +1063,9 @@ pub fn effort_html(v: &Value) -> String {
     }
     for f in r["followups"].as_array().into_iter().flatten() {
         let ids: Vec<&str> = f["rows"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        b.push_str(&format!("<p>follow-up by {}: {}</p>", esc(f["by"].as_str().unwrap_or("")), esc(&ids.join(" "))));
+        let named: Vec<&str> = f["named"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let named = if named.is_empty() { String::new() } else { format!(" (went ahead of {}, which covered it already)", named.join(" ")) };
+        b.push_str(&format!("<p>follow-up by {}: {}</p>", esc(f["by"].as_str().unwrap_or("")), esc(&(ids.join(" ") + &named))));
     }
     b.push_str("<h2>5 · Against a baseline</h2>");
     let bl = &v["baseline"];
@@ -988,7 +1076,7 @@ pub fn effort_html(v: &Value) -> String {
     } else {
         let rows: Vec<Vec<String>> = ["wall_seconds", "model_seconds", "idle_seconds", "gap_seconds", "waits_seconds", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "turns", "usd_micros", "full_suite_runs"]
             .iter()
-            .map(|k| vec![k.to_string(), bl[*k]["now"].to_string(), bl[*k]["baseline"].to_string(), bl[*k]["ratio"].as_f64().map_or("—".into(), |r| format!("×{r}"))])
+            .map(|k| vec![if bl[*k]["floor"] == true { format!("{k} (a floor)") } else { k.to_string() }, bl[*k]["now"].to_string(), bl[*k]["baseline"].to_string(), bl[*k]["ratio"].as_f64().map_or("—".into(), |r| format!("×{r}"))])
             .collect();
         b.push_str(&format!("<p>against {}</p>", esc(bl["list"].as_str().unwrap_or(""))));
         b.push_str(&table(&["figure", "this pass", "baseline", "ratio"], &rows));
@@ -1000,9 +1088,14 @@ pub fn effort_html(v: &Value) -> String {
 /// Write `effort.json` and `effort.html`; the paths. `note` is the version's
 /// note: "effort report, at group 2 of 5".
 pub fn write_effort(store: &Store, w: &Worklist, baseline: Option<&str>, note: &str) -> Result<(PathBuf, PathBuf), String> {
-    let v = effort(store, w, baseline);
-    let j = write(&w.id, "effort.json", &serde_json::to_string_pretty(&v).unwrap_or_default(), note)?;
-    let h = write(&w.id, "effort.html", &effort_html(&v), note)?;
+    write_effort_of(&w.id, &effort(store, w, baseline), note)
+}
+
+/// [`write_effort`] of a reading already taken, so that what is kept and what is
+/// quoted from it are one reading (`wsp-852`).
+pub(crate) fn write_effort_of(list: &str, v: &Value, note: &str) -> Result<(PathBuf, PathBuf), String> {
+    let j = write(list, "effort.json", &serde_json::to_string_pretty(v).unwrap_or_default(), note)?;
+    let h = write(list, "effort.html", &effort_html(v), note)?;
     Ok((h, j))
 }
 
@@ -1328,6 +1421,61 @@ mod tests {
         assert!(v["groups"][0]["governor_wall"]["governor_to_last_start"].is_null());
     }
 
+    /// A check seat's memory window ends with its own session, though its pane
+    /// id is handed out again days later, here to the next group's check.
+    #[test]
+    fn a_check_seats_memory_window_ends_with_its_own_session_on_a_reused_pane_id() {
+        let (env, store, mut w) = list("reuse", &["r-1", "r-2"]);
+        let t0: i64 = util::epoch_secs() - 5 * 86_400;
+        let t1 = t0 + 3 * 86_400;
+        let check = |at: i64| {
+            let mut c = crate::barrier::Check::opened(None, None);
+            c.at = util::iso_at(at);
+            c.pane = Some("cpd-7".into());
+            c
+        };
+        let mut gs = w.groups();
+        gs.truncate(1);
+        gs[0].members = vec!["r-1".into()];
+        gs.push(crate::model::Group { members: vec!["r-2".into()], ..Default::default() });
+        gs[0].checks.push(check(t0));
+        gs[1].checks.push(check(t1));
+        w.set_groups(&gs);
+        store.save_worklist(&w).unwrap();
+        let banked = |sid: &str, ended: i64| {
+            let path = env.home().join(format!("{sid}.jsonl"));
+            json!({ "seat": "cpd-7", "session_id": sid, "transcript": path.to_string_lossy(), "turns": 2, "input": 1, "output": 10, "cache_read": 0, "cache_write": 0, "cost": 1000, "ended": util::iso_at(ended) }).to_string()
+        };
+        std::fs::write(store.state_file("spent.jsonl"), format!("{}\n{}\n", banked("first", t0 + 100), banked("later", t1 + 100))).unwrap();
+        let mut mem = Value::Null;
+        for (at, mb) in [(t0 + 10, 100), (t0 + 70, 200), (t1 + 10, 400), (t1 + 70, 400)] {
+            mem = crate::memory::fold(mem, &[("cpd-7".into(), mb * 1024)], at);
+        }
+        std::fs::write(store.state_file(crate::memory::SEAT_MEMORY_FILE), mem.to_string()).unwrap();
+
+        let v = effort_with(&store, &w, None, &|_| Default::default());
+        let seats = v["totals"]["standing_seats"]["seats"].as_array().unwrap();
+        let read: Vec<(Option<u64>, Option<f64>)> = seats.iter().filter(|s| s["role"] == "check").map(|s| (s["group"].as_u64(), s["memory"]["mb_minutes"].as_f64())).collect();
+        assert_eq!(read, [(Some(1), Some(150.0)), (Some(2), Some(400.0))], "each check's own minute, not the other's: {seats:?}");
+    }
+
+    /// cr-sync (`compound-react-124`): the barrier check's `--anyway` line is
+    /// prose after the ids, and was read as forty rows.
+    #[test]
+    fn an_anyway_line_gives_the_followups_its_row_and_names_the_one_it_covers() {
+        let (_e, store, mut w) = list("fup", &["r-1"]);
+        let line = "follow-up by cpd-718: anyway: compound-react-117 ~ compound-react-080 (doing): names the same test";
+        let read = |w: &Worklist| effort_with(&store, w, None, &|_| Default::default())["rework"]["followups"].clone();
+        let want = json!([{ "by": "cpd-718", "rows": ["compound-react-117"], "named": ["compound-react-080"] }]);
+        crate::log::note_to_list(&store, &mut w, line).unwrap();
+        assert_eq!(read(&w), want, "the line alone");
+
+        let mut w = store.worklist("fup").unwrap();
+        w.body = w.body.replace(line, "follow-up by cpd-718 passes: compound-react-117 · group 2 (new), ahead of 0 planned");
+        crate::log::note_to_list(&store, &mut w, &format!("{line}, sets_the_real_wsp_accepts_the_answer_set_line, covers feed.rs · a ~ b is the same")).unwrap();
+        assert_eq!(read(&w), want, "after the line that attached it: one follow-up, not two");
+    }
+
     #[test]
     fn the_effort_report_agrees_with_cost_and_keeps_a_stable_shape() {
         let (_e, store, w) = list("eff", &["r-1", "r-2"]);
@@ -1349,6 +1497,20 @@ mod tests {
         for h in ["1 · Totals", "2 · Waits", "3 · Per group", "4 · Rework", "5 · Against a baseline", "6 · Conditions", "missing: the record carries no load"] {
             assert!(html.contains(h), "effort.html lacks {h}");
         }
+    }
+
+    #[test]
+    fn a_list_with_an_unmeasured_seat_says_its_cost_is_a_floor() {
+        let (_e, store, w) = list("floor", &["r-1"]);
+        let total = |usd: Value| json!({ "usd_micros": usd, "floor": true, "why": "1 of 2 seats unmeasured", "unmeasured": 1 });
+        let cost = |usd: Value| json!({ "total": total(usd.clone()), "groups": [{ "group": 1, "total": total(usd), "members": [] }] });
+        let v = effort_over(&store, &w, None, &|_| Default::default(), cost(json!(2_500_000)));
+        assert_eq!((v["totals"]["usd_floor"].clone(), v["totals"]["usd_why"].clone()), (json!(true), json!("1 of 2 seats unmeasured")));
+        let html = effort_html(&v);
+        assert_eq!(html.matches("at least $2.50 (1 of 2 seats unmeasured)").count(), 2, "the totals and the group: {html}");
+        let v = effort_over(&store, &w, None, &|_| Default::default(), cost(Value::Null));
+        let html = effort_html(&v);
+        assert!(html.contains("<td>unmeasured (1 of 2 seats unmeasured)</td>") && !html.contains("$0.00 ·"), "{html}");
     }
 
     #[test]
@@ -1407,6 +1569,79 @@ mod tests {
         assert!(at_last_barrier(&store, &w3, "x", true).is_ok());
         assert!(!dir("dry").join("effort.html").exists());
         let _ = w;
+    }
+
+    /// `wsp-951`: a `go` from a held last barrier passed it with an output still
+    /// owed. A `go` on a hold taken mid-group passes nothing and owes nothing.
+    #[test]
+    fn a_held_last_barrier_holds_on_what_a_member_owes_when_go_passes_it() {
+        let (_e, store, _w) = list("heldlast", &["r-1"]);
+        assert_eq!(run(&store, &["output", "heldlast", "add", "notes"], &[("kind", "md"), ("from", "r-1")]), 0);
+        assert_eq!(run(&store, &["go", "heldlast", "start"], &[]), 0);
+        let caption = [("caption", "why")];
+        assert_eq!(run(&store, &["hold", "heldlast", "mid-group"], &caption), 0);
+        assert_eq!(run(&store, &["go", "heldlast", "carry on"], &caption), 0, "no barrier is crossed");
+
+        let mut t = store.task("r-1").unwrap();
+        t.status_raw = "done".into();
+        store.save_task(&t).unwrap();
+        assert_eq!(run(&store, &["hold", "heldlast", "not yet"], &caption), 0);
+
+        assert_eq!(run(&store, &["go", "heldlast", "fine"], &caption), 1);
+        let w = store.worklist("heldlast").unwrap();
+        assert_eq!(w.status(), WorklistStatus::Held);
+        assert!(w.groups()[0].verdict.is_empty(), "not passed");
+        assert_eq!(crate::outputs::missing(&w), ["notes.md"], "the two defaults were written");
+
+        write("heldlast", "notes.md", "x", "t").unwrap();
+        assert_eq!(run(&store, &["go", "heldlast", "fine"], &caption), 0);
+        let w = store.worklist("heldlast").unwrap();
+        assert_ne!(w.status(), WorklistStatus::Held);
+        assert!(!w.groups()[0].verdict.is_empty(), "passed");
+    }
+
+    /// `wsp-862`: the report was written before the last pass was recorded, and
+    /// read the finished list as running, its last check seat uncounted.
+    #[test]
+    fn the_effort_report_a_passed_last_barrier_leaves_reads_the_list_as_done() {
+        use std::io::Write;
+        let (_e, store, _w) = list("passed", &["r-1"]);
+        assert_eq!(run(&store, &["go", "passed", "start"], &[]), 0);
+        let mut t = store.task("r-1").unwrap();
+        t.status_raw = "done".into();
+        store.save_task(&t).unwrap();
+        // The row done 1000 s ago, the barrier's run then, its check seat since 900 s ago.
+        let now = util::epoch_secs();
+        // The start came before the work back-dated below.
+        let log = std::fs::read_to_string(store.state_file("events.jsonl")).unwrap();
+        let backdated: Vec<String> = log
+            .lines()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(l).unwrap();
+                if v["kind"] == "worklist-go" {
+                    v["ts"] = json!(util::iso_at(now - 1600));
+                }
+                v.to_string()
+            })
+            .collect();
+        std::fs::write(store.state_file("events.jsonl"), backdated.join("\n") + "\n").unwrap();
+        let append = |file: &str, line: String| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(store.state_file(file)).unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+        for (ago, kind) in [(1500, "task-claimed"), (1100, "task-review"), (1000, "task-verified")] {
+            append("events.jsonl", json!({ "ts": util::iso_at(now - ago), "kind": kind, "data": { "id": "r-1" } }).to_string());
+        }
+        append("cycle.log", format!("{} passed group 1: barrier run — 0 step(s), 0 reused, 0 ran, 0 failed, 0s · scope: full", util::iso_at(now - 1000)));
+        append("cycle.log", format!("{} spawn passed --agent --check 1 --kind claude", util::iso_at(now - 900)));
+
+        assert_eq!(run(&store, &["go", "passed", "fine"], &[("caption", "all of it")]), 0);
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(dir("passed").join("effort.json")).unwrap()).unwrap();
+        assert_eq!((v["status"].clone(), v["totals"]["still_running"].clone()), (json!("done"), json!(false)), "{}", v["totals"]);
+        assert!(!v["waits"].to_string().contains("still running") && !v["totals"]["wall_buckets"].to_string().contains("still running"), "{}", v["totals"]);
+        let check = v["totals"]["wall_buckets"]["check_seat_seconds"].as_i64().unwrap();
+        assert!((900..960).contains(&check), "the check seat runs to the pass: {}", v["totals"]["wall_buckets"]);
     }
 
     #[test]
@@ -1480,6 +1715,39 @@ mod tests {
         assert_eq!(out[0]["seconds"], 7.0);
         assert_eq!((out[0]["measured"].as_bool(), out[0]["orphaned"].as_bool()), (Some(true), Some(true)));
         assert!(out[0]["turns"].is_null());
+    }
+
+    /// cr-fixes' group 1 (`compound-react-122`): one member, a verifier of one
+    /// turn and 291 s, the review typed again while it read, and the barrier
+    /// started at the verdict.
+    #[test]
+    fn a_verifiers_run_is_working_though_the_review_was_typed_again_while_it_read() {
+        let (_e, store, w) = list("reviewed-again", &["r-1"]);
+        let (review, verdict) = (1000 + 434, 1000 + 434 + 291);
+        let ev = |t: i64, kind: &str| (t, kind.to_string(), json!({"id": "r-1"}));
+        let i = crate::timeline::Inputs {
+            id: "r-1".into(),
+            events: vec![ev(1002, "task-claimed"), ev(review, "task-review"), ev(review + 45, "task-review"), ev(verdict, "task-verified")],
+            cycle: vec![
+                (1000, "spawn r-1 --agent --kind claude".into()),
+                (review, "spawn r-1 --agent --verify --kind claude".into()),
+                (review + 1, "list group 1: started r-1 · verifying".into()),
+                (verdict, "list group 1: started list · barrier 1".into()),
+                (verdict, "spawn list --agent --check 1 --kind claude".into()),
+                (verdict + 19, "ended cpd-2, which verified r-1 (holds)".into()),
+                (verdict + 56, "tell list: Barrier 1 of list passed".into()),
+            ],
+            group: Some(("list".into(), 1, vec!["r-1".into()])),
+            ..Default::default()
+        };
+        let phases = crate::timeline::build(&i);
+        let fig = |_: &str| crate::timeline::figures_of(&phases, &Default::default());
+        let v = effort_over(&store, &w, None, &fig, json!({}));
+        let wall = &v["groups"][0]["wall_buckets"];
+        // The seat's 432 s from its claim, and the verifier's 291 s.
+        assert_eq!(wall["working_seconds"], 432 + 291, "{wall}");
+        let unstarted = wall["waiting_by"].to_string();
+        assert!(!unstarted.contains("the barrier not yet started"), "{wall}");
     }
 
     #[test]
@@ -1590,6 +1858,8 @@ mod tests {
         let v = effort_over(&store, &w, None, &|_| f.clone(), cost);
         assert_eq!(v["groups"][0]["members"][0]["record_empty_seat_measured"], true);
         assert_eq!(reasons(&v), vec![(NO_TRANSCRIPT.to_string(), 600), ("told: the seat has the sentence".to_string(), 400)]);
+        // `wsp-900`: named as not found, so counted as not found.
+        assert_eq!((v["groups"][0]["members"][0]["transcripts_missing"].as_u64(), v["totals"]["transcripts_missing"].as_u64()), (Some(1), Some(1)));
         let wb = &v["totals"]["wall_buckets"];
         assert_eq!(wb["attributed_seconds"], wb["wall_seconds"], "{wb}");
         // Read, but its calls carry no time.
@@ -1687,9 +1957,68 @@ mod tests {
         let waits = v["waits"].as_array().unwrap();
         assert_eq!(waits.iter().map(|w| w["seconds"].as_i64().unwrap()).sum::<i64>(), 70);
         assert_eq!(t["idle_seconds"], (500 - 340 - 50) + (480 - 340 - 50) + 340, "the run is idle for the seats once");
-        assert_eq!(v["groups"][0]["wall_seconds"], (500 - 340) + (480 - 340) + 340);
         // Each member's own line still holds the phases it saw.
         assert_eq!(v["groups"][0]["members"][0]["gap_seconds"], 50);
+    }
+
+    /// `wsp-854`: three members run side by side (turnaround's group 1), so the
+    /// group's wall is its window, not the 8864 s their walls add to; with one
+    /// group that is the list's wall.
+    #[test]
+    fn a_groups_wall_is_its_window_and_not_its_members_walls_added_up() {
+        use crate::timeline::RowFigures;
+        use crate::wallbuckets::{Class, Span};
+        let (_e, store, w) = list("window", &["r-1", "r-2", "r-3"]);
+        let fig = |id: &str| {
+            let wall = if id == "r-3" { 1064 } else { 3900 };
+            RowFigures { start: 100, end: 100 + wall, wall, spans: vec![Span { start: 100, end: 100 + wall, class: Class::Seat }], measured: true, ..Default::default() }
+        };
+        let v = effort_with(&store, &w, None, &fig);
+        let g = &v["groups"][0];
+        assert_eq!(g["wall_seconds"], 3900, "{g}");
+        assert_eq!(g["wall_seconds"], g["wall_buckets"]["window_seconds"]);
+        assert_eq!(g["wall_seconds"], v["totals"]["wall_seconds"]);
+    }
+
+    /// `wsp-900`: a row renamed after its seat ran has its transcript under the
+    /// old id's tree and its full-suite record under the old id's name.
+    #[test]
+    fn a_renamed_row_keeps_its_transcript_and_its_full_suite_runs() {
+        let (env, store, w) = list("renamed", &["r-1"]);
+        let at = |t: i64| util::iso_at(1_790_000_000 + t);
+        let events = [(100, "task-claimed"), (400, "task-review")].map(|(t, kind)| json!({"ts": at(t), "kind": kind, "data": {"id": "r-1", "pane": "cpd-1"}}).to_string());
+        std::fs::write(store.state_file("events.jsonl"), events.join("\n") + "\n").unwrap();
+        let lines = [
+            json!({"type": "user", "timestamp": at(110), "message": {"content": "go"}}),
+            json!({"type": "assistant", "timestamp": at(130), "requestId": "q1", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}], "usage": {"input_tokens": 10, "output_tokens": 100}}}),
+            json!({"type": "user", "timestamp": at(190), "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]}}),
+        ]
+        .map(|l| l.to_string());
+        let user = env.home().join("user");
+        let project = user.join(".claude/projects/-src-p--worktrees-r-1");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("s.jsonl"), lines.join("\n")).unwrap();
+        std::fs::create_dir_all(store.state.join("full-suite")).unwrap();
+        std::fs::write(store.state.join("full-suite/r-1.json"), r#"{"task":"r-1","runs":2}"#).unwrap();
+        let was_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &user);
+
+        let read = |w: &Worklist| {
+            let v = effort_with(&store, w, None, &|id| crate::timeline::row_figures(&store, id));
+            let m = v["groups"][0]["members"][0].clone();
+            (m["task"].clone(), [m["calls"].clone(), m["model_seconds"].clone(), m["tool_seconds"].clone(), m["full_suite_runs"].clone()])
+        };
+        let before = read(&w);
+        store.rename_tasks(&[("r-1".to_string(), "n-1".to_string())].into()).unwrap();
+        let after = read(&store.worklist("renamed").unwrap());
+        match was_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!((before.0, after.0), (json!("r-1"), json!("n-1")));
+        assert_eq!((&before.1[0], &before.1[1], &before.1[2]["Bash"], &before.1[3]), (&json!(1), &json!(20), &json!(60), &json!(2)));
+        assert_eq!(after.1, before.1);
     }
 
     #[test]
@@ -1793,6 +2122,40 @@ mod tests {
         assert!(html.contains("wall without the park"), "{html}");
     }
 
+    /// A cause past its cap reads the same wherever effort.json carries it, and
+    /// is cut between words (`wsp-856`).
+    #[test]
+    fn a_long_wait_cause_is_cut_between_words_and_reads_the_same_everywhere() {
+        use crate::timeline::{Inputs, SeatReport};
+        let (_e, store, w) = list("longcause", &["r-1"]);
+        let t0: i64 = 1_000_000_000;
+        let why = "the list stops here for a person. ".repeat(20);
+        let i = Inputs {
+            id: "r-1".into(),
+            group: Some(("longcause".into(), 1, vec!["r-1".into()])),
+            cycle: vec![
+                (t0 + 1000, "longcause group 1: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()),
+                (t0 + 1010, "spawn longcause --agent --check 1 --kind claude".into()),
+                (t0 + 9000, "tell longcause: Barrier 1 of longcause passed".into()),
+            ],
+            events: [(110, "task-claimed"), (305, "task-review"), (380, "task-verified")].iter().map(|(t, k)| (t0 + t, k.to_string(), json!({"id": "r-1"}))).collect(),
+            holds: vec![(t0 + 2000, t0 + 8000, why.clone())],
+            ..Default::default()
+        };
+        let phases = crate::timeline::build(&i);
+        let v = effort_with(&store, &w, None, &|_| crate::timeline::figures_of(&phases, &SeatReport::default()));
+        let held = |a: &Value, k: &str| -> String {
+            a.as_array().into_iter().flatten().filter_map(|x| x[k].as_str()).find(|c| c.contains(crate::timeline::HELD_FOR_STEP)).unwrap_or_else(|| panic!("{v}")).to_string()
+        };
+        let cause = held(&v["waits"], "cause");
+        let (_, quoted) = cause.split_once(": the list stops").unwrap_or_else(|| panic!("{cause}"));
+        let kept = format!("the list stops{}", quoted.strip_suffix('…').unwrap_or_else(|| panic!("{cause}")));
+        assert!(why.starts_with(&format!("{kept} ")), "cut between words: {cause}");
+        assert_eq!(held(&v["groups"][0]["wall_buckets"]["waiting_by"], "cause"), cause);
+        assert_eq!(held(&v["totals"]["wall_buckets"]["waiting_by_cause"], "cause"), cause);
+        assert_eq!(held(&v["totals"]["wall_buckets"]["named"], "what"), format!("the group — {cause}"));
+    }
+
     #[test]
     fn a_manual_groups_wait_for_its_pass_is_named_and_the_list_has_one_wall_to_that_pass() {
         use crate::timeline::RowFigures;
@@ -1838,6 +2201,9 @@ mod tests {
         assert_eq!(t["wall_seconds"], 2520, "first spawn to the last pass: {t}");
         assert_eq!(t["last_verdict_wall_seconds"], 300);
         assert_eq!(b["wall_seconds"], t["wall_seconds"], "one wall for the list");
+        let walls: Vec<i64> = v["groups"].as_array().unwrap().iter().map(|g| g["wall_seconds"].as_i64().unwrap()).collect();
+        assert_eq!(walls, vec![110, 2410], "each group's window, pass to pass");
+        assert_eq!(walls.iter().sum::<i64>(), t["wall_seconds"].as_i64().unwrap());
         assert_eq!(b["attributed_seconds"], b["wall_seconds"], "{b}");
         assert_eq!(b["unattributed_seconds"], 0);
         assert_eq!(v["groups"][1]["wall_buckets"]["barrier_run_seconds"], 0, "a manual group ran no barrier");
@@ -1908,6 +2274,210 @@ mod tests {
         assert_eq!(gw["seconds_to_first_start"], 35_580, "{gw}");
         assert_eq!(gw["held_by"], cause.as_str(), "the cycle log is silent, the cause is the wall buckets': {gw}");
         assert!(v["groups"][1]["governor_wall"].is_null(), "the last group has no next start");
+    }
+
+    /// A two-group list for `wsp-857`: r-1 runs group 1 from `t0 + 399_000`
+    /// to its pass at `w`, r-2 is group 2's, read by the timeline from
+    /// `shape`, and group 2 passes at `w + 1200`.
+    fn early_member(slug: &str, shape: fn(&str, i64, Option<i64>) -> crate::timeline::Inputs) -> Value {
+        use crate::timeline::RowFigures;
+        use crate::wallbuckets::{Class, Span};
+        let (_e, store, _w) = list(slug, &["r-1"]);
+        store.save_task(&Task::new("r-2", "r-2")).unwrap();
+        assert_eq!(run(&store, &["add", slug, "r-2"], &[]), 0);
+        let w = store.worklist(slug).unwrap();
+        assert_eq!(w.groups().len(), 2);
+        let (t0, at): (i64, i64) = (1_000_000_000, 1_000_400_000);
+        let ev = |t: i64, n: u64| json!({ "ts": util::iso_at(t), "kind": "worklist-go", "data": { "id": slug, "passed": n, "started": false } }).to_string();
+        std::fs::write(store.state_file("events.jsonl"), format!("{}\n{}\n", ev(at, 1), ev(at + 1200, 2))).unwrap();
+        // The window r-2's timeline reads is the one gather finds: group 1's pass.
+        assert_eq!(crate::timeline::gather(&store, "r-2").window, Some(at));
+        assert_eq!(crate::timeline::gather(&store, "r-1").window, None, "with no start recorded, the first group's window opens at its first start");
+        let r2 = crate::timeline::shapes::figures(&shape("r-2", t0, Some(at)));
+        let fig = |id: &str| {
+            if id == "r-1" {
+                let sp = |a: i64, b: i64, class| Span { start: t0 + a, end: t0 + b, class };
+                RowFigures {
+                    start: t0 + 399_000,
+                    end: at,
+                    wall: 1000,
+                    spans: vec![sp(399_000, 399_010, Class::Start), sp(399_010, 399_900, Class::Seat), sp(399_900, 400_000, Class::Barrier)],
+                    active: vec![(t0 + 399_010, t0 + 399_900)],
+                    measured: true,
+                    ..Default::default()
+                }
+            } else {
+                r2.clone()
+            }
+        };
+        effort_with(&store, &w, None, &fig)
+    }
+
+    /// What `wsp-857` holds of an effort report with a member read from before
+    /// its window: the wall is the windows, every second of it in a bucket,
+    /// and the waits agree with the buckets' causes.
+    fn holds_to_its_windows(v: &Value, windows: [i64; 2]) {
+        let t = &v["totals"];
+        let b = &t["wall_buckets"];
+        let walls: Vec<i64> = v["groups"].as_array().unwrap().iter().map(|g| g["wall_seconds"].as_i64().unwrap()).collect();
+        assert_eq!(walls, windows, "each group's window: {v}");
+        assert_eq!(t["wall_seconds"], walls.iter().sum::<i64>(), "the wall is the sum of the group windows: {t}");
+        assert_eq!(b["attributed_seconds"], t["wall_seconds"], "{b}");
+        assert_eq!(b["unattributed_seconds"], 0, "{b}");
+        assert_eq!(v["notes"], json!([]), "nothing to note: {v}");
+        let by_cause: Vec<(String, i64)> = b["waiting_by_cause"].as_array().unwrap().iter().map(|c| (c["cause"].as_str().unwrap().to_string(), c["seconds"].as_i64().unwrap())).collect();
+        for w in v["waits"].as_array().unwrap() {
+            let cause = w["cause"].as_str().unwrap();
+            let got: i64 = by_cause.iter().filter(|(c, _)| c.ends_with(cause)).map(|(_, s)| *s).sum();
+            assert_eq!(Some(got), w["seconds"].as_i64(), "waits[] {cause:?} against waiting_by_cause: {b}");
+        }
+        let unnamed: i64 = by_cause.iter().filter(|(c, _)| c.contains("nothing the logs")).map(|(_, s)| *s).sum();
+        assert_eq!(t["unnamed_wait_seconds"], unnamed, "{v}");
+    }
+
+    /// `wsp-857`, read-api's wsp-373: a member spawned days before its group
+    /// window. Its gap is read from the window's start, and the list's wall is
+    /// its two windows, not 102 h from the early spawn with 92 % unattributed.
+    #[test]
+    fn a_member_spawned_days_before_its_window_leaves_the_wall_its_windows_and_nothing_unattributed() {
+        let v = early_member("ahead", crate::timeline::shapes::spawned_ahead);
+        holds_to_its_windows(&v, [1000, 1200]);
+        let gap = v["waits"].as_array().unwrap().iter().find(|w| w["cause"].as_str().unwrap().starts_with(crate::timeline::PARKED_CAUSE)).unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(gap["seconds"], 90, "from the window's start to the next spawn: {v}");
+        assert_eq!(v["totals"]["between_attempts_seconds"], 90);
+    }
+
+    /// `wsp-857`, turnaround's wsp-802: a member never seated whose legs were
+    /// added days before its group.
+    #[test]
+    fn a_never_started_member_with_legs_added_days_ahead_waits_from_its_window() {
+        let v = early_member("legsahead", crate::timeline::shapes::legs_added_ahead);
+        holds_to_its_windows(&v, [1000, 1200]);
+        assert_eq!(v["totals"]["unnamed_wait_seconds"], 100, "the window's start to leg a: {v}");
+    }
+
+    /// `wsp-934`: group 1 opens at the list's start. r-1 was first spawned days
+    /// before it, so its gap is read from the start; r-0 was over before it and
+    /// puts nothing ahead of it in the wall.
+    #[test]
+    fn a_first_group_member_spawned_days_before_the_lists_start_is_read_from_the_start() {
+        use crate::timeline::RowFigures;
+        use crate::wallbuckets::{Class, Span};
+        let (_e, store, _w) = list("lateplan", &["r-0", "r-1"]);
+        store.save_task(&Task::new("r-2", "r-2")).unwrap();
+        assert_eq!(run(&store, &["add", "lateplan", "r-2"], &[]), 0);
+        let w = store.worklist("lateplan").unwrap();
+        assert_eq!(w.groups().len(), 2);
+        let (t0, s): (i64, i64) = (1_000_000_000, 1_000_400_000);
+        let ev = |t: i64, passed: Value, started: bool| json!({ "ts": util::iso_at(t), "kind": "worklist-go", "data": { "id": "lateplan", "passed": passed, "started": started } }).to_string();
+        let lines = [ev(s, Value::Null, true), ev(s + 1100, json!(1), false), ev(s + 2300, json!(2), false)];
+        std::fs::write(store.state_file("events.jsonl"), lines.join("\n") + "\n").unwrap();
+        assert_eq!(crate::timeline::gather(&store, "r-1").window, Some(s));
+        assert_eq!(crate::timeline::gather(&store, "r-2").window, Some(s + 1100));
+        let r1 = crate::timeline::shapes::figures(&crate::timeline::shapes::spawned_ahead("r-1", t0, Some(s)));
+        let seat = |a: i64, b: i64| RowFigures {
+            start: a,
+            end: b,
+            wall: b - a,
+            spans: vec![Span { start: a, end: b, class: Class::Seat }],
+            active: vec![(a, b)],
+            measured: true,
+            ..Default::default()
+        };
+        let fig = |id: &str| match id {
+            "r-0" => seat(t0 + 10, t0 + 300),
+            "r-1" => r1.clone(),
+            _ => seat(s + 1100, s + 2300),
+        };
+        let v = effort_with(&store, &w, None, &fig);
+        holds_to_its_windows(&v, [1100, 1200]);
+        let gap = v["waits"].as_array().unwrap().iter().find(|w| w["cause"].as_str().unwrap().starts_with(crate::timeline::PARKED_CAUSE)).unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(gap["seconds"], 90, "from the list's start to the next spawn: {v}");
+    }
+
+    /// `wsp-857`: effort.json says so where more than 1 % of the wall is in no
+    /// bucket, and is silent at 1 % or less.
+    /// `wsp-901`: crate-split's report, rebuilt after members were archived,
+    /// read 0 legs and half the reopens. The member here ran two legs, was
+    /// reopened, and its rework took the pane id of an earlier barrier check,
+    /// whose banked line is the rework's and not the check's.
+    #[test]
+    fn a_finished_lists_effort_reads_the_same_once_its_members_are_archived() {
+        let (env, store, mut w) = list("arch", &["r-1"]);
+        let at = |hm: &str| format!("2026-10-18T{hm}:00Z");
+        let mut t = store.find_task("r-1").unwrap();
+        t.body = format!(
+            "## Legs\n- a · done\n- b · done\n\n## Log\n\
+- {} claimed by pane cpd-1 · spawned at sonnet/high\n\
+- {} review: first\n\
+- {} released after 30m · ran sonnet-5-5/high · 9 turns · 1M cache 1k in 1k out\n\
+- {} claimed by pane cpd-9 · spawned at sonnet/high\n\
+- {} leg a started by pane cpd-2 · spawned at sonnet/high\n\
+- {} leg a ended after 10m · ran sonnet-5-5/high · 3 turns · 1M cache 1k in 1k out\n\
+- {} leg b started by pane cpd-3 · spawned at sonnet/high\n\
+- {} leg b ended after 10m · ran sonnet-5-5/high · 3 turns · 1M cache 1k in 1k out\n\
+- {} review: again\n",
+            at("09:00"), at("09:30"), at("09:31"), at("10:00"), at("10:05"), at("10:15"), at("10:20"), at("10:30"), at("10:40")
+        );
+        t.status_raw = crate::model::Status::Done.as_str().into();
+        store.save_task(&t).unwrap();
+        let mut gs = w.groups();
+        let mut check = crate::barrier::Check::opened(None, None);
+        check.at = at("08:00");
+        check.pane = Some("cpd-9".into());
+        gs[0].checks.push(check);
+        w.set_groups(&gs);
+        w.set_status(WorklistStatus::Done);
+        store.save_worklist(&w).unwrap();
+        let ev = |hm: &str, kind: &str, data: Value| json!({ "ts": at(hm), "kind": kind, "data": data }).to_string();
+        let events = [
+            ev("09:00", "task-claimed", json!({ "id": "r-1", "pane": "cpd-1" })),
+            ev("09:30", "task-review", json!({ "id": "r-1" })),
+            ev("09:31", "task-released", json!({ "id": "r-1" })),
+            ev("10:00", "task-claimed", json!({ "id": "r-1", "pane": "cpd-9" })),
+            ev("10:05", "leg-added", json!({ "id": "r-1", "leg": "a" })),
+            ev("10:15", "leg-done", json!({ "id": "r-1", "leg": "a" })),
+            ev("10:30", "leg-done", json!({ "id": "r-1", "leg": "b" })),
+            ev("10:40", "task-review", json!({ "id": "r-1" })),
+            ev("10:50", "task-verified", json!({ "id": "r-1", "verdict": "holds" })),
+            ev("10:51", "worklist-go", json!({ "id": "arch", "passed": 1, "started": false })),
+        ];
+        std::fs::write(store.state_file("events.jsonl"), format!("{}\n", events.join("\n"))).unwrap();
+        let ledger: String = ["cpd-1", "cpd-2", "cpd-3", "cpd-9"]
+            .iter()
+            .map(|p| format!("{}\n", json!({ "seat": p, "ended": at("10:45"), "session_id": p, "turns": 3, "input": 10, "output": 100, "cache_read": 5, "cache_write": 2, "cost": 1000 })))
+            .collect();
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), ledger).unwrap();
+
+        let read = || {
+            let mut v = effort(&store, &store.worklist("arch").unwrap(), None);
+            v.as_object_mut().unwrap().remove("generated");
+            v
+        };
+        let legs = || crate::cmd_cost::entries(&store, "arch").unwrap().iter().filter(|e| e.role == "leg").count();
+        let before = read();
+        assert_eq!(before["rework"]["reopened"], 1, "{}", before["rework"]);
+        assert_eq!(legs(), 2);
+        assert!(before["totals"]["wall_seconds"].as_i64().unwrap() > 0);
+        let live = store.find_task("r-1").unwrap();
+        store.archive_task(&live).unwrap();
+        assert!(store.find_task("r-1").is_none(), "archived");
+        let after = read();
+        assert_eq!(legs(), 2);
+        // Key by key first, so a difference is named and not the whole report.
+        for (k, x) in before.as_object().unwrap() {
+            assert_eq!(&after[k], x, "{k}");
+        }
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn an_unattributed_share_over_one_percent_of_the_wall_is_noted() {
+        let note = unattributed_note(&json!({ "wall_seconds": 367_253, "unattributed_seconds": 333_032 })).unwrap();
+        assert!(note.contains("333032 s of the 367253 s wall (90.7 %)"), "{note}");
+        assert_eq!(unattributed_note(&json!({ "wall_seconds": 1000, "unattributed_seconds": 10 })), None);
+        assert!(unattributed_note(&json!({ "wall_seconds": 1000, "unattributed_seconds": 11 })).is_some());
+        assert_eq!(unattributed_note(&json!({ "wall_seconds": 0, "unattributed_seconds": 0 })), None);
     }
 
     /// An agent group's start is the run's: a cycle-log line still names it, and

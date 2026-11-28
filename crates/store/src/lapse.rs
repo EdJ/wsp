@@ -49,6 +49,11 @@
 //! delivery of its own (`held_replies`, `ack`); closing it is not this row's
 //! decision, and the answer is on the asker's task log whichever way.
 //!
+//! **Nor is a [`standing_notice`]** (`wsp-614`): it reports what was done to a
+//! list, so the seat ending, the barrier passed and the list closing are no
+//! reason for the person not to read it. And it asks nothing of the run, so it
+//! holds nothing: the list is not waiting on them for it ([`is_standing_notice`]).
+//!
 //! # By whom, and why this may close a person's question
 //!
 //! `lapsed` or `seat-gone`, both wsp, both by handles no verb can speak as.
@@ -58,7 +63,7 @@
 //! A `--wait` is released the way every other ending releases it: the waiter
 //! polls the record, finds it closed, and returns the abandonment (exit 3).
 
-use crate::message::{self, About, Message, Party, Shape};
+use crate::message::{self, About, Kind, Message, Party, Shape, Waiting};
 use crate::model::{Status, Worklist, WorklistStatus};
 use crate::store::Store;
 
@@ -137,10 +142,14 @@ pub fn seat_ended(store: &Store, pane: &str) -> Vec<String> {
 /// A claim on `task` ended: whoever held it is not on it any more, so what was
 /// asked while holding it is closed. What others raised *about* the row is not
 /// — a governor's note on the row is still true; only a row *finishing* closes
-/// those, and that is [`row_moved`].
+/// those, and that is [`row_moved`]. Nor is what wsp raised with no pane behind
+/// it: it names the row in [`Waiting::task`] and nobody asked it while holding
+/// the claim, so it stands after the release (`wsp-851`: a parked row's own seat
+/// letting go closed the person's question about it).
 pub fn claim_ended(store: &Store, task: &str) -> Vec<String> {
     close_where(store, &Party::seat_gone(), |m| {
-        m.waiting.as_ref().is_some_and(|w| w.task == task).then(|| AGENT_CLOSED.to_string())
+        let held = m.waiting.as_ref().is_some_and(|w| w.task == task && !(w.pane.is_empty() && m.from == Party::wsp()));
+        held.then(|| AGENT_CLOSED.to_string())
     })
 }
 
@@ -152,6 +161,20 @@ pub fn governor_ended(store: &Store, scope: &str, pane: Option<&str>) -> Vec<Str
         let asked = pane.is_some_and(|p| !p.is_empty() && m.waiting.as_ref().is_some_and(|w| w.pane == p));
         (post || asked).then(|| AGENT_CLOSED.to_string())
     })
+}
+
+/// What wsp tells the person it did to `list` (`wsp-614`), on `wsp yours` until
+/// they answer it. No pane stands behind it and no row: the list is named as
+/// what waits, which is also how [`is_standing_notice`] knows it again.
+pub fn standing_notice(list: &str, text: &str) -> Message {
+    Message::question(Party::wsp(), Kind::Note, text, Waiting::new("", list)).about(About::Scope(list.to_string())).for_the_person()
+}
+
+/// Whether `m` is a [`standing_notice`]: [`list_moved`] leaves it, and nothing
+/// reads it as the list waiting or held.
+pub fn is_standing_notice(m: &Message) -> bool {
+    let Some(list) = m.about.scope() else { return false };
+    m.from == Party::wsp() && m.waiting.as_ref().is_some_and(|w| w.pane.is_empty() && w.task == list)
 }
 
 /// The reason every seat-shaped ending gives.
@@ -176,7 +199,7 @@ pub fn list_moved(store: &Store, w: &Worklist) -> Vec<String> {
     };
     let crossed = crate::model::crossed(&w.groups());
     close_where(store, &Party::lapsed(), |m| {
-        if !of_it(m) {
+        if !of_it(m) || is_standing_notice(m) {
             return None;
         }
         if let Some(why) = ended {
@@ -193,7 +216,6 @@ pub fn list_moved(store: &Store, w: &Worklist) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::choices::Choices;
-    use crate::message::{Kind, Waiting};
     use crate::model::{Group, Task};
     use serde_json::{json, Value};
 

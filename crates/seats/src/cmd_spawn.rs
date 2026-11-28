@@ -3179,8 +3179,25 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // The leg is written `running` under the store lock before its seat exists,
     // so it is the key a retried spawn finds, and taken back if no seat comes.
     if let (Some(name), Some(task)) = (&leg_name, work.task.as_deref()) {
+        let was_todo = store.find_task(task).is_some_and(|t| t.status() == crate::model::Status::Todo);
         if let Err(why) = leg_seat::open(store, task, name) {
             eprintln!("wsp: {why}");
+            return 1;
+        }
+        // A leg's seat claims nothing, but a shared row is the hub's to lease
+        // all the same (wsp-896), so another user's spoke is refused it and it
+        // reads held while any leg runs. Taken once the leg is open and the row
+        // `doing`: taken on a `todo` row, the sync worker could give it back as
+        // finished (`hub_lease::finished`) before the open. Each leg's start
+        // takes it again, which the hub answers its own holder as a renewal; it
+        // goes back once the row leaves `doing`. Refused, the open is undone and
+        // the row left as it was.
+        if let Err(why) = crate::addon::get().before_claim(store, task) {
+            leg_seat::unopen(store, task, name);
+            if was_todo {
+                put_back_todo(store, task);
+            }
+            eprintln!("wsp: not starting leg {name} of {task}: {why}");
             return 1;
         }
         crate::leg_tree::record(store, task, name, &prepared);
@@ -3208,6 +3225,8 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
             return 1;
         }
     };
+    // Before the claim, which may write this seat onto a leg or a piece.
+    crate::cycle::retire_endings(store, seat.as_str());
 
     // The claim, through the one implementation of it. It refuses on work that
     // is done, work that is blocked, and work a live agent is holding, and each
@@ -4333,6 +4352,7 @@ fn rotate_as(
             return 1;
         }
     };
+    crate::cycle::retire_endings(store, seat.as_str());
 
     // For a vacancy the slot moves *here* rather than at step 3, and the reason
     // is the two things the other two cases have and this one does not: no
@@ -5464,6 +5484,12 @@ fn end_work(
         }
     };
 
+    // Read for every caller, and not only the ones the gate below asks: `wsp
+    // done` passes one from outside any seat too, and a reason nothing read is
+    // reported as a flag `despawn` does not have (`wsp-930`). A bare `--why`
+    // is no reason.
+    let why = args.get("why").map(|w| util::fold(&w)).filter(|w| !w.is_empty() && w != "true");
+
     // Who is asking decides how far this reaches (`wsp-473`): the primary seat
     // any seat, with a why and not mid-turn; a governor the seats of rows on
     // its own list. A caller in no seat is as free as ever.
@@ -5613,6 +5639,15 @@ fn end_work(
     // What the binding said, unless the release found something else there —
     // which it will not, and if it ever does, the release is the later reading.
     let task = ended.or(task);
+
+    // The reason, on the log of the row the seat was on. A verifier's seat
+    // holds no claim, so its row is the member it read.
+    if let Some(why) = &why {
+        let row = task.clone().or_else(|| crate::verification::seats(&store.tasks()).get(seat.as_str()).cloned());
+        if let Some(mut t) = row.and_then(|id| store.task(&id)) {
+            let _ = crate::log::note(store, &mut t, &format!("ended {seat}: {why}"));
+        }
+    }
 
     // A seat ended after its row closed: the row's log names it (`wsp-582`).
     if let Some(mut t) = task.as_deref().and_then(|id| store.task(id)).filter(|t| t.status() == crate::model::Status::Done) {
@@ -5865,7 +5900,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     worktree. A seat that will not close keeps
                                     its claim; a tree with uncommitted work in it,
                                     or with somebody in it, is kept and said so.
-                                    --keep-tree leaves the checkout alone"##,
+                                    --keep-tree leaves the checkout alone;
+                                    --why "…" is written on the row's log"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Agents,
@@ -6148,6 +6184,20 @@ impl Fleet {
             .flatten();
         crate::cycle::overrule(raw, finished, util::epoch_secs())
     }
+}
+
+
+/// A row a leg's open moved from `todo` to `doing`, put back when the leg did
+/// not start after all (its hub lease was refused): `todo`, said in its log.
+fn put_back_todo(store: &Store, id: &str) {
+    store.locked(|| {
+        let Some(mut t) = store.find_task(id) else { return };
+        if t.status() == crate::model::Status::Doing {
+            t.set_status(crate::model::Status::Todo);
+            t.log("→ todo: its leg did not start, the hub lease was refused");
+            let _ = store.save_task(&t);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -7098,6 +7148,30 @@ mod tests {
         place_work(&place, &store, &Args::synth("spawn", &[], &flags));
         let cwd = place.1.borrow().first().and_then(|o| o.cwd.clone());
         assert_eq!(cwd.as_deref(), Some(most.as_str()), "the root holding most rows, not {few} and not home");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-935`: a spawn handed an id an earlier seat had drops the ending
+    /// still owed to that one, which would otherwise despawn this one.
+    #[test]
+    fn a_spawn_drops_the_ending_still_owed_under_the_id_it_is_handed() {
+        use crate::verification::{Ending, Pass};
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("spawn-reused-id");
+        let root = rooted(&store, "few");
+        list_of(&store, "batch", &[("t-1", "few")]);
+        let mut t = store.find_task("t-1").unwrap();
+        let mut pass = Pass::opened(None, None);
+        pass.pane = Some("w9:p1".into());
+        crate::verification::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+        let place = Started(std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let flags = [("project", "batch"), ("govern", "true"), ("kind", "opencode")];
+        place_work(&place, &store, &Args::synth("spawn", &[], &flags));
+        assert_eq!(place.1.borrow().first().and_then(|o| o.cwd.clone()), Some(root), "a seat was opened");
+        assert_eq!(crate::verification::passes(&store.find_task("t-1").unwrap())[0].ending, Ending::Ended);
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
@@ -11009,6 +11083,26 @@ mod tests {
         let by_the_primary = Args::synth("despawn", &[], &[("pane", "w1:p1"), ("why", "so the run reseats")]);
         assert_eq!(end_work(&place, &store, &by_the_primary, primary, &tidied.f()), 0);
         assert!(log("t-260816-095").contains(crate::cycle::RESEAT_ASKED), "{}", log("t-260816-095"));
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-930`: `wsp done` passes `--why` from wherever it was run, and a
+    /// caller in no seat is not asked for one — the verb reads it all the same,
+    /// so nothing reports it as unheard, and the row's log keeps it.
+    #[test]
+    fn despawn_takes_a_why_from_any_caller_and_writes_it_on_the_row() {
+        let _env = no_backend();
+        let store = seat("despawn-why");
+        working(&store, "t-260816-095", "w1:p1");
+        let line = ["despawn", "--pane", "w1:p1", "--keep-tree", "--why", "its verification holds"];
+        let args = Args::parse(line.map(String::from).to_vec());
+
+        let tidied = Tidied::default();
+        assert_eq!(end_work(&Ends::ok(), &store, &args, Caller::default(), &tidied.f()), 0);
+        assert!(!args.dropped().iter().any(|f| f == "why"), "{:?}", args.dropped());
+        let log = store.find_task("t-260816-095").unwrap().section("Log").unwrap_or_default().to_string();
+        assert!(log.contains("ended w1:p1: its verification holds"), "{log}");
 
         let _ = std::fs::remove_dir_all(&store.root);
     }

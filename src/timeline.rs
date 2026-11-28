@@ -14,7 +14,7 @@
 use serde_json::{json, Value};
 
 use crate::host::Host;
-use crate::store::Store;
+use crate::store::{Found, Store};
 use crate::util::{self, Paint};
 use crate::base::args::Args;
 
@@ -89,6 +89,10 @@ pub(crate) struct Inputs {
     /// why)`: inside a barrier's check seat, a person's step and not the seat's
     /// work (`wsp-090`).
     pub holds: Vec<(i64, i64, String)>,
+    /// The barriers of the row's list that were passed, `(group, when)`, off
+    /// the `worklist-go` that recorded each. `go` writes it before the line
+    /// telling the pass, and a report read in between has the pass (`wsp-852`).
+    pub passes: Vec<(usize, i64)>,
     /// The group's barrier check seats as their own readings have them, `(group,
     /// opened, ended)`: `ended` is the seat's stop (its burn reading's `ended`,
     /// what `standing_seats` reads), 0 where none is read. A hold written while
@@ -108,6 +112,48 @@ pub(crate) struct Inputs {
     /// to `leg X ended after N` (`wsp-335`): the record that a seat came up for
     /// a leg where no `session-learned` was written for it.
     pub leg_seats: Vec<LegSeat>,
+    /// `(epoch, leg, pane)` of every `leg X started by pane P` line on the row's
+    /// log, the starts that were dropped or superseded too (`wsp-902`).
+    pub leg_panes: Vec<(i64, String, String)>,
+    /// Where the row's log says an attempt at a leg was ended with the leg not
+    /// done: a reset by hand, or a spawn that failed (`wsp-902`).
+    pub leg_marks: Vec<LegMark>,
+    /// Where the row's group window opens: the previous group's pass, off its
+    /// `worklist-go`; for the first group, the list's start ([`start_in`]).
+    /// `None` where neither is recorded: it opens at the first start. What the row did, or waited, before it is the previous
+    /// window's, and its phases are read from here on (`wsp-857`: read-api's
+    /// wsp-373 first spawned days before its window, and the days were booked
+    /// as a gap the buckets never reached).
+    pub window: Option<i64>,
+}
+
+/// One line of the row's log that ended an attempt at a leg.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LegMark {
+    pub at: i64,
+    pub leg: String,
+    /// What the line said, after the leg's name.
+    pub said: String,
+}
+
+/// The `leg X reset by hand: why` and `wsp could not spawn leg X (try N)` lines
+/// of a row's log.
+fn leg_marks(log: &str) -> Vec<LegMark> {
+    log.lines()
+        .filter_map(|l| {
+            let (stamp, rest) = l.trim().strip_prefix("- ")?.split_once(' ')?;
+            if !util::is_stamp(stamp) {
+                return None;
+            }
+            let (leg, said) = if let Some(h) = rest.strip_prefix("wsp could not spawn leg ") {
+                (h.rsplit_once(" (try ")?.0, "could not be spawned".to_string())
+            } else {
+                let (leg, why) = rest.strip_prefix("leg ")?.split_once(" reset by hand: ")?;
+                (leg, format!("reset by hand: {why}"))
+            };
+            (!leg.contains(' ')).then(|| LegMark { at: util::epoch_of(stamp), leg: leg.to_string(), said })
+        })
+        .collect()
 }
 
 /// One seat a leg ran in, off the row's log (`wsp-335`).
@@ -133,11 +179,24 @@ pub(crate) struct Park {
     pub open: bool,
 }
 
+/// The reason a report quotes, whole where it has `cap` characters or fewer and
+/// else cut between two words and ended with `…`: never mid-word (`wsp-856`). A
+/// first word longer than the cap leaves the `…` alone.
+fn cut_at_word(text: &str, cap: usize) -> String {
+    let text = text.trim();
+    let Some((end, next)) = text.char_indices().nth(cap) else { return text.to_string() };
+    let mut head = &text[..end];
+    if !next.is_whitespace() {
+        head = head.rfind(char::is_whitespace).map_or("", |i| &head[..i]);
+    }
+    format!("{}…", head.trim_end())
+}
+
 impl Park {
     /// What it was, for a cause or a bucket: who, when, why, until when.
     pub(crate) fn words(&self) -> String {
         let at = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
-        let why: String = self.why.trim().chars().take(140).collect();
+        let why = cut_at_word(&self.why, 140);
         let until = if self.open { "still parked".to_string() } else { format!("resumed at {}", at(self.end)) };
         format!("the list was parked by {} at {}, {until}{}", self.by, at(self.start), if why.is_empty() { String::new() } else { format!(": {why}") })
     }
@@ -160,6 +219,18 @@ pub(crate) fn list_events(store: &Store, kinds: &[&str]) -> Vec<(i64, String, Va
         }
     }
     ev
+}
+
+/// The barriers of `list` an event log says were passed, `(group, when)`.
+fn passes_in(events: &[(i64, String, Value)], list: &str) -> Vec<(usize, i64)> {
+    events.iter().filter(|(_, k, d)| k == "worklist-go" && d["id"].as_str() == Some(list)).filter_map(|(t, _, d)| Some((d["passed"].as_u64()? as usize, *t))).collect()
+}
+
+/// When `list` was started: the first `worklist-go` that says `started`, which
+/// `go` records for a person's and for the daemon's start of a planned list
+/// alike (`wsp-934`).
+pub(crate) fn start_in(events: &[(i64, String, Value)], list: &str) -> Option<i64> {
+    events.iter().filter(|(_, k, d)| k == "worklist-go" && d["id"].as_str() == Some(list) && d["started"] == true).map(|(t, _, _)| *t).min()
 }
 
 /// The holds of `list` in an event log's lines, in order, `(start, end, why)`:
@@ -260,7 +331,7 @@ fn wait_name(i: &Inputs, from: i64, to: i64, who: &str) -> String {
         i.cycle.iter().filter(|(t, _)| *t >= from && *t <= to).filter_map(|(_, l)| l.split_once(&head).map(|(_, w)| w.trim().to_string())).last()
     });
     if let Some(held) = hold.filter(|h| !h.is_empty()) {
-        let held: String = held.chars().take(300).collect();
+        let held = cut_at_word(&held, 300);
         format!("{}{held}", crate::wallbuckets::BARRIER_HOLD)
     } else if let Some(after) = cap {
         let held = cap_holders(i, &after, to);
@@ -274,13 +345,24 @@ fn wait_name(i: &Inputs, from: i64, to: i64, who: &str) -> String {
         // The log has the reopen and the cap: that is what the step waited on.
         why
     } else if span <= HAND_OFF {
-        "the hand-off (a poke and a spawn)".into()
+        HAND_OFF_CAUSE.into()
     } else if span <= TICK + HAND_OFF {
-        format!("a daemon tick (every {TICK}s) — nothing poked the step")
+        format!("{TICK_CAUSE} (every {TICK}s) — nothing poked the step")
     } else {
         // Named for its row, so the bucket in a list's report says whose.
         format!("nothing the logs name — the step of {who} did not run for longer than a tick")
     }
+}
+
+/// The causes [`wait_name`] gives a stretch no longer than the run's own
+/// latency in taking a step.
+const HAND_OFF_CAUSE: &str = "the hand-off (a poke and a spawn)";
+const TICK_CAUSE: &str = "a daemon tick";
+
+/// Whether a gap's cause is only that latency: before a barrier's step it is
+/// the barrier's own time, and any other cause there is a wait (`wsp-852`).
+pub(crate) fn is_step_latency(why: &str) -> bool {
+    why == HAND_OFF_CAUSE || why.starts_with(TICK_CAUSE)
 }
 
 /// The cause of a stretch a person's park of the whole list covered.
@@ -301,10 +383,16 @@ pub(crate) const CAPPED_REOPEN: &str = "reopened at the leg cap with no member s
 /// line that ended it.
 fn seat_ended_after(i: &Inputs, up: i64) -> Option<(String, i64)> {
     let pane = i.kind("session-learned", &i.id).into_iter().find(|(t, _)| *t == up).and_then(|(_, d)| d["pane"].as_str().map(str::to_string))?;
+    let at = pane_ended_after(i, &pane, up)?;
+    Some((pane, at))
+}
+
+/// When the cycle log says seat `pane` ended, at or after `up`.
+fn pane_ended_after(i: &Inputs, pane: &str, up: i64) -> Option<i64> {
     let exit = format!("{} ", crate::ending::EXIT_ENDED);
     let named = format!(", {pane})");
     let ended = format!("ended {pane}");
-    let at = i.cycle.iter().filter(|(t, _)| *t >= up).find_map(|(t, l)| {
+    i.cycle.iter().filter(|(t, _)| *t >= up).find_map(|(t, l)| {
         if let Some((_, rest)) = l.split_once(&exit) {
             let (at, tail) = rest.split_once(" (")?;
             let accepted = util::epoch_of(at);
@@ -313,8 +401,108 @@ fn seat_ended_after(i: &Inputs, up: i64) -> Option<(String, i64)> {
             return tail.split_once(')').is_some_and(|(who, _)| format!(", {who})").ends_with(&named)).then_some(when);
         }
         (l == &ended || l.starts_with(&format!("{ended},"))).then_some(*t)
-    })?;
-    Some((pane, at))
+    })
+}
+
+/// The cause of a stretch from a leg's reset to its next start.
+pub(crate) const LEG_RESET: &str = "a leg reset, not started again";
+/// The cause of a stretch between a leg's attempts that a hold of the list covers.
+pub(crate) const LIST_HELD: &str = "the list held";
+/// The cause of a stretch between a leg's attempts with the row parked.
+pub(crate) const ROW_PARKED: &str = "the row parked";
+
+/// When the row itself stood parked, from each `task-parked` to what took the
+/// row up again.
+fn row_parked_spans(i: &Inputs) -> Vec<(i64, i64)> {
+    let mut evs: Vec<&(i64, String, Value)> = i.events.iter().filter(|(_, _, d)| d["id"] == i.id.as_str()).collect();
+    evs.sort_by_key(|e| e.0);
+    let mut out = Vec::new();
+    let mut from: Option<i64> = None;
+    for (t, k, _) in evs {
+        match k.as_str() {
+            "task-parked" => {
+                from.get_or_insert(*t);
+            }
+            "task-todo" | "task-doing" | "task-claimed" | "task-reopen" | "task-reopened" => {
+                if let Some(f) = from.take() {
+                    out.push((f, *t));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(f) = from {
+        out.push((f, i64::MAX));
+    }
+    out
+}
+
+/// The stretch `from..to` between two attempts at leg `name`, cut where what
+/// held it changes: the list held, the list parked, the row parked, and else
+/// `why`, what ended the attempt before it.
+fn between_leg_attempts(i: &Inputs, name: &str, from: i64, to: i64, why: &str) -> Vec<Phase> {
+    let parked = row_parked_spans(i);
+    let mut cuts = vec![from, to];
+    let edges = i.holds.iter().flat_map(|h| [h.0, h.1]).chain(i.parks.iter().flat_map(|p| [p.start, p.end])).chain(parked.iter().flat_map(|p| [p.0, p.1]));
+    cuts.extend(edges.filter(|t| *t > from && *t < to));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<Phase> = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (what, cause) = if let Some((s, _, said)) = i.holds.iter().find(|h| h.0 <= a && a < h.1) {
+            let said = if said.is_empty() { "no reason given".to_string() } else { cut_at_word(said, 300) };
+            ("list held", format!("{LIST_HELD} — since {}: {said}", clock(*s)))
+        } else if let Some(p) = i.parks.iter().find(|p| p.start <= a && a < p.end) {
+            ("list parked", format!("{PARKED_LIST} — {}", p.words()))
+        } else if let Some((s, _)) = parked.iter().find(|p| p.0 <= a && a < p.1) {
+            ("row parked", format!("{ROW_PARKED} — since {}", clock(*s)))
+        } else {
+            ("not running", why.to_string())
+        };
+        match out.last_mut().filter(|p| p.waiting_for.as_deref() == Some(cause.as_str())) {
+            Some(p) => p.end = b,
+            None => out.push(Phase::gap(format!("leg {name}: {what} from {}", clock(a)), a, b, cause)),
+        }
+    }
+    out
+}
+
+/// One attempt at leg `name`, started at `s`, that did not close the leg, and
+/// the stretch after it up to `next` (the leg's next start; `None` where there
+/// is none yet). It ran to its own end: the reset, or the line that ended its
+/// seat, whichever came first. Returns the phases and where they stop.
+fn ended_attempt(i: &Inputs, name: &str, s: i64, next: Option<i64>, nth: String) -> (Vec<Phase>, i64) {
+    let bound = next.unwrap_or(i64::MAX);
+    // The row log's start line is written within a moment of the cycle log's.
+    let logged = i.leg_panes.iter().find(|(t, l, _)| l == name && *t >= s - 2 && *t < bound).map(|(_, _, p)| p.clone());
+    let learned = i.kind("session-learned", &i.id).into_iter().find(|(t, _)| *t >= s && *t < bound);
+    let seated = logged.is_some() || learned.is_some();
+    let pane = logged.or_else(|| learned.and_then(|(_, d)| d["pane"].as_str().map(str::to_string)));
+    let mark = i.leg_marks.iter().find(|m| m.leg == name && m.at > s && m.at <= bound);
+    let gone = pane.as_deref().and_then(|p| {
+        let despawn = format!("despawn {p} (");
+        let despawned = i.cycle.iter().find(|(t, l)| *t >= s && l.starts_with(&despawn)).map(|(t, _)| *t);
+        pane_ended_after(i, p, s).into_iter().chain(despawned).min().filter(|e| *e <= bound)
+    });
+    let end = match gone.into_iter().chain(mark.map(|m| m.at)).min().or(next) {
+        Some(e) if seated => e,
+        _ => s,
+    };
+    let why = match (mark, gone) {
+        (Some(m), _) => format!("{LEG_RESET} — leg {name} {} ({})", cut_at_word(&m.said, 200), clock(m.at)),
+        (None, Some(e)) => format!("{LEG_SEAT_ENDED} — {} ended at {} (not work)", pane.as_deref().unwrap_or("its seat"), util::iso_at(e)),
+        (None, None) => format!("leg {name}: no seat came up (not work)"),
+    };
+    let mut out = Vec::new();
+    if end > s {
+        out.push(Phase::work(format!("leg {name} ({nth})"), s, end));
+    }
+    if let Some(n) = next.filter(|n| *n > end) {
+        out.extend(between_leg_attempts(i, name, end, n, &why));
+    }
+    let stop = next.map_or(end, |n| n.max(end));
+    (out, stop)
 }
 
 /// The seat the row's log names for leg `name` started at `s` and closed at
@@ -420,6 +608,7 @@ fn spawn_line(i: &Inputs) -> Option<i64> {
 
 const VERIFIER_START: &str = "verifier seat start (spawn → its first transcript line)";
 const VERIFIER_START_LINE: &str = "verifier seat start (spawn → wsp's started line; the seat's first line unread, so this lags it)";
+const VERIFIER_NO_START: &str = "verifier seat start and reading (spawn → verdict; no start line read)";
 const VERIFIER_HELD: &str = "verdict → verifier seat ended (clean-up, alongside what follows)";
 
 /// One seating of a row's seat (`compounding-217`): the claim, and the release
@@ -489,10 +678,9 @@ fn person_step(i: &Inputs, since: i64, from: i64, to: i64) -> Option<(i64, i64, 
     let at = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
     let holds: Vec<&(i64, String, String)> = i.decisions.iter().filter(|(t, _, x)| *t >= since && *t < to && holds_for_person(x)).collect();
     if let (Some(first), Some(last)) = (holds.first(), holds.last()) {
-        let text: String = last.2.trim().chars().take(160).collect();
-        let more = if last.2.trim().chars().count() > 160 { "…" } else { "" };
+        let text = cut_at_word(&last.2, 160);
         let id = if last.1.is_empty() { "a decision".to_string() } else { format!("decision {}", last.1) };
-        let words = format!("{id} at {}: {text}{more}, until the next seat was claimed at {}", at(last.0), at(to));
+        let words = format!("{id} at {}: {text}, until the next seat was claimed at {}", at(last.0), at(to));
         return (first.0.max(from) < to).then(|| (first.0.max(from), to, words));
     }
     let id = i.id.as_str();
@@ -682,6 +870,87 @@ fn check_wait_cause(checks: &[(i64, i64, &Value)], secs: i64) -> String {
     format!("{CHECK_WAIT_CAUSE} ({} checks, {}{loads})", checks.len(), util::duration_human(secs))
 }
 
+/// Each verdict with the review its verifier was spawned by: the latest one
+/// since the verdict before that spawned one. A review typed again while the
+/// verifier read spawns none (`compound-react-122`: cr-fixes' group 1 booked
+/// its 291 s as nobody working). A verdict no spawned verifier gave has none.
+fn verifier_passes(i: &Inputs, reviews: &[i64], verdicts: &[i64]) -> Vec<(i64, i64)> {
+    let verify = format!("spawn {} --agent --verify", i.id);
+    let mut verdicts = verdicts.to_vec();
+    verdicts.sort_unstable();
+    verdicts.dedup();
+    let mut before = 0;
+    let mut out = Vec::new();
+    for v in verdicts {
+        let spawned = |x: &i64| i.first_line(x.saturating_sub(1), |l| l.starts_with(&verify)).is_some_and(|s| s <= v);
+        if let Some(r) = reviews.iter().copied().rev().filter(|x| *x <= v && *x > before).find(spawned) {
+            out.push((r, v));
+        }
+        before = v;
+    }
+    out
+}
+
+/// The stretches of `from..to` outside every pass. From a review to its verdict
+/// the row is the verifier's, so no wait covers it, wherever the wait began
+/// (`wsp-587`: a blocked verifier's 515 s booked as the wait for the rework leg;
+/// `compound-react-132`: 719 s under a wait begun two reviews earlier).
+fn outside_passes(passes: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    // In time order and apart: each review is after the verdict before.
+    for &(r, v) in passes.iter().filter(|(r, v)| *r < to && *v > from) {
+        if r > at {
+            out.push((at, r));
+        }
+        at = v;
+    }
+    if to > at {
+        out.push((at, to));
+    }
+    out
+}
+
+/// Review → verifier → verdict, for the review at `r`.
+fn verifier_phases(i: &Inputs, r: i64, verdict: Option<i64>, out: &mut Vec<Phase>) {
+    let id = i.id.as_str();
+    let Some(s) = i.first_line(r.saturating_sub(1), |l| l.starts_with(&format!("spawn {id} --agent --verify"))) else { return };
+    // The line may be stamped a second before the review that asked for it.
+    let s = s.max(r);
+    // `wsp review` runs the row's own check before it spawns the verifier;
+    // the last `task-checked` between the two ends it.
+    let checked = i.kind("task-checked", id).into_iter().filter(|(t, _)| *t >= r && *t <= s).max_by_key(|(t, _)| *t);
+    match checked {
+        Some((c, event)) => {
+            out.push(Phase::work(format!("the row's own check (wsp check, run by review){}", check_start_note(event)), r, c));
+            if s > c {
+                out.push(Phase::gap("row's check ended → verifier spawn requested", c, s, wait_name(i, c, s, id)));
+            }
+        }
+        None => out.push(Phase::gap("review typed → verifier spawn requested", r, s, wait_name(i, r, s, id))),
+    }
+    // The seat's own first line, when its transcript was read; wsp's line
+    // is the fallback, and says it lags. Neither is looked for past the
+    // verdict. One `started` line names everything a tick started, so the
+    // row need not be first on it.
+    let within = |t: &i64| verdict.is_none_or(|v| *t <= v);
+    let first = i.verifiers.iter().map(|v| v.first).find(|f| *f >= s && within(f));
+    let step = format!(" {id} · verifying");
+    let up = i.first_line(s, |l| l.contains(": started ") && l.contains(&step)).filter(within);
+    let started = first.map(|f| (f, VERIFIER_START)).or(up.map(|u| (u, VERIFIER_START_LINE)));
+    match (started, verdict) {
+        (Some((u, label)), _) => {
+            out.push(Phase::work(label, s, u));
+            if let Some(v) = verdict {
+                out.push(Phase::work("verifier reads → verdict recorded (landed on a hold)", u, v));
+            }
+        }
+        // The waits were cut around this run, so it is placed whole.
+        (None, Some(v)) if v > s => out.push(Phase::work(VERIFIER_NO_START, s, v)),
+        _ => {}
+    }
+}
+
 /// The phases of a row, in time order.
 pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
     let id = i.id.as_str();
@@ -695,6 +964,8 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
     let released = i.kind("task-released", id).first().map(|(t, _)| *t).filter(|t| reviews.first().is_none_or(|r| t <= r));
     let released_last = i.kind("task-released", id).last().map(|(t, _)| *t);
     let learned = i.kind("session-learned", id).first().map(|(t, _)| *t);
+    let verdicts: Vec<i64> = i.kind("task-verified", id).into_iter().map(|(t, _)| t).collect();
+    let passes = verifier_passes(i, &reviews, &verdicts);
 
     // Spawn → the seat is up → its first request.
     let spawn = spawn_line(i);
@@ -765,12 +1036,18 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
         }
         let added = i.events.iter().find(|(_, k, d)| k == "leg-added" && d["id"] == id && d["leg"] == leg.name.as_str()).map(|(t, _, _)| *t);
         let waits: Vec<String> = if leg.after.is_empty() && n > 0 && !i.legs[n - 1].skipped { vec![i.legs[n - 1].name.clone()] } else { leg.after.clone() };
-        let started = i.first_line(added.unwrap_or(0), |l| l.contains(&format!("starting leg {} of {id}", leg.name)));
-        let Some(s) = started else { continue };
+        // One start per attempt: a reset leg is started again (`wsp-902`).
+        let starting = format!("starting leg {} of {id}", leg.name);
+        let mut starts: Vec<i64> = i.cycle.iter().filter(|(t, l)| *t >= added.unwrap_or(0) && l.contains(&starting)).map(|(t, _)| *t).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let Some(&s) = starts.first() else { continue };
         // The waits as the row has them now: one that finished after this leg
         // had started was edited since (`wsp leg after`), and is not what held
         // it back.
-        let mut ready = added.unwrap_or(0).max(released.unwrap_or(0));
+        // A leg added before the row's group window opened was not ready until
+        // it did (`wsp-857`: turnaround's wsp-802, legs added days ahead).
+        let mut ready = added.unwrap_or(0).max(released.unwrap_or(0)).max(i.window.unwrap_or(0));
         for w in &waits {
             if let Some((_, t)) = done.iter().find(|(d, t)| d == w && *t <= s) {
                 ready = ready.max(*t);
@@ -778,29 +1055,51 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
         }
         // The leg that ends the row ends with the review, not a `leg done`.
         let done_event = i.events.iter().find(|(t, k, d)| k == "leg-done" && d["id"] == id && d["leg"] == leg.name.as_str() && *t >= s);
-        // A close that came late (`wsp-372`) carries when the baton was written:
-        // the leg's work ended then, and the rest is the stall, not work.
-        let baton_at = done_event.and_then(|(t, _, d)| d["baton_at"].as_i64().filter(|b| *b >= s && b < t));
-        let finished = baton_at
-            .or_else(|| done_event.map(|(t, _, _)| *t))
-            .or_else(|| reviews.iter().copied().find(|r| *r >= s));
-        if ready > 0 && s > ready {
+        // Piece by piece around the verifiers' runs, each named for what it
+        // waited on itself; a pass's own check is its verifier's to place.
+        for (ready, to) in outside_passes(&passes, ready, s).into_iter().filter(|_| ready > 0) {
             // A review typed between two legs ran the row's own check, which
             // failed and sent the row back: that run is work, not a wait
             // (`compounding-506`: 299s and 650s booked as nothing the logs name).
             let mut from = ready;
-            for (r, c, event) in own_checks(i, &reviews, ready, s) {
+            for (r, c, event) in own_checks(i, &reviews, ready, to) {
                 if r > from {
                     out.push(Phase::gap(format!("gap before leg {}", leg.name), from, r, wait_name(i, from, r, id)));
                 }
                 out.push(Phase::work(format!("the row's own check (wsp check, run by review — sent the row back){}", check_start_note(event)), r, c));
                 from = c;
             }
-            if s > from {
+            if to > from {
                 let label = if from > ready { format!("row's check ended → leg {} started", leg.name) } else { format!("gap before leg {}", leg.name) };
-                out.push(Phase::gap(label, from, s, wait_name(i, from, s, id)));
+                out.push(Phase::gap(label, from, to, wait_name(i, from, to, id)));
             }
         }
+        // Every start before the last is an attempt that ran to its own end;
+        // the last is the one the leg's close is read against, unless it was
+        // reset too and nothing started the leg again.
+        if let Some((closed, _, _)) = done_event {
+            starts.retain(|t| t <= closed);
+        }
+        let attempts_made = starts.len();
+        let last_start = starts.last().copied().unwrap_or(s);
+        let live = done_event.is_some() || !i.leg_marks.iter().any(|m| m.leg == leg.name && m.at > last_start);
+        let ended = if live { attempts_made.saturating_sub(1) } else { attempts_made };
+        for k in 0..ended {
+            let next = starts.get(k + 1).copied().or_else(|| reviews.iter().copied().find(|r| *r > starts[k]));
+            let (phases, stop) = ended_attempt(i, &leg.name, starts[k], next, format!("attempt {} of {attempts_made}", k + 1));
+            out.extend(phases);
+            if !live {
+                last_end = Some(last_end.map_or(stop, |e| e.max(stop)));
+            }
+        }
+        if !live {
+            continue;
+        }
+        let s = last_start;
+        // A close that came late (`wsp-372`) carries when the baton was written:
+        // the leg's work ended then, and the rest is the stall, not work.
+        let baton_at = done_event.and_then(|(t, _, d)| d["baton_at"].as_i64().filter(|b| *b >= s && b < t));
+        let finished = baton_at.or_else(|| done_event.map(|(t, _, _)| *t)).or_else(|| reviews.iter().copied().find(|r| *r >= s));
         // A seat that came up only after the leg had ended is not this leg's.
         let up = i.first_learned_after(s).filter(|u| finished.is_none_or(|f| *u <= f));
         // No `session-learned`, but the leg's own entry names the seat that ran
@@ -875,8 +1174,14 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
     // The last review that a verdict followed: a row typed `wsp review` again
     // after it had landed (to say what it did for the barrier, say) has a later
     // review nothing verified.
-    let verdicts: Vec<i64> = i.kind("task-verified", id).into_iter().map(|(t, _)| t).collect();
     let review = reviews.iter().copied().rev().find(|r| verdicts.iter().any(|v| v >= r)).or_else(|| reviews.last().copied());
+    // The review its verifier was spawned by, where it was typed again since.
+    let review = review.map(|r| {
+        // Still reading: a verdict later than any, after the ones there are.
+        let judged = verdicts.iter().copied().filter(|v| *v >= r).min().unwrap_or(i64::MAX);
+        let all = verifier_passes(i, &reviews, &[verdicts.as_slice(), &[i64::MAX]].concat());
+        all.iter().find(|p| p.1 == judged).map_or(r, |p| p.0)
+    });
     if let (Some(r), Some(e)) = (review, last_end) {
         if r > e {
             let finishing = || "the row's own seat finishing (not wsp)".to_string();
@@ -897,33 +1202,20 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
         }
     }
     let verdict = verdicts.iter().copied().find(|t| review.is_none_or(|r| *t >= r));
+    // No wait so far covers a verifier's run: split around it.
+    out = out
+        .into_iter()
+        .flat_map(|p| match p.gap {
+            true => outside_passes(&passes, p.start, p.end).into_iter().map(|(start, end)| Phase { start, end, ..p.clone() }).collect(),
+            false => vec![p],
+        })
+        .collect();
+    // Every earlier verifier too: one that blocked ran before the rework.
+    for (r, v) in passes.iter().copied().filter(|(r, _)| review != Some(*r)) {
+        verifier_phases(i, r, Some(v), &mut out);
+    }
     if let Some(r) = review {
-        let spawned = i.first_line(r.saturating_sub(1), |l| l.starts_with(&format!("spawn {id} --agent --verify")));
-        let up = spawned.and_then(|s| i.first_line(s, |l| l.contains(&format!("started {id} · verifying"))));
-        if let Some(s) = spawned {
-            // `wsp review` runs the row's own check before it spawns the verifier;
-            // the last `task-checked` between the two ends it.
-            let checked = i.kind("task-checked", id).into_iter().filter(|(t, _)| *t >= r && *t <= s).max_by_key(|(t, _)| *t);
-            match checked {
-                Some((c, event)) => {
-                    out.push(Phase::work(format!("the row's own check (wsp check, run by review){}", check_start_note(event)), r, c));
-                    if s > c {
-                        out.push(Phase::gap("row's check ended → verifier spawn requested", c, s, wait_name(i, c, s, id)));
-                    }
-                }
-                None => out.push(Phase::gap("review typed → verifier spawn requested", r, s, wait_name(i, r, s, id))),
-            }
-            // The seat's own first line, when its transcript was read; wsp's line
-            // is the fallback, and says it lags.
-            let first = i.verifiers.iter().map(|v| v.first).find(|f| *f >= s && verdict.is_none_or(|v| *f <= v));
-            let started = first.map(|f| (f, VERIFIER_START)).or(up.map(|u| (u, VERIFIER_START_LINE)));
-            if let Some((u, label)) = started {
-                out.push(Phase::work(label, s, u));
-                if let Some(v) = verdict {
-                    out.push(Phase::work("verifier reads → verdict recorded (landed on a hold)", u, v));
-                }
-            }
-        }
+        verifier_phases(i, r, verdict, &mut out);
     }
     if let Some(v) = verdict {
         if let Some(e) = i.first_line(v, |l| l.starts_with("ended ") && l.contains(&format!("which verified {id}"))) {
@@ -989,7 +1281,8 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             }
             k = n;
         }
-        let pass = i.first_line(from, |l| l.starts_with(&format!("tell {list}: Barrier {at} of {list}")));
+        let recorded = i.passes.iter().filter(|(n, t)| n == at && *t >= from).map(|(_, t)| *t).min();
+        let pass = recorded.or_else(|| i.first_line(from, |l| l.starts_with(&format!("tell {list}: Barrier {at} of {list}"))));
         let others = if last > verdict.unwrap_or(0) { " (other members' verdicts came later)" } else { "" };
         if let Some(&(end, _)) = found.last() {
             let mut prev = first_from.max(0).min(from);
@@ -1049,14 +1342,29 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             }
         } else if let Some(b) = req.or(seat_up) {
             out.push(Phase::gap(format!("last verdict → barrier {at} started{others}"), from, b, wait_name(i, from, b, &who)).shared());
+            // A hold inside it is the hold here too, with no run line to
+            // read (`wsp-852`: cr-linux-panes' group 1).
             if let Some(p) = pass.filter(|p| *p >= b) {
-                out.push(Phase::work(format!("barrier {at} runs → passed"), b, p).shared());
+                out.extend(check_seat(i, format!("barrier {at} runs → passed"), b, p, &list, *at));
             }
         }
     }
     let _ = begin;
     out.sort_by_key(|p| (p.start, p.end));
+    clip_to_window(&mut out, i.window);
     out
+}
+
+/// The phases from the group window's start on (`wsp-857`): one that ended
+/// before it is the previous window's and goes, one that straddles it starts
+/// there. A row with nothing after the window keeps what it has, so its
+/// timeline still reads.
+fn clip_to_window(out: &mut Vec<Phase>, window: Option<i64>) {
+    let Some(w) = window.filter(|w| out.iter().any(|p| p.end > *w)) else { return };
+    out.retain(|p| p.end > w);
+    for p in out.iter_mut() {
+        p.start = p.start.max(w);
+    }
 }
 
 /// A barrier's check seat from `from` to `to`, less the stretches its list
@@ -1080,7 +1388,7 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
         if a > cur {
             out.push(Phase::work(label.clone(), cur, a).shared());
         }
-        let why: String = why.chars().take(200).collect();
+        let why = cut_at_word(why, 200);
         let until = if b < to { format!("started again at {}", hhmm(b)) } else { "still held at the pass".to_string() };
         let cause = format!(
             "{}{HELD_FOR_STEP} — barrier {at} of {list} held at {}{stopped}, {until}{}",
@@ -1346,6 +1654,16 @@ fn leg_seats_of(t: &crate::model::Task) -> Vec<LegSeat> {
         .collect()
 }
 
+/// A row to read, live or archived (`wsp-901`: a finished list's report lost
+/// the legs and rework of every member filed away since). For readers only: an
+/// archived row saved back would be filed twice ([`Found::Archived`]).
+pub(crate) fn read_row(store: &Store, needle: &str) -> Result<crate::model::Task, String> {
+    match store.resolve_task(needle) {
+        Found::One(t) | Found::Archived(t, _) => Ok(*t),
+        other => Err(other.why(needle).unwrap_or_default()),
+    }
+}
+
 pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
     let mut i = Inputs { id: id.to_string(), ..Default::default() };
     let group = store.worklists().into_iter().find_map(|w| {
@@ -1386,7 +1704,8 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
             }
         }
     }
-    if let Some(t) = store.find_task(id) {
+    let row = read_row(store, id).ok();
+    if let Some(t) = &row {
         let all = crate::model::decisions_of(&t.body);
         let gone = crate::model::supersessions(&all);
         i.decisions = all
@@ -1395,8 +1714,10 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
             .filter(|(d, g)| g.is_none() && d.at.contains('T'))
             .map(|(d, _)| (util::epoch_of(&d.at), d.id, d.text))
             .collect();
-        i.leg_seats = leg_seats_of(&t);
-        i.legs = crate::legs::legs(&t)
+        i.leg_seats = leg_seats_of(t);
+        i.leg_panes = crate::cmd_attempts::attempts_of(t).into_iter().filter(|a| !a.pane.is_empty()).filter_map(|a| Some((util::epoch_of(&a.at), a.leg?, a.pane))).collect();
+        i.leg_marks = t.section("Log").map(|l| leg_marks(&l)).unwrap_or_default();
+        i.legs = crate::legs::legs(t)
             .into_iter()
             .map(|l| LegIn { skipped: l.skipped.is_some(), after: l.after.clone().unwrap_or_default(), name: l.name })
             .collect();
@@ -1405,12 +1726,21 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         let ev = list_events(store, &["worklist-parked", "worklist-resumed", "worklist-held", "worklist-go"]);
         i.parks = parks_of(&ev, l, util::epoch_secs());
         i.holds = holds_of(&ev, l, util::epoch_secs());
-        if let Some(w) = store.worklist(l) {
+        i.passes = passes_in(&ev, l);
+        i.window = group.as_ref().and_then(|(_, n, _)| match n {
+            1 => start_in(&ev, l),
+            _ => i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min(),
+        });
+        // Read only inside a hold ([`seat_stop`]). A check's stop is its own
+        // session's: its seat id is handed out again (`wsp-932`).
+        if let Some(w) = store.worklist(l).filter(|_| !i.holds.is_empty()) {
+            let sessions = crate::cmd_cost::Sessions::of(store);
             for (n, g) in w.groups().iter().enumerate() {
                 for c in &g.checks {
                     let Some(pane) = c.pane.as_deref() else { continue };
-                    let ended = crate::cmd_burn::reading_in(&store.state, pane).and_then(|r| r["ended"].as_str().map(util::epoch_of)).filter(|t| *t > 0).unwrap_or(0);
-                    i.check_ends.push((n + 1, util::epoch_of(&c.at), ended));
+                    let opened = util::epoch_of(&c.at);
+                    let ended = sessions.reading(pane, opened).and_then(|r| r["ended"].as_str().map(util::epoch_of)).filter(|t| *t > 0).unwrap_or(0);
+                    i.check_ends.push((n + 1, opened, ended));
                 }
             }
         }
@@ -1481,8 +1811,8 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
     // The verifier seats' own first lines and test seconds, which wsp wrote on
     // each pass when it ended the seat (the binding that names the session is
     // gone after the despawn).
-    if let Some(t) = store.find_task(id) {
-        for p in crate::verification::passes(&t) {
+    if let Some(t) = &row {
+        for p in crate::verification::passes(t) {
             let Some(sp) = p.spent.as_ref() else { continue };
             let Some(first) = sp.first_line.as_deref().map(util::epoch_of).filter(|t| *t > 0) else { continue };
             i.verifiers.push(VerifierSeat { learned: util::epoch_of(&p.at), first, test_secs: sp.test_secs });
@@ -1765,7 +2095,8 @@ const FOUND_SLACK: i64 = 120;
 /// names one (`wsp-313`), each with its first stamp: the burn ledger's and live
 /// record's for every pane that claimed the row (a path, else a session id), and
 /// every transcript in Claude Code's directory for the row's tree, which keeps
-/// its name after the tree is gone. [`seat_sessions`] keeps those that began
+/// its name after the tree is gone, under each id the row has had (`wsp-900`: a
+/// renamed row's tree was named for the old one). [`seat_sessions`] keeps those that began
 /// inside the seat's own span; a verifier reading the same tree began after the
 /// review and is not kept.
 fn found_transcripts(store: &Store, i: &Inputs) -> Vec<(i64, String)> {
@@ -1787,9 +2118,11 @@ fn found_transcripts(store: &Store, i: &Inputs) -> Vec<(i64, String)> {
             }
         }
     }
-    let tree = format!("/{}/{}", crate::cmd_checkout::WORKTREES, i.id);
-    for f in crate::host::LOCAL.transcripts_of_tree(&tree) {
-        add(f.to_string_lossy().to_string());
+    for id in store.ids_had(&i.id) {
+        let tree = format!("/{}/{id}", crate::cmd_checkout::WORKTREES);
+        for f in crate::host::LOCAL.transcripts_of_tree(&tree) {
+            add(f.to_string_lossy().to_string());
+        }
     }
     refs.into_iter().filter_map(|r| first_act(&r).map(|t| (t, r))).collect()
 }
@@ -2311,7 +2644,7 @@ pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64
         _ => None,
     };
     // Only a phase that ends at the seat's own first line is that figure.
-    let verifier = phases.iter().find(|p| p.label == VERIFIER_START).map(|p| p.seconds());
+    let verifier = phases.iter().rev().find(|p| p.label == VERIFIER_START).map(|p| p.seconds());
     let held = holds_after_verdict(i, phases).into_iter().map(|(_, s)| s).max();
     (member, verifier, i.verifiers.iter().map(|v| v.test_secs).sum(), held)
 }
@@ -2434,7 +2767,7 @@ pub fn timeline(store: &Store, args: &Args) -> i32 {
         eprintln!("usage: {USAGE}");
         return 2;
     };
-    let t = match store.task_or_why(needle) {
+    let t = match read_row(store, needle) {
         Ok(t) => t,
         Err(why) => {
             eprintln!("{why}");
@@ -2480,12 +2813,119 @@ pub const VERBS: &[crate::verbs::Verb] = &[
     },
 ];
 
+/// Rows read as phases from inputs built by hand, for the tests here and in
+/// the effort report's (`wsp-857`).
+#[cfg(test)]
+pub(crate) mod shapes {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(t: i64, kind: &str, d: Value) -> (i64, String, Value) {
+        (t, kind.into(), d)
+    }
+
+    /// read-api's wsp-373: spawned at `t0`, released before review, and seated
+    /// again for its group 90 s after the window opened at `window`; reviewed
+    /// 1000 s in and verified at 1100.
+    pub(crate) fn spawned_ahead(id: &str, t0: i64, window: Option<i64>) -> Inputs {
+        let w = window.unwrap_or(t0 + 400_000);
+        Inputs {
+            id: id.into(),
+            events: vec![
+                ev(t0 + 10, "task-claimed", json!({"id": id, "pane": "p1"})),
+                ev(t0 + 12, "session-learned", json!({"id": id, "pane": "p1", "session": "s1"})),
+                ev(t0 + 300, "task-released", json!({"id": id})),
+                ev(w + 100, "task-claimed", json!({"id": id, "pane": "p2"})),
+                ev(w + 102, "session-learned", json!({"id": id, "pane": "p2", "session": "s2"})),
+                ev(w + 1000, "task-review", json!({"id": id})),
+                ev(w + 1100, "task-verified", json!({"id": id, "verdict": "holds"})),
+            ],
+            cycle: vec![(t0, format!("starting {id} on claude (new)")), (w + 90, format!("starting {id} on claude (new)"))],
+            window,
+            ..Default::default()
+        }
+    }
+
+    /// turnaround's wsp-802: never seated itself, its legs `a` and `b` added at
+    /// `t0`, days before its group window opened at `window`; leg `a` started
+    /// 100 s into the window, `b` after it, and the row reviewed at 900.
+    pub(crate) fn legs_added_ahead(id: &str, t0: i64, window: Option<i64>) -> Inputs {
+        let w = window.unwrap_or(t0 + 400_000);
+        Inputs {
+            id: id.into(),
+            events: vec![
+                ev(t0, "leg-added", json!({"id": id, "leg": "a"})),
+                ev(t0, "leg-added", json!({"id": id, "leg": "b"})),
+                ev(w + 500, "leg-done", json!({"id": id, "leg": "a"})),
+                ev(w + 900, "task-review", json!({"id": id})),
+                ev(w + 1000, "task-verified", json!({"id": id, "verdict": "holds"})),
+            ],
+            cycle: vec![(w + 100, format!("list group 2: starting leg a of {id}")), (w + 510, format!("list group 2: starting leg b of {id}"))],
+            legs: vec![LegIn { name: "a".into(), ..Default::default() }, LegIn { name: "b".into(), ..Default::default() }],
+            window,
+            ..Default::default()
+        }
+    }
+
+    /// The figures the effort report reads, off the phases [`build`] makes.
+    pub(crate) fn figures(i: &Inputs) -> RowFigures {
+        figures_of(&build(i), &SeatReport::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ev(t: i64, kind: &str, d: Value) -> (i64, String, Value) {
         (t, kind.into(), d)
+    }
+
+    /// `wsp-932`: a barrier check's seat id handed out again, days later, to
+    /// another row's seat: the check's stop is its own session's, or unread.
+    #[test]
+    fn a_check_seat_stops_with_its_own_session_not_a_later_one_of_its_id() {
+        let env = util::isolated("timeline-reused");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        store.save_task(&crate::model::Task::new("r-1", "r-1")).unwrap();
+        let mut other = crate::model::Task::new("r-2", "r-2");
+        other.body = "## Log\n- 2026-11-23T10:00:00Z claimed by pane cpd-7\n".into();
+        store.save_task(&other).unwrap();
+        let mut check = crate::barrier::Check::opened(None, None);
+        check.at = "2026-11-17T10:00:00Z".into();
+        check.pane = Some("cpd-7".into());
+        let mut w = crate::model::Worklist::new("run", "run");
+        w.set_groups(&[crate::model::Group { members: vec!["r-1".into()], checks: vec![check], ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "worklist-held", "ts": "2026-11-17T10:10:00Z", "data": { "id": "run" } }).to_string() + "\n").unwrap();
+        let line = |ended: &str, cost: u64| json!({ "seat": "cpd-7", "ended": ended, "session_id": "", "turns": 3, "cost": cost }).to_string() + "\n";
+        let ledger = env.state().join(crate::place_super::SPENT_FILE);
+        let opened = util::epoch_of("2026-11-17T10:00:00Z");
+        std::fs::write(&ledger, line("2026-11-17T10:30:00Z", 100) + &line("2026-11-23T10:30:00Z", 900)).unwrap();
+        assert_eq!(gather(&store, "r-1").check_ends, [(1, opened, util::epoch_of("2026-11-17T10:30:00Z"))]);
+        std::fs::write(&ledger, line("2026-11-23T10:30:00Z", 900)).unwrap();
+        assert_eq!(gather(&store, "r-1").check_ends, [(1, opened, 0)]);
+    }
+
+    /// `wsp-901`: `wsp timeline` on an archived row printed where the file was
+    /// and no timeline.
+    #[test]
+    fn an_archived_row_has_a_timeline() {
+        let env = util::isolated("timeline-archived");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let t = crate::model::Task::new("r-1", "r-1");
+        store.save_task(&t).unwrap();
+        store.log_event("task-claimed", json!({ "id": "r-1", "pane": "cpd-1" }));
+        store.log_event("task-review", json!({ "id": "r-1" }));
+        let before = build(&gather(&store, "r-1")).len();
+        store.archive_task(&t).unwrap();
+        assert!(store.find_task("r-1").is_none(), "archived");
+        assert_eq!(timeline(&store, &Args::synth("timeline", &["r-1"], &[])), 0);
+        assert!(before > 0);
+        assert_eq!(build(&gather(&store, "r-1")).len(), before);
+        assert_eq!(timeline(&store, &Args::synth("timeline", &["r-2"], &[])), 1, "no such row is still refused");
     }
 
     fn row() -> Inputs {
@@ -2538,6 +2978,109 @@ mod tests {
         events.push(ev(2300, "task-review", json!({"id": id})));
         events.push(ev(2400, "task-verified", json!({"id": id, "verdict": "holds"})));
         Inputs { id: id.into(), events, cycle, ..Default::default() }
+    }
+
+    /// `wsp-857`, read-api's wsp-373: a row first spawned days before its
+    /// group window is read from the window on. The days are the previous
+    /// window's, not a gap of this one.
+    #[test]
+    fn a_member_spawned_days_before_its_window_is_read_from_the_window_and_its_gap_starts_there() {
+        let (t0, w) = (1_000_000, 1_400_000);
+        let before = build(&shapes::spawned_ahead("r-2", t0, None));
+        assert_eq!(before.first().map(|p| p.start), Some(t0), "with no window the row reads from its first spawn");
+        let ph = build(&shapes::spawned_ahead("r-2", t0, Some(w)));
+        assert!(ph.iter().all(|p| p.start >= w), "nothing before the window: {ph:#?}");
+        let gap = &ph[0];
+        assert!(gap.gap && gap.waiting_for.as_deref().is_some_and(|c| c.starts_with(PARKED_CAUSE)), "{gap:#?}");
+        assert_eq!((gap.start, gap.end), (w, w + 90), "the gap is read from the window's start to the next spawn");
+        let f = shapes::figures(&shapes::spawned_ahead("r-2", t0, Some(w)));
+        assert_eq!((f.start, f.wall, f.gap, f.between_attempts), (w, 1000, 90, 90));
+        assert_eq!(f.waits.values().sum::<i64>(), 90);
+    }
+
+    /// `wsp-857`, turnaround's wsp-802: a row never seated itself, whose legs
+    /// were added days before its group: its first leg is ready from the
+    /// window, not from the leg-added time.
+    #[test]
+    fn a_never_started_members_first_leg_is_ready_from_its_group_window_not_the_leg_added_time() {
+        let (t0, w) = (1_000_000, 1_400_000);
+        let before = build(&shapes::legs_added_ahead("r-2", t0, None));
+        assert_eq!(before.first().map(|p| (p.start, p.label.as_str())), Some((t0, "gap before leg a")), "{before:#?}");
+        let ph = build(&shapes::legs_added_ahead("r-2", t0, Some(w)));
+        let first = &ph[0];
+        assert_eq!((first.label.as_str(), first.start, first.end), ("gap before leg a", w, w + 100), "{ph:#?}");
+        assert!(ph.iter().all(|p| p.start >= w), "{ph:#?}");
+        assert!(ph.iter().any(|p| p.label.starts_with("leg a") && p.start == w + 100), "{ph:#?}");
+    }
+
+    /// A row with nothing after its window keeps its phases, so its timeline
+    /// still reads.
+    #[test]
+    fn a_row_with_nothing_after_its_window_keeps_its_phases() {
+        let t0 = 1_000_000;
+        let ph = build(&shapes::spawned_ahead("r-2", t0, None));
+        let mut clipped = ph.clone();
+        clip_to_window(&mut clipped, Some(t0 + 10_000_000));
+        assert_eq!(clipped, ph);
+    }
+
+    /// crate-split's `wsp-441`, leg `move`: three resets by hand, a park with a
+    /// hold of the list inside it, an unpark and a fourth start (`wsp-902`).
+    #[test]
+    fn a_reset_leg_is_one_leg_phase_per_attempt_and_the_stretch_between_is_named_for_what_held_it() {
+        let id = "wsp-441";
+        let at = |hms: &str| util::epoch_of(&format!("2026-11-26T{hms}Z"));
+        let start = |hms: &str| (at(hms), format!("crate-split group 5: starting leg move of {id}"));
+        let ev = |hms: &str, kind: &str, d: Value| (at(hms), kind.to_string(), d);
+        let log = "- 2026-11-26T00:44:54Z leg move reset by hand: blocked on wsp-834\n\
+                   - 2026-11-26T00:46:57Z leg move reset by hand: reseated before it landed\n\
+                   - 2026-11-26T00:48:56Z leg move reset by hand: parked until it lands\n";
+        let marks = leg_marks(log);
+        assert_eq!(marks.iter().map(|m| (m.at, m.leg.as_str())).collect::<Vec<_>>(), [(at("00:44:54"), "move"), (at("00:46:57"), "move"), (at("00:48:56"), "move")]);
+        let panes = [("00:23:26", "cpd-958"), ("00:44:54", "cpd-962"), ("00:46:57", "cpd-963"), ("07:45:15", "cpd-984")];
+        let i = Inputs {
+            id: id.into(),
+            events: vec![
+                ev("00:47:14", "task-parked", json!({"id": id})),
+                ev("07:44:50", "task-todo", json!({"id": id})),
+                ev("08:01:15", "leg-done", json!({"id": id, "leg": "move"})),
+            ],
+            cycle: vec![
+                start("00:23:26"),
+                start("00:44:54"),
+                (at("00:46:56"), format!("despawn cpd-962 ({id}) by the governor of crate-split")),
+                start("00:46:57"),
+                start("07:45:15"),
+            ],
+            legs: vec![LegIn { name: "move".into(), ..Default::default() }],
+            leg_panes: panes.iter().map(|(t, p)| (at(t), "move".to_string(), p.to_string())).collect(),
+            leg_seats: vec![LegSeat { leg: "move".into(), pane: "cpd-984".into(), start: at("07:45:15"), end: Some(at("08:01:15")) }],
+            leg_marks: marks,
+            holds: vec![(at("02:15:11"), at("05:39:03"), "/tmp inodes near full".into())],
+            ..Default::default()
+        };
+        let ph = build(&i);
+        let legs: Vec<(i64, i64)> = ph.iter().filter(|p| !p.gap && p.label.starts_with("leg ")).map(|p| (p.start, p.end)).collect();
+        let want = [("00:23:26", "00:44:54"), ("00:44:54", "00:46:56"), ("00:46:57", "00:48:56"), ("07:45:15", "08:01:15")].map(|(a, b)| (at(a), at(b)));
+        assert_eq!(legs, want, "{ph:?}");
+        let gaps: Vec<(i64, i64, &str)> = ph.iter().filter(|p| p.gap && p.start >= at("00:48:56")).map(|p| (p.start, p.end, p.waiting_for.as_deref().unwrap())).collect();
+        let spans: Vec<(i64, i64)> = gaps.iter().map(|g| (g.0, g.1)).collect();
+        assert_eq!(spans, [("00:48:56", "02:15:11"), ("02:15:11", "05:39:03"), ("05:39:03", "07:44:50"), ("07:44:50", "07:45:15")].map(|(a, b)| (at(a), at(b))), "{gaps:?}");
+        assert!(gaps[0].2.starts_with(ROW_PARKED) && gaps[2].2.starts_with(ROW_PARKED), "{gaps:?}");
+        assert!(gaps[1].2.starts_with(LIST_HELD) && gaps[1].2.contains("/tmp inodes"), "{gaps:?}");
+        assert!(gaps[3].2.starts_with(LEG_RESET), "{gaps:?}");
+        let spans = ph.iter().map(crate::wallbuckets::Span::of).collect();
+        let m = crate::wallbuckets::MemberIn { id: id.into(), spans, measured: true, ..Default::default() };
+        let g = crate::wallbuckets::group_wall(&[m], None, Some(at("08:01:15"))).unwrap();
+        assert_eq!(g.legs, want.iter().map(|(a, b)| b - a).sum::<i64>());
+        assert!(g.waits.iter().any(|((_, c), s)| c.contains(LIST_HELD) && *s == at("05:39:03") - at("02:15:11")), "{:?}", g.waits);
+
+        // Reset and not started again: the attempt still ends at its reset.
+        let mut open = i;
+        open.events.retain(|(_, k, _)| k != "leg-done");
+        open.cycle.retain(|(t, _)| *t < at("07:45:15"));
+        let last = build(&open).into_iter().filter(|p| !p.gap && p.label.starts_with("leg ")).map(|p| p.end).max();
+        assert_eq!(last, Some(at("00:48:56")));
     }
 
     /// A row released before its review and started again is two seats, and the
@@ -2781,6 +3324,144 @@ mod tests {
         i.events.push(ev(5000, "task-released", json!({"id": "r-1"})));
         let ph = build(&i);
         assert!(holds_after_verdict(&i, &ph).iter().all(|(seat, _)| seat.starts_with("verifier") || seat == "the verifier"), "{:?}", holds_after_verdict(&i, &ph));
+    }
+
+    /// `wsp-587`: a verifier blocked, and the rework leg it added ran after it.
+    /// Its run is the verifier's work; the wait for the leg starts at the verdict.
+    #[test]
+    fn an_earlier_verifier_that_blocked_is_work_and_the_rework_leg_waits_from_its_verdict() {
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.events.extend([
+            ev(305, "task-review", json!({"id": "r-1"})),
+            ev(820, "task-verified", json!({"id": "r-1", "verdict": "blocks"})),
+            ev(900, "task-review", json!({"id": "r-1"})),
+            ev(980, "task-verified", json!({"id": "r-1", "verdict": "holds"})),
+        ]);
+        i.cycle.extend([
+            (830, "list group 1: starting leg rework of r-1".to_string()),
+            (901, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (905, "list group 1: started r-1 · verifying".to_string()),
+        ]);
+        i.legs.push(LegIn { name: "rework".into(), after: vec!["a".into()], ..Default::default() });
+        let ph = build(&i);
+        let reads: Vec<(i64, i64)> = ph.iter().filter(|p| p.label.starts_with("verifier reads")).map(|p| (p.start, p.end)).collect();
+        assert_eq!(reads, vec![(310, 820), (905, 980)], "{ph:#?}");
+        assert!(!ph.iter().any(|p| p.gap && p.start < 820 && p.end > 306), "no wait inside the first verifier's run: {ph:#?}");
+        let wait = ph.iter().find(|p| p.label == "gap before leg rework").expect("named");
+        assert_eq!((wait.start, wait.end), (820, 830));
+        // With no leg to run the rework, the wait for the next review too.
+        i.legs.pop();
+        let ph = build(&i);
+        assert!(!ph.iter().any(|p| p.gap && p.start < 820 && p.end > 306), "{ph:#?}");
+        assert!(ph.iter().any(|p| p.label == "after the last leg → review typed" && (p.start, p.end) == (820, 900)), "{ph:#?}");
+    }
+
+    /// No wait covers any second of a verifier's phase.
+    fn no_wait_over_a_verifier(ph: &[Phase]) {
+        for v in ph.iter().filter(|p| !p.gap && p.label.starts_with("verifier")) {
+            assert!(!ph.iter().any(|p| p.gap && !p.shared && p.start < v.end && p.end > v.start), "a wait over {v:?}: {ph:#?}");
+        }
+    }
+
+    /// An earlier blocked verifier whose `started` line names another row
+    /// first, or that has none: its phases end at its verdict and cover the run.
+    #[test]
+    fn an_earlier_verifiers_run_is_covered_to_its_verdict_whatever_its_start_line() {
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.events.extend([
+            ev(305, "task-review", json!({"id": "r-1"})),
+            ev(820, "task-verified", json!({"id": "r-1", "verdict": "blocks"})),
+            ev(900, "task-review", json!({"id": "r-1"})),
+            ev(980, "task-verified", json!({"id": "r-1", "verdict": "holds"})),
+        ]);
+        i.legs.clear();
+        i.cycle.retain(|(t, _)| *t < 300);
+        i.cycle.extend([
+            (306, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (901, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (905, "list group 1: started r-1 · verifying".to_string()),
+        ]);
+        let run = |ph: &[Phase]| -> Vec<(i64, i64)> {
+            ph.iter().filter(|p| !p.gap && p.label.starts_with("verifier") && p.label != VERIFIER_HELD && p.start < 820).map(|p| (p.start, p.end)).collect()
+        };
+        // No line at all.
+        let ph = build(&i);
+        no_wait_over_a_verifier(&ph);
+        assert_eq!(run(&ph), vec![(306, 820)], "{ph:#?}");
+        // The row second on its line.
+        i.cycle.push((310, "list group 1: started r-0 · verifying r-1 · verifying".to_string()));
+        i.cycle.sort_by_key(|(t, _)| *t);
+        let ph = build(&i);
+        no_wait_over_a_verifier(&ph);
+        assert_eq!(run(&ph), vec![(306, 310), (310, 820)], "{ph:#?}");
+    }
+
+    /// `compound-react-132`: reviewed, reopened and reviewed again before a
+    /// verifier was spawned, then released and claimed again. The wait begun at
+    /// the first review stops at the second and resumes at the verdict.
+    #[test]
+    fn a_wait_begun_before_the_spawning_review_is_split_around_the_verifier() {
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.events.extend([
+            ev(305, "task-review", json!({"id": "r-1"})),
+            ev(340, "task-reopen", json!({"id": "r-1"})),
+            ev(380, "task-review", json!({"id": "r-1"})),
+            ev(900, "task-verified", json!({"id": "r-1", "verdict": "blocks"})),
+            ev(910, "task-released", json!({"id": "r-1"})),
+            ev(1500, "task-claimed", json!({"id": "r-1"})),
+            ev(1600, "task-review", json!({"id": "r-1"})),
+            ev(1700, "task-verified", json!({"id": "r-1", "verdict": "holds"})),
+        ]);
+        i.legs.clear();
+        i.cycle.retain(|(t, _)| *t < 300);
+        i.cycle.extend([
+            (379, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (385, "list group 1: started r-1 · verifying".to_string()),
+            (1601, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (1605, "list group 1: started r-1 · verifying".to_string()),
+        ]);
+        let ph = build(&i);
+        no_wait_over_a_verifier(&ph);
+        let waits: Vec<(i64, i64)> = ph.iter().filter(|p| p.label.contains("sent back → seat started again")).map(|p| (p.start, p.end)).collect();
+        assert_eq!(waits, vec![(305, 380), (900, 1500)], "{ph:#?}");
+    }
+
+    /// A leg row whose last `leg done` is earlier than the review: the wait for
+    /// the next leg began before the verifier, and the review's own check is
+    /// placed once.
+    #[test]
+    fn a_leg_wait_begun_before_the_review_is_split_around_the_verifier() {
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.events.extend([
+            ev(200, "leg-done", json!({"id": "r-1", "leg": "a"})),
+            ev(305, "task-review", json!({"id": "r-1"})),
+            ev(320, "task-checked", json!({"id": "r-1", "state": "passed"})),
+            ev(820, "task-verified", json!({"id": "r-1", "verdict": "blocks"})),
+            ev(900, "task-review", json!({"id": "r-1"})),
+            ev(980, "task-verified", json!({"id": "r-1", "verdict": "holds"})),
+        ]);
+        i.cycle.retain(|(t, _)| *t < 150);
+        i.cycle.extend([
+            (150, "list group 1: starting leg a of r-1".to_string()),
+            (321, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (325, "list group 1: started r-1 · verifying".to_string()),
+            (830, "list group 1: starting leg rework of r-1".to_string()),
+            (901, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (905, "list group 1: started r-1 · verifying".to_string()),
+        ]);
+        i.legs = vec![
+            LegIn { name: "a".into(), ..Default::default() },
+            LegIn { name: "rework".into(), after: vec!["a".into()], ..Default::default() },
+        ];
+        let ph = build(&i);
+        no_wait_over_a_verifier(&ph);
+        let waits: Vec<(i64, i64)> = ph.iter().filter(|p| p.label == "gap before leg rework").map(|p| (p.start, p.end)).collect();
+        assert_eq!(waits, vec![(200, 305), (820, 830)], "{ph:#?}");
+        assert_eq!(ph.iter().filter(|p| p.label.starts_with("the row's own check")).count(), 1, "{ph:#?}");
     }
 
     /// compounding-114 and 117: reviewed, verified, then reviewed again (a fix
@@ -3195,6 +3876,96 @@ mod tests {
         }
     }
 
+    /// omarchy-env's hold, cut at 200 characters, read "… is not running it
+    /// yet. T" in effort.json (`wsp-856`).
+    #[test]
+    fn a_long_hold_reason_is_cut_between_words_and_ends_in_an_ellipsis() {
+        let why = "cause: env — the installed wsp, daemon and manager are 0c38be7, older than all three members, so the barrier ran the code they replace. Hold. The code is right but the machine is not running it yet. The barrier at 8b0aa22 refused";
+        let mut i = row();
+        i.group = Some(("list".into(), 3, vec!["r-1".into()]));
+        i.cycle.push((1000, "list group 3: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
+        i.cycle.push((1010, "spawn list --agent --check 3 --kind claude".into()));
+        i.cycle.push((9000, "tell list: Barrier 3 of list passed".into()));
+        i.holds = vec![(2000, 8000, why.into())];
+        let ph = build(&i);
+        let cause = ph.iter().find_map(|p| p.waiting_for.as_deref().filter(|w| w.contains(HELD_FOR_STEP))).unwrap_or_else(|| panic!("{ph:?}"));
+        assert!(cause.ends_with("is not running it yet.…"), "{cause}");
+
+        assert_eq!(cut_at_word("  a short reason ", 20), "a short reason");
+        assert_eq!(cut_at_word("exactly ten", 11), "exactly ten", "at the cap is whole");
+        assert_eq!(cut_at_word("one two three", 7), "one two…", "the cap fell between two words");
+        assert_eq!(cut_at_word("one two three", 6), "one…");
+        assert_eq!(cut_at_word("— é ünbroken", 6), "— é…");
+        assert_eq!(cut_at_word("unbrokenword", 4), "…");
+    }
+
+    /// The wall of one member's phases, up to `pass`.
+    fn wall_of(ph: &[Phase], pass: i64) -> crate::wallbuckets::GroupWall {
+        let r1 = crate::wallbuckets::MemberIn { id: "r-1".into(), spans: ph.iter().map(crate::wallbuckets::Span::of).collect(), ..Default::default() };
+        crate::wallbuckets::group_wall(&[r1], None, Some(pass)).unwrap()
+    }
+
+    /// cr-events-3's group 1 (`cycle.log`, 2026-11-23): the last verdict at
+    /// 14:01:59, nothing until a barrier of no steps at 15:57:49, and
+    /// effort.json booked the 116 min as the barrier's run (`wsp-852`). The
+    /// first verdict (14:01:59) is at 380 here.
+    #[test]
+    fn a_long_unnamed_stretch_before_the_barriers_run_is_waiting_not_the_run() {
+        let mut i = row();
+        i.group = Some(("cr-events-3".into(), 1, vec!["r-1".into(), "r-2".into()]));
+        let at = |h: i64, m: i64, sec: i64| 380 + (h * 3600 + m * 60 + sec) - (14 * 3600 + 60 + 59);
+        let none = "cr-events-3 group 1: barrier run — 0 step(s), 0 reused, 0 ran, 0 failed, 0s · scope: full";
+        let spawn = "spawn cr-events-3 --agent --check 1 --kind claude --model opus --effort high";
+        i.events.push(ev(at(16, 9, 30), "task-verified", json!({"id": "r-2"})));
+        for (t, l) in [
+            (at(15, 57, 49), "cr-events-3 group 1: started cr-events-3 · barrier 1"),
+            (at(15, 57, 49), none),
+            (at(15, 57, 49), spawn),
+            (at(16, 6, 49), "tell cr-events-3: Group 1's barrier in the cr-events-3 run holds, pending follow-ups: r-2"),
+            (at(16, 7, 59), "cr-events-3: the check in cpd-512 settled its barrier and its turn is over — ending it"),
+            (at(16, 9, 42), none),
+            (at(16, 9, 42), spawn),
+            (at(16, 17, 37), "tell cr-events-3: Barrier 1 of cr-events-3 passed"),
+        ] {
+            i.cycle.push((t, l.into()));
+        }
+        let g = wall_of(&build(&i), at(16, 17, 37));
+        let unnamed: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with("nothing the logs name")).map(|(_, s)| s).sum();
+        assert_eq!(unnamed, at(15, 57, 49) - at(14, 1, 59), "the 116 min: {g:?}");
+        assert_eq!(g.seconds("barrier_run"), 12, "only the hand-off to the second run: {g:?}");
+        assert_eq!(g.seconds("check_seat"), 10 * 60 + 10 + 7 * 60 + 55, "the two check seats: {g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+
+        // Where the log names what held it, that is the cause.
+        i.cycle.insert(0, (at(15, 0, 0), "cr-events-3 group 1: barrier waits: r-1's verifier is still seated".into()));
+        let g = wall_of(&build(&i), at(16, 17, 37));
+        assert!(g.waits.iter().any(|((_, c), s)| c.contains("r-1's verifier is still seated") && *s >= 6900), "{g:?}");
+    }
+
+    /// cr-linux-panes' group 1 (2026-11-23): no barrier run line, the check
+    /// seat up at 08:56:54, the hold at 08:59:11, the pass at 09:25:45
+    /// (`wsp-852`). The verdict (08:56:54) is at 380 here.
+    #[test]
+    fn a_hold_in_a_barrier_with_no_run_line_is_the_persons_step_not_the_barriers_run() {
+        let mut i = row();
+        i.group = Some(("cr-linux-panes".into(), 1, vec!["r-1".into()]));
+        let at = |h: i64, m: i64, sec: i64| 380 + (h * 3600 + m * 60 + sec) - (8 * 3600 + 56 * 60 + 54);
+        let (held, pass) = (at(8, 59, 11), at(9, 25, 45));
+        i.cycle.push((at(8, 56, 54), "spawn cr-linux-panes --agent --check 1 --kind claude --model opus --effort high".into()));
+        i.cycle.push((at(8, 56, 56), "cr-linux-panes group 1: started cr-linux-panes · barrier 1".into()));
+        i.cycle.push((pass, "tell cr-linux-panes: Barrier 1 of cr-linux-panes passed".into()));
+        let evs = vec![
+            (held, "worklist-held".to_string(), json!({"id": "cr-linux-panes", "why": "group 2 rests on rows on no worklist"})),
+            (pass, "worklist-go".to_string(), json!({"id": "cr-linux-panes", "passed": 1})),
+        ];
+        i.holds = holds_of(&evs, "cr-linux-panes", 99_999_999);
+        let g = wall_of(&build(&i), pass);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.contains(HELD_FOR_STEP)).map(|(_, s)| s).sum();
+        assert_eq!(waited, pass - held, "the 26 min: {g:?}");
+        assert_eq!(g.seconds("barrier_run"), held - at(8, 56, 54), "{g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+    }
+
     #[test]
     fn a_hold_with_no_go_after_it_runs_to_now_and_a_second_hold_while_held_is_the_same() {
         let evs = vec![
@@ -3254,7 +4025,8 @@ mod tests {
         };
         let r1 = crate::wallbuckets::MemberIn { id: "r-1".into(), spans: ph.iter().map(crate::wallbuckets::Span::of).collect(), ..Default::default() };
         let g = crate::wallbuckets::group_wall(&[r1, r2], None, Some(at(20, 25, 20))).unwrap();
-        assert_eq!(g.seconds("barrier_run"), 30 + 1242 + 6 + 9, "wait to the run, the failed run, the wait to the run again, the run again: {g:?}");
+        assert_eq!(g.seconds("barrier_run"), 1242 + 6 + 9, "the failed run, the hand-off to the run again, the run again: {g:?}");
+        assert!(g.waits.iter().any(|((_, c), s)| c.starts_with("nothing the logs name") && *s == 30), "30s to the first run is past a tick and a hand-off: {g:?}");
         assert_eq!(g.seconds("check_seat"), 1 + 120 + 125, "the failed run's seat (and the second before it was up), the last run's seat: {g:?}");
         assert_eq!(g.seconds("serialised"), 0, "wsp-531 had started inside the failed run's check seat; nothing was held: {g:?}");
         assert!(g.seconds("working") >= v2 - (s2 + 120) - 10, "the follow-up's stretch is the members': {g:?}");

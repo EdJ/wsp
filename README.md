@@ -4739,7 +4739,17 @@ about nine minutes), so a row is checked in **three tiers**:
 3. **The full suite at the barrier**, once per group and not per row:
    `- name (limit) at barrier: command`. `wsp check <project> --barrier` runs
    them at the trunk's tip and writes nothing; the barrier row is the one that
-   calls it and records what it ran.
+   calls it and records what it ran. One member runs it too: a row that moves or
+   renames a variable, path or env name runs the whole suite in its seat before
+   review (`WSP_FULL_SUITE="moves <name>"`), because tests that still set the old
+   one are outside every narrow check.
+
+**A step that ran no test is red.** Where a step's output shows cargo test,
+cargo nextest, Vitest or Playwright and that runner ran no test at all, the step
+fails and names the filter, whatever it exited with: a filter that matches
+nothing (a module moved to another crate) checks nothing. A command that means to
+run none ends with `# may-run-0-tests`. The steps wsp derives from the changed
+paths (`crate:<name>`, `vitest:related`) are not held to it.
 
 Which paths a landing changed is the diff from the `since <commit>` that `wsp
 land` now writes on the row's `landed` line, or, for a row landed before that,
@@ -4795,6 +4805,32 @@ build runs only the barrier steps). `wsp check <id> --plan` (and `--json`) now
 names each step's tier and whether the greens ledger already holds it at that
 commit (`green · reused, 101s`), which is what a run would skip. `--set` warns,
 and does not refuse, when a project declares `at end` without `at barrier`.
+
+### Measurements are outputs, not checks (`wsp-868`)
+
+Jesper, 2026-11-23. A measuring command (a timing, a baseline, a benchmark, a
+trial) cannot fail the way a test does: its figure is the figure. As a check
+line it is run again on every check, on the row's critical path. In
+`cr-events-1` two baselines that were already committed were re-run as check
+lines, 14 minutes, 17 % of the list's wall.
+
+- **The row that measures** commits the figures, the raw data and the script
+  that produced them.
+- **`## Checks` and `stop-checks:` hold only pass/fail lines.** A cheap line
+  that reads the committed figures and fails on a bad one (schema, paths) is a
+  check; a line that takes them again is not.
+- **The verifier** validates the committed figures (schema, paths, that they
+  come from the committed script) and never re-measures.
+- **The barrier's check** does not measure either. A stop condition that asks
+  for a figure is read from what a row committed; where none did, a
+  measurement row is owed (a follow-up).
+- **Measuring again is a measurement row's job.** It records the load average
+  and the other running seats for every trial; if the 1-minute load passes half
+  the core count, the trial is run again when the host is quieter, or the row
+  says that its numbers are loaded. A project's handbook may ask for more.
+
+The verifier's order, the barrier check's order and the plan agent's order
+(`docs/initiative-plan.md`) say this to the seats they start.
 
 ### Test tiers (`wsp-342`)
 
@@ -5407,10 +5443,24 @@ raising.
 Branches are short and land early, because review stays whole-tree (Ed,
 2026-08-17). A reviewer reading the trunk against long-lived per-task branches
 would be reading a tree none of the work is in. `land` rebases onto the trunk
-and fast-forwards the trunk onto that, so the trunk stays linear and never gains
-a merge commit from here — and the rebase is where two agents who edited one
+and fast-forwards the trunk onto that, so it never makes a merge commit of its
+own and linear branches keep the trunk linear — and the rebase is where two agents who edited one
 file finally meet. That is the arrangement working: the collision that used to
 be a silent sweep is now a conflict, in your own tree, with both sides named.
+
+**A branch that holds a merge of other history and contains `master` lands by
+fast-forward** and is not rebased, so its merge commits reach the trunk as they
+are (a merge row, such as one bringing in an upstream branch). When `master`
+moves past such a branch, `wsp submit`, `wsp land` and a `holds` verdict send it
+back and leave it as it was, because a rebase would drop the merge: `git merge
+master` in its tree, resolve, commit, then `wsp submit` (or `wsp land`) again.
+Do not `git rebase master`.
+
+The merges that join a row's own leg and piece branches back (`<task>.<leg>`,
+`<task>-<n>`, known by git's `Merge branch '…'` subject) are not other history:
+a branch holding only those is a linear one, rebased as above, and the rebase
+drops them. A `holds` verdict on a branch that already contains `master` rebases
+nothing, so there they reach the trunk.
 
 It also prints the diffstat of what actually reached the trunk, which is step 4
 of the procedure above and the check that caught a wrong commit on two

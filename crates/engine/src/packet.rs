@@ -221,6 +221,9 @@ pub fn order_in(store: &Store, task: &str, flow: crate::cmd_checkout::Flow) -> S
 /// [`order_in`] for a row in hand, reading its named files under `root`.
 pub fn order_for(t: &Task, root: &Path, flow: crate::cmd_checkout::Flow) -> String {
     let narrow = order(&t.id, flow);
+    if crate::merge_row::is(t) {
+        return narrow.replace(NARROW, crate::merge_row::ORDER);
+    }
     match misses_subject(t, root) {
         true => narrow.replace(NARROW, SEARCH_RULE),
         false => narrow,
@@ -481,6 +484,9 @@ fn inside(path: &str) -> bool {
 
 pub fn build(t: &Task, root: &Path) -> Result<String, String> {
     let Some(mut p) = of(t) else { return Err(format!("{} has no ## {SECTION} section", t.id)) };
+    if crate::merge_row::is(t) {
+        p.text = format!("{}\n\n{}", p.text, crate::merge_row::RULE.replace("<row>", &t.id)).trim().to_string();
+    }
     if misses_subject(t, root) {
         p.text = format!("{}\n\n{SEARCH_RULE}", p.text).trim().to_string();
     }
@@ -562,8 +568,12 @@ pub fn owed(t: &Task) -> Option<String> {
 }
 
 /// What a packet that names a `cargo test` says of how much to run (`wsp-389`):
-/// the narrow filter is the member's, the full suite the barrier's.
-pub const TEST_SCOPE: &str = "Tests: run only the one command above, or a narrower filter of it, for what you changed — never the full `cargo test`. The full suite runs once per group, at the barrier and (where the project declares it) in the verifier's tier; in your seat the full `cargo nextest run --workspace` is refused until you give a reason (`WSP_FULL_SUITE=\"<why>\"`, for a shared module, a fixture every test reads or a build-wide setting); the reason goes in the row's log and the verifier sees it, and a run is noted in `wsp wip`. Otherwise run your row's checks (`wsp check <row>`), name the full suite in your review summary and leave it to the barrier.";
+/// the narrow filter is the member's, the full suite the barrier's. A moved
+/// name is the exception (`wsp-871`): wsp-490 moved the hub login out of
+/// `$HOME`, its narrow checks were green, and nine tests whose rigs still set
+/// the old one went red at the barrier.
+pub const TEST_SCOPE: &str = "Tests: run only the one command above, or a narrower filter of it, for what you changed — never the full `cargo test`, except for a moved name (below). The full suite runs once per group, at the barrier and (where the project declares it) in the verifier's tier; in your seat the full `cargo nextest run --workspace` is refused until you give a reason (`WSP_FULL_SUITE=\"<why>\"`, for a moved name, a shared module, a fixture every test reads or a build-wide setting); the reason goes in the row's log and the verifier sees it, and a run is noted in `wsp wip`. Otherwise run your row's checks (`wsp check <row>`), name the full suite in your review summary and leave it to the barrier.
+A moved name: if your change moves or renames a variable, path or env name, run the whole suite before review (`WSP_FULL_SUITE=\"moves <name>\" cargo nextest run --workspace --no-fail-fast`), because tests that still set the old one are outside every narrow check. Say in your account how it went, and leave it out of your `checks:`, which are not for the full suite.";
 
 /// The one rule every packet carries on waiting (`wsp-611`): three seats in
 /// eighteen hours held to the tool's 600 s limit by a loop whose `pgrep -f`
@@ -838,6 +848,8 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
         let with = build(&row("file: src/a.rs\nverify  cargo test a::"), &dir).unwrap();
         assert!(with.contains(TEST_SCOPE), "{with}");
+        // `wsp-871`: the one case a member runs the whole suite unasked.
+        assert!(with.contains("moves or renames a variable, path or env name, run the whole suite before review"), "{with}");
         let without = build(&row("file: src/a.rs\nSave prints ok."), &dir).unwrap();
         assert!(!without.contains(TEST_SCOPE), "{without}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1049,9 +1061,27 @@ mod tests {
     fn the_order_is_one_line_naming_the_verb_and_the_row() {
         let o = order("wsp-9", Flow::Own);
         assert!(!o.contains('\n') && o.contains("`wsp packet wsp-9`"));
-        assert!(o.contains("`wsp land wsp-9`") && o.contains("`wsp review wsp-9 "), "{o}");
+        assert!(o.contains("`wsp land wsp-9`") && o.contains("`wsp submit wsp-9`"), "{o}");
         assert!(!o.contains("as your brief says"), "a short start carries almost no brief: {o}");
         assert!(o.is_ascii(), "a spawn once hung on one character");
+    }
+
+    /// `wsp-928`: the order said `wsp review` while the packet's exit said
+    /// `wsp submit`. Both name one verb and one exit, in both flows.
+    #[test]
+    fn a_members_packet_and_its_order_name_one_closing_verb_and_one_exit() {
+        let dir = tree("closing", &[("src/a.rs", "pub fn a() {}\n")]);
+        let t = retro("Make the size show.", "file: src/a.rs");
+        let packet = build(&t, &dir).unwrap();
+        assert!(packet.contains("`wsp submit t-1` alone") && packet.contains("## Your exit"), "{packet}");
+        assert!(!packet.contains("wsp review"), "{packet}");
+        for verified in [true, false] {
+            let o = order_for(&t, &dir, Flow::of(verified));
+            assert!(o.contains("end with `wsp submit t-1`"), "{o}");
+            assert!(o.contains("$WSP_EXIT") && o.contains("`Your exit`"), "{o}");
+            assert!(!o.contains("wsp review") && !o.contains('\n') && o.is_ascii(), "{o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A tree under the temp dir with `files` written in it, for the scope tests.
@@ -1089,7 +1119,7 @@ mod tests {
         let o = order_for(&missed, &dir, Flow::of(true));
         assert!(o.contains(SEARCH_RULE) && !o.contains(NARROW), "{o}");
         assert!(o.contains("search the tree") && o.contains("read only what that search finds") && o.contains("say in your exit"), "{o}");
-        assert!(o.contains("`wsp packet t-1`") && o.contains("`wsp review t-1 ") && !o.contains('\n') && o.is_ascii(), "{o}");
+        assert!(o.contains("`wsp packet t-1`") && o.contains("`wsp submit t-1`") && !o.contains('\n') && o.is_ascii(), "{o}");
         let printed = build(&missed, &dir).unwrap();
         assert_eq!(printed.matches(SEARCH_RULE).count(), 1, "the print says it too: {printed}");
 
@@ -1224,19 +1254,19 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
     }
 
     /// `wsp-379`: the order and the banner are one decision. A verified member
-    /// is told to end with `wsp review` and never to land, in both; a plain row
+    /// is told to end with `wsp submit` and never to land, in both; a plain row
     /// is told to land, in both.
     #[test]
     fn a_verified_member_and_a_plain_row_are_each_told_one_flow_by_order_and_banner() {
         let verified = order("wsp-9", Flow::of(true));
-        assert!(verified.contains("`wsp review wsp-9 ") && verified.contains("never `wsp land`"), "{verified}");
+        assert!(verified.contains("`wsp submit wsp-9`") && verified.contains("never `wsp land`"), "{verified}");
         assert!(!verified.contains("run `wsp land"), "{verified}");
         assert_eq!(Flow::of(true).banner(), crate::cmd_checkout::READY_FLOW);
         assert!(Flow::of(true).banner().contains("Never `wsp land`"));
         assert!(Flow::of(true).tree().contains("a verifier lands it"));
 
         let plain = order("wsp-9", Flow::of(false));
-        assert!(plain.contains("run `wsp land wsp-9`") && plain.contains("`wsp review wsp-9 "), "{plain}");
+        assert!(plain.contains("run `wsp land wsp-9`") && plain.contains("`wsp submit wsp-9`"), "{plain}");
         assert!(!plain.contains("never `wsp land`"), "{plain}");
         assert_eq!(Flow::of(false).banner(), crate::cmd_checkout::LANDING);
         assert!(Flow::of(false).tree().contains("`wsp land` puts it on the trunk"));
@@ -1296,6 +1326,21 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
 
     fn spawn(store: &Store, full: bool, no_packet: bool) -> Option<u64> {
         at_spawn(store, Some("pj-001"), true, full, no_packet, true)
+    }
+
+    /// `wsp-866`: a merge row worked as one seat is told to ask its decisions in
+    /// one batch first, and its order lets it read where the conflicts are.
+    #[test]
+    fn a_merge_rows_packet_and_order_ask_its_decisions_first() {
+        let mut t = row("Merge it.\nfile: src/a.rs");
+        let dir = tree("merge", &[("src/a.rs", "pub fn a() {}\n")]);
+        assert!(!build(&t, &dir).unwrap().contains(crate::merge_row::RULE.lines().next().unwrap()));
+        t.title = "Merge origin/master into the trunk".into();
+        let printed = build(&t, &dir).unwrap();
+        assert!(printed.contains("## A merge row: decisions first") && printed.contains("wsp ask t-1 --person"), "{printed}");
+        let o = order_for(&t, &dir, Flow::of(true));
+        assert!(o.contains(crate::merge_row::ORDER) && !o.contains(NARROW) && !o.contains('\n') && o.is_ascii(), "{o}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

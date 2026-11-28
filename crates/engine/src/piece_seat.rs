@@ -152,7 +152,9 @@ pub fn reset(store: &Store, id: &str, n: usize) -> Option<Option<String>> {
         let mut t = store.find_task(id)?;
         let mut rec = pieces::record(&t);
         let p = rec.pieces.iter_mut().find(|p| p.n == n && matches!(p.state, State::Running | State::Blocked))?;
-        let seat = p.pane.take();
+        // As `leg_seat::reset`: an ended entry's id is not its own (`wsp-945`).
+        let seat = p.held_seat().map(str::to_string);
+        p.pane = None;
         p.state = State::Pending;
         p.started = None;
         p.tree = None;
@@ -295,9 +297,8 @@ pub fn actor_of(rec: &Record, pane: Option<&str>) -> Option<usize> {
 /// The one command that ends a piece, in words.
 pub fn ending_clause(task: &str) -> String {
     format!(
-        "End with `wsp piece done --note FILE --caption \"...\"` (or `wsp review {task} \"...\"`, which is the same with the \
-         account as the note): it runs your `check:` lines in this tree and is refused while one is red. A piece never moves \
-         the row's status; if you cannot go on, `wsp block {task} \"...\"` blocks your piece and not the row."
+        "End with `wsp piece done --note FILE --caption \"...\"`: it runs your `check:` lines in this tree and is \
+         refused while one is red. A piece never moves the row's status; if you cannot go on, `wsp block {task} \"...\"` blocks your piece and not the row."
     )
 }
 
@@ -409,8 +410,8 @@ pub fn finish(
         let _ = std::fs::create_dir_all(&scratch);
         let log = scratch.join(format!("piece-{n}-check.log"));
         let runner = crate::check::Runner::chosen(store, crate::check::Whose::Row(&t.id), crate::check::TreeKind::Work, &run_dir, None)?;
-        let ran = crate::check::run_all(&run_dir, &steps, &log, None, &runner, |_| {});
-        if let Some(red) = ran.iter().find(|r| r.done != crate::check::Done::Passed) {
+        let ran = crate::check::run_row(store, &t, &run_dir, &steps, &log, None, &runner, |_| {});
+        if let Some(red) = ran.iter().find(|r| !r.done.is_green()) {
             return Err(format!("piece {n} is not done: {}", red_line(red)));
         }
     }

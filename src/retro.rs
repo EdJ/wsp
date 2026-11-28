@@ -137,7 +137,12 @@ pub fn eligible_with(store: &Store, w: &Worklist, rows: usize, wall: i64) -> Res
 
 /// Whether the list gets a retro, and if not why not.
 pub fn eligible(store: &Store, w: &Worklist) -> Result<(), String> {
-    let f = Figures::of(&crate::cmd_report::effort(store, w, None));
+    eligible_by(store, w, &crate::cmd_report::effort(store, w, None))
+}
+
+/// [`eligible`] off a reading already taken.
+pub fn eligible_by(store: &Store, w: &Worklist, effort: &Value) -> Result<(), String> {
+    let f = Figures::of(effort);
     eligible_with(store, w, f.rows.max(w.groups().iter().map(|g| g.members.len()).sum()), f.working_wall())
 }
 
@@ -147,14 +152,16 @@ fn read_effort(slug: &str) -> Option<Value> {
 }
 
 /// The last [`BASELINE`] cleared lists' figures, newest first, read from the
-/// `effort.json` each left: this list is never its own baseline.
+/// `effort.json` each left: this list is never its own baseline. A report that
+/// reads its done list as still running was cut before the last pass, so its
+/// wall is partial and it is skipped (`wsp-862`).
 pub fn baseline(store: &Store, w: &Worklist) -> Vec<Figures> {
     let mut found: Vec<(String, Figures)> = store
         .worklists()
         .into_iter()
         .filter(|o| o.id != w.id && o.status() == crate::model::WorklistStatus::Done && !o.is_cancelled())
         .filter_map(|o| {
-            let v = read_effort(&o.id)?;
+            let v = read_effort(&o.id).filter(|v| v["totals"]["still_running"] != true)?;
             let f = Figures::of(&v);
             (f.wall > 0).then(|| (v["generated"].as_str().unwrap_or("").to_string(), Figures { list: o.id.clone(), ..f }))
         })
@@ -297,9 +304,13 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
 
 /// The packet for the retro seat of a cleared list.
 pub fn packet(store: &Store, w: &Worklist) -> String {
-    let effort = crate::cmd_report::effort(store, w, None);
+    packet_of(store, w, &crate::cmd_report::effort(store, w, None))
+}
+
+/// [`packet`] off a reading already taken.
+pub fn packet_of(store: &Store, w: &Worklist, effort: &Value) -> String {
     let cycle = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
-    packet_from(store, w, &effort, &baseline(store, w), &cycle)
+    packet_from(store, w, effort, &baseline(store, w), &cycle)
 }
 
 pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
@@ -498,6 +509,17 @@ mod tests {
         }
         let b = baseline(&store, &w);
         assert_eq!(b.iter().map(|f| f.list.as_str()).collect::<Vec<_>>(), ["c4", "c3", "c2"]);
+
+        // `wsp-862`: c4 is done, but its report was cut before its last pass.
+        let mut e = effort("c4");
+        e["generated"] = json!("2026-11-04T10:00:00Z");
+        e["totals"]["still_running"] = json!(true);
+        e["totals"]["cut_at"] = json!("2026-11-04T10:00:00Z");
+        std::fs::write(crate::cmd_report::dir("c4").join("effort.json"), e.to_string()).unwrap();
+        let b = baseline(&store, &w);
+        assert_eq!(b.iter().map(|f| f.list.as_str()).collect::<Vec<_>>(), ["c3", "c2", "c1"]);
+        let p = packet_from(&store, &w, &effort("now"), &b, "");
+        assert!(!p.contains("still running, cut at"), "{p}");
     }
 
     /// A list a person parked: the packet and the baseline line give the wall with

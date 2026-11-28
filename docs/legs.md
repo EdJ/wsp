@@ -41,7 +41,14 @@ What the revision changed from the chain design (29779a8, decision d1 on
   (*The record*).
 - **A leg holds no claim.** It is recorded on its entry, the way a verifier
   is recorded on its pass, because a row has one claim and two legs cannot
-  both hold it (*A leg is a seat*).
+  both hold it (*A leg is a seat*). A shared row's hub lease is taken all the
+  same (wsp-896): each leg's spawn asks `lease.take` once the leg is open
+  and the row `doing` (refused, the open is undone and the row left as it
+  was), so another user's spoke is refused the row while a leg runs. The
+  lease is kept in the spoke's book, renewed while a leg runs, and given
+  back once the row leaves `doing` (its last leg's review or a block), as
+  `wsp start`'s lease goes back at `done` or `park`
+  (`crates/spoke/src/hub_lease.rs`, `finished` and `renew_legs`).
 - **A leg that can run beside another gets a tree of its own**, branched from
   the row's branch. Its branch is merged back before the leg that waits on it
   opens (*Trees*).
@@ -625,7 +632,8 @@ Seat  { "role": "worker"|"rework"|"leg"|"verifier"|"barrier"|"governor",
         "usd_micros": int|null, "turns": int, "seconds": int }
 
 Total { "input_tokens", "output_tokens", "cache_tokens", "cache_write_tokens",
-        "usd_micros": int,             // sums of measured seats; 0 when none, so read `unmeasured`
+        "usd_micros": int|null,        // the measured seats' sum; see `floor` below
+        "floor": bool, "why": string|null, // a seat's cost is missing (unmeasured or unpriced)
         "turns": int, "seconds": int,
         "seats": int,                  // seats counted
         "unmeasured": int,             // counted seats with no figures at all
@@ -636,13 +644,19 @@ Total { "input_tokens", "output_tokens", "cache_tokens", "cache_write_tokens",
 `measured: false` has every figure null (the seat ended before the ledger, or
 never read); `measured: true, exact: false` is the rounded clause fallback, with
 `cache_write_tokens` null and `usd_micros` null where the runtime published none.
-A Total of 0 with `unmeasured > 0` is a floor, not a fact.
+A member's Total with such a seat has `usd_micros: null` and `why`: a row's cost
+is whole or not given. A group's or the list's Total is then a floor (`floor:
+true`), and null where no seat's cost was read; `effort.json` repeats the list's
+as `totals.usd_floor` and `totals.usd_why`. Token figures stay the measured
+seats' sums, so read `unmeasured` for those.
 
 `attempts <task> --json` rows all carry `role: "member"` now, and each verifier
 pass is appended as a row `{task, role:"verifier", leg:null, at, pane, ran_at,
 turns, input_tokens, output_tokens, cache_tokens, cache_write_tokens,
 usd_micros, exact, seconds, outcome}` with the same null rules. Every attempt row
-has `cache_write_tokens`, `usd_micros` and `exact` as described above.
+has `cache_write_tokens`, `usd_micros` and `exact` as described above. A member
+row's exact figures are the session of its pane id that ran from the attempt's
+opening, as a Seat's are; two attempts that read one session are both inexact.
 
 ## Seen
 

@@ -847,9 +847,12 @@ pub fn show_json(store: &Store, needle: &str) -> Result<Value, String> {
     if let Some(u) = &t.for_user {
         v["for"] = Value::String(u.clone());
     }
-    // A shared row: what the shared-work add-on knows of it here (who holds
-    // it, whether it is a head only, whether it is mine), as the feed's row has it.
+    // A shared row: its workspace (`shared:<name>`, as `ls --json` and the
+    // feed's row name it), and what the shared-work add-on knows of it here
+    // (who holds it, whether it is a head only, whether it is mine), as the
+    // feed's row has it.
     if !t.workspace.is_private() {
+        v[wsp_view::common::key::WORKSPACE] = Value::String(t.workspace.to_string());
         let addon = crate::addon::get();
         let f = addon.row_facts(store).remove(&t.id).unwrap_or_default();
         let mine = crate::addon::mine(&f, t.for_user.as_deref(), addon.user().as_deref());
@@ -1623,17 +1626,39 @@ pub fn done_with(store: &Store, args: &Args, live: &dyn Fn(&str) -> bool, reader
 /// **Not this row:** inferring a reopen from a bare `wsp tell`. The row's own
 /// decision stands, and it is the right one: a status change has to be stated,
 /// because a tell is prose and prose is ambiguous.
+///
+/// **On a blocked row the reason is the answer, so it is kept as a decision
+/// (`wsp-613`).** The `sent back:` line reaches the next seat and no later one
+/// reads it as settled: wsp-350's governor answered two asks in a reopen, a
+/// rework leg ran, and the finish leg after it asked the first one again. A
+/// reopen of a row that was not blocked is only what is owed, and records none.
 pub fn reopen(store: &Store, args: &Args) -> i32 {
+    reopen_keeping(store, args, true)
+}
+
+/// [`reopen`], for a caller whose answer is a decision on the row already (an
+/// answered question, [`crate::cmd_submit::answered`]): `keep` false records no
+/// second one.
+pub(crate) fn reopen_keeping(store: &Store, args: &Args, keep: bool) -> i32 {
     const USAGE: &str = "wsp reopen <id> \"what is owed\"   (or `-` to read it from stdin)";
     let (reason, _) = match prose_payload(args, USAGE) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let mut kept = None;
     let code = mutate_saying(store, args, "reopen", Some(&reason), |t| {
+        if keep && t.status() == Status::Blocked {
+            let asked = t.blocked_question().unwrap_or_else(|| "its question".to_string());
+            let text = format!("answering its block ({}): {}", util::truncate(&util::fold(&asked), 80), util::fold(&reason));
+            kept = Some((crate::decisions::decide_task(t, &text, &[]), t.id.clone()));
+        }
         t.set_status(Status::Doing);
         t.log(&format!("sent back: {}", reason.trim()));
     });
     if code == 0 {
+        if let Some((d, id)) = kept.filter(|_| !args.json()) {
+            println!("  {}", Paint::new().dim(&format!("kept as decision {d} on {id}: every later seat reads it")));
+        }
         deliver_the_reason(store, args, reason.trim());
         let run = took_back_held_run(store, args, reason.trim());
         reseat(store, args, run);
@@ -1838,7 +1863,7 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 /// The delivery itself, by id: `wsp verified --blocks` sends a member back the
 /// way `reopen` does and says it through the same one path.
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
-    if !deliver(store, id, &format!("wsp sent {id} back: {reason}")) {
+    if matches!(deliver_as(store, id, &format!("wsp sent {id} back: {reason}")), Told::Pending | Told::No) {
         crate::repair::note_tell_pending(store, id);
     }
 }
@@ -1865,6 +1890,9 @@ pub enum Told {
     Pending,
     /// The pane refused, or `wsp tell` could not run.
     No,
+    /// `wsp tell`'s prose check refused wsp's own sentence. The same sentence
+    /// would be refused again, so nothing retries it: the governor was told.
+    Unsayable,
 }
 
 /// [`deliver`] saying which way it did not deliver. **A pending delivery is
@@ -1893,6 +1921,10 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
     if store.panes_for_task(id).is_empty() {
         return Told::Yes;
     }
+    // A reason built from a command's output (a rebase, a land, a check) carries
+    // what `wsp tell` refuses (`wsp-846`).
+    let line = util::said_plainly(line);
+    let line = line.as_ref();
     if cfg!(test) {
         #[cfg(test)]
         {
@@ -1904,6 +1936,13 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
             }
             if !anyway && crate::cycle::tests::TELL_UNVOUCHED.with(|r| r.get()) {
                 return Told::No;
+            }
+            // `wsp tell`'s own check of what it reads on stdin.
+            let refused = util::terminal_output(line).or_else(|| {
+                crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.get()).then(|| util::TERMINAL_OUTPUT.to_string())
+            });
+            if let Some(why) = refused {
+                return unsayable(store, id, &why);
             }
             crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().push((id.to_string(), line.to_string())));
         }
@@ -1933,6 +1972,9 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
     }
     let (told, said) = match child.wait_with_output() {
         Ok(o) if o.status.success() => (Told::Yes, "it has the sentence".to_string()),
+        Ok(o) if String::from_utf8_lossy(&o.stderr).contains(util::TERMINAL_OUTPUT) => {
+            return unsayable(store, id, util::fold(&String::from_utf8_lossy(&o.stderr)).as_str());
+        }
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
             let told = if err.contains(crate::place_compound::DELIVERY_PENDING) { Told::Pending } else { Told::No };
@@ -1947,6 +1989,56 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         ));
     }
     told
+}
+
+/// `wsp tell` refused wsp's own sentence as terminal output. `--anyway` does not
+/// pass that check and the next idle tick would type the same words, so it is
+/// said once: on the row, in the run's log, and to whoever governs the list.
+fn unsayable(store: &Store, id: &str, why: &str) -> Told {
+    let w = store.find_task(id).and_then(|t| crate::cycle::list_of(store, &t));
+    let then = format!("`wsp show {id}` has the reason; say it to the seat with `wsp tell {id} -`.");
+    report_unsayable(store, &Unsaid { to: id, row: Some(id), list: w.as_ref(), mark: "", then: &then }, why);
+    Told::Unsayable
+}
+
+/// A sentence of wsp's that `wsp tell` refused: who it was for, and where that
+/// is recorded.
+pub(crate) struct Unsaid<'a> {
+    /// What `wsp tell` was given: a row or a seat.
+    pub to: &'a str,
+    /// The row that carries the line; a barrier check's seat has none, and
+    /// `list`'s log carries it.
+    pub row: Option<&'a str>,
+    pub list: Option<&'a crate::model::Worklist>,
+    /// Ends the line, for a caller that looks for it before saying the same again.
+    pub mark: &'a str,
+    /// What the governor can do about it.
+    pub then: &'a str,
+}
+
+pub(crate) fn report_unsayable(store: &Store, u: &Unsaid, why: &str) {
+    let why = util::truncate(&util::fold(&util::said_plainly(why)), 160);
+    let to = u.to;
+    crate::store::log_line(store, &format!("tell {to}: not delivered, and not retried — {why}"));
+    let line = format!("{}: {why}{}", crate::repair::TELL_UNSAYABLE, u.mark);
+    store.locked(|| {
+        if let Some(mut t) = u.row.and_then(|id| store.find_task(id)) {
+            let _ = crate::log::note(store, &mut t, &line);
+        } else if let Some(mut w) = u.list.and_then(|w| store.worklist(&w.id)) {
+            let _ = crate::log::note_to_list(store, &mut w, &line);
+        }
+    });
+    let seat = if u.row == Some(to) { format!("{to}'s seat") } else { format!("seat {to}") };
+    let text = format!(
+        "{seat} was NOT told: `wsp tell` refused wsp's own sentence ({why}), and wsp will not retry it. {}",
+        u.then
+    );
+    match u.list {
+        Some(w) => crate::cycle::tell(store, w, &text),
+        None => {
+            crate::cycle::notice_on_row(store, u.row.unwrap_or(to), &text);
+        }
+    }
 }
 
 /// Reads its prose the same way `note` does — see [`payload_source`].
@@ -2261,6 +2353,27 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
             return 2;
         }
     }
+    // The rule steps the row's own diff calls for (layering, readonly, help),
+    // run in the member's seat at the commit it is ready at (`wsp-858`): a red
+    // one keeps the row from review and from its verifier.
+    if ready_line.is_some() {
+        if let Some(t) = args.rest.first().and_then(|n| store.find_task(n)) {
+            let anyway = args.get("anyway").filter(|w| w != "true" && !w.trim().is_empty());
+            match rule_gate(store, &t, anyway.as_deref()) {
+                Ok(said) => {
+                    for line in said {
+                        eprintln!("wsp: {line}");
+                    }
+                }
+                Err(lines) => {
+                    for line in lines {
+                        eprintln!("{line}");
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
     // From a leg's seat the row is not finished while a sibling runs, and from
     // the last running leg the rest are skipped (`docs/legs.md`, *A leg is a
     // seat*). Refused before the row moves.
@@ -2353,11 +2466,103 @@ pub fn blocked_refusal(id: &str, pass: &crate::verification::Pass) -> Vec<String
     )];
     out.extend(crate::cycle::verdict_head(&pass.text).lines().map(|l| format!("  | {l}")));
     out.push(format!("  the whole verdict is under ## Verification (`wsp show {id}`)"));
-    out.push("  fix what it found and commit (`wsp commit-help`), then `wsp review` again".into());
+    out.push("  fix what it found and commit (`wsp commit-help`), then `wsp submit` again".into());
     out.push(format!(
-        "  if you disagree with it: `wsp review {id} --anyway \"why\" \"account\"` puts it up as it is, logged, and the governor hears of it"
+        "  if you disagree with it: `wsp submit {id} --anyway \"why\"` puts it up as it is, logged, and the governor hears of it"
     ));
     out
+}
+
+/// The log line a review refused on a red rule step writes (`wsp-858`),
+/// followed by the commit and the steps: `<this> <sha> (layering)`.
+pub const RULE_RED: &str = "review refused, a rule step red at";
+
+/// The commit the newest rule-step refusal on the row was read at.
+fn rule_red_at(t: &Task) -> Option<String> {
+    let log = t.section("Log")?;
+    log.lines()
+        .rev()
+        .find_map(|l| l.split_once(RULE_RED).and_then(|(_, r)| r.split_whitespace().next().map(str::to_string)))
+}
+
+/// The rule steps (layering, readonly, help) the row's diff calls for, run in
+/// its seat at the commit its tree stands at (`wsp-858`). `Ok` is what to say
+/// and the review goes on: the steps were green, skipped (a cold `target/`, a
+/// limit), or put up over with `--anyway`. `Err` is the refusal: a step red
+/// now, or the same commit a red one already refused, unchanged.
+fn rule_gate(store: &Store, t: &Task, anyway: Option<&str>) -> Result<Vec<String>, Vec<String>> {
+    use crate::cmd_verify::git;
+    let Some(tree) = crate::cmd_checkout::member_tree(store, &t.id) else { return Ok(Vec::new()) };
+    let Some(tip) = git(&tree, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()) else { return Ok(Vec::new()) };
+    let short: String = tip.chars().take(12).collect();
+    let note = |line: String| {
+        store.locked(|| {
+            if let Some(mut m) = store.find_task(&t.id) {
+                m.log(&line);
+                let _ = store.save_task(&m);
+            }
+        });
+    };
+    // Put up again unchanged after a red: refused from the record, not run again.
+    if rule_red_at(t).is_some_and(|at| crate::verification::same_commit(&at, &tip)) {
+        return match anyway {
+            Some(why) => {
+                note(format!("anyway: reviewed at {short} over a red rule step: {}", fold(why)));
+                Ok(vec![format!("rule steps not run again at {short}, put up over their red: {}", fold(why))])
+            }
+            None => Err(vec![
+                format!("wsp: {} is at {short}, where its last review was refused on a red rule step, and nothing has changed since", t.id),
+                format!("  the step's output is in the row's log (`wsp show {}`)", t.id),
+                "  fix what it found and commit (`wsp commit-help`), then `wsp submit` again".into(),
+                format!("  if the red is the tree's and not the row's: `wsp submit {} --anyway \"why\"`", t.id),
+            ]),
+        };
+    }
+    let Some(trunk) = crate::base::git::trunk(&tree) else { return Ok(Vec::new()) };
+    let Some(branch) = crate::base::git::trunk_branch(&trunk) else { return Ok(Vec::new()) };
+    let Some(base) = git(&tree, &["merge-base", &branch, &tip]).map(|s| s.trim().to_string()) else { return Ok(Vec::new()) };
+    let steps = crate::check::rule_steps_at(&tree, &base, &tip);
+    if steps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut said = Vec::new();
+    let mut red: Vec<(crate::check::Step, String)> = Vec::new();
+    let reds = crate::check::known_reds(store, t);
+    for step in &steps {
+        let log = store.state.join("review-rules").join(format!("{}-{}.log", t.id, step.name));
+        match crate::check::run_at_review(&tree, &crate::check::past_failures(&reds, step), &log) {
+            crate::check::AtReview::Green => said.push(format!("{} green in the seat at {short} (`{}`)", step.name, step.command)),
+            crate::check::AtReview::Skipped(why) => said.push(why),
+            crate::check::AtReview::Red(tail, failed) => match failed.then(|| crate::check::weigh_red(store, &t.id, &reds, &tree, step, &log)).flatten() {
+                Some(what) => said.push(format!("{} red only on the trunk red {what}, held over until that row lands", step.name)),
+                None => red.push((step.clone(), tail)),
+            },
+        }
+    }
+    if red.is_empty() {
+        return Ok(said);
+    }
+    let names: Vec<&str> = red.iter().map(|(s, _)| s.name.as_str()).collect();
+    if let Some(why) = anyway {
+        note(format!("anyway: reviewed at {short} over a red rule step ({}): {}", names.join(", "), fold(why)));
+        said.push(format!("{} red in the seat at {short}, put up over it: {}", names.join(", "), fold(why)));
+        return Ok(said);
+    }
+    let tails: Vec<String> = red.iter().map(|(s, tail)| format!("`{}`: {}", s.command, fold(tail))).collect();
+    note(format!("{RULE_RED} {tip} ({}) — {}", names.join(", "), util::truncate(&tails.join("; "), 600)));
+    let mut out = vec![format!(
+        "wsp: {} not moved to review — {} red in its seat at {short}, so no verifier is started for it",
+        t.id,
+        names.join(", ")
+    )];
+    for (step, tail) in &red {
+        out.push(format!("  `{}`:", step.command));
+        out.extend(tail.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("  | {l}")));
+    }
+    out.extend(said.iter().map(|l| format!("  {l}")));
+    out.push("  fix what it found and commit (`wsp commit-help`), then `wsp submit` again".into());
+    out.push(format!("  if the red is the tree's and not the row's: `wsp submit {} --anyway \"why\"`", t.id));
+    Err(out)
 }
 
 /// Deliberately not yet — the other half of what `block` used to mean.
@@ -2388,6 +2593,25 @@ pub fn park(store: &Store, args: &Args) -> i32 {
         crate::attention::row_let_go(store, row, &seats);
     }
     code
+}
+
+/// `wsp unpark <id>`: a parked row, and only a parked one, back to `todo`.
+pub fn unpark(store: &Store, args: &Args) -> i32 {
+    let Some(needle) = args.rest.first() else {
+        eprintln!("usage: wsp unpark <id>");
+        return 2;
+    };
+    match store.task_or_why(needle) {
+        Ok(t) if t.status() == Status::Parked => set_status(store, args, Status::Todo),
+        Ok(t) => {
+            eprintln!("wsp: {} is at {}, not parked", t.id, t.status().as_str());
+            1
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            1
+        }
+    }
 }
 
 /// Is this payload naming a stream to read the prose from, rather than being
@@ -4233,6 +4457,17 @@ pub const VERBS: &[crate::verbs::Verb] = &[
         ],
     },
     crate::verbs::Verb {
+        names: &["unpark"],
+        run: unpark,
+        help: &[
+            crate::verbs::Help {
+                section: crate::verbs::Section::Tasks,
+                order: 221,
+                text: r##"  wsp unpark <id>                   a parked row, back to todo"##,
+            },
+        ],
+    },
+    crate::verbs::Verb {
         names: &["review"],
         run: review,
         help: &[
@@ -4495,7 +4730,8 @@ pub mod tests {
 
     /// `ls --json`'s rows carry the shared-row facts the feed's rows do (both
     /// are `mirror::row_half`'s, `docs/multiplayer.md` "What a desktop app
-    /// reads"): `mine` and `head_only` (`"true"`/`"false"`) on every shared row,
+    /// reads"): `workspace` on every shared row and `for` where allocated,
+    /// `mine` and `head_only` (`"true"`/`"false"`) on every shared row,
     /// `held_by`, `held_on` and `held_until` where known, and a private row none.
     #[test]
     fn ls_json_rows_carry_the_shared_row_facts_the_feed_rows_do() {
@@ -4517,6 +4753,14 @@ pub mod tests {
         assert_eq!(facts("s-1"), [s("false"), s("false"), s("bo"), s("box-b"), s(&crate::util::iso_at(1_900_000_000))], "{}", row("s-1"));
         assert_eq!(facts("s-2"), [s("true"), s("false"), None, None, None], "allocated to ann: {}", row("s-2"));
         assert_eq!(facts("s-3"), [None, None, None, None, None], "a private row: {}", row("s-3"));
+        // And the row's sharing itself, as the feed's row has it: its workspace and, where allocated, `for`.
+        let sharing = |id: &str| ["workspace", "for"].map(|k| row(id).get(k).cloned());
+        assert_eq!(sharing("s-1"), [s("shared:team"), None], "{}", row("s-1"));
+        assert_eq!(sharing("s-2"), [s("shared:team"), s("ann")], "{}", row("s-2"));
+        assert_eq!(sharing("s-3"), [None, None], "a private row: {}", row("s-3"));
+        // `show --json` names the same workspace; a private row none.
+        assert_eq!(show_json(&store, "s-2").unwrap()["workspace"], json!("shared:team"));
+        assert_eq!(show_json(&store, "s-3").unwrap().get("workspace"), None);
     }
 
     /// `show --json` of an id a row was moved from (`ids.json`, as `wsp mv` and
@@ -4645,6 +4889,163 @@ pub mod tests {
         assert_ne!(git_at(repo, &["rev-parse", "master"]), tip, "nothing reached the trunk");
     }
 
+    /// A member `wsp-101` of a running group whose trunk keeps the layering
+    /// test and the component map, and whose one commit adds `src/newmod.rs`
+    /// — with its component row when `with_row`. `extra` files go in the same
+    /// commit.
+    #[cfg(test)]
+    fn a_member_adding_a_module(tag: &str, with_row: bool, extra: &[(&str, &str)]) -> (crate::util::Isolated, Store, std::path::PathBuf) {
+        let env = crate::util::isolated(tag);
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let repo = env.path("repo");
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        crate::testkit::repo(&repo);
+        std::fs::write(repo.join(crate::check::LAYERING_FILE), "// the layering test\n").unwrap();
+        std::fs::write(repo.join("docs/components.md"), "| old | src/old.rs |\n").unwrap();
+        std::fs::write(repo.join("src/old.rs"), "\n").unwrap();
+        git_at(&repo, &["add", "."]);
+        git_at(&repo, &["commit", "--quiet", "-m", "first"]);
+        let tree = repo.join(".worktrees").join("wsp-101");
+        git_at(&repo, &["worktree", "add", "--quiet", "-b", "wsp-101", &tree.display().to_string(), "master"]);
+        std::fs::write(tree.join("src/newmod.rs"), "pub fn f() {}\n").unwrap();
+        if with_row {
+            std::fs::write(tree.join("docs/components.md"), "| old | src/old.rs |\n| newmod | src/newmod.rs |\n").unwrap();
+        }
+        for (path, text) in extra {
+            std::fs::write(tree.join(path), text).unwrap();
+        }
+        git_at(&tree, &["add", "."]);
+        git_at(&tree, &["commit", "--quiet", "-m", "wsp-101: a module"]);
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        let mut t = Task::new("a member", "wsp-101");
+        t.project = Some("p".into());
+        t.status_raw = "doing".into();
+        t.caption = Some("A member that adds a module".into());
+        store.save_task(&t).unwrap();
+        let mut w = crate::model::Worklist::new("run", "run");
+        w.set_status(crate::model::WorklistStatus::Running);
+        w.set_groups(&[crate::model::Group { members: vec!["wsp-101".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+        (env, store, tree)
+    }
+
+    /// The layering test as a unit test can run it: red, with the test's own
+    /// message, while the component map lacks the new module.
+    #[cfg(test)]
+    const FAKE_LAYERING: &str = "grep -q newmod docs/components.md || { echo 'modules with no component in docs/components.md: src/newmod'; exit 1; }";
+
+    #[cfg(test)]
+    fn rule_run(command: &str, limit_secs: u64) {
+        crate::check::TEST_RULE_RUN.with(|r| *r.borrow_mut() = Some((command.into(), std::time::Duration::from_secs(limit_secs))));
+    }
+
+    /// `wsp-858` (1): a row that adds a module absent from docs/components.md
+    /// is refused at `wsp review` with the layering output; it stays at doing
+    /// and is not ready, so no verifier opens on it.
+    #[test]
+    fn a_row_adding_a_module_without_its_component_is_refused_at_review_and_gets_no_verifier() {
+        let (_env, store, tree) = a_member_adding_a_module("review-layering-red", false, &[]);
+        rule_run(FAKE_LAYERING, 30);
+        let tip = git_at(&tree, &["rev-parse", "HEAD"]);
+        assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 1);
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(t.status_raw, "doing", "and it did not move");
+        assert!(crate::repair::ready(&t).is_none(), "not ready, so the cycle owes it no verifier");
+        let log = t.section("Log").unwrap();
+        assert!(log.contains(&format!("{RULE_RED} {tip} (layering)")), "{log}");
+        assert!(log.contains("modules with no component in docs/components.md: src/newmod"), "the layering output is kept: {log}");
+    }
+
+    /// `wsp-858` (2): the same row with its component row added reaches review,
+    /// ready at its commit, as today.
+    #[test]
+    fn a_row_adding_a_module_with_its_component_reaches_review_and_its_verifier() {
+        let (_env, store, tree) = a_member_adding_a_module("review-layering-green", true, &[]);
+        rule_run(FAKE_LAYERING, 30);
+        let tip = git_at(&tree, &["rev-parse", "HEAD"]);
+        let t = store.task("wsp-101").unwrap();
+        let said = rule_gate(&store, &t, None).unwrap();
+        assert!(said.iter().any(|l| l.starts_with("layering green in the seat")), "{said:?}");
+        assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 0);
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(t.status_raw, "review");
+        assert_eq!(crate::repair::ready(&t).as_deref(), Some(tip.as_str()), "ready, so its verifier opens");
+        assert!(!t.section("Log").unwrap().contains(RULE_RED));
+    }
+
+    /// `wsp-858` (3): a commit whose last review was refused on a red rule step
+    /// is not put up again unchanged — refused from the record, even where the
+    /// step would now pass — and a new commit goes through.
+    #[test]
+    fn a_commit_refused_on_a_red_rule_step_is_not_marked_ready_again_unchanged() {
+        let (_env, store, tree) = a_member_adding_a_module("review-layering-again", false, &[]);
+        rule_run(FAKE_LAYERING, 30);
+        assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 1);
+        rule_run("true", 30);
+        assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 1, "the same commit, unchanged");
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(t.status_raw, "doing");
+        let lines = rule_gate(&store, &t, None).unwrap_err();
+        assert!(lines[0].contains("refused on a red rule step, and nothing has changed since"), "{lines:?}");
+        std::fs::write(tree.join("docs/components.md"), "| old | src/old.rs |\n| newmod | src/newmod.rs |\n").unwrap();
+        git_at(&tree, &["commit", "--quiet", "-am", "wsp-101: its component"]);
+        rule_run(FAKE_LAYERING, 30);
+        assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 0, "a new commit is read again");
+        assert_eq!(store.task("wsp-101").unwrap().status_raw, "review");
+    }
+
+    /// `wsp-858` (4): a rule step not run in the seat — a cold `target/`, or
+    /// stopped at its limit — is said in the review's output, and the review
+    /// goes on: the verifier's check runs it.
+    #[test]
+    fn a_rule_step_skipped_in_the_seat_is_said_at_review() {
+        let (_env, store, _tree) = a_member_adding_a_module("review-layering-cold", false, &[("Cargo.lock", "# cold\n")]);
+        rule_run(FAKE_LAYERING, 30);
+        let t = store.task("wsp-101").unwrap();
+        let said = rule_gate(&store, &t, None).unwrap();
+        assert!(said.iter().any(|l| l.contains("layering not run in the seat: the tree's target/ is cold")), "{said:?}");
+        assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 0);
+        assert_eq!(store.task("wsp-101").unwrap().status_raw, "review");
+    }
+
+    /// `wsp-858` (4), the limit: a step stopped at its limit in the seat is
+    /// said as not finished, never as red.
+    #[test]
+    fn a_rule_step_stopped_at_its_limit_in_the_seat_is_said_and_not_red() {
+        let (_env, store, _tree) = a_member_adding_a_module("review-layering-limit", false, &[]);
+        rule_run("sleep 5", 1);
+        let t = store.task("wsp-101").unwrap();
+        let said = rule_gate(&store, &t, None).unwrap();
+        assert!(said.iter().any(|l| l.contains("layering not finished in the seat: stopped at its 1s limit")), "{said:?}");
+    }
+
+    /// compound-react-127: a rule step cut short is not held over, whatever it
+    /// had printed of a known trunk red.
+    #[test]
+    fn a_hung_rule_step_that_printed_only_a_known_trunk_red_is_not_held_over() {
+        let (_env, store, _tree) = a_member_adding_a_module("review-layering-hung", false, &[]);
+        let own = store.task("wsp-101").unwrap();
+        let mut red = Task::new("tp1 is red on the trunk", "wsp-102");
+        red.project = own.project.clone();
+        red.log("trunk red: `a::tp1`");
+        store.save_task(&red).unwrap();
+        let printed = "echo 'test a::tp1 ... FAILED'; echo 'test result: FAILED. 3 passed; 1 failed;'";
+        rule_run(&format!("{printed}; exit 101"), 30);
+        let said = rule_gate(&store, &own, None).unwrap();
+        assert!(said.iter().any(|l| l.contains("held over until that row lands")), "{said:?}");
+
+        crate::check::HUNG_AFTER.with(|h| h.set(Some(std::time::Duration::from_secs(1))));
+        rule_run(&format!("{printed}; sleep 30"), 60);
+        let refused = rule_gate(&store, &own, None);
+        crate::check::HUNG_AFTER.with(|h| h.set(None));
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
     /// compounding-617: a `## Checks` line that runs `wsp check` on its own row
     /// (compounding-520, wsp-638) is refused at review, named, and the row does
     /// not move; with the line fixed the review goes through.
@@ -4662,6 +5063,43 @@ pub mod tests {
         write("- timeline tests (2s): cargo test timeline::");
         assert_eq!(review(&store, &parse(&["review", "wsp-101", "done, nothing left"])), 0);
         assert_eq!(store.task("wsp-101").unwrap().status_raw, "review");
+    }
+
+    /// `wsp-947`: a submit refused for its `checks:` leaves `## Checks` as it
+    /// was, declared before or not. The test runs itself as a child to read
+    /// what the refusal printed.
+    #[test]
+    fn a_refused_submit_leaves_the_rows_checks_as_they_were() {
+        const CHILD: &str = "WSP_TEST_REFUSED_SUBMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = wsp_base::calls::Command::new(std::env::current_exe().unwrap())
+                .args(["cmd_task::tests::a_refused_submit_leaves_the_rows_checks_as_they_were", "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{}{said}", String::from_utf8_lossy(&out.stdout));
+            assert_eq!(said.matches("its ## Checks has line(s) that call its own check:").count(), 2, "{said}");
+            return;
+        }
+        let (env, store, _tree) = a_member_with_a_commit("submit-refused-checks");
+        let file = env.path("exit.md");
+        std::fs::write(
+            &file,
+            "summary: the member did its work\n\nIt wrote work.txt and left nothing.\n\ndone-when:\n- held: the work — work.txt\n\nchecks:\n- own (1m): wsp check wsp-101\n\nasks:\n- note: nothing\n\nowed: nothing\n",
+        )
+        .unwrap();
+        let path = file.display().to_string();
+        let submit = parse(&["submit", "wsp-101", "--from", &path]);
+        let checks = || store.task("wsp-101").unwrap().section("Checks");
+        for declared in [None, Some("- closing (2m): true\n- legs (1m): true")] {
+            let mut t = store.task("wsp-101").unwrap();
+            crate::model::set_section_in(&mut t.body, "Checks", declared.unwrap_or_default());
+            store.save_task(&t).unwrap();
+            assert_eq!(crate::cmd_submit::submit_as(&store, &submit, Some("member")), 2);
+            assert_eq!(checks().as_deref(), declared);
+            assert_eq!(store.task("wsp-101").unwrap().status_raw, "doing");
+        }
     }
 
     /// `wsp-529`: a commit a verifier blocked is not put up again unchanged —
@@ -6262,6 +6700,27 @@ pub mod tests {
         assert!(told[0].1.contains("install and drive delivery live"), "{}", told[0].1);
     }
 
+    /// `wsp-613`: a governor answered a block's asks in the send-back, and a
+    /// later leg asked again because nothing on the row said it was settled.
+    #[test]
+    fn a_send_back_of_a_blocked_row_keeps_the_answer_as_a_decision() {
+        let store = scratch("reopendecides");
+        let mut t = Task::new("m-1", "m-1");
+        t.set_status(Status::Blocked);
+        t.log("blocked: accept the in-tree runs?");
+        store.save_task(&t).unwrap();
+
+        assert_eq!(reopen(&store, &Args::synth("reopen", &["m-1", "Accept them.\nThis row only."], &[("no-seat", "true")])), 0);
+        let said = || crate::model::decisions_of(&store.find_task("m-1").unwrap().body);
+        let d = said();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].text, "answering its block (accept the in-tree runs?): Accept them. This row only.");
+
+        // The row is at `doing` now: more that is owed answers no question.
+        assert_eq!(reopen(&store, &Args::synth("reopen", &["m-1", "and rerun the build"], &[("no-seat", "true")])), 0);
+        assert_eq!(said().len(), 1);
+    }
+
     /// A reopen with no reason would put work back into a group with nothing to
     /// act on and nothing to read at the other end — which is the state this
     /// verb exists to end. It is refused rather than defaulted.
@@ -6379,5 +6838,54 @@ pub mod tests {
         assert_eq!(reopen(&store, &Args::synth("reopen", &["m-2", "later"], &[("no-seat", "true")])), 0);
         assert!(reseated().is_empty(), "--no-seat leaves it to whoever sent it back");
         assert_eq!(store.find_task("m-2").unwrap().status(), Status::Doing);
+    }
+
+    const REBASE_FAILED: &str = "wsp: the rebase onto master does not apply cleanly\ngit said: Rebasing (1/41)\r\
+        Rebasing (2/41)\rRebasing (3/41)\rerror: could not apply 17079a4... the change\nhint: Resolve all conflicts manually";
+
+    /// A member of a running list with `cpd-1` bound, sent back for a rebase
+    /// whose stderr holds git's progress line, as the run does it.
+    fn sent_back_for_a_rebase(tag: &str) -> Store {
+        let store = scratch(tag);
+        released(&store, "m-1", "claimed by pane cpd-1 · spawned at opus/high");
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        crate::repair::tests::list(&store, &["m-1"], "claude");
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        crate::cycle::tests::TOLD.with(|t| t.borrow_mut().clear());
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "wsp's rebase", None, REBASE_FAILED, None);
+        store.save_task(&t).unwrap();
+        store
+    }
+
+    /// `wsp-846`: the seat is told, without the carriage returns `wsp tell` refuses.
+    #[test]
+    fn a_send_back_for_a_failed_rebase_reaches_the_seat_with_no_carriage_return() {
+        let store = sent_back_for_a_rebase("rebasetold");
+        crate::verification::deliver_unless_reworked(&store, "m-1", REBASE_FAILED);
+        let told = crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(told.len(), 1, "{told:?}");
+        let line = &told[0].1;
+        assert!(line.contains("error: could not apply 17079a4") && line.contains("sent m-1 back"), "{line}");
+        assert!(!line.contains('\r') && !line.contains("Rebasing ("), "{line:?}");
+        let t = store.find_task("m-1").unwrap();
+        let log = t.section("Log").unwrap();
+        assert!(log.contains("could not apply") && !log.contains("Rebasing ("), "{log}");
+        assert!(crate::repair::undelivered_reason(&t).is_none(), "nothing is owed");
+    }
+
+    /// `wsp-846`: a sentence the prose check still refuses goes to the governor
+    /// once, and is not left pending for the seat's next idle.
+    #[test]
+    fn a_tell_the_prose_check_refuses_is_reported_to_the_governor_once_and_not_left_pending() {
+        let store = sent_back_for_a_rebase("rebaserefused");
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(true));
+        crate::verification::deliver_unless_reworked(&store, "m-1", REBASE_FAILED);
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(false));
+        let governed = crate::cycle::tests::TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(governed.iter().filter(|l| l.contains("m-1") && l.contains("NOT told")).count(), 1, "{governed:?}");
+        assert!(crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow().is_empty()));
+        let t = store.find_task("m-1").unwrap();
+        assert!(crate::repair::undelivered_reason(&t).is_none(), "{:?}", t.section("Log"));
     }
 }

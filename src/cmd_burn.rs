@@ -203,15 +203,58 @@ pub(crate) fn reading_in(state: &std::path::Path, seat: &str) -> Option<serde_js
     ledger_lines(state, seat).pop()
 }
 
-/// Every line the ledger holds for a seat, oldest first: one per session the
-/// seat banked at its `stop()`, each with its `session_id` and when it `ended`.
+/// Every line the ledger holds for a seat, oldest first: one per stop banked
+/// under its name, each with its `session_id` and when it `ended`.
 pub(crate) fn ledger_lines(state: &std::path::Path, seat: &str) -> Vec<serde_json::Value> {
-    let text = std::fs::read_to_string(state.join(crate::place_super::SPENT_FILE)).unwrap_or_default();
-    text.lines()
-        .filter(|l| l.contains(seat))
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v.get("seat").and_then(|s| s.as_str()) == Some(seat))
+    read_ledger(state, Some(seat)).0
+}
+
+/// When each unreadable ledger line naming `seat` was written: one stamp a
+/// line, the first it holds. A line two banked into at once (before `wsp-864`)
+/// is no JSON, but its seat and its stamps are each written whole.
+pub(crate) fn garbled_stamps(state: &std::path::Path, seat: &str) -> Vec<i64> {
+    let bytes = std::fs::read(state.join(crate::place_super::SPENT_FILE)).unwrap_or_default();
+    let names = |l: &str| l.match_indices(seat).any(|(i, _)| !l[i + seat.len()..].starts_with(|c: char| c.is_ascii_digit()));
+    let stamp = |l: &str| l.as_bytes().windows(20).find(|w| w[4] == b'-' && w[10] == b'T' && w[19] == b'Z').map(|w| crate::util::epoch_of(&String::from_utf8_lossy(w))).filter(|t| *t > 0);
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|l| names(l) && serde_json::from_str::<serde_json::Value>(l).map_or(true, |v| !v["seat"].is_string()))
+        .filter_map(stamp)
         .collect()
+}
+
+/// The ledger's lines (one seat's, or all), and how many of the lines read are
+/// unreadable: not a JSON object naming its `seat`.
+///
+/// **A line held twice counts once.** Ledgers written before banking was
+/// guarded hold the same stop twice: lines alike in everything but `ended`,
+/// the first of which stands. Lines whose figures differ all count, since a
+/// seat's name comes round again and most lines carry no session id.
+pub(crate) fn read_ledger(state: &std::path::Path, seat: Option<&str>) -> (Vec<serde_json::Value>, usize) {
+    let bytes = std::fs::read(state.join(crate::place_super::SPENT_FILE)).unwrap_or_default();
+    // Lossy: one garbled byte must not lose the whole ledger.
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut unreadable = 0;
+    for l in text.lines().filter(|l| !l.trim().is_empty() && seat.is_none_or(|s| l.contains(s))) {
+        let v = serde_json::from_str::<serde_json::Value>(l).unwrap_or_default();
+        let Some(of) = v["seat"].as_str() else {
+            unreadable += 1;
+            continue;
+        };
+        if seat.is_some_and(|s| s != of) {
+            continue;
+        }
+        let mut figures = v.clone();
+        if let Some(m) = figures.as_object_mut() {
+            m.remove("ended");
+        }
+        if seen.insert(figures.to_string()) {
+            out.push(v);
+        }
+    }
+    (out, unreadable)
 }
 
 fn str_or_dash(v: &serde_json::Value, key: &str) -> String {

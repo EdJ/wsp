@@ -754,7 +754,7 @@ const RETRY_EVENT: &str = "retry";
 /// process like every other step [`launch`] starts, and the daemon's tick
 /// still steps the list too: whichever comes first starts it, and the step
 /// lock keeps it to one.
-fn wake_after(store: &Store, list: &str, secs: i64) {
+pub(crate) fn wake_after(store: &Store, list: &str, secs: i64) {
     let after = (secs.max(0) + 1).to_string();
     let argv = ["worklist", "advance", list, "--event", RETRY_EVENT, "--after", after.as_str()];
     #[cfg(test)]
@@ -810,13 +810,18 @@ fn advance_in(store: &Store, args: &Args) -> i32 {
         let passed = args.get("passed").and_then(|n| n.parse::<usize>().ok());
         if let Some(w) = store.worklist(list) {
             match event.as_str() {
-                "hold" => tell(store, &w, &format!(
-                    "The {} run was held at its barrier: `wsp worklist show {}` has the reason. \
-                     wsp starts nothing more until somebody runs `wsp worklist go {}` — or, where the \
-                     check held on a member that still owes work, `wsp reopen <id> \"what is owed\"`, \
-                     which runs its group again and checks the barrier afresh.",
-                    w.id, w.id, w.id
-                )),
+                "hold" => {
+                    // A hold on the install alone is the governor's to clear
+                    // (`wsp-557`), so it is said with the hold and not after.
+                    let install = install_on_hold(store, &w).map(|o| format!("\n\n{o}")).unwrap_or_default();
+                    tell(store, &w, &format!(
+                        "The {} run was held at its barrier: `wsp worklist show {}` has the reason. \
+                         wsp starts nothing more until somebody runs `wsp worklist go {}` — or, where the \
+                         check held on a member that still owes work, `wsp reopen <id> \"what is owed\"`, \
+                         which runs its group again and checks the barrier afresh.{install}",
+                        w.id, w.id, w.id
+                    ))
+                }
                 // `wsp-173`: a person's pause, said as one, and said as not a
                 // barrier — the sentence `hold` sent here told native-window's
                 // seat its barrier had been checked when nobody had.
@@ -841,6 +846,11 @@ fn advance_in(store: &Store, args: &Args) -> i32 {
                     // by one wsp runs.
                     if !ran_by_wsp(&w, passed) {
                         let _ = step(store, &w, seats());
+                        // No sentence about the run, which is its governor's
+                        // own doing; the install is still owed.
+                        if let Some(order) = passed.and_then(|n| install_owed(store, &w, n)) {
+                            tell(store, &w, &order);
+                        }
                         return 0;
                     }
                     if let Some(n) = passed {
@@ -965,7 +975,97 @@ fn passed_sentence(store: &Store, w: &Worklist, passed: Option<usize>) -> String
             w.id
         ),
     };
-    format!("{head}{tail}")
+    let install = passed.and_then(|n| install_owed(store, &w, n)).map(|o| format!("\n\n{o}")).unwrap_or_default();
+    format!("{head}{tail}{install}")
+}
+
+/// A file only wsp's own source tree has.
+const OWN_CODE: &str = "crates/engine/src/cycle.rs";
+
+/// The install passing barrier `n` leaves its governor owing, `None` where no
+/// member of the group landed a commit in wsp's own repository (`wsp-869`).
+///
+/// **The daemon runs only what somebody installed.** On `verify-fix-2` a fix
+/// held by its verifier waited 65 min for a person's install, the daemon's own
+/// checks running the old build and a row parked behind it. The person's answer,
+/// 2026-11-24: the governor installs as soon as the fix's barrier passes, and a
+/// seat never does.
+fn install_owed(store: &Store, w: &Worklist, n: usize) -> Option<String> {
+    let (landed, build) = uninstalled(store, w, n)?;
+    Some(format!(
+        "Install owed: barrier {n} of {} passed changes to wsp's own code ({landed}), and the daemon runs the old build \
+         until they are installed. You, the governor, install now (standing approval, 2026-11-24): {build}, {INSTALL_STEPS}",
+        w.id,
+    ))
+}
+
+/// What a hold with `cause: env` leaves the governor of a group that changed
+/// wsp's own code (`wsp-557`): the install, and the barrier checked again.
+///
+/// **A bar only the live daemon can show cannot be met before the install**, and
+/// read-api's barrier stood held 115 min waiting for a person's. The person's
+/// answer, 2026-11-24: where the code is verified and the install is all that is
+/// missing, the governor installs at once and the barrier re-checks or
+/// re-measures. `park` then `resume` is the way to a fresh check that records no
+/// verdict.
+fn install_on_hold(store: &Store, w: &Worklist) -> Option<String> {
+    if !crate::cmd_worklist::held_on_env(w) {
+        return None;
+    }
+    let n = worklist::position(store, w, Reading::Landed).at?;
+    let (landed, build) = uninstalled(store, w, n)?;
+    Some(format!(
+        "The hold says `cause: env`, and barrier {n}'s group changed wsp's own code ({landed}), which the daemon does \
+         not run until it is installed. If the code is verified and the install is all the hold waits on, you, the \
+         governor, install now (standing approval, 2026-11-24): {build}, {INSTALL_STEPS} Then have the barrier \
+         checked again, which records no verdict: `wsp worklist park {id} \"installed, check again\"` and \
+         `wsp worklist resume {id}`. Do not `go` in place of that check.",
+        id = w.id,
+    ))
+}
+
+/// How every install order ends.
+const INSTALL_STEPS: &str = "run `wsp install`, check jobs.json and the seat hook, confirm the daemon re-exec'd, \
+     and report after. A worker seat never installs, so do not hand this to one.";
+
+/// The members of group `n` that landed a commit in wsp's own repository, each
+/// with its commit, and which build holds them. `None` where there are none.
+fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)> {
+    let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
+    let g = w.groups().into_iter().nth(n.checked_sub(1)?)?;
+    let index = crate::resolve::Index::new(store.projects());
+    let own = |root: &std::path::Path| root.join(OWN_CODE).is_file();
+    let landed: Vec<String> = g
+        .members
+        .iter()
+        .filter_map(|m| {
+            let t = store.find_task(m).filter(|t| !crate::repair::landed_nothing(t))?;
+            let sha = crate::repair::landed_line(&t)?;
+            let project = t.project?;
+            // A sub-project with no root of its own works in its parent's.
+            let roots = std::iter::once(project.clone())
+                .chain(index.ancestors(&project))
+                .filter_map(|p| store.project(&p))
+                .find(|p| !p.roots.is_empty())?
+                .roots;
+            roots.iter().any(|r| own(&util::expand(r))).then(|| format!("{m} at {sha}"))
+        })
+        .collect();
+    if landed.is_empty() {
+        return None;
+    }
+    // The check read the list's repository, which in a run across several need
+    // not be wsp's.
+    let checked = g
+        .checks
+        .last()
+        .and_then(|c| c.read.clone())
+        .filter(|_| crate::resolve::list_root(store, &index, &w.id).is_some_and(|r| own(&util::expand(&r))));
+    let build = match checked {
+        Some(sha) => format!("build {sha}, the barrier-checked commit"),
+        None => "build the trunk commit that holds them".to_string(),
+    };
+    Some((landed.join(", "), build))
 }
 
 /// A block on anything in a run is a decision somebody owes, so the seat
@@ -1215,6 +1315,7 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
     let gate = crate::room::Gate::new(store, seats);
     if all {
         retry_after_hold(store, &w.id);
+        restart_the_moved(store, &w, at, &pos);
         // Before any start below, so a member the answer reopens with no seat
         // is seated in this very pass (`wsp-635`).
         reopen_the_answered(store, &w, at, &pos);
@@ -1575,14 +1676,15 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
 ///
 /// All of: the group's line is `manual` itself (an empty one is a list from
 /// before `agent:` and stays by hand); every member has landed; the stop is
-/// written and names no person ([`names_a_person`]). The line is the list's
+/// written and names no person ([`names_a_person`]) or states a default its
+/// check may take ([`takes_default`]). The line is the list's
 /// usual one ([`usual_line`]).
 fn manual_barrier_policy(groups: &[Group], at: usize, g: &Group, pos: &worklist::Position) -> Option<Policy> {
     if g.agent.trim() != MANUAL || !pos.at_barrier() || pos.members.is_empty() {
         return None;
     }
     let stop = g.stop.trim();
-    if stop.is_empty() || names_a_person(stop) {
+    if !an_agent_may_check(stop, at, groups.len()) {
         return None;
     }
     Policy::parse(&usual_line(groups, at))
@@ -1593,6 +1695,30 @@ fn manual_barrier_policy(groups: &[Group], at: usize, g: &Group, pos: &worklist:
 pub fn names_a_person(stop: &str) -> bool {
     let lower = stop.to_lowercase();
     lower.split(|c: char| !c.is_alphabetic()).any(|w| matches!(w, "ed" | "person"))
+}
+
+/// Whether the run may open a `manual` group's check on this stop: one is
+/// written, and it names no person or states a default its check may take.
+pub fn an_agent_may_check(stop: &str, at: usize, of: usize) -> bool {
+    !stop.trim().is_empty() && (!names_a_person(stop) || takes_default(stop, at, of))
+}
+
+/// Whether the check of group `at` (1-based) of `of` takes its gate's default:
+/// the stop states one and the group is not the list's last (`wsp-614`). After
+/// the last gate nothing is left to hold, so a `go` there is not turned back.
+pub fn takes_default(stop: &str, at: usize, of: usize) -> bool {
+    at < of && states_default(stop)
+}
+
+/// Whether a stop says what its gate does by default (`wsp-614`): `Default: go
+/// …` or `Default: stop …`. Such a gate is the check's to take, and the person's
+/// to turn back, so a run does not stand waiting for them ([`takes_default`]).
+pub fn states_default(stop: &str) -> bool {
+    let lower = stop.to_lowercase();
+    lower.match_indices("default:").any(|(i, label)| {
+        !lower[..i].ends_with(char::is_alphanumeric)
+            && matches!(lower[i + label.len()..].split(|c: char| !c.is_alphabetic()).find(|w| !w.is_empty()), Some("go" | "stop"))
+    })
 }
 
 /// The agent line a list usually runs on: the nearest group at or before
@@ -1654,6 +1780,10 @@ fn say_capped(store: &Store, list: &str, at: usize, gate: &crate::room::Gate, al
 /// `todo` row that has been wedged long enough gets taken again a moment later
 /// and reads the group then. And only a member at `doing` or worse: one at
 /// `review` or `done` is settled and holds nothing.
+///
+/// **Told once** (`wsp-952`). [`CHECK_TOLD`] has what each check was last told
+/// holds it, and a step says it again only for a member, or a send-back, that
+/// is not in there. A tell that did not arrive is not recorded.
 fn sent_back_holding(store: &Store, w: &Worklist, at: usize, g: &Group) {
     let tasks = store.tasks_shared();
     // A row from before `wsp-230`, or the seat of the group's open check: the
@@ -1665,8 +1795,14 @@ fn sent_back_holding(store: &Store, w: &Worklist, at: usize, g: &Group) {
         .max_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)))
         .map(|t| t.id.clone());
     let fresh = store.worklist(&w.id).and_then(|f| f.groups().into_iter().nth(at - 1));
-    let seated = fresh.as_ref().and_then(crate::barrier::running).and_then(|c| c.pane.clone());
-    let Some(check) = row.or(seated) else {
+    let entry = fresh.as_ref().and_then(crate::barrier::running);
+    // The check and when it started: a pane id alone is used again.
+    let seated = entry.and_then(|c| c.pane.clone().map(|p| (p, c.at.clone())));
+    let rowed = row.map(|id| {
+        let claimed = store.claims().get(&id).and_then(|c| c.get("claimed_at")?.as_str().map(str::to_string));
+        (id, claimed.unwrap_or_default())
+    });
+    let Some((check, since)) = rowed.or(seated) else {
         return;
     };
     // Rows this check attached itself (`wsp-210`, `followup --blocking`) are
@@ -1684,7 +1820,30 @@ fn sent_back_holding(store: &Store, w: &Worklist, at: usize, g: &Group) {
         .filter(|t| !matches!(t.status(), Status::Review | Status::Done))
         .cloned()
         .collect();
-    if holding.is_empty() {
+    let slot = format!("{}:{at}", w.id);
+    let who = format!("{check}@{since}");
+    // A member and the line that last sent it back, so a second send-back of
+    // one still holding is a change.
+    let now: Vec<String> = holding
+        .iter()
+        .map(|t| {
+            let log = t.section("Log").unwrap_or_default();
+            format!("{} {}", t.id, log.lines().rfind(|l| l.contains(SENT_BACK)).unwrap_or_default())
+        })
+        .collect();
+    let record = serde_json::json!({ "check": who, "holding": now });
+    let before = store.read_json_shared(CHECK_TOLD).get(&slot).cloned();
+    let told: Vec<&str> = before
+        .as_ref()
+        .filter(|b| b["check"] == who.as_str())
+        .and_then(|b| b["holding"].as_array())
+        .map(|h| h.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if now.iter().all(|h| told.contains(&h.as_str())) {
+        // One that settled is forgotten, to be told of if it comes back.
+        if before.as_ref().is_some_and(|b| *b != record) {
+            remember_told(store, &slot, record);
+        }
         return;
     }
     let names: Vec<String> = holding
@@ -1708,7 +1867,23 @@ fn sent_back_holding(store: &Store, w: &Worklist, at: usize, g: &Group) {
         check,
         names.join(", ")
     ));
-    tell_barrier(store, w, at, &check, &names);
+    let what = crate::artefact::hash_of(format!("{who}\n{}", now.join("\n")).as_bytes());
+    if tell_barrier(store, w, at, &check, &names, &what) {
+        remember_told(store, &slot, record);
+    }
+}
+
+/// `<list>:<group>` -> the check last told, and what it was told holds it.
+const CHECK_TOLD: &str = "check-told.json";
+
+fn remember_told(store: &Store, slot: &str, record: serde_json::Value) {
+    store.locked(|| {
+        let mut all = (*store.read_json_shared(CHECK_TOLD)).clone();
+        all[slot] = record;
+        if let Err(e) = crate::store::write_atomic(&store.state_file(CHECK_TOLD), &all.to_string()) {
+            log_line(store, &format!("{slot}: what the check was told is not recorded ({e})"));
+        }
+    });
 }
 
 /// The marker a reopened row carries, so the check can be told what changed
@@ -1720,7 +1895,10 @@ pub const SENT_BACK: &str = "sent back:";
 /// **`wsp tell` run as a process, for [`crate::cmd_task::reopen`]'s reason**:
 /// its refusals are the answer worth having, and a second implementation here
 /// would be a second answer that could disagree with the verb.
-fn tell_barrier(store: &Store, w: &Worklist, at: usize, check: &str, members: &[String]) {
+///
+/// `what` names this telling in the key, so a later one is not taken for it.
+/// Answers as [`tell_seat`] does.
+fn tell_barrier(store: &Store, w: &Worklist, at: usize, check: &str, members: &[String], what: &str) -> bool {
     let text = format!(
         "The {} run sent {} back after your barrier check {} opened, so the group is not the one you \
          were given. Read `wsp worklist next {}` again before deciding, and if it already holds, \
@@ -1731,8 +1909,8 @@ fn tell_barrier(store: &Store, w: &Worklist, at: usize, check: &str, members: &[
         w.id,
         w.id
     );
-    let key = format!("barrier:{}:{at}", w.id);
-    tell_seat(store, check, &text, "the group moved under it", &key);
+    let key = format!("barrier:{}:{at}:{what}", w.id);
+    tell_seat(store, check, &text, "the group moved under it", &key)
 }
 
 /// The seat a tell to `to` reaches: the pane of the row `to` names (its
@@ -1753,47 +1931,42 @@ fn seat_of(store: &Store, to: &str) -> String {
 /// same thing again hold one order (the caller's key is per list, group and
 /// what it is about). Nothing waits for the answer; the order's state is the
 /// record of whether the seat heard.
-fn tell_seat(store: &Store, check: &str, text: &str, what: &str, key: &str) {
+///
+/// Typed through [`crate::repair::type_to_seat`], so the text is cleaned and a
+/// sentence `wsp tell` refuses is reported once under the same key.
+///
+/// Answers false where it is worth saying again: it did not arrive, and was not
+/// refused as a sentence.
+fn tell_seat(store: &Store, check: &str, text: &str, what: &str, key: &str) -> bool {
     if let Some(door) = crate::refusals::door(store) {
         let seat = seat_of(store, check);
+        let text = util::said_plainly(text);
+        let text = text.as_ref();
         match door.send(&seat, text, &format!("{key}:{seat}")) {
             Ok(sent) if sent.fresh => log_line(store, &format!("told {check}: {what} (order {})", sent.id.0)),
             Ok(_) => {}
-            Err(e) => log_line(store, &format!("told {check}: not delivered — {e}")),
+            Err(e) => {
+                log_line(store, &format!("told {check}: not delivered — {e}"));
+                return false;
+            }
         }
-        return;
+        return true;
     }
-    if cfg!(test) {
-        #[cfg(test)]
-        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().push((check.to_string(), text.to_string())));
-        return;
-    }
-    let Ok(exe) = wsp_base::util::self_exe() else { return };
-    let mut child = match wsp_base::calls::Command::new(exe)
-        .args(["tell", check, "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
+    use crate::repair::Typed;
+    let once = format!("{key}:{}", seat_of(store, check));
+    match crate::repair::type_to_seat(store, check, text, Some(&once)) {
+        Typed::Yes => log_line(store, &format!("told {check}: {what}")),
+        Typed::NoRun(e) => {
             log_line(store, &format!("tell {check}: could not run `wsp tell` ({e})"));
-            return;
+            return false;
         }
-    };
-    if let Some(mut to) = child.stdin.take() {
-        use std::io::Write;
-        let _ = writeln!(to, "{text}");
+        Typed::No(why) => {
+            log_line(store, &format!("told {check}: not delivered — {why}"));
+            return false;
+        }
+        Typed::Unsayable | Typed::InTest => {}
     }
-    match child.wait_with_output() {
-        Ok(o) if o.status.success() => log_line(store, &format!("told {check}: {what}")),
-        Ok(o) => log_line(store, &format!(
-            "told {check}: not delivered — {}",
-            util::truncate(String::from_utf8_lossy(&o.stderr).trim(), 120)
-        )),
-        Err(e) => log_line(store, &format!("told {check}: not delivered — {e}")),
-    }
+    true
 }
 
 /// End every seat but the claim's that stands on a member of this group, and
@@ -2337,6 +2510,8 @@ fn take_member(
         let sent_back = t.status() == Status::Doing && sent_back_unseated(store, &t, &claims);
         let held = crate::starts::held(store, &id);
         let spent = held && crate::starts::spent(store, &id) && (reseating.is_some() || sent_back);
+        // A trunk red's row starts beside the group, whatever its `xN`.
+        let cap = cap.filter(|_| !pulled_as_trunk_red(&t));
         if held && !spent {
             return None;
         }
@@ -2438,9 +2613,11 @@ fn take_member(
 
 // ---- a member's prerequisite (wsp-495) ---------------------------------------------
 
-/// The line the run writes on a member when it adds a row the member names with
-/// `after` to the member's running group: `wsp: prerequisite <row> added to
-/// <list> group <n> …`. It is also what [`awaiting_prerequisite`] reads.
+/// The line written on a member that is to wait on what it names with `after`:
+/// the run's `wsp: prerequisite <row> added to <list> group <n> …` when it adds
+/// the row to the member's running group, and `wsp after`'s `wsp: prerequisite
+/// <row or list> waited on from <list> …` for what another list produces. It is
+/// what [`awaiting_prerequisite`] reads.
 pub const PREREQUISITE: &str = "wsp: prerequisite";
 
 /// What the run writes when the rows a released member waited on have landed
@@ -2465,9 +2642,11 @@ fn prerequisites_named(t: &Task) -> Vec<String> {
         .collect()
 }
 
-/// A member that released its seat to wait on a prerequisite the run pulled in:
-/// `None` for any other row. Otherwise the rows still owed, and **empty once
-/// every one has landed, which is when the member is due its seat again**.
+/// A member that released its seat to wait on a prerequisite the run pulled in,
+/// or on a list or another list's row (`wsp-870`, [`crate::after`]): `None` for
+/// any other row. Otherwise what is still owed, and **empty once every one has
+/// landed, which is when the member is due its seat again**. One the row no
+/// longer names with `after` is not owed: that is how a wait is called off.
 ///
 /// The member is at `doing` with no claim and no pane, and the run's
 /// [`PREREQUISITE`] line is newer than the last start or claim on its row — read
@@ -2479,7 +2658,8 @@ fn awaiting_prerequisite(store: &Store, t: &Task, claims: &std::collections::BTr
     }
     let mut repos = None;
     let mut on = prerequisites_named(t);
-    on.retain(|o| !crate::after::landed(store, &mut repos, o));
+    let renamed = store.renamed_ids();
+    on.retain(|o| t.after.contains(renamed.get(o).unwrap_or(o)) && !crate::after::landed(store, &mut repos, o));
     Some(on)
 }
 
@@ -2505,6 +2685,9 @@ fn pull_prerequisites(store: &Store, w: &Worklist, at: usize) -> bool {
             }
             for o in &t.after {
                 if g.members.contains(o) || out.iter().any(|(_, x)| x == o) {
+                    continue;
+                }
+                if crate::after::list_named(store, o).is_some() {
                     continue;
                 }
                 let Some(row) = store.find_task(o) else { continue };
@@ -2579,6 +2762,85 @@ fn pull_prerequisites(store: &Store, w: &Worklist, at: usize) -> bool {
         log_line(store, &format!("{} group {at}: {o} added — {m} names it with after: and no list holds it", w.id));
     }
     store.git_commit(&format!("wsp: {} group {at} takes in {}", w.id, rows.iter().map(|(_, o)| o.as_str()).collect::<Vec<_>>().join(" ")));
+    true
+}
+
+// ---- a trunk red's row (compound-react-127) -----------------------------------
+
+/// The line the run writes on a trunk red's row when it pulls it into a running
+/// group: `wsp: trunk red, pulled into <list> group <n> …`. A row carrying it
+/// starts beside the group, outside its `xN`.
+pub const TRUNK_RED_PULLED: &str = "wsp: trunk red, pulled into";
+
+/// What the run writes on the row whose check named a trunk red it could not
+/// pull in, once per reason.
+const TRUNK_RED_LEFT: &str = "wsp: trunk red, not pulling in";
+
+/// Whether `t` was pulled in as a trunk red's row, and so runs beside its group.
+fn pulled_as_trunk_red(t: &Task) -> bool {
+    t.section("Log").unwrap_or_default().contains(TRUNK_RED_PULLED)
+}
+
+/// The check of `naming` named a red the row `red` owns: put `red` into the
+/// current group of the running list that holds `naming`, as a member its
+/// barrier waits on, started beside the group's `xN` (the seat's cap still
+/// holds). It runs on the group's agent line, or on its own where a later group
+/// of the list had it. A row another list holds stays there, and the naming row
+/// says so. `true` if this call added it.
+pub fn pull_trunk_red(store: &Store, naming: &str, red: &str) -> bool {
+    let holds = |w: &Worklist, id: &str| w.groups().iter().any(|g| g.members.iter().any(|m| m == id));
+    let left = |why: String| {
+        let said = format!("{TRUNK_RED_LEFT} {red}: {why}");
+        if let Some(mut t) = store.find_task(naming) {
+            if !t.section("Log").unwrap_or_default().contains(&said) {
+                t.log(&said);
+                let _ = store.save_task(&t);
+            }
+        }
+    };
+    let pulled = store.locked(|| {
+        let lists = store.worklists();
+        let mut w = lists.iter().find(|w| w.status() == WorklistStatus::Running && holds(w, naming))?.clone();
+        let at = worklist::position(store, &w, Reading::Settled).at?;
+        if let Some(other) = lists.iter().find(|o| o.id != w.id && o.status() != WorklistStatus::Done && holds(o, red)) {
+            left(format!("{} holds it", other.id));
+            return None;
+        }
+        let mut groups = w.groups();
+        let mut own = None;
+        if let Some(i) = groups.iter().position(|g| g.members.iter().any(|m| m == red)) {
+            // In the group being run, or one before it: it is already owed.
+            if i < at {
+                return None;
+            }
+            if groups[i].members.len() == 1 && !groups[i].stop.trim().is_empty() {
+                left(format!("it is alone in group {} of {}, which has a stop", i + 1, w.id));
+                return None;
+            }
+            own = groups[i].member_agents.remove(red).or_else(|| Some(groups[i].agent.clone()).filter(|a| Policy::parse(a).is_some()));
+            groups[i].members.retain(|m| m != red);
+            if groups[i].members.is_empty() {
+                groups.remove(i);
+            }
+        }
+        let group = &mut groups[at - 1];
+        group.members.insert(0, red.to_string());
+        if let Some(line) = own.filter(|a| a.trim() != group.agent.trim()) {
+            group.member_agents.insert(red.to_string(), line);
+        }
+        w.log(&format!("wsp: group {at} takes in {red} — a trunk red that {naming}'s check named"));
+        w.set_groups(&groups);
+        store.save_worklist(&w).ok()?;
+        let mut r = store.find_task(red)?;
+        r.log(&format!("{TRUNK_RED_PULLED} {} group {at}: {naming}'s check named it", w.id));
+        r.touch();
+        store.save_task(&r).ok()?;
+        Some((w.id.clone(), at))
+    });
+    let Some((list, at)) = pulled else { return false };
+    log_line(store, &format!("{list} group {at}: {red} added — a trunk red that {naming}'s check named"));
+    store.git_commit(&format!("wsp: {list} group {at} takes in trunk red {red}"));
+    poke_list(store, &list, "trunk-red", None);
     true
 }
 
@@ -2704,6 +2966,8 @@ fn members_going(store: &Store, members: &[String], id: &str, claims: &std::coll
         .filter_map(|m| store.find_task(m))
         .filter(|m| !Settlement::of(m).settled())
         .filter(|m| m.status() == Status::Doing || claims.contains_key(&m.id))
+        // A trunk red's row runs beside the group and holds none of its places.
+        .filter(|m| !pulled_as_trunk_red(m))
         // A member that released its seat to wait on a prerequisite is not in
         // flight: counting it would hold the prerequisite out of an `x1` group,
         // which is the member waiting on the row it is holding the place of.
@@ -2819,7 +3083,8 @@ fn run_legs(
     gate: &crate::room::Gate,
 ) -> Vec<String> {
     let mut started = Vec::new();
-    for o in take_legs(store, row, rows, within, gate) {
+    let mut openings = take_legs(store, row, rows, within, gate).into_iter();
+    for o in openings.by_ref() {
         let label = crate::legs::label(row, &o.name);
         let by = at.map(|(w, n)| format!("{} group {n}: ", w.id)).unwrap_or_default();
         let again = if o.again { " again: the last start never seated it" } else { "" };
@@ -2830,8 +3095,15 @@ fn run_legs(
             Some(why) => {
                 log_line(store, &format!("FAILED spawn leg {} of {row}: {why}", o.name));
                 leg_start_failed(store, at.map(|(w, _)| w), row, &o.name, &why);
+                if crate::resolve::row_own_refusal(&why).is_some() {
+                    break;
+                }
             }
         }
+    }
+    // Left only by a refusal of the row's own: opened and not to be tried.
+    for o in openings {
+        crate::leg_seat::unopen(store, row, &o.name);
     }
     started
 }
@@ -2951,6 +3223,76 @@ pub fn end_due(ending: &crate::verification::Ending, seats: &dyn Seats, seat: &s
         Ending::Failed(_) => !seats.absent(seat),
         Ending::Ended => false,
     }
+}
+
+/// `seat` has just been opened, so an ending still owed under that id was an
+/// earlier occupant's: written `ended` on every leg, piece, pass and barrier
+/// check naming it, its accepted exit's record forgotten, and none of it carried
+/// out. A leg or piece still naming the id keeps it, and `ended` is what stops a
+/// reset ending the seat (`wsp-945`, [`crate::legs::Leg::held_seat`]). A backend that lost its counter hands ids out again,
+/// and a tick that retried such an ending despawned whoever held the id by then
+/// (`wsp-935`: cpd-388, -390 and -393 each took a live barrier check with
+/// them). Every path that opens a seat calls this **before** the new seat is
+/// written on an entry of its own.
+pub fn retire_endings(store: &Store, seat: &str) {
+    use crate::verification::Ending;
+    let owed = |pane: &Option<String>, ending: &Ending| pane.as_deref() == Some(seat) && *ending != Ending::Ended;
+    let dropped = store.locked(|| {
+        let mut dropped = Vec::new();
+        // Read off the snapshot first: most spawns find nothing, and only a
+        // row that names the id is read again to be written.
+        let named = |t: &&Task| {
+            crate::legs::legs(t).iter().any(|l| owed(&l.pane, &l.ending))
+                || crate::pieces::record(t).pieces.iter().any(|p| owed(&p.pane, &p.ending))
+                || crate::verification::passes(t).iter().any(|p| owed(&p.pane, &p.ending))
+        };
+        for t in store.tasks_shared().iter().filter(named) {
+            let Some(mut row) = store.find_task(&t.id) else { continue };
+            let mut parts = Vec::new();
+            let mut legs = crate::legs::legs(&row);
+            for l in legs.iter_mut().filter(|l| owed(&l.pane, &l.ending)) {
+                l.ending = Ending::Ended;
+                parts.push(format!("leg {}", l.name));
+            }
+            if !parts.is_empty() {
+                crate::legs::write(&mut row, &legs);
+            }
+            let mut rec = crate::pieces::record(&row);
+            let before = parts.len();
+            for p in rec.pieces.iter_mut().filter(|p| owed(&p.pane, &p.ending)) {
+                p.ending = Ending::Ended;
+                parts.push(format!("piece {}", p.n));
+            }
+            if parts.len() > before {
+                crate::pieces::write(&mut row, &rec);
+            }
+            let mut passes = crate::verification::passes(&row);
+            let before = parts.len();
+            for p in passes.iter_mut().filter(|p| owed(&p.pane, &p.ending)) {
+                p.ending = Ending::Ended;
+                parts.push(format!("the verifier opened {}", p.at));
+            }
+            if parts.len() > before {
+                crate::verification::write(&mut row, &passes);
+            }
+            if !parts.is_empty() && store.save_task(&row).is_ok() {
+                dropped.extend(parts.into_iter().map(|part| format!("{part} of {}", row.id)));
+            }
+        }
+        dropped.extend(crate::barrier::retire(store, seat));
+        if crate::ending::exit_owns(store).contains(seat) {
+            crate::ending::forget_exit(store, seat);
+            dropped.push("an accepted exit".to_string());
+        }
+        dropped
+    });
+    if dropped.is_empty() {
+        return;
+    }
+    for what in &dropped {
+        log_line(store, &format!("{seat} is a new seat: the ending still owed to {what}, which an earlier one ran, is dropped"));
+    }
+    store.git_commit(&format!("wsp: {seat} is a new seat, and the endings an earlier one was owed are dropped"));
 }
 
 /// Whether an ending is worth writing on its entry: not a failure after a
@@ -3183,7 +3525,8 @@ fn run_pieces(
         close_batches(store, at, row);
     }
     let mut started = Vec::new();
-    for o in take_pieces(store, row, rows, within, gate) {
+    let mut openings = take_pieces(store, row, rows, within, gate).into_iter();
+    for o in openings.by_ref() {
         let label = crate::pieces::Piece::pending(o.n, "", 0).id(row);
         let by = at.map(|(w, n)| format!("{} group {n}: ", w.id)).unwrap_or_default();
         let again = if o.again { " again: the last start never seated it" } else { "" };
@@ -3194,8 +3537,14 @@ fn run_pieces(
             Some(why) => {
                 log_line(store, &format!("FAILED spawn piece {} of {row}: {why}", o.n));
                 piece_start_failed(store, at.map(|(w, _)| w), row, o.n, &why);
+                if crate::resolve::row_own_refusal(&why).is_some() {
+                    break;
+                }
             }
         }
+    }
+    for o in openings {
+        crate::piece_seat::unopen(store, row, o.n);
     }
     started
 }
@@ -3244,7 +3593,7 @@ pub fn piece_start_failed(store: &Store, w: Option<&Worklist>, row: &str, n: usi
     let seat = store
         .find_task(row)
         .and_then(|t| crate::pieces::record(&t).pieces.into_iter().find(|p| p.n == n))
-        .and_then(|p| p.pane);
+        .and_then(|p| p.held_seat().map(str::to_string));
     let ended = match &seat {
         Some(seat) => match despawn_seat(seat) {
             Ok(()) => format!("{seat} was ended"),
@@ -3253,6 +3602,10 @@ pub fn piece_start_failed(store: &Store, w: Option<&Worklist>, row: &str, n: usi
         None => "it had no seat to end".to_string(),
     };
     crate::piece_seat::reset(store, row, n);
+    if let Some(sentence) = crate::resolve::row_own_refusal(why) {
+        row_refused(store, w.map(|w| w.id.as_str()), row, &format!(" --piece {n}"), sentence);
+        return;
+    }
     let m = crate::starts::missed(store, &label);
     let why = util::truncate(why, 300);
     let wait = m.again_in.map_or_else(|| "it is not tried again".to_string(), |s| format!("it starts again in {}", crate::barrier::span(s)));
@@ -3596,6 +3949,8 @@ fn prepare_ready(store: &Store, list: &str, at: usize, member: &Task) -> bool {
             true
         }
         Prepared::Refused(text) => {
+            // git's stderr, progress lines and all.
+            let text = util::said_plainly(&text).into_owned();
             let read = crate::repair::ready(member);
             store.locked(|| {
                 if let Some(mut m) = store.find_task(&member.id) {
@@ -3894,7 +4249,7 @@ pub fn sent_back_order(t: &Task) -> Option<String> {
         // Not a verdict: the member asked, and was answered (`wsp-635`).
         return Some(ascii_line(&format!(
             " {id} was blocked on a question and the run reopened it, so it is yours to carry on: {reason}. \
-             The decision is under ## Decisions (`wsp show {id}`). Act on it, commit, and `wsp review {id}` when done.",
+             The decision is under ## Decisions (`wsp show {id}`). Act on it, commit, and `wsp submit {id}` when done.",
             id = t.id,
         )));
     }
@@ -3905,7 +4260,7 @@ pub fn sent_back_order(t: &Task) -> Option<String> {
         .unwrap_or_default();
     let text = format!(
         " {id} was sent back to doing, so it is yours to fix: {reason}.{verdict} The whole verdict is under ## Verification (`wsp show {id}`). \
-         Fix what it found and commit; `wsp review {id}` is refused at a commit a verifier already blocked, unchanged.",
+         Fix what it found and commit; `wsp submit {id}` is refused at a commit a verifier already blocked, unchanged.",
         id = t.id,
     );
     Some(ascii_line(&text))
@@ -4066,7 +4421,7 @@ fn verifier_base(store: &Store, member: &Task) -> String {
          Read what was asked and what was done with `wsp show {m}`, then check it against the \
          code rather than against the report: the commits, whether they \
          do what the overview asked, and the tests that cover them — `cargo test <module>::` in \
-         debug for what it touched, never `wsp verify` or a release build.{stop}{legs}{pieces}{whole}{ran_full}{split}\n\n\
+         debug for what it touched, never `wsp verify` or a release build. {measured}{stop}{legs}{pieces}{whole}{ran_full}{split}\n\n\
          **Finish with one command.** Write your verdict to a file — what you checked, what held, \
          what did not, and when it does not hold, what has to change — then:\n\
          - {holds};\n\
@@ -4082,6 +4437,7 @@ fn verifier_base(store: &Store, member: &Task) -> String {
         title = util::truncate(&member.title, 80),
         caption = CAPTION_ORDER,
         checked = CHECKED_ORDER,
+        measured = MEASURED_VERIFIER,
         legs = legs_line(member),
         pieces = pieces_block(store, member),
         whole = crate::size_check::whole_line(member),
@@ -4216,6 +4572,58 @@ const CHECKED_ORDER: &str = "**Say which done-when items you checked.** In the v
      the commands you ran, what you drove, what you read — so do not list those. A blocking verdict's `not held` \
      items are sent back as what is owed. A line that does not end in `held` or `not held` is refused.";
 
+/// What a verifier is told of figures a row measured (`wsp-868`, d1):
+/// measurements are outputs, not checks.
+const MEASURED_VERIFIER: &str = "**Never re-measure**: where the row produced figures (timings, baselines, load), \
+     check what it committed (the figures and raw data are there, their schema and paths are right, they came from \
+     the committed script) and do not take them again.";
+
+/// The same for a barrier check, whose stop condition may ask for a figure.
+const MEASURED_CHECK: &str = "**Do not measure** (timings, baselines, benchmarks): a figure the stop asks for \
+     is read from what a measurement row committed, and where none did, that row is owed.";
+
+/// What a check is told where its group changed wsp's own code (`wsp-557`).
+const LIVE_BAR: &str = "**A bar only the live daemon can show** waits on the install, since this group changed \
+     wsp's own code and the daemon runs what was installed. You never install or restart it. Where the code is \
+     verified and the install is all that is missing, `hold` with `cause: env — <what to read after the install>`: \
+     wsp tells the governor to install and have this barrier checked again. Where it is installed already, read \
+     that one figure there; it is not the measuring barred above.";
+
+/// What a check is told where it [`takes_default`] (`wsp-614`).
+const GATE_DEFAULT: &str = "**This stop states a default: take it, and do not wait for the person.** Read the figure the \
+     `Default:` line names from what was committed and do what the line says: `go` is `wsp worklist go`, `stop` is `wsp \
+     worklist hold` with `cause: work`. Do not put the question to the person first. The default stands in for their \
+     decision only: a red check, a member that did not hold or a figure you cannot find is still a hold. Name in your \
+     verdict what you took, the figure and its value: wsp puts the verdict on the person's list with how to turn it \
+     back, so send them nothing yourself.";
+
+/// And where its stop states one on the list's last gate.
+const LAST_GATE_DEFAULT: &str = "**This is the list's last barrier, where no default is taken.** Read the `Default:` \
+     line as not written: where the stop waits on the person, hold and ask them.";
+
+/// Put on the person's list that a gate with a default was decided by its check:
+/// group `at` of `groups`, read before the open check is settled (`wsp-614`).
+/// wsp raises it and not the check, whose own `wsp tell person` is closed as soon
+/// as its seat ends. A gate no check is reading is the person's own act.
+pub fn tell_gate_taken(store: &Store, list: &str, groups: &[Group], at: usize, passed: bool, said: &str) {
+    let Some(g) = at.checked_sub(1).and_then(|i| groups.get(i)) else { return };
+    if !takes_default(&g.stop, at, groups.len()) || crate::barrier::running(g).is_none() {
+        return;
+    }
+    let (did, back) = match passed {
+        true => ("passed", format!("To turn it back: `wsp worklist hold {list} \"why\"` — nothing more starts; what is running finishes.")),
+        false => ("held", format!("To turn it back: `wsp worklist go {list} \"why\"`.")),
+    };
+    let text = format!(
+        "{list} group {at}: the gate that states a default was {did}\n\nThe stop: {}\n\nThe verdict: {}\n\n{back}",
+        g.stop.trim(),
+        said.trim()
+    );
+    if let Err(e) = crate::message::raise(store, &crate::lapse::standing_notice(list, &text)) {
+        log_line(store, &format!("{list} group {at}: the person could not be told its default was taken: {e}"));
+    }
+}
+
 /// A check's work order, composed from the list as it stands when it is asked,
 /// since a check has no row to keep it on: what `wsp spawn --check` hands the
 /// agent and what `wsp brief` shows in its seat.
@@ -4223,7 +4631,8 @@ pub fn check_order(store: &Store, list: &str, at: usize) -> Option<String> {
     let w = store.worklist(list)?;
     let g = w.groups().into_iter().nth(at - 1)?;
     let packet = packet_text(store, &w, at, &g);
-    Some(barrier_order(&w, at, &g, &packet))
+    let live = uninstalled(store, &w, at).is_some();
+    Some(barrier_order(&w, at, &g, &packet, live))
 }
 
 /// What the check is handed so it need not gather it (`wsp-326`): each member
@@ -4257,10 +4666,15 @@ fn packet_text(store: &Store, w: &Worklist, at: usize, g: &Group) -> String {
 /// The third answer, `wsp worklist followup` (`wsp-210`), is offered only while
 /// the group still has its one round. A group that has spent it is told so, so
 /// the check knows that whatever more it finds goes to the governor.
-fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str) -> String {
+fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str, live: bool) -> String {
     let stop = match g.stop.trim() {
         "" => "There is no stop condition written at this barrier.".to_string(),
         s => format!("The stop condition, which your verdict answers:\n\n> {s}"),
+    };
+    let stop = match (states_default(&g.stop), takes_default(&g.stop, at, w.groups().len())) {
+        (_, true) => format!("{stop}\n\n{GATE_DEFAULT}"),
+        (true, false) => format!("{stop}\n\n{LAST_GATE_DEFAULT}"),
+        (false, false) => stop,
     };
     let tail = match crate::cmd_worklist::spent_by(w, &g.members) {
         None => format!(
@@ -4286,7 +4700,7 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str) -> String {
          and each has a verifier's verdict, as a note on the member: {members}.\n\n\
          {stop}\n\n\
          {packet}\n\
-         **Do not edit, commit, land or rebase.** The per-member reviews are done; what is \
+         **Do not edit, commit, land or rebase.** {measured} The per-member reviews are done; what is \
          left is what only the group as a whole can show. `wsp worklist next {list}` gives \
          what the group landed and which members touched one file. Read the verdicts, check \
          the group together on the trunk — it builds, its suites pass together, no two members \
@@ -4306,6 +4720,7 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str) -> String {
         members = g.members.join(" "),
         caption = CAPTION_ORDER,
         packet = packet,
+        measured = if live { format!("{MEASURED_CHECK}\n\n{LIVE_BAR}") } else { MEASURED_CHECK.to_string() },
     )
 }
 
@@ -4339,6 +4754,11 @@ fn spawn(store: &Store, id: &str, policy: &Policy, undo: Undo, owned: (&str, &st
     let failed = start(store, id, policy, owned, verify);
     let Some(why) = failed else { return true };
     log_line(store, &format!("FAILED spawn {}{id}: {why}", if verify { "a verifier on " } else { "" }));
+    // The row's own cause is not retried: it is blocked and asked about.
+    if let (Undo::Member, Some(sentence)) = (&undo, crate::resolve::row_own_refusal(&why)) {
+        row_refused(store, Some(owned.0), id, "", sentence);
+        return false;
+    }
     let saved = store.locked(|| {
         let Some(mut t) = store.find_task(id) else { return false };
         match undo {
@@ -4368,6 +4788,85 @@ fn spawn(store: &Store, id: &str, policy: &Policy, undo: Undo, owned: (&str, &st
         }
     }
     false
+}
+
+/// How the `blocked:` line of a row no seat can be started on begins, before
+/// the project it was refused in. [`restart_the_moved`] reads it.
+const REFUSED_IN: &str = "blocked: no seat can be started in project ";
+
+/// A start on a row — the member's, or one of its legs' or pieces' — was
+/// refused for a cause of the row's own (`compound-react-126`, `wsp-965`): it is the same on every try, and `wsp mv`, which clears it, is refused to
+/// agents. So on the first refusal the row is blocked with the refusal's
+/// sentence, the person is asked and the list's seat told. Blocked, it holds no
+/// place of the group's cap, and the other members start. `list` is the run it
+/// is in, when it is in one; `part` is the flag that names the leg or piece to
+/// `wsp spawn`, which starts a row nobody's list runs.
+fn row_refused(store: &Store, list: Option<&str>, id: &str, part: &str, why: &str) {
+    use crate::message::{self, About, Kind, Message, Party, Waiting};
+    let to = why.split_once("file it with `-p ").and_then(|(_, r)| r.split_once('`')).map_or("<project>", |(p, _)| p);
+    let step = format!("wsp mv {id} -p {to}");
+    let blocked = store.locked(|| {
+        let mut t = store.find_task(id)?;
+        let project = t.project.clone().unwrap_or_default();
+        t.set_status(Status::Blocked);
+        t.log(&format!("{REFUSED_IN}{project}: {why}. A person runs `{step}`; agents are refused it"));
+        t.touch();
+        store.save_task(&t).ok()?;
+        Some(project)
+    });
+    let Some(project) = blocked else { return };
+    store.log_event("task-blocked", serde_json::json!({ "id": id, "project": project, "status": "blocked" }));
+    store.git_commit(&format!("wsp: block {id} — its start is refused"));
+    let then = match list {
+        Some(list) => format!("the {list} run starts it at its next step."),
+        None => format!("`wsp todo {id}` and then `wsp spawn {id} --agent{part}` start it."),
+    };
+    let text = format!(
+        "{id} cannot be started in {project}: run `{step}`\n\n{why}\n\n\
+         Agents are refused `wsp mv`. Once it is moved, {then}"
+    );
+    let q = Message::question(Party::wsp(), Kind::Note, &text, Waiting::new("", id)).about(About::Task(id.to_string())).for_the_person();
+    match message::raise(store, &q) {
+        Ok(()) => crate::cmd_message::asked_of_the_person(store, &q, id),
+        Err(e) => log_line(store, &format!("{id}: could not ask the person to move it: {e}")),
+    }
+    if let Some(w) = list.and_then(|l| store.worklist(l)) {
+        tell(store, &w, &format!(
+            "wsp blocked {id} in the {} run after one try and asked the person: {why}. \
+             It is not tried again until a person runs `{step}`; the group's other members go on.",
+            w.id
+        ));
+    }
+}
+
+/// A member [`row_refused`] blocked that is now in another project goes back to
+/// `todo`, for this step to start, and the ask about it lapses.
+fn restart_the_moved(store: &Store, w: &Worklist, at: usize, pos: &worklist::Position) {
+    use crate::message::{self, Party, Shape};
+    for s in &pos.members {
+        let moved = store.locked(|| {
+            let mut t = store.find_task(&s.id).filter(|t| t.status() == Status::Blocked)?;
+            let line = t.section("Log")?.lines().rev().find(|l| l.contains(" blocked:"))?.to_string();
+            let was = line.split_once(REFUSED_IN)?.1.split_once(':')?.0.to_string();
+            let now = t.project.clone().unwrap_or_default();
+            if now == was {
+                return None;
+            }
+            t.set_status(Status::Todo);
+            t.log(&format!("wsp: moved from {was} to {now}, so the {} run starts it", w.id));
+            t.touch();
+            store.save_task(&t).ok()?;
+            Some(now)
+        });
+        let Some(now) = moved else { continue };
+        for q in message::about_task(store, &s.id) {
+            if q.is_open() && q.shape() == Some(Shape::Question) && q.from.is_wsp() {
+                let _ = message::lapse(store, &q.id, &Party::lapsed(), &format!("{} was moved to {now}", s.id));
+            }
+        }
+        store.git_commit(&format!("wsp: {} was moved to {now} — to be started", s.id));
+        log_line(store, &format!("{} group {at}: {} was moved to {now} — starting it", w.id, s.id));
+    }
 }
 
 /// What a refusal says when its cause is the same for every row of the list,
@@ -4419,8 +4918,9 @@ fn start(store: &Store, id: &str, policy: &Policy, owned: (&str, &str), verify: 
         #[cfg(test)]
         return tests::SPAWNED.with(|s| {
             let id = if verify { crate::verification::seat_label(id) } else { id.to_string() };
-            s.borrow_mut().push((id, policy.kind.clone()));
-            tests::FAIL.with(|f| f.borrow().clone())
+            s.borrow_mut().push((id.clone(), policy.kind.clone()));
+            let only = tests::FAIL_ON.with(|f| f.borrow().clone());
+            tests::FAIL.with(|f| f.borrow().clone()).filter(|_| only.is_none_or(|o| o == id))
         });
     }
     let exe = match wsp_base::util::self_exe() {
@@ -4672,7 +5172,7 @@ pub fn leg_start_failed(store: &Store, w: Option<&Worklist>, row: &str, name: &s
     let seat = store
         .find_task(row)
         .and_then(|t| crate::legs::legs(&t).into_iter().find(|l| l.name == name))
-        .and_then(|l| l.pane);
+        .and_then(|l| l.held_seat().map(str::to_string));
     let ended = match &seat {
         Some(seat) => match despawn_seat(seat) {
             Ok(()) => format!("{seat} was ended"),
@@ -4681,6 +5181,10 @@ pub fn leg_start_failed(store: &Store, w: Option<&Worklist>, row: &str, name: &s
         None => "it had no seat to end".to_string(),
     };
     crate::leg_seat::reset(store, row, name);
+    if let Some(sentence) = crate::resolve::row_own_refusal(why) {
+        row_refused(store, w.map(|w| w.id.as_str()), row, &format!(" --leg {name}"), sentence);
+        return;
+    }
     let m = crate::starts::missed(store, &label);
     let why = util::truncate(why, 300);
     let wait = m.again_in.map_or_else(|| "it is not tried again".to_string(), |s| format!("it starts again in {}", crate::barrier::span(s)));
@@ -5046,7 +5550,8 @@ fn group_of(t: &Task, list: &str) -> Option<usize> {
 /// turn in which it reviews its own row — `wsp-158` did, and every held check
 /// was left at `doing` (`wsp-209`). A hold stops nothing in flight anyway, so
 /// the check is left to finish and [`last_barrier_left_behind`] ends it once it
-/// stands at `review`. A `done` ends the run outright, typed by whoever is
+/// stands at `review`. For the same reason it leaves a claimed row still at
+/// `doing` and a verifier pass with no verdict (`wsp-905`). A `done` ends the run outright, typed by whoever is
 /// over it, and a check still reading is one more thing it was opened for and
 /// will never be asked.
 ///
@@ -5150,33 +5655,80 @@ pub fn end_what_the_run_opened(store: &Store, seats: &dyn Seats, list: &str, at:
     ids.sort();
     ids.dedup();
     // The passes on those members, whose seats are not claims and so are not
-    // in `standing` below — ended here, each once, verdict or not.
+    // in `standing` below — ended here, each once. A `hold` leaves a pass with
+    // no verdict to give it (`wsp-905`); `done` ends it, verdict or not.
     let members: Vec<String> = match at {
         None => w.groups().iter().flat_map(|g| g.members.clone()).collect(),
         Some(at) => w.groups().get(at - 1).map(|g| g.members.clone()).unwrap_or_default(),
     };
+    let held = matches!(how, Closing::Held);
+    let unanswered = |p: &crate::verification::Pass| p.state == crate::verification::State::Running;
+    // What is at work, as it stood before anything here was ended.
+    let reading: Vec<String> = members
+        .iter()
+        .filter_map(|m| store.find_task(m))
+        .flat_map(|t| crate::verification::passes(&t))
+        .filter(|p| unanswered(p) && p.standing())
+        .filter_map(|p| p.pane)
+        .collect();
+    let working = |id: &String| tasks.iter().any(|t| &t.id == id && t.status() == Status::Doing);
     let mut passes_ended: Vec<String> = Vec::new();
     for m in &members {
-        passes_ended.extend(end_passes(store, seats, m, |_| true));
+        passes_ended.extend(end_passes(store, seats, m, |p| !(held && unanswered(p))));
     }
     let claims = store.claims();
-    let standing: Vec<String> = ids.iter().filter(|id| claims.contains_key(*id)).cloned().collect();
-    if !passes_ended.is_empty() {
-        log_line(store, &format!("{list} is closing — ended the verifier seat(s) {}", passes_ended.join(" ")));
+    // A `hold` stops nothing in flight: a claimed row still at `doing` is left.
+    let (mut left, standing): (Vec<String>, Vec<String>) =
+        ids.iter().filter(|id| claims.contains_key(*id)).cloned().partition(|id| held && working(id));
+    if held {
+        // The check in front, spared above, is named with the rest left working.
+        if let Some(at) = at {
+            left.extend(
+                tasks
+                    .iter()
+                    .filter(|t| is_barrier(t, list, at) && claims.contains_key(&t.id) && working(&t.id))
+                    .map(|t| t.id.clone()),
+            );
+        }
+        left.extend(reading.iter().cloned());
+        left.sort();
+        left.dedup();
     }
-    if standing.is_empty() {
+    let closing = if held { "held" } else { "closing" };
+    if !passes_ended.is_empty() {
+        log_line(store, &format!("{list} is {closing} — ended the verifier seat(s) {}", passes_ended.join(" ")));
+    }
+    if !left.is_empty() {
+        log_line(store, &format!("{list} is {closing} — left working: {}", left.join(" ")));
+    }
+    if !standing.is_empty() {
+        log_line(store, &format!(
+            "{list} is {closing} over {} that the run opened and left standing — ending {}",
+            standing.len(),
+            standing.join(" ")
+        ));
+    }
+    let (cut, finished): (Vec<String>, Vec<String>) = standing
+        .iter()
+        .chain(&passes_ended)
+        .cloned()
+        .partition(|x| reading.contains(x) || working(x));
+    let said: Vec<String> = [
+        ("wsp ended these agents it opened, which had nothing left to do", finished),
+        ("wsp ended these while they were still working", cut),
+        ("wsp left these working", left),
+    ]
+    .into_iter()
+    .filter(|(_, who)| !who.is_empty())
+    .map(|(what, who)| format!("{what}: {}.", who.join(" ")))
+    .collect();
+    if said.is_empty() {
         return;
     }
-    log_line(store, &format!(
-        "{list} is closing over {} that the run opened and left standing — ending {}",
-        standing.len(),
-        standing.join(" ")
-    ));
     if let Some(w) = store.worklist(list) {
         tell(store, &w, &format!(
-            "The {list} run is closing, and these agents it opened had nothing left to do: {}. \
-             `wsp wip` shows anything that stayed standing.",
-            standing.join(" ")
+            "The {list} run is {closing}. {} `wsp wip` shows anything that stayed standing.",
+            said.join(" ")
         ));
     }
     end_all(store, standing);
@@ -6221,6 +6773,8 @@ pub mod tests {
         pub static STALL: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
         /// Set, and every start in this thread fails with it.
         pub(super) static FAIL: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// Set, and [`FAIL`] fails the starts of this one seat only.
+        pub(super) static FAIL_ON: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and the pack builder is missing for every start in this thread.
         pub(super) static PACK_MISSING: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and every verifier seat this thread ends fails with it.
@@ -6247,6 +6801,9 @@ pub mod tests {
         /// tell without `--anyway` is refused (`deliver_as` is `No`), one with it lands
         /// (`wsp-658`: idle to the run, `cannot say whether it is at a prompt` to the verb).
         pub static TELL_UNVOUCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Set, and `wsp tell`'s prose check refuses every sentence typed to a
+        /// member on this thread, however clean (`wsp-846`).
+        pub static TELL_PROSE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Set, and a member's seat answers every tell "delivery still pending" on this
         /// thread (`deliver_as` is `Pending`), ahead of [`TELL_REFUSED`].
         pub static TELL_PENDING_BACKEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -6334,9 +6891,31 @@ pub mod tests {
         let mut w = Worklist::new("run", "run");
         w.set_groups(&[Group { members: vec!["m-1".into()], agent: "claude".into(), ..Group::default() }]);
         let g = w.groups().remove(0);
-        let order = barrier_order(&w, 1, &g, "");
+        let order = barrier_order(&w, 1, &g, "", false);
         assert!(order.contains("`wsp add \"…\" --from <member>`"), "{order}");
         assert!(!order.contains("--parent"), "{order}");
+    }
+
+    /// `wsp-614`: a stop that states its default is taken by the check, except
+    /// on the list's last gate. Any other stop is read as ever.
+    #[test]
+    fn a_stop_that_states_a_default_is_taken_by_the_check() {
+        for stop in ["Default: go if the edit is under 2.2 s", "Ed reads the figures. default: **stop** unless half"] {
+            assert!(states_default(stop), "{stop}");
+        }
+        for stop in ["", "waits on Ed's decision", "the default: is unchanged", "nodefault: go", "Default: ask Ed"] {
+            assert!(!states_default(stop), "{stop}");
+        }
+
+        let mut w = Worklist::new("run", "run");
+        let g = Group { members: vec!["m-1".into()], stop: "Default: go if under 2.2 s".into(), ..Group::default() };
+        w.set_groups(&[g.clone(), g.clone()]);
+        let order = barrier_order(&w, 1, &g, "", false);
+        assert!(order.contains(GATE_DEFAULT) && !order.contains("wsp tell person"), "{order}");
+        let last = barrier_order(&w, 2, &g, "", false);
+        assert!(last.contains(LAST_GATE_DEFAULT) && !last.contains(GATE_DEFAULT), "{last}");
+        let plain = Group { stop: "waits on Ed's decision".into(), ..g };
+        assert!(!barrier_order(&w, 1, &plain, "", false).contains("default is taken"));
     }
 
     /// `wsp-326`: the check is handed the members, their verdicts, the stop's
@@ -6359,6 +6938,7 @@ pub mod tests {
         assert!(bare.contains("The packet") && bare.contains("m-1"), "{bare}");
         assert!(bare.contains("gate (1m): sh gate.sh"), "the stop's mechanical items are shown: {bare}");
         assert!(bare.contains("ran no checks for this barrier"), "{bare}");
+        assert!(bare.contains(MEASURED_CHECK), "{bare}");
         // The packet ends with the check's exit template, submitted for the list (`wsp-617`).
         let w = store.worklist("run").unwrap();
         let packet = packet_text(&store, &w, 1, &w.groups()[0]);
@@ -6446,6 +7026,7 @@ pub mod tests {
         assert!(order.contains("--holds --from FILE --caption") && order.contains("under 60 characters") && order.contains("no commit hashes"), "{order}");
         // `wsp-325`: and the one thing about the pass only the verifier can say.
         assert!(order.contains("checked: <the item") && order.contains("held` or `not held"), "{order}");
+        assert!(order.contains(MEASURED_VERIFIER), "{order}");
         assert_eq!(spawned(), vec![("m-1 · verifying".into(), "opencode".into())], "on the same policy: the floor holds");
         step(&store, &w, &Blind);
         assert!(spawned().is_empty() && passes_on(&store, "m-1").len() == 1, "and only once");
@@ -6647,7 +7228,7 @@ pub mod tests {
         t.log("claimed by pane cpd-9");
         store.save_task(&t).unwrap();
         let said = sent_back_order(&store.find_task("m-1").unwrap()).expect("a sent-back row gives its seat the reason");
-        assert!(said.contains("sent back") && said.contains("## Verification") && said.contains("wsp review m-1"), "{said}");
+        assert!(said.contains("sent back") && said.contains("## Verification") && said.contains("wsp submit m-1"), "{said}");
         assert!(said.is_ascii() && !said.contains('\n'), "{said:?}");
         let head = passes_on(&store, "m-1")[0].text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
         assert!(head.is_empty() || said.contains(&head), "the verdict's head is in it: {said}");
@@ -7102,6 +7683,53 @@ fn only_a_working_screen_is_ever_overruled() {
 
     }
 
+    /// `wsp-952`: one tell and one line for a member that stays sent back; one
+    /// sent back later is told, and so is a new check seat.
+    #[test]
+    fn a_check_is_told_once_until_what_holds_or_its_seat_changes() {
+        let (_env, store) = scratch("told-once");
+        task(&store, "m-1", Status::Review);
+        task(&store, "m-2", Status::Review);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+        step(&store, &w, &Blind);
+        hold_all(&store);
+        step(&store, &w, &Blind);
+        check_seated(&store, 1, "cpd-chk");
+        let _ = drained(&MEMBER_TOLD);
+        let _ = std::fs::write(store.state_file("cycle.log"), "");
+        let send_back = |id: &str| {
+            let mut t = store.find_task(id).unwrap();
+            t.set_status(Status::Doing);
+            crate::log::note(&store, &mut t, "sent back: install it").unwrap();
+        };
+        let lines = || {
+            let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+            log.lines().filter(|l| l.contains("the check is told")).count()
+        };
+        let told = || drained(&MEMBER_TOLD).into_iter().filter(|(to, _)| to.starts_with("cpd-chk")).collect::<Vec<_>>();
+
+        send_back("m-1");
+        step(&store, &w, &Blind);
+        step(&store, &w, &Blind);
+        assert_eq!((told().len(), lines()), (1, 1));
+
+        send_back("m-2");
+        step(&store, &w, &Blind);
+        step(&store, &w, &Blind);
+        let second = told();
+        assert_eq!((second.len(), lines()), (1, 2), "{second:?}");
+        assert!(second[0].1.contains("m-2"), "{}", second[0].1);
+
+        // The same pane id on a check opened later is another check.
+        let mut l = store.worklist("run").unwrap();
+        let mut groups = l.groups();
+        groups[0].checks.last_mut().unwrap().at = "2026-01-01T00:00:00Z".into();
+        l.set_groups(&groups);
+        store.save_worklist(&l).unwrap();
+        step(&store, &w, &Blind);
+        assert_eq!((told().len(), lines()), (1, 3));
+    }
+
     /// The other side of that, and the reason the check is only told when it is
     /// open: a check still sitting at `todo` was never given the group, so it
     /// starts with the group as it stands and there is nothing to correct.
@@ -7471,6 +8099,59 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(drained(&ENDED), vec!["h-1".to_string()], "the helper, and not the check holding the barrier");
     }
 
+    /// `wsp-905`. A hold stops nothing in flight: the member still working and
+    /// the verifier with no verdict yet are left, and the governor is told so.
+    #[test]
+    fn a_hold_leaves_a_working_member_and_a_reading_verifier_and_a_done_ends_them() {
+        use crate::verification::State as V;
+        let (_env, store) = scratch("holdworking");
+        task(&store, "m-1", Status::Review);
+        task(&store, "m-2", Status::Review);
+        task(&store, "m-3", Status::Doing);
+        let w = list(&store, &[(&["m-1", "m-2", "m-3"], "claude")]);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        crate::verification::name_seat(&store, "m-1", "cpd-9");
+        crate::verification::name_seat(&store, "m-2", "cpd-8");
+        crate::verification::record(&store, "m-2", V::Holds, "checked", Some("cpd-8"), None).unwrap();
+        let mut helper = Task::new("Install master", "h-1");
+        crate::log::note(&store, &mut helper, &format!("{} run group 1", OWNED)).unwrap();
+        for id in ["m-3", "h-1"] {
+            store.set_claim(id, serde_json::json!({ "workspace": "w" }));
+        }
+        let _ = drained(&ENDED);
+        let _ = drained(&TOLD);
+
+        end_what_the_run_opened(&store, &Exits, "run", Some(1), Closing::Held);
+        let mut was = drained(&ENDED);
+        was.sort();
+        assert_eq!(was, ["cpd-8", "h-1"], "the verdict given and the idle helper, no one at work");
+        let told = drained(&TOLD).join("\n");
+        assert!(told.contains("had nothing left to do: h-1 cpd-8."), "{told}");
+        assert!(told.contains("left these working: cpd-9 m-3."), "{told}");
+
+        crate::verification::record(&store, "m-1", V::Holds, "checked", Some("cpd-9"), None).unwrap();
+        let pass = passes_on(&store, "m-1").remove(0);
+        assert_eq!((pass.state, pass.pane.as_deref()), (V::Holds, Some("cpd-9")), "on its own pass");
+
+        // A second reader, so `done` has a verifier with no verdict to end.
+        task(&store, "m-4", Status::Review);
+        let w = list(&store, &[(&["m-3", "m-4"], "claude")]);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        crate::verification::name_seat(&store, "m-4", "cpd-6");
+        let _ = drained(&ENDED);
+        let _ = drained(&TOLD);
+
+        end_what_the_run_opened(&store, &Exits, "run", Some(1), Closing::Done);
+        let was = drained(&ENDED);
+        for who in ["m-3", "cpd-6"] {
+            assert!(was.iter().any(|x| x == who), "{who}: {was:?}");
+        }
+        let told = drained(&TOLD).join("\n");
+        assert!(told.contains("still working: m-3 cpd-6."), "{told}");
+    }
+
     /// A seat on `scope`, in the shape `wsp govern` writes one.
     pub fn seated(store: &Store, scope: &str, pane: &str) {
         store.set_governor(
@@ -7547,6 +8228,85 @@ fn only_a_working_screen_is_ever_overruled() {
                 "unseated": 1,
             }),
         );
+    }
+
+    /// `wsp-869`: a passed barrier whose group landed in wsp's own repository
+    /// tells the governor to install the commit the check read, in the sentence
+    /// the pass already sends; a group that landed elsewhere, or landed nothing,
+    /// is told of no install.
+    #[test]
+    fn a_pass_over_wsps_own_code_tells_the_governor_to_install_the_checked_commit() {
+        let (_env, store) = scratch("install-owed");
+        let repo = _env.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        task(&store, "m-1", Status::Review);
+        let mut m = store.find_task("m-1").unwrap();
+        m.project = Some("p".into());
+        store.save_task(&m).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        let read = Some("c9a5c581639b".to_string());
+        let mech = crate::barrier::Mechanical::No;
+        assert!(crate::barrier::open_within(&store, &w, 1, read, None, mech, &|_: &str| false, &|| true).is_some());
+        let own = repo.join(OWN_CODE);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        assert_eq!(install_owed(&store, &w, 1), None, "nothing landed yet");
+
+        let mut m = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut m, &format!("{} 323faba83e4c on master", crate::repair::LANDED)).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(said.contains("Install owed") && said.contains("m-1 at 323faba83e4c"), "{said}");
+        assert!(said.contains("build c9a5c581639b, the barrier-checked commit") && said.contains("`wsp install`"), "{said}");
+
+        std::fs::remove_file(&own).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(!said.contains("Install owed"), "another project's code is not the daemon's: {said}");
+    }
+
+    /// `wsp-557`: a hold with `cause: env` on a group that changed wsp's own
+    /// code tells the governor to install and have the barrier checked again,
+    /// and the check is told to hold that way; a hold on the work says neither.
+    #[test]
+    fn a_hold_on_env_over_wsps_own_code_tells_the_governor_to_install_and_check_again() {
+        let (_env, store) = scratch("install-hold");
+        let repo = _env.path("repo");
+        let own = repo.join(OWN_CODE);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        task(&store, "m-1", Status::Review);
+        let mut m = store.find_task("m-1").unwrap();
+        m.project = Some("p".into());
+        crate::log::note(&store, &mut m, &format!("{} 323faba83e4c on master", crate::repair::LANDED)).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        hold_all(&store);
+        let read = Some("c9a5c581639b".to_string());
+        let mech = crate::barrier::Mechanical::No;
+        assert!(crate::barrier::open_within(&store, &w, 1, read, None, mech, &|_: &str| false, &|| true).is_some());
+        let order = check_order(&store, "run", 1).expect("an order");
+        assert!(order.contains(LIVE_BAR), "{order}");
+
+        let held = |why: &str| {
+            let mut w = store.worklist("run").unwrap();
+            w.set_status(WorklistStatus::Running);
+            store.save_worklist(&w).unwrap();
+            let args = Args::synth("worklist", &["hold", "run", why], &[("caption", "the live daemon is old")]);
+            assert_eq!(crate::cmd_worklist::hold(&store, &args), 0);
+            install_on_hold(&store, &store.worklist("run").unwrap())
+        };
+        assert_eq!(held("m-1 misses the done-when\n\ncause: work — one item is not met"), None);
+        let said = held("wip reads slow on the live store\n\ncause: env — the fix is not installed").expect("an order");
+        assert!(said.contains("m-1 at 323faba83e4c") && said.contains("build c9a5c581639b"), "{said}");
+        assert!(said.contains("`wsp install`") && said.contains("`wsp worklist resume run`"), "{said}");
+
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(install_on_hold(&store, &store.worklist("run").unwrap()), None, "another project's code");
+        assert!(!check_order(&store, "run", 1).unwrap_or_default().contains(LIVE_BAR));
     }
 
     /// `wsp-216`: `go` on the last barrier of a group wsp ran is the close, and
@@ -7906,6 +8666,48 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(passes_on(&r.store, "m-1").len(), 1);
         assert_eq!(r.reran(), "always\n");
         let _ = spawned();
+    }
+
+    /// `compound-react-121`: a hold over a red row check lands the row rebased,
+    /// so the gate checks a commit with no run of its own. The same red there
+    /// sends nothing back and starts no seat.
+    #[test]
+    fn a_hold_over_a_red_check_is_not_sent_back_by_the_check_of_what_it_landed() {
+        let r = run_ready("e2e-override", "", "g", "h");
+        let mut m = r.store.find_task("m-1").unwrap();
+        m.body.push_str("\n## Checks\n- web: test ! -f g\n");
+        r.store.save_task(&m).unwrap();
+        let run_check = || {
+            let run = crate::verification::runs(&r.store.find_task("m-1").unwrap()).pop().unwrap();
+            let args = crate::base::args::Args::synth("check", &["m-1"], &[("auto", "true"), ("run", &run.at)]);
+            assert_eq!(crate::check::check(&r.store, &args), 1, "red");
+        };
+        step(&r.store, &r.w, &Blind);
+        run_check();
+        // Sent back once, and back at review with the red answered.
+        let mut m = r.store.find_task("m-1").unwrap();
+        assert_eq!(m.status(), Status::Doing);
+        m.set_status(Status::Review);
+        r.store.save_task(&m).unwrap();
+        step(&r.store, &r.w, &Blind);
+        r.commit_on_trunk("other", "theirs\n");
+        r.verdict("holds");
+        let landed = crate::repair::landed(&r.store.find_task("m-1").unwrap()).unwrap();
+        assert_eq!(r.trunk(), landed);
+        assert!(r.latest().landed.is_some(), "landed at a commit the pass did not read");
+        let _ = spawned();
+
+        step(&r.store, &r.w, &Blind);
+        run_check();
+        step(&r.store, &r.w, &Blind);
+        let m = r.store.find_task("m-1").unwrap();
+        assert_eq!(m.status(), Status::Review, "{}", m.body);
+        let run = crate::verification::runs(&m).pop().unwrap();
+        assert_eq!(run.state, crate::verification::RunState::Failed, "the red is still recorded");
+        assert!(landed.starts_with(run.read.as_deref().unwrap()), "of the landed commit");
+        assert_eq!(m.section("Log").unwrap().matches(SENT_BACK).count(), 1, "only the one before the hold: {}", m.body);
+        let seats = spawned();
+        assert!(!seats.iter().any(|(id, _)| id == "m-1"), "no seat for nothing to land: {seats:?}");
     }
 
     /// Blocks: the verdict sends the row back and nothing reaches the trunk.
@@ -9107,22 +9909,26 @@ fn only_a_working_screen_is_ever_overruled() {
     /// stop an agent can check is not left "waiting on Ed".
     #[test]
     fn a_manual_barrier_with_a_checkable_stop_and_every_member_landed_starts_a_check_seat() {
-        let (_env, store) = scratch("manualcheck");
-        task(&store, "m-1", Status::Review);
-        task(&store, "g-1", Status::Review);
-        let mut w = list(&store, &[(&["m-1"], "manual"), (&["g-1"], "claude sonnet high")]);
-        let mut g = w.groups();
-        g[0].stop = "the full check is green on the trunk".into();
-        w.set_groups(&g);
-        store.save_worklist(&w).unwrap();
+        // The second names the person and states its default (`wsp-614`).
+        let stops = ["the full check is green on the trunk", "Ed decides. Default: go if under 2.2 s"];
+        for (i, stop) in stops.iter().enumerate() {
+            let (_env, store) = scratch(&format!("manualcheck{i}"));
+            task(&store, "m-1", Status::Review);
+            task(&store, "g-1", Status::Review);
+            let mut w = list(&store, &[(&["m-1"], "manual"), (&["g-1"], "claude sonnet high")]);
+            let mut g = w.groups();
+            g[0].stop = stop.to_string();
+            w.set_groups(&g);
+            store.save_worklist(&w).unwrap();
 
-        step(&store, &w, &Blind);
-        assert_eq!(
-            spawned(),
-            vec![(crate::barrier::seat_label("run", 1), "claude".into())],
-            "the check starts, on the list's usual line, and nothing of the member"
-        );
-        assert_eq!(checks(&store, 1).len(), 1);
+            step(&store, &w, &Blind);
+            assert_eq!(
+                spawned(),
+                vec![(crate::barrier::seat_label("run", 1), "claude".into())],
+                "{stop}: the check starts, on the list's usual line, and nothing of the member"
+            );
+            assert_eq!(checks(&store, 1).len(), 1);
+        }
     }
 
     /// The other side of it: a stop that names the person, one not written, a
@@ -9147,6 +9953,21 @@ fn only_a_working_screen_is_ever_overruled() {
             assert!(spawned().is_empty(), "case {i} ({agent:?}, {stop:?}, {status:?}): nothing starts");
             assert!(checks(&store, 1).is_empty(), "case {i}: and no check is opened");
         }
+    }
+
+    /// `wsp-614`: on the list's last gate a stated default is no default, so a
+    /// stop that names the person still waits for them.
+    #[test]
+    fn a_manual_last_barrier_with_a_default_waits_for_its_person() {
+        let (_env, store) = scratch("manuallast");
+        task(&store, "m-1", Status::Review);
+        let mut w = list(&store, &[(&["m-1"], "manual")]);
+        let mut g = w.groups();
+        g[0].stop = "Ed decides. Default: go if under 2.2 s".into();
+        w.set_groups(&g);
+        store.save_worklist(&w).unwrap();
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty() && checks(&store, 1).is_empty(), "no check is opened");
     }
 
     /// The cap is on the work, and a member already going counts against it.
@@ -9179,6 +10000,45 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(spawned().len(), 1, "one try, and the second row is not tried");
         assert_eq!(store.worklist(&w.id).unwrap().status(), WorklistStatus::Parked);
         assert_eq!(store.find_task("m-1").unwrap().status(), Status::Todo);
+    }
+
+    /// `compound-react-126`: a refusal that is the row's own is tried once.
+    #[test]
+    fn a_row_filed_in_the_wrong_project_is_blocked_after_one_try_and_asked_about() {
+        let (_env, store) = scratch("wrongproject");
+        for m in ["m-1", "m-2"] {
+            task(&store, m, Status::Todo);
+        }
+        let mut t = store.find_task("m-1").unwrap();
+        t.project = Some("compound-react".into());
+        store.save_task(&t).unwrap();
+        let w = list(&store, &[(&["m-1", "m-2"], "claude x1")]);
+        let said = crate::resolve::wrong_project("compound-react", "wsp");
+        FAIL.with(|f| *f.borrow_mut() = Some(format!("wsp: not starting it: {said}")));
+        FAIL_ON.with(|f| *f.borrow_mut() = Some("m-1".into()));
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["m-1", "m-2"], "one try of m-1, and it holds no place of the group's x1");
+        step(&store, &w, &Blind);
+        assert!(!ids(spawned()).contains(&"m-1".to_string()), "not tried again");
+
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(t.status(), Status::Blocked);
+        assert!(t.blocked_question().unwrap().contains("file it with `-p wsp`"), "{:?}", t.blocked_question());
+        let asks = crate::message::about_task(&store, "m-1");
+        let ask = asks.iter().find(|q| q.shape() == Some(crate::message::Shape::Question)).expect("an ask");
+        assert!(ask.is_open() && ask.for_person);
+        assert!(ask.text.contains("wsp mv m-1 -p wsp"), "{}", ask.text);
+
+        FAIL.with(|f| *f.borrow_mut() = None);
+        FAIL_ON.with(|f| *f.borrow_mut() = None);
+        set(&store, "m-2", Status::Done);
+        let mut t = store.find_task("m-1").unwrap();
+        t.project = Some("wsp".into());
+        store.save_task(&t).unwrap();
+        step(&store, &w, &Blind);
+        assert!(ids(spawned()).contains(&"m-1".to_string()), "the next start after the move");
+        assert_eq!(store.find_task("m-1").unwrap().status(), Status::Doing);
+        assert!(!crate::message::about_task(&store, "m-1").iter().any(|q| q.id == ask.id && q.is_open()));
     }
 
     #[test]
@@ -10349,7 +11209,7 @@ fn only_a_working_screen_is_ever_overruled() {
         let told = drained(&TOLD);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("m-1 is at review with 1 commit not on master"), "{}", told[0]);
-        assert!(told[0].contains("`wsp review m-1`") && !told[0].contains("`wsp land m-1`"), "{}", told[0]);
+        assert!(told[0].contains("`wsp submit m-1`") && !told[0].contains("`wsp land m-1`"), "{}", told[0]);
 
         git(&["merge", "--ff-only", "--quiet", "m-1"]);
         told_about_task(&store, "m-1", "review");
@@ -10589,6 +11449,48 @@ fn only_a_working_screen_is_ever_overruled() {
         assert!(drained(&ENDED).is_empty());
     }
 
+    /// `wsp-935`: a pane id handed out again. What is still owed to the earlier
+    /// occupant — a done leg never tried, a done piece and a verifier whose
+    /// endings failed — is dropped when the id is opened, so no tick despawns
+    /// the seat holding it now.
+    #[test]
+    fn an_ending_recorded_for_an_earlier_occupant_of_a_pane_id_does_not_despawn_the_one_that_holds_it_now() {
+        use crate::verification::{Ending, Pass, State as Verdict};
+        let (_env, store) = scratch("reused-pane");
+        staged(&store, "m-1", Status::Todo);
+        pieced(&store, "m-2", Status::Todo, &[(1, 1)], 3);
+        task(&store, "m-3", Status::Review);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+        step(&store, &w, &Blind);
+        seat_leg(&store, "m-1", "plan", "cpd-1");
+        leg_done(&store, "m-1", "plan");
+        seat_piece(&store, "m-2", 1, "cpd-1");
+        piece_done(&store, "m-2", 1);
+        let mut t = store.find_task("m-2").unwrap();
+        let mut rec = crate::pieces::record(&t);
+        rec.pieces[0].ending = Ending::Failed("it would not go".into());
+        crate::pieces::write(&mut t, &rec);
+        store.save_task(&t).unwrap();
+        let mut t = store.find_task("m-3").unwrap();
+        let mut pass = Pass::opened(None, None);
+        pass.state = Verdict::Holds;
+        pass.pane = Some("cpd-1".into());
+        pass.ending = Ending::Failed("it would not go".into());
+        crate::verification::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+        let _ = drained(&ENDED);
+
+        retire_endings(&store, "cpd-1");
+
+        assert!(legs_finished(&store, &Exits).is_empty());
+        assert!(pieces_finished(&store, &Exits).is_empty());
+        assert!(end_passes(&store, &Exits, "m-3", |_| true).is_empty());
+        assert!(drained(&ENDED).is_empty(), "the seat holding cpd-1 now is left alone");
+        assert_eq!(crate::legs::legs(&store.find_task("m-1").unwrap())[0].ending, Ending::Ended);
+        assert_eq!(piece_of(&store, "m-2", 1).ending, Ending::Ended);
+        assert_eq!(crate::verification::passes(&store.find_task("m-3").unwrap())[0].ending, Ending::Ended);
+    }
+
     /// The manager host's fold of a seat's start for `row` (`wsp-028`), as
     /// event `id`: the record that wrote a claim for every leg's seat until
     /// `wsp-334`.
@@ -10604,6 +11506,95 @@ fn only_a_working_screen_is_ever_overruled() {
         let cwd = cwd.display().to_string();
         let stand = crate::leg_seat::Standing { room: None, cwd: Some(&cwd), kind: "claude" };
         assert!(crate::leg_seat::attach(store, id, name, seat, &stand), "{name} was not open to seat");
+    }
+
+    /// `wsp-945`: a barrier check entry naming a pane id that is handed out
+    /// again. Neither a check that never came up nor a settled one ends the seat
+    /// holding the id now, and the open one's group gets a check of its own.
+    #[test]
+    fn a_barrier_check_owed_to_an_earlier_occupant_of_a_pane_id_does_not_despawn_the_one_that_holds_it_now() {
+        let (_env, store, w) = barrier_open("reused-check");
+        check_seated(&store, 1, "cpd-1");
+        let _ = drained(&ENDED);
+
+        retire_endings(&store, "cpd-1");
+
+        check_start_failed(&store, &w, 1, "never ready");
+        assert!(drained(&ENDED).is_empty(), "the seat holding cpd-1 now is left alone");
+
+        check_seated(&store, 1, "cpd-1");
+        crate::barrier::settle(&store, "run", 1, crate::barrier::State::Holds);
+        retire_endings(&store, "cpd-1");
+        assert!(checks_finished(&store, &Blind).is_empty());
+        assert!(drained(&ENDED).is_empty(), "nor by the tick");
+        assert_eq!(checks(&store, 1)[0].ending, crate::barrier::Ending::Ended);
+    }
+
+    #[test]
+    fn an_open_check_whose_pane_id_was_handed_out_again_is_replaced() {
+        let (_env, store, w) = barrier_open("reused-open-check");
+        check_seated(&store, 1, "cpd-1");
+        let _ = spawned();
+        retire_endings(&store, "cpd-1");
+        step(&store, &w, &Fixed::new(&[("cpd-1", State::Working)]));
+        assert_eq!(spawned().len(), 1, "the run does not wait on the seat holding cpd-1 now");
+        assert_eq!(checks(&store, 1)[0].state, crate::barrier::State::Abandoned);
+    }
+
+    /// `wsp-945`: an accepted exit's record under a pane id handed out again is
+    /// forgotten, so neither the tick nor its `Stop` helper ends the new seat.
+    #[test]
+    fn an_accepted_exit_of_an_earlier_occupant_of_a_pane_id_does_not_despawn_the_one_that_holds_it_now() {
+        struct Untouched;
+        impl Seats for Untouched {
+            fn state(&self, _seat: &str) -> Option<State> {
+                Some(State::Idle)
+            }
+            fn turn_began_since(&self, _store: &Store, _seat: &str, _since: i64) -> Option<bool> {
+                Some(false)
+            }
+            fn pids(&self, _seat: &str) -> Option<Vec<u32>> {
+                Some(vec![1])
+            }
+            fn running(&self, _pids: &[u32]) -> Vec<u32> {
+                Vec::new()
+            }
+        }
+        let (_env, store) = scratch("reused-exit");
+        task(&store, "m-1", Status::Review);
+        crate::ending::exited(&store, "cpd-1", "m-1", "member");
+        let _ = drained(&ENDED);
+
+        retire_endings(&store, "cpd-1");
+
+        assert!(crate::ending::end_exit(&store, &Untouched, "cpd-1").is_none());
+        assert!(drained(&ENDED).is_empty(), "the seat holding cpd-1 now is left alone");
+        assert!(crate::ending::exit_owns(&store).is_empty(), "so its own exit is recorded afresh");
+    }
+
+    /// `wsp-945`: a leg and a piece still naming a pane id handed out again are
+    /// reset without ending the seat, or dropping the binding, now under it.
+    #[test]
+    fn a_leg_or_piece_reset_after_its_pane_id_is_handed_out_again_does_not_despawn_the_one_that_holds_it_now() {
+        let (_env, store) = scratch("reused-reset");
+        staged(&store, "m-1", Status::Todo);
+        pieced(&store, "m-2", Status::Todo, &[(1, 1)], 3);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+        step(&store, &w, &Blind);
+        seat_leg(&store, "m-1", "plan", "cpd-1");
+        seat_piece(&store, "m-2", 1, "cpd-1");
+        let _ = drained(&ENDED);
+
+        retire_endings(&store, "cpd-1");
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-3" }));
+
+        leg_start_failed(&store, Some(&w), "m-1", "plan", "never ready");
+        piece_start_failed(&store, Some(&w), "m-2", 1, "never ready");
+
+        assert!(drained(&ENDED).is_empty(), "the seat holding cpd-1 now is left alone");
+        assert!(store.bindings().contains_key("cpd-1"), "and keeps its binding");
+        assert_eq!(leg_state(&store, "m-1", "plan"), crate::legs::State::Pending);
+        assert_eq!(piece_of(&store, "m-2", 1).state, crate::pieces::State::Pending);
     }
 
     /// The fake clock, in the seat's own terms: every seat idle, its turn ended
@@ -11020,6 +12011,62 @@ fn only_a_working_screen_is_ever_overruled() {
         step(&store, &w, &Blind);
         assert_eq!(ids(spawned()), ["m-1-1".to_string()]);
         assert!(drained(&SAID).iter().any(|l| l.contains("starting piece 1 of m-1 again")));
+    }
+
+    /// `wsp-965`: a leg's or a piece's start refused for the row's own project is
+    /// tried once, as a member's is, in a list and outside one.
+    #[test]
+    fn a_leg_or_piece_start_refused_for_the_rows_project_is_blocked_after_one_try() {
+        for pieces in [false, true] {
+            let (_env, store) = scratch(if pieces { "pieces-wrongproject" } else { "legs-wrongproject" });
+            match pieces {
+                true => pieced(&store, "m-1", Status::Todo, &[(1, 1), (2, 1)], 3),
+                false => staged(&store, "m-1", Status::Todo),
+            }
+            task(&store, "m-2", Status::Todo);
+            let mut t = store.find_task("m-1").unwrap();
+            t.project = Some("compound-react".into());
+            store.save_task(&t).unwrap();
+            let w = list(&store, &[(&["m-1", "m-2"], "claude x1")]);
+            let part = if pieces { "m-1-1".to_string() } else { crate::legs::label("m-1", "plan") };
+            let said = crate::resolve::wrong_project("compound-react", "wsp");
+            FAIL.with(|f| *f.borrow_mut() = Some(format!("wsp: not starting it: {said}")));
+            FAIL_ON.with(|f| *f.borrow_mut() = Some("m-1".into()));
+            step(&store, &w, &Blind);
+            assert_eq!(ids(spawned()), [part.clone(), "m-2".to_string()], "one try, and m-1 holds no place of the x1");
+            assert!(!crate::starts::held(&store, &part), "no backoff");
+            step(&store, &w, &Blind);
+            assert!(spawned().is_empty(), "not tried again");
+
+            let t = store.find_task("m-1").unwrap();
+            assert_eq!(t.status(), Status::Blocked);
+            assert!(t.blocked_question().unwrap().contains("file it with `-p wsp`"), "{:?}", t.blocked_question());
+            match pieces {
+                true => assert!([1, 2].iter().all(|n| piece_of(&store, "m-1", *n).state == crate::pieces::State::Pending)),
+                false => assert_eq!(leg_of(&store, "m-1", "plan").state, crate::legs::State::Pending),
+            }
+            let asks = crate::message::about_task(&store, "m-1");
+            assert_eq!(asks.iter().filter(|q| q.is_open() && q.for_person).count(), 1);
+            assert!(asks.iter().any(|q| q.text.contains("wsp mv m-1 -p wsp")));
+
+            FAIL.with(|f| *f.borrow_mut() = None);
+            FAIL_ON.with(|f| *f.borrow_mut() = None);
+            set(&store, "m-2", Status::Done);
+            let mut t = store.find_task("m-1").unwrap();
+            t.project = Some("wsp".into());
+            store.save_task(&t).unwrap();
+            step(&store, &w, &Blind);
+            assert!(ids(spawned()).contains(&part), "the next start after the move");
+        }
+
+        let (_env, store) = scratch("legs-wrongproject-nolist");
+        staged(&store, "m-1", Status::Todo);
+        seat_leg_open(&store, "m-1", "plan", "cpd-9");
+        let said = crate::resolve::wrong_project("compound-react", "wsp");
+        leg_start_failed(&store, None, "m-1", "plan", &said);
+        assert_eq!(store.find_task("m-1").unwrap().status(), Status::Blocked);
+        let asks = crate::message::about_task(&store, "m-1");
+        assert!(asks.iter().any(|q| q.text.contains("wsp spawn m-1 --agent --leg plan")));
     }
 
     /// The tick ends a done piece's seat once, and records it on the entry.
@@ -12011,6 +13058,82 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(checks(&store, 1).len(), 1, "both landed and verified: the barrier opens");
     }
 
+    /// `wsp-870`: a running member whose done-when only another list's run can
+    /// show names that list or its row with `wsp after`, releases its seat, and
+    /// is seated again once that has finished, with nobody watching. The row
+    /// stays where it is.
+    #[test]
+    fn a_member_waiting_on_another_lists_row_or_list_is_seated_again_once_it_finishes() {
+        for on in ["held", "elsewhere"] {
+            let (_env, store) = scratch(&format!("waits-on-{on}"));
+            task(&store, "m-1", Status::Todo);
+            task(&store, "held", Status::Todo);
+            let mut other = Worklist::new("elsewhere", "elsewhere");
+            other.set_status(WorklistStatus::Draft);
+            other.set_groups(&[Group { members: vec!["held".into()], agent: "claude".into(), ..Group::default() }]);
+            store.save_worklist(&other).unwrap();
+            let w = list(&store, &[(&["m-1"], "claude")]);
+            step(&store, &w, &Blind);
+            assert_eq!(spawned(), vec![("m-1".into(), "claude".into())]);
+            store.set_claim("m-1", serde_json::json!({ "workspace_id": "cpd-9" }));
+
+            assert_eq!(crate::after::run(&store, &Args::synth("after", &["m-1", on], &[])), 0);
+            let log = store.find_task("m-1").unwrap().section("Log").unwrap_or_default().to_string();
+            assert!(log.contains(&format!("{PREREQUISITE} {on} waited on from run")), "{log}");
+
+            store.clear_claim("m-1");
+            left_unseated(&store, "m-1", &[], 900);
+            step(&store, &w, &Blind);
+            step(&store, &w, &Blind);
+            assert!(spawned().is_empty(), "{on}: not reseated while it waits, silent as it is");
+            assert_eq!(store.worklist("run").unwrap().groups()[0].members, vec!["m-1"], "nothing joined");
+            assert!(silent(&store, &["m-1".into()]).is_empty());
+
+            if on == "held" {
+                let mut h = store.find_task("held").unwrap();
+                h.set_status(Status::Review);
+                h.log(&format!("{} 1234567abc on master", crate::repair::LANDED));
+                store.save_task(&h).unwrap();
+            } else {
+                other.set_status(WorklistStatus::Done);
+                store.save_worklist(&other).unwrap();
+            }
+            step(&store, &w, &Blind);
+            assert_eq!(spawned(), vec![("m-1".into(), "claude".into())], "{on}: finished, so seated again");
+        }
+    }
+
+    /// compound-react-127: a trunk red's row joins the group being run and
+    /// starts beside its `x1`; one another list holds stays there.
+    #[test]
+    fn a_trunk_reds_row_is_pulled_in_and_started_beside_the_groups_cap() {
+        let (_env, store) = scratch("trunk-red-beside");
+        task(&store, "m-1", Status::Todo);
+        let mut w = list(&store, &[(&["m-1"], "claude")]);
+        let mut g = w.groups();
+        g[0].cap = Some(1);
+        w.set_groups(&g);
+        store.save_worklist(&w).unwrap();
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("m-1".into(), "claude".into())]);
+        store.set_claim("m-1", serde_json::json!({ "workspace_id": "cpd-9" }));
+        task(&store, "red", Status::Todo);
+
+        assert!(pull_trunk_red(&store, "m-1", "red"));
+        assert!(!pull_trunk_red(&store, "m-1", "red"), "once");
+        let w = store.worklist("run").unwrap();
+        assert_eq!(w.groups()[0].members, vec!["red", "m-1"]);
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("red".into(), "claude".into())], "beside the member holding the one place");
+
+        task(&store, "held", Status::Todo);
+        let mut other = Worklist::new("other", "other");
+        other.set_groups(&[Group { members: vec!["held".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&other).unwrap();
+        assert!(!pull_trunk_red(&store, "m-1", "held"));
+        assert!(store.find_task("m-1").unwrap().section("Log").unwrap_or_default().contains("not pulling in held: other holds it"));
+    }
+
     /// A row another list holds is not pulled in, a done row owes nothing, and a
     /// row named by a task outside the group is nobody's prerequisite there. The
     /// member's row says which, once.
@@ -12246,6 +13369,72 @@ fn only_a_working_screen_is_ever_overruled() {
         step(&store, &w, &Blind);
         assert!(spawned().is_empty());
         assert_eq!(file(), before);
+    }
+}
+
+#[cfg(test)]
+mod tell_seat_tests {
+    use super::tests::{list, scratch, task, MEMBER_TOLD, TELL_PROSE_REFUSED, TOLD};
+    use super::*;
+
+    const SAID: &str = "the land failed:\nRebasing (1/2)\rRebasing (2/2)\r\x1b[31merror:\x1b[0m could not apply 17079a4\n\
+        remote: Counting objects: 100% (30/30), done.";
+
+    /// `wsp-933`: terminal output reaches the seat cleaned.
+    #[test]
+    fn terminal_output_told_to_a_seat_arrives_cleaned() {
+        let (_env, store) = scratch("seat-cleaned");
+        task(&store, "m-1", Status::Doing);
+        store.set_binding("cpd-9", serde_json::json!({ "task_id": "m-1" }));
+        tell_seat(&store, "cpd-9", SAID, "what", "k");
+        let told = MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(told, vec![("cpd-9".to_string(), "the land failed:\nerror: could not apply 17079a4".to_string())]);
+    }
+
+    /// `wsp-933`: a refused tell is on the row, and the next ticks neither type
+    /// it again nor tell the governor.
+    #[test]
+    fn a_refused_tell_to_a_seat_is_reported_once_across_ticks() {
+        let (_env, store) = scratch("seat-refused");
+        task(&store, "m-1", Status::Doing);
+        list(&store, &[(&["m-1"], "claude")]);
+        store.set_binding("cpd-9", serde_json::json!({ "task_id": "m-1" }));
+        TOLD.with(|t| t.borrow_mut().clear());
+        TELL_PROSE_REFUSED.with(|r| r.set(true));
+        for _ in 0..3 {
+            tell_seat(&store, "cpd-9", "the group moved", "the group moved under it", "barrier:run:1");
+        }
+        TELL_PROSE_REFUSED.with(|r| r.set(false));
+        // Cleared hook: still not retried.
+        tell_seat(&store, "cpd-9", "the group moved", "the group moved under it", "barrier:run:1");
+        assert!(MEMBER_TOLD.with(|t| t.borrow().is_empty()));
+        let governed = TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(governed.iter().filter(|l| l.contains("cpd-9") && l.contains("NOT told")).count(), 1, "{governed:?}");
+        let log = store.find_task("m-1").unwrap().section("Log").unwrap();
+        assert_eq!(log.matches(crate::repair::TELL_UNSAYABLE).count(), 1, "{log}");
+    }
+
+    /// The barrier check as the run seats it: no row and no binding, so the
+    /// line goes on the list's log and is looked for there.
+    #[test]
+    fn a_refused_tell_to_a_barrier_check_with_no_row_is_on_the_list_once() {
+        let (_env, store) = scratch("check-refused");
+        task(&store, "m-1", Status::Review);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        assert!(crate::barrier::open(&store, &w, 1, None, None, &|_| false).is_some());
+        let mut w = store.worklist("run").unwrap();
+        let mut groups = w.groups();
+        groups[0].checks[0].pane = Some("cpd-9".into());
+        w.set_groups(&groups);
+        store.save_worklist(&w).unwrap();
+        TOLD.with(|t| t.borrow_mut().clear());
+        TELL_PROSE_REFUSED.with(|r| r.set(true));
+        tell_seat(&store, "cpd-9", "the group moved", "the group moved under it", "barrier:run:1");
+        tell_seat(&store, "cpd-9", "the group moved", "the group moved under it", "barrier:run:1");
+        TELL_PROSE_REFUSED.with(|r| r.set(false));
+        assert_eq!(TOLD.with(|t| t.borrow_mut().drain(..).filter(|l| l.contains("NOT told")).count()), 1);
+        let log = store.worklist("run").unwrap().section("Log").unwrap();
+        assert_eq!(log.matches(crate::repair::TELL_UNSAYABLE).count(), 1, "{log}");
     }
 }
 

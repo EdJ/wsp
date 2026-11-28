@@ -261,6 +261,7 @@ pub fn tick(store: &Store, seats: &dyn Seats, pass: &mut Pass) {
         }
         gone_member(store, seats, &w, at, &pos);
         skipped(store, &w, at, &pos);
+        parked_members(store, &w, at, &pos);
         landed_for_an_idle_seat(store, seats, &w, at, &pos);
     }
     drop(reads);
@@ -1729,7 +1730,7 @@ pub fn run_said(t: &Task) -> crate::waiting::Said {
             said.undelivered = None;
         } else if l.contains(TELL_PENDING) {
             said.undelivered = stamp_of(l);
-        } else if l.contains(TELL_DELIVERED) {
+        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) {
             said.undelivered = None;
         }
     }
@@ -1767,37 +1768,135 @@ fn stamp_of(line: &str) -> Option<i64> {
 /// **A refusal is stamped, never retried.** A member whose agent has exited is
 /// the case this exists for and `wsp tell` refuses it for exactly that reason;
 /// the respawn is the fallback, on a later tick.
-pub fn tell_member(store: &Store, id: &str, text: &str) {
+///
+/// `false` when the sentence is known not to have been delivered.
+pub fn tell_member(store: &Store, id: &str, text: &str) -> bool {
+    let typed = type_to_seat(store, id, text, None);
+    let delivered = matches!(typed, Typed::Yes | Typed::InTest);
+    match typed {
+        Typed::Yes => stamp(store, &format!("told {id}: it has the sentence")),
+        Typed::NoRun(e) => stamp(store, &format!("tell {id}: could not run `wsp tell` ({e})")),
+        Typed::No(why) => stamp(store, &format!("told {id}: not delivered — {why}")),
+        // Said where it was refused; a test's tell stops short of a process.
+        Typed::Unsayable | Typed::InTest => {}
+    }
+    delivered
+}
+
+/// What [`type_to_seat`] came to.
+pub(crate) enum Typed {
+    Yes,
+    /// `wsp tell` could not be run.
+    NoRun(String),
+    /// It ran and did not deliver.
+    No(String),
+    /// Its prose check refused the sentence, now or on an earlier tick: the
+    /// governor has it and there is nothing for the caller to say.
+    Unsayable,
+    InTest,
+}
+
+/// `wsp tell <to> -` with one of the run's own sentences, which may hold a
+/// command's output: cleaned first, and a refusal by `wsp tell`'s prose check
+/// reported once, as [`crate::cmd_task::deliver_as`] does for a send-back.
+///
+/// `once` names the sentence for a caller that comes back every tick: refused
+/// once under it, it is not typed again.
+pub(crate) fn type_to_seat(store: &Store, to: &str, text: &str, once: Option<&str>) -> Typed {
+    let mark = once.map(|k| format!(" [{k}]")).unwrap_or_default();
+    let (row, list) = whose_seat(store, to);
+    if !mark.is_empty() {
+        let log = match &row {
+            Some(id) => store.find_task(id).and_then(|t| t.section("Log")),
+            None => list.as_ref().and_then(|w| store.worklist(&w.id)).and_then(|w| w.section("Log")),
+        };
+        if log.is_some_and(|l| l.lines().any(|l| l.contains(TELL_UNSAYABLE) && l.ends_with(&mark))) {
+            return Typed::Unsayable;
+        }
+    }
+    let text = util::said_plainly(text);
+    let text = text.as_ref();
+    let unsayable = |why: &str| {
+        // The line reads as the end of a pending send-back, which this was not.
+        let owed = row.as_deref().and_then(|id| store.find_task(id)).is_some_and(|t| undelivered_reason(&t).is_some());
+        let then = match &row {
+            Some(id) => format!("`wsp show {id}` has the refusal; say what it needs to hear with `wsp tell {to} -`."),
+            None => format!("Say what it needs to hear with `wsp tell {to} -`."),
+        };
+        let u = crate::cmd_task::Unsaid { to, row: row.as_deref(), list: list.as_ref(), mark: &mark, then: &then };
+        crate::cmd_task::report_unsayable(store, &u, why);
+        if let Some(id) = row.as_deref().filter(|_| owed) {
+            note_tell_pending(store, id);
+        }
+        Typed::Unsayable
+    };
     if cfg!(test) {
         #[cfg(test)]
-        return crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().push((id.to_string(), text.to_string())));
+        {
+            // `wsp tell`'s own check of what it reads on stdin.
+            let refused = util::terminal_output(text).or_else(|| {
+                crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.get()).then(|| util::TERMINAL_OUTPUT.to_string())
+            });
+            if let Some(why) = refused {
+                return unsayable(&why);
+            }
+            crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().push((to.to_string(), text.to_string())));
+        }
+        return Typed::InTest;
     }
-    let Ok(exe) = wsp_base::util::self_exe() else { return };
+    let exe = match wsp_base::util::self_exe() {
+        Ok(exe) => exe,
+        Err(e) => return Typed::NoRun(e.to_string()),
+    };
     let child = wsp_base::calls::Command::new(exe)
-        .args(["tell", id, "-"])
+        .args(["tell", to, "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn();
     let mut child = match child {
         Ok(c) => c,
-        Err(e) => {
-            stamp(store, &format!("tell {id}: could not run `wsp tell` ({e})"));
-            return;
-        }
+        Err(e) => return Typed::NoRun(e.to_string()),
     };
-    if let Some(mut to) = child.stdin.take() {
+    if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        let _ = writeln!(to, "{text}");
+        let _ = writeln!(stdin, "{text}");
     }
     match child.wait_with_output() {
-        Ok(o) if o.status.success() => stamp(store, &format!("told {id}: it has the sentence")),
-        Ok(o) => stamp(store, &format!(
-            "told {id}: not delivered — {}",
-            util::truncate(String::from_utf8_lossy(&o.stderr).trim(), 120)
-        )),
-        Err(e) => stamp(store, &format!("told {id}: not delivered — {e}")),
+        Ok(o) if o.status.success() => Typed::Yes,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            if err.contains(util::TERMINAL_OUTPUT) {
+                return unsayable(&err);
+            }
+            Typed::No(util::truncate(err.trim(), 120))
+        }
+        Err(e) => Typed::No(e.to_string()),
     }
+}
+
+/// The row and the list a tell to `to` is about: `to` is a row, or a seat bound
+/// to one, or a verifier's seat, or a barrier check's, which has only a list.
+fn whose_seat(store: &Store, to: &str) -> (Option<String>, Option<Worklist>) {
+    let bound = || store.bindings().get(to).and_then(|b| b.get("task_id")?.as_str().map(str::to_string));
+    let verifying = || {
+        store.tasks_shared().iter()
+            .filter(|t| t.body.contains("## Verification"))
+            .find(|t| crate::verification::passes(t).iter().any(|p| p.pane.as_deref() == Some(to)))
+            .map(|t| t.id.clone())
+    };
+    let row = store
+        .find_task(to)
+        .map(|t| t.id)
+        .or_else(|| bound().filter(|id| store.find_task(id).is_some()))
+        .or_else(verifying);
+    let list = row.as_deref().and_then(|id| store.find_task(id)).and_then(|t| crate::cycle::list_of(store, &t));
+    let list = list.or_else(|| {
+        store.worklists().into_iter().find(|w| {
+            w.groups().iter().any(|g| crate::barrier::running(g).is_some_and(|c| c.pane.as_deref() == Some(to)))
+        })
+    });
+    (row, list)
 }
 
 // ---- a landed row left at doing ------------------------------------------
@@ -1844,7 +1943,7 @@ fn landed_at_doing(store: &Store, w: &Worklist, at: usize, pos: &Position) {
 /// The commit of a landing written below the newest send-back (or any landing,
 /// where there has been none): work that reached the trunk after the row was
 /// last told to go back to it.
-fn landed_since_sent_back(t: &Task) -> Option<String> {
+pub(crate) fn landed_since_sent_back(t: &Task) -> Option<String> {
     let log = t.section("Log")?;
     let lines: Vec<&str> = log.lines().collect();
     let from = lines.iter().rposition(|l| l.contains(crate::cycle::SENT_BACK)).map_or(0, |i| i + 1);
@@ -1855,6 +1954,10 @@ fn landed_since_sent_back(t: &Task) -> Option<String> {
 
 pub const TELL_PENDING: &str = "wsp: the sent-back reason did not reach its pane — typed when the seat reads idle";
 const TELL_DELIVERED: &str = "wsp: the sent-back reason reached its pane";
+
+/// The row's line for a send-back `wsp tell` refused as terminal output: the
+/// governor has it, and nothing is pending.
+pub const TELL_UNSAYABLE: &str = "wsp: the send-back was refused as terminal output, governor told";
 
 /// Records that the newest send-back could not be typed to the member's pane.
 pub fn note_tell_pending(store: &Store, id: &str) {
@@ -1875,7 +1978,7 @@ pub fn undelivered_reason(t: &Task) -> Option<String> {
             pending = false;
         } else if l.contains(TELL_PENDING) {
             pending = true;
-        } else if l.contains(TELL_DELIVERED) {
+        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) {
             pending = false;
         }
     }
@@ -1912,6 +2015,10 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
                 "{}: the send-back to {seat} is still pending in its backend — asked again next tick ({}s since it was sent back)",
                 t.id, waited.unwrap_or(0)
             ));
+            continue;
+        }
+        // Said to the governor where it was refused; a fresh seat would not help.
+        if told == crate::cmd_task::Told::Unsayable {
             continue;
         }
         if told == crate::cmd_task::Told::Yes {
@@ -2025,11 +2132,11 @@ pub fn landed(t: &Task) -> Option<String> {
 /// Whether the member's newest submission said it lands no commit: its last
 /// [`NOTHING_TO_LAND`] line is newer than its last [`READY`] one (`wsp-777`).
 ///
-/// **A `wsp: landed` line does not undo it.** The sweep records a branch that
-/// reached the trunk without `wsp land` — and a branch cut at the tip and never
-/// committed on is exactly that — so wsp-771's row carried a landed line at the
-/// trunk's own commit after it had said it had nothing. A commit the member
-/// really landed is placed by the reflog, which is asked first.
+/// **A `wsp: landed` line does not undo it.** The sweep once recorded a branch
+/// cut at the tip and never committed on, so wsp-771's row carried a landed line
+/// at the trunk's own commit after it had said it had nothing, and rows written
+/// then still do. A commit the member really landed is placed by the reflog,
+/// which is asked first.
 pub(crate) fn landed_nothing(t: &Task) -> bool {
     let Some(log) = t.section("Log") else { return false };
     let newest = log.lines().filter(|l| l.contains(NOTHING_TO_LAND) || sha_after(l, READY).is_some()).last();
@@ -2159,7 +2266,7 @@ fn skipped(store: &Store, w: &Worklist, at: usize, pos: &Position) {
         // marker keys both, so it hears this as often as the seat does.
         tell_member(store, &s.id, &format!(
             "wsp: {} is at {} but not on the trunk — {why} — so no verifier can start and the {} run \
-             waits on you. {} Never `wsp land` it or land by hand; if `wsp review` is refused, `wsp ask` about it. \
+             waits on you. {} Never `wsp land` it or land by hand; if `wsp submit` is refused, `wsp ask` about it. \
              If nothing has been recorded {} min from now and this seat is idle or gone, wsp lands \
              it for you when the rebase is clean, and flags the person when it is not.",
             s.id,
@@ -2223,6 +2330,148 @@ fn skipped(store: &Store, w: &Worklist, at: usize, pos: &Position) {
                     store.find_task(m).map(|t| t.status().as_str().to_string()).unwrap_or_default(),
                 ));
             }
+        }
+    }
+}
+
+// ---- a member the barrier waits on and this run will not start -----------
+
+/// The marker on such a member's `## Log` for what `cycle.log` and the
+/// person were last told about the run waiting on it. The list and group follow
+/// it: a row cut or moved to another place is a new wait there.
+const PARKED_WAIT: &str = "wsp: the run waits on this parked row:";
+
+/// The headline of the person's item about a member of `list` that is parked,
+/// unparked and still claimed, or claimed by another list's run, and what finds
+/// it again once the wait is over.
+fn parked_headline(row: &str, list: &str) -> String {
+    format!("the {list} run waits on {row} and will not start it")
+}
+
+/// A row parked while somebody held it and moved back to `todo` with the claim
+/// still held (`wsp park` releases nothing). The run starts a `todo` row only
+/// when nobody claims it. A claim or a start since the park is a new holder.
+fn unparked_but_claimed(store: &Store, id: &str, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> bool {
+    let Some(t) = store.find_task(id).filter(|t| t.status() == Status::Todo && claims.contains_key(&t.id)) else {
+        return false;
+    };
+    let log = t.section("Log").unwrap_or_default();
+    let last = log.lines().map(|l| undated(l.trim())).filter(|l| l.starts_with("parked: ") || fresh_start(l)).last();
+    last.is_some_and(|l| l.starts_with("parked: "))
+}
+
+/// The other list whose run started `id` and whose claim stands on it at
+/// `doing` (`wsp-946`: `wsp worklist add --also` keeps a row in two lists).
+/// A claim made by hand since that start is not the other list's. At `review`
+/// the run reads the row as its own member and says what it is owed.
+fn claimed_elsewhere(store: &Store, id: &str, list: &str, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> Option<String> {
+    let t = store.find_task(id).filter(|t| t.status() == Status::Doing && claims.contains_key(&t.id))?;
+    let log = t.section("Log").unwrap_or_default();
+    let owned = crate::cycle::OWNED;
+    let last = log.lines().map(|l| undated(l.trim())).filter(|l| l.starts_with(owned) || fresh_start(l)).last()?;
+    let by = last.strip_prefix(owned)?.split_whitespace().next()?;
+    (by != list).then(|| by.to_string())
+}
+
+/// Close the open items about this run's waiting members that `over` names.
+fn lapse_parked(store: &Store, list: &str, why: &str, over: impl Fn(&str) -> bool) {
+    use crate::message::{self, Party};
+    for m in store.messages().into_values().filter(|m| m.is_open() && m.from == Party::wsp()) {
+        let Some(row) = m.about.task() else { continue };
+        if m.title() == parked_headline(row, list) && over(row) {
+            let _ = message::lapse(store, &m.id, &Party::lapsed(), why);
+        }
+    }
+}
+
+/// Say, and ask the person about, a member of the current group that this run
+/// will not start: parked (`wsp-851`: cr-events-3 waited 116 min on one whose
+/// prerequisite had landed, and `cycle.log` said nothing), or at work for
+/// another list.
+///
+/// A member whose `after:` rows have all landed is said at once. One with no
+/// landed prerequisite is said once nothing else holds the group: every other
+/// member is parked too, or finished and verified. The row is not unparked
+/// here — a park is somebody's decision, and the person is given the verb.
+///
+/// A member unparked while its claim stands is not started either, and is said
+/// at once with the verb that ends the claim ([`unparked_but_claimed`]): nothing
+/// here ends a seat, so none is started beside one.
+///
+/// A member another list's run claimed ([`claimed_elsewhere`]) is said once
+/// nothing else holds the group, naming that list and the cut.
+///
+/// Once per reason and group, in `cycle.log` and to the person alike; a changed
+/// reason replaces the item, and a member the run no longer waits on this way
+/// has its item closed. The item is a question for the person, so it is in `wsp yours` and
+/// holds the group's barrier while it is open.
+fn parked_members(store: &Store, w: &Worklist, at: usize, pos: &Position) {
+    use crate::message::{self, About, Kind, Message, Party, Waiting};
+    let parked = |s: &worklist::Standing| s.settlement == worklist::Settlement::Open(Status::Parked);
+    let claims = store.claims();
+    let stranded = |s: &worklist::Standing| unparked_but_claimed(store, &s.id, &claims);
+    let elsewhere = |s: &worklist::Standing| claimed_elsewhere(store, &s.id, &w.id, &claims);
+    let waits = |s: &worklist::Standing| parked(s) || stranded(s) || elsewhere(s).is_some();
+    lapse_parked(store, &w.id, "the run no longer waits on it this way", |row| {
+        !pos.members.iter().any(|s| s.id == row && waits(s))
+    });
+    let tasks = store.tasks_shared();
+    let only_waiting = pos.members.iter().all(|s| waits(s) || (s.finished() && crate::cycle::verified(&tasks, &s.id)));
+    let mut repos = None;
+    for s in pos.members.iter().filter(|s| waits(s)) {
+        let stranded = stranded(s);
+        let elsewhere = elsewhere(s);
+        let Some(t) = store.find_task(&s.id) else { continue };
+        let (done, owed): (Vec<&str>, Vec<&str>) =
+            t.after.iter().map(String::as_str).partition(|o| crate::after::landed(store, &mut repos, o));
+        let due = parked(s) && !done.is_empty() && owed.is_empty();
+        if !stranded && !due && !only_waiting {
+            continue;
+        }
+        let prerequisite = if due {
+            format!("its prerequisite {} has landed", done.join(" "))
+        } else if !owed.is_empty() {
+            format!("its prerequisite {} has not landed", owed.join(" "))
+        } else {
+            "it names no prerequisite".to_string()
+        };
+        let log = t.section("Log").unwrap_or_default();
+        let reason = log.lines().filter_map(|l| undated(l.trim()).strip_prefix("parked: ")).last();
+        let why = match reason {
+            Some(r) => format!("{prerequisite}; parked: \"{}\"", util::truncate(r, 200)),
+            None => prerequisite,
+        };
+        let (state, why) = match &elsewhere {
+            Some(by) => ("claimed by another list", format!("the {by} run started it and holds the claim")),
+            None if stranded => ("unparked but still claimed", "the run starts a todo row only when nobody claims it".to_string()),
+            None => ("parked", why),
+        };
+        let place = format!("{PARKED_WAIT} {} group {at}:", w.id);
+        if !said_once_per_reason(store, &s.id, &place, &format!("{place} {state}, {why}")) {
+            continue;
+        }
+        let cut = format!("`wsp worklist cut {} {} --why \"…\"` takes it out of the group.", w.id, s.id);
+        let verbs = match stranded {
+            _ if elsewhere.is_some() => cut,
+            true => format!(
+                "`wsp despawn {row}` ends the seat that holds it and the run then starts it (`wsp release {row}` where \
+                 no seat is left to end); {cut}",
+                row = s.id
+            ),
+            false => format!(
+                "`wsp unpark {row}` puts it back to todo and the run starts it once nobody claims it (`wsp despawn {row}` \
+                 ends a seat still holding it); {cut}",
+                row = s.id
+            ),
+        };
+        stamp(store, &format!("{} group {at}: waits on {}: {state}, {why}. {verbs}", w.id, s.id));
+        lapse_parked(store, &w.id, "the reason the run waits on it changed", |row| row == s.id);
+        let text = format!("{}\n\nGroup {at}: {why}.\n\n{verbs}", parked_headline(&s.id, &w.id));
+        let q = Message::question(Party::wsp(), Kind::Note, &text, Waiting::new("", &s.id))
+            .about(About::Task(s.id.clone()))
+            .for_the_person();
+        if let Err(e) = message::raise(store, &q) {
+            stamp(store, &format!("{} group {at}: the wait on {} could not be raised to the person: {e}", w.id, s.id));
         }
     }
 }
@@ -2540,6 +2789,7 @@ fn a_new_wait(line: &str) -> bool {
         || line.contains(crate::cycle::RESEAT_ASKED)
         || line.starts_with(READY)
         || line.starts_with(LANDED)
+        || line.starts_with("parked: ")
 }
 
 /// One `## Log` line with its date taken off, which is what a reader compares.
@@ -2859,6 +3109,49 @@ impl Seats for Absent {
         }]);
         store.save_worklist(&w).unwrap();
         w
+    }
+
+    /// `wsp-933`: terminal output reaches the member cleaned.
+    #[test]
+    fn terminal_output_told_to_a_member_arrives_cleaned() {
+        let (_env, store) = scratch("member-cleaned");
+        member(&store, "m-1", Status::Doing);
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        tell_member(&store, "m-1", "the land failed:\nRebasing (1/2)\rRebasing (2/2)\r\x1b[31merror:\x1b[0m could not apply");
+        let told = crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(told, vec![("m-1".to_string(), "the land failed:\nerror: could not apply".to_string())]);
+    }
+
+    /// `wsp-933`: a refused tell goes to the governor once, is on the row, and
+    /// the tick's retry leaves it; a send-back already pending stays pending.
+    #[test]
+    fn a_refused_tell_to_a_member_is_reported_once_and_not_retried() {
+        let (_env, store) = scratch("member-refused");
+        member(&store, "m-1", Status::Doing);
+        list(&store, &["m-1"], "claude");
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        crate::cycle::tests::TOLD.with(|t| t.borrow_mut().clear());
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(true));
+        tell_member(&store, "cpd-1", "finish, or say what is left");
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(false));
+        retry_undelivered_tells(&store, &crate::cycle::tests::Blind);
+        assert!(crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow().is_empty()));
+        let governed = crate::cycle::tests::TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(governed.iter().filter(|l| l.contains("cpd-1") && l.contains("NOT told")).count(), 1, "{governed:?}");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(t.section("Log").unwrap().matches(TELL_UNSAYABLE).count(), 1);
+        assert!(undelivered_reason(&t).is_none(), "nothing is left to retry");
+
+        // A pending send-back is still owed after another sentence is refused.
+        let mut t = store.find_task("m-1").unwrap();
+        t.log(&format!("{} the rebase", crate::cycle::SENT_BACK));
+        store.save_task(&t).unwrap();
+        note_tell_pending(&store, "m-1");
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(true));
+        tell_member(&store, "m-1", "another sentence");
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(false));
+        assert!(undelivered_reason(&store.find_task("m-1").unwrap()).is_some());
     }
 
     pub fn member(store: &Store, id: &str, status: Status) {
@@ -4504,6 +4797,124 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         );
     }
 
+    /// A row with no commit of its own (a retro): its branch was cut at the
+    /// trunk tip and only kept level with it. No land is recorded, and its
+    /// verifier is handed no commit.
+    #[test]
+    fn a_member_that_committed_nothing_records_no_land_and_has_no_commit_to_verify() {
+        let (env, store) = scratch("nocommit");
+        let repo = repo(&env, &store);
+        crate::testkit::repo(&repo);
+        git_in(&repo, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        git_in(&repo, &["checkout", "--quiet", "-b", "m-1"]);
+        git_in(&repo, &["checkout", "--quiet", "master"]);
+        git_in(&repo, &["commit", "--quiet", "--allow-empty", "-m", "another row's work"]);
+        git_in(&repo, &["checkout", "--quiet", "m-1"]);
+        git_in(&repo, &["merge", "--quiet", "--ff-only", "master"]);
+        git_in(&repo, &["checkout", "--quiet", "master"]);
+        let mut t = Task::new("m-1", "m-1");
+        t.project = Some("p".into());
+        t.set_status(Status::Review);
+        store.save_task(&t).unwrap();
+        list(&store, &["m-1"], "claude");
+
+        tick(&store, &Fake::empty(), &mut Pass::new());
+
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(commit_of(&t), None, "{}", row_log(&store, "m-1"));
+        assert!(crate::check::target(&store, &t, None).is_err(), "no diff to hand a verifier");
+        assert!(crate::verifier_packet::build(&store, &t).is_none());
+    }
+
+    /// A row whose legs or pieces all had trees of their own has no commit made
+    /// on its branch, only the join. Landed by hand, it still records its tip.
+    #[test]
+    fn a_member_whose_work_arrived_by_a_join_records_its_own_tip() {
+        for part in ["m-1.a", "m-1-2"] {
+            let (env, store) = scratch("joined");
+            let repo = repo(&env, &store);
+            crate::testkit::repo(&repo);
+            git_in(&repo, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+            git_in(&repo, &["branch", "m-1"]);
+            git_in(&repo, &["checkout", "--quiet", "-b", part, "m-1"]);
+            git_in(&repo, &["commit", "--quiet", "--allow-empty", "-m", "the part's work"]);
+            git_in(&repo, &["checkout", "--quiet", "m-1"]);
+            git_in(&repo, &["merge", "--quiet", "--no-edit", part]);
+            git_in(&repo, &["branch", "--quiet", "-D", part]);
+            git_in(&repo, &["checkout", "--quiet", "master"]);
+            git_in(&repo, &["merge", "--quiet", "--ff-only", "m-1"]);
+            let sha = git_in(&repo, &["rev-parse", "m-1"]);
+            let mut t = Task::new("m-1", "m-1");
+            t.project = Some("p".into());
+            t.set_status(Status::Review);
+            store.save_task(&t).unwrap();
+            list(&store, &["m-1"], "claude");
+
+            tick(&store, &Fake::empty(), &mut Pass::new());
+
+            let t = store.find_task("m-1").unwrap();
+            assert_eq!(landed(&t), Some(sha), "{part}: {}", row_log(&store, "m-1"));
+        }
+    }
+
+    /// Two roots: the row's branch in the first is level with its trunk, and its
+    /// work is a commit on the second's branch of the same name.
+    #[cfg(test)] // `testkit::repo` is engine's dev-dependency
+    fn work_in_a_second_repo(env: &util::Isolated, store: &Store) -> (std::path::PathBuf, String) {
+        let first = env.path("repo");
+        let other = env.path("other");
+        for dir in [&first, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            crate::testkit::repo(dir);
+            git_in(dir, &["commit", "--quiet", "--allow-empty", "-m", &format!("first of {}", dir.display())]);
+            git_in(dir, &["branch", "m-1"]);
+        }
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![first.display().to_string(), other.display().to_string()];
+        store.save_project(&p).unwrap();
+        git_in(&other, &["checkout", "--quiet", "m-1"]);
+        git_in(&other, &["commit", "--quiet", "--allow-empty", "-m", "the member's work"]);
+        git_in(&other, &["checkout", "--quiet", "master"]);
+        let sha = git_in(&other, &["rev-parse", "m-1"]);
+        let mut t = Task::new("m-1", "m-1");
+        t.project = Some("p".into());
+        t.set_status(Status::Review);
+        t.log(&format!("{READY} {sha} on m-1"));
+        store.save_task(&t).unwrap();
+        list(store, &["m-1"], "claude");
+        (other, sha)
+    }
+
+    #[test]
+    fn a_commit_on_another_repos_branch_is_not_recorded_at_the_first_trunk_and_is_what_is_verified() {
+        let (env, store) = scratch("otherrepo");
+        let (other, sha) = work_in_a_second_repo(&env, &store);
+        let w = store.worklists().remove(0);
+
+        let pos = worklist::position(&store, &w, Reading::Landed);
+        assert!(pos.members[0].ready && !pos.members[0].finished(), "{:?}", pos.members);
+        unrecorded_landing(&store, &w, 1, &pos);
+
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(landed(&t), None, "{}", row_log(&store, "m-1"));
+        let tg = crate::check::target(&store, &t, None).unwrap();
+        assert_eq!(tg.sha, sha);
+        assert_eq!(tg.repo.canonicalize().unwrap(), other.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn a_landing_in_a_second_repo_records_that_repos_commit() {
+        let (env, store) = scratch("otherlanded");
+        let (other, sha) = work_in_a_second_repo(&env, &store);
+        git_in(&other, &["merge", "--quiet", "--ff-only", "m-1"]);
+
+        tick(&store, &Fake::empty(), &mut Pass::new());
+
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(landed(&t), Some(sha.clone()), "{}", row_log(&store, "m-1"));
+        assert_eq!(crate::check::target(&store, &t, None).unwrap().sha, sha);
+    }
+
     /// A member whose branch is still ahead has no landing to record, and
     /// recording one would invent a commit. This is the guard that keeps the
     /// repair a reading rather than a guess — and the run is told to land it,
@@ -4529,7 +4940,7 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         tick(&store, &Fake::empty(), &mut Pass::new());
         assert!(key(&store, "m-1").is_none(), "there is no landing to record");
         assert!(
-            governed().iter().any(|g| g.contains("`wsp review m-1`") && !g.contains("`wsp land m-1`")),
+            governed().iter().any(|g| g.contains("`wsp submit m-1`") && !g.contains("`wsp land m-1`")),
             "and the run is told to land it instead: {:?}",
             governed()
         );
@@ -4562,13 +4973,13 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         );
         let gov = governed();
         assert_eq!(gov.len(), 1, "and told: {gov:?}");
-        assert!(gov[0].contains("`wsp review m-1`") && !gov[0].contains("`wsp land m-1`"), "{}", gov[0]);
+        assert!(gov[0].contains("`wsp submit m-1`") && !gov[0].contains("`wsp land m-1`"), "{}", gov[0]);
         // `wsp-226`: and the member, on its own pane, because a governor does
         // not relay and the member is the one who can land.
         let told = member_told();
         assert_eq!(told.len(), 1, "the member is told too: {told:?}");
         assert_eq!(told[0].0, "m-1", "on its own pane: {told:?}");
-        assert!(told[0].1.contains("`wsp review m-1`") && !told[0].1.contains("`wsp land m-1`"), "with the line that moves it: {}", told[0].1);
+        assert!(told[0].1.contains("`wsp submit m-1`") && !told[0].1.contains("`wsp land m-1`"), "with the line that moves it: {}", told[0].1);
 
         // `wsp-338`: said once per reason, in the log as to the seat — a line a
         // minute for the same wait was the retro-8 noise.
@@ -4608,7 +5019,7 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
             // One status line per tick at most, and never two that disagree.
             assert!(lines.len() <= 1, "tick {n}: one line for the row, not two: {lines:?}");
             assert!(!lines.iter().any(|l| l.contains("nothing was started for it")), "tick {n}: the repair's twin line is gone: {lines:?}");
-            let ordered = lines.iter().filter(|l| l.contains("ends with `wsp review m-1`")).count();
+            let ordered = lines.iter().filter(|l| l.contains("ends with `wsp submit m-1`")).count();
             assert_eq!(ordered, usize::from(n == 0), "tick {n}: the order is given once: {lines:?}");
             assert!(member_told().is_empty(), "tick {n}: nothing holds m-1, so nothing is sent to it");
             let gov = governed();
@@ -4680,7 +5091,7 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert_eq!(status.len(), 1, "the status once: {lines:#?}");
         assert!(status[0].contains("m-1 is at done with 10 commits not on master"), "the one state it has: {}", status[0]);
         assert!(!lines.iter().any(|l| l.contains("is at review")), "never a second, contradicting state: {lines:#?}");
-        assert!(lines.iter().filter(|l| l.contains("ends with `wsp review m-1`")).count() <= 1, "the order at most once");
+        assert!(lines.iter().filter(|l| l.contains("ends with `wsp submit m-1`")).count() <= 1, "the order at most once");
         let gov = governed();
         assert_eq!(gov.len(), 2, "the seat told twice in all, no seat and the refusal: {gov:#?}");
         let refused = lines.iter().find(|l| l.contains("could not land it")).expect("the refusal is logged");
@@ -5031,6 +5442,230 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
             "{:?}",
             stamped()
         );
+    }
+
+    /// A group of `m-1` and `m-2`, verified, and `m-3`, parked on `after`.
+    fn held_by_a_parked_member(store: &Store, after: &[&str]) {
+        for id in ["m-1", "m-2"] {
+            member(store, id, Status::Review);
+            crate::verification::record(store, id, crate::verification::State::Holds, "it holds", None, None).unwrap();
+        }
+        let mut t = Task::new("m-3", "m-3");
+        t.set_status(Status::Parked);
+        t.after = after.iter().map(|a| a.to_string()).collect();
+        t.log("parked: comes back when p-1 has landed");
+        store.save_task(&t).unwrap();
+        list(store, &["m-1", "m-2", "m-3"], "claude");
+    }
+
+    fn said_of_the_parked() -> Vec<String> {
+        stamped().into_iter().filter(|l| l.contains("waits on m-3: parked")).collect()
+    }
+
+    fn items(store: &Store) -> Vec<String> {
+        crate::message::for_the_person(store).into_iter().filter(|m| m.about.task() == Some("m-3")).map(|m| m.text).collect()
+    }
+
+    /// `wsp-851`: the third member is parked on a prerequisite that has landed.
+    /// One line and one item on the first tick, neither again until it changes.
+    #[test]
+    fn a_member_parked_on_a_landed_prerequisite_is_said_and_asked_once() {
+        let (_env, store) = scratch("parkedlanded");
+        member(&store, "p-1", Status::Doing);
+        held_by_a_parked_member(&store, &["p-1"]);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        let said = said_of_the_parked();
+        assert!(said.len() == 1 && said[0].contains("p-1 has not landed"), "{said:?}");
+
+        let mut p = store.find_task("p-1").unwrap();
+        p.log(&format!("{LANDED} c9a5c581639b54db01dbb88ff344c8892baca5e7 on master"));
+        p.set_status(Status::Review);
+        store.save_task(&p).unwrap();
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        let said = said_of_the_parked();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("its prerequisite p-1 has landed") && said[0].contains("comes back when"), "{}", said[0]);
+        let asked = items(&store);
+        assert!(asked.len() == 1 && asked[0].contains("p-1 has landed") && asked[0].contains("wsp unpark m-3"), "{asked:?}");
+
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert!(said_of_the_parked().is_empty(), "not again until it changes");
+        assert_eq!(items(&store), asked);
+        assert_eq!(store.find_task("m-3").unwrap().status(), Status::Parked, "the person decides");
+    }
+
+    /// `wsp-851`: no prerequisite at all. One item naming the row and the verbs,
+    /// closed once `wsp unpark` has moved it, and raised again on a new park.
+    #[test]
+    fn a_group_held_only_by_a_parked_member_asks_the_person_once_and_unpark_closes_it() {
+        let (_env, store) = scratch("parkedalone");
+        held_by_a_parked_member(&store, &[]);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert_eq!(said_of_the_parked().len(), 1);
+        let asked = items(&store);
+        assert!(
+            asked.len() == 1 && asked[0].contains("it names no prerequisite") && asked[0].contains("wsp unpark m-3")
+                && asked[0].contains("wsp worklist cut run m-3"),
+            "{asked:?}"
+        );
+
+        let args = crate::base::args::Args::synth("unpark", &["m-3"], &[]);
+        assert_eq!(crate::cmd_task::unpark(&store, &args), 0);
+        assert_eq!(store.find_task("m-3").unwrap().status(), Status::Todo);
+        assert_eq!(crate::cmd_task::unpark(&store, &args), 1, "only a parked row");
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+
+        let mut t = store.find_task("m-3").unwrap();
+        t.set_status(Status::Parked);
+        t.log("parked: comes back when p-1 has landed");
+        store.save_task(&t).unwrap();
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert_eq!(items(&store).len(), 1, "a new park is a new wait");
+    }
+
+    /// `wsp-851`: a seat that parked its own row still holds the claim when the
+    /// person is asked; letting go leaves the question open.
+    #[test]
+    fn a_parked_member_is_still_asked_about_once_its_claim_is_released() {
+        let (_env, store) = scratch("parkedclaim");
+        held_by_a_parked_member(&store, &[]);
+        store.set_claim("m-3", serde_json::json!({ "workspace": "cpd-1" }));
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        let asked = items(&store);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+
+        assert!(store.clear_claim("m-3"));
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert_eq!(items(&store), asked);
+    }
+
+    /// `wsp-851`: a seat standing idle on the row it parked keeps the claim
+    /// through `wsp unpark`, so the run does not start it: said and asked once,
+    /// naming `wsp despawn`, and closed when the claim has ended.
+    #[test]
+    fn a_member_unparked_while_still_claimed_is_said_and_asked_about() {
+        let (_env, store) = scratch("parkedstranded");
+        held_by_a_parked_member(&store, &[]);
+        store.set_claim("m-3", serde_json::json!({ "workspace": "cpd-1" }));
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        tick(&store, &idle, &mut Pass::new());
+        assert_eq!(items(&store).len(), 1);
+        stamped();
+
+        let args = crate::base::args::Args::synth("unpark", &["m-3"], &[]);
+        assert_eq!(crate::cmd_task::unpark(&store, &args), 0);
+        for _ in 0..3 {
+            tick(&store, &idle, &mut Pass::new());
+        }
+        let said: Vec<String> = stamped().into_iter().filter(|l| l.contains("waits on m-3: unparked")).collect();
+        assert!(said.len() == 1 && said[0].contains("wsp despawn m-3"), "{said:?}");
+        let asked = items(&store);
+        assert!(asked.len() == 1 && asked[0].contains("wsp despawn m-3"), "{asked:?}");
+        assert!(store.claims().contains_key("m-3"), "nothing here ends the seat");
+
+        assert!(store.clear_claim("m-3"));
+        tick(&store, &idle, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+    }
+
+    /// `wsp-851`: the cut the notice offers moves the row to a group of its
+    /// own; once the run is there it waits on it again, and says so again.
+    #[test]
+    fn a_parked_member_cut_into_a_later_group_is_said_again_there() {
+        let (_env, store) = scratch("parkedcut");
+        held_by_a_parked_member(&store, &[]);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert_eq!(said_of_the_parked().len(), 1);
+
+        let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "not this group")]);
+        assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+
+        let mut w = store.worklist("run").unwrap();
+        let mut groups = w.groups();
+        groups[0].verdict = "passed".into();
+        w.set_groups(&groups);
+        store.save_worklist(&w).unwrap();
+        stamped();
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        let said = said_of_the_parked();
+        assert!(said.len() == 1 && said[0].starts_with("run group 2:"), "{said:?}");
+        let asked = items(&store);
+        assert!(asked.len() == 1 && asked[0].contains("Group 2:"), "{asked:?}");
+    }
+
+    /// `wsp-946`: the third member is in `other` too, and that run started it.
+    /// Said and asked once, naming the list and the cut; the item closes when
+    /// the cut takes the member out of the group.
+    #[test]
+    fn a_group_held_by_a_member_claimed_by_another_list_is_said_once_until_cut() {
+        let (_env, store) = scratch("claimedelsewhere");
+        for id in ["m-1", "m-2"] {
+            member(&store, id, Status::Review);
+            crate::verification::record(&store, id, crate::verification::State::Holds, "it holds", None, None).unwrap();
+        }
+        let mut t = Task::new("m-3", "m-3");
+        t.set_status(Status::Doing);
+        t.log(&format!("{} other group 1", crate::cycle::OWNED));
+        store.save_task(&t).unwrap();
+        let mut other = list(&store, &["m-3"], "claude");
+        other.id = "other".into();
+        store.save_worklist(&other).unwrap();
+        list(&store, &["m-1", "m-2", "m-3"], "claude");
+        claim(&store, "m-3", "cpd-1");
+        let seats = Fake::new(&[("cpd-1", Some(State::Working))]);
+        stamped();
+
+        for _ in 0..3 {
+            tick(&store, &seats, &mut Pass::new());
+        }
+        let said: Vec<String> = stamped().into_iter().filter(|l| l.contains("waits on m-3")).collect();
+        assert!(
+            said.len() == 1 && said[0].starts_with("run group 1:") && said[0].contains("the other run")
+                && said[0].contains("wsp worklist cut run m-3"),
+            "{said:?}"
+        );
+        let asked = items(&store);
+        assert!(
+            asked.len() == 1 && asked[0].contains("the other run") && asked[0].contains("wsp worklist cut run m-3"),
+            "{asked:?}"
+        );
+
+        let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "other has it")]);
+        assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+        tick(&store, &seats, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+    }
+
+    /// `wsp-946`: while another member is still going the group does not wait on
+    /// the claimed one alone, and a claim that ends closes the item.
+    #[test]
+    fn a_member_claimed_by_another_list_is_asked_about_only_when_it_alone_holds_the_group() {
+        let (_env, store) = scratch("claimedalone");
+        member(&store, "m-1", Status::Doing);
+        let mut t = Task::new("m-3", "m-3");
+        t.set_status(Status::Doing);
+        t.log(&format!("{} other group 1", crate::cycle::OWNED));
+        store.save_task(&t).unwrap();
+        list(&store, &["m-1", "m-3"], "claude");
+        claim(&store, "m-1", "cpd-2");
+        claim(&store, "m-3", "cpd-1");
+        let seats = Fake::new(&[("cpd-1", Some(State::Working)), ("cpd-2", Some(State::Working))]);
+        tick(&store, &seats, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+
+        set_status(&store, "m-1", Status::Review);
+        crate::verification::record(&store, "m-1", crate::verification::State::Holds, "it holds", None, None).unwrap();
+        tick(&store, &seats, &mut Pass::new());
+        assert_eq!(items(&store).len(), 1);
+
+        assert!(store.clear_claim("m-3"));
+        tick(&store, &seats, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
     }
 
     /// **A verifier that blocked is named as the block, not as a missing

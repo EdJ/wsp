@@ -166,7 +166,7 @@
 //! in the reassuring direction gets ignored, and one that is wrong in the
 //! alarming direction gets ignored too.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -199,9 +199,9 @@ pub const LANDING: &str = "A row ends with its own agent's `wsp land`, which reb
      done by hand.";
 
 /// What a member of a group wsp runs is told instead of [`LANDING`]: it does not
-/// land. `wsp review` is its whole last step, and the verifier that reads its
+/// land. `wsp submit` is its whole last step, and the verifier that reads its
 /// tree lands it on a hold.
-pub const READY_FLOW: &str = "A row in a run wsp runs ends with `wsp review`, which records the commit it is \
+pub const READY_FLOW: &str = "A row in a run wsp runs ends with `wsp submit`, which records the commit it is \
      ready at and does not land: a verifier reads your tree, and its `wsp verified --holds` lands the row \
      (rebased on the trunk, checks rerun where the trunk moved). A block sends the row back with nothing on the \
      trunk. Never `wsp land` it yourself, and never land by hand.";
@@ -209,15 +209,15 @@ pub const READY_FLOW: &str = "A row in a run wsp runs ends with `wsp review`, wh
 /// Which way a row ends, the one fact every text about ending reads (`wsp-379`).
 ///
 /// A member of a group wsp runs a verifier for (`Placing::run`) ends with
-/// `wsp review` and never lands: the verifier's `--holds` does. A row in no such
+/// `wsp submit` and never lands: the verifier's `--holds` does. A row in no such
 /// run lands itself, then reviews. The banner, the packet's work order and the
 /// sentences wsp says about a member that did not end properly all ask this,
 /// so no two of them can tell the same row opposite things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
-    /// A member of a verified run: `wsp review` ends it, the verifier lands it.
+    /// A member of a verified run: `wsp submit` ends it, the verifier lands it.
     Verified,
-    /// Any other row: its own `wsp land`, then `wsp review`.
+    /// Any other row: its own `wsp land`, then `wsp submit`.
     Own,
 }
 
@@ -243,7 +243,7 @@ impl Flow {
     /// The `tree` row of the banner.
     pub fn tree(self) -> &'static str {
         match self {
-            Flow::Verified => "your own, and it is the whole project — commit freely; `wsp review` marks it ready and a verifier lands it, and `git show master:<path>` reads the trunk",
+            Flow::Verified => "your own, and it is the whole project — commit freely; `wsp submit` marks it ready and a verifier lands it, and `git show master:<path>` reads the trunk",
             Flow::Own => "your own, and it is the whole project — commit freely; `wsp land` puts it on the trunk, and `git show master:<path>` reads it",
         }
     }
@@ -252,12 +252,12 @@ impl Flow {
     pub fn order_end(self, task: &str) -> String {
         match self {
             Flow::Verified => format!(
-                "Then commit and end with `wsp review {task} \"...\"` (or `-` and the summary on stdin): \
+                "Then commit and end with `wsp submit {task}`, its exit written to `$WSP_EXIT` as the packet's `Your exit` says: \
                  never `wsp land` it, the verifier that reads your tree lands it."
             ),
             Flow::Own => format!(
-                "Then commit, run `wsp land {task}`, and end with `wsp review {task} \"...\"` \
-                 (or `-` and the summary on stdin): the land alone leaves the row waiting."
+                "Then commit, run `wsp land {task}`, and end with `wsp submit {task}`, its exit written to `$WSP_EXIT` as \
+                 the packet's `Your exit` says: the land alone leaves the row waiting."
             ),
         }
     }
@@ -266,7 +266,7 @@ impl Flow {
     pub fn owes(self, id: &str) -> String {
         match self {
             Flow::Verified => format!(
-                "Its work is not recorded ready: it commits what is left in its tree and ends with `wsp review {id}` \
+                "Its work is not recorded ready: it commits what is left in its tree and ends with `wsp submit {id}` \
                  again, and wsp starts the verifier on that. The verifier lands it, never the member."
             ),
             Flow::Own => format!(
@@ -745,8 +745,9 @@ pub fn strays(repo: &Path, whose: &dyn Fn(&str) -> Whose) -> Vec<Stray> {
 
 /// [`ahead`], less a branch whose tip a landing line on its row covers: a PR
 /// merged by squash or rebase leaves the tip off the trunk (`wsp-513`). The
-/// stale and gc decisions ask this; a commit past that tip is work again.
-fn unlanded(repo: &Path, onto: &str, branch: &str) -> Vec<String> {
+/// stale and gc decisions ask this, as do [`holding`] and the build-output
+/// sweep; a commit past that tip is work again.
+pub fn unlanded(repo: &Path, onto: &str, branch: &str) -> Vec<String> {
     let commits = ahead(repo, onto, branch);
     if !commits.is_empty() && merged_by_note(repo, branch) {
         return Vec::new();
@@ -1339,6 +1340,125 @@ pub fn discard(
     Tree::Removed { path, kept: remove(&w.repo, &w.dir).kept }
 }
 
+/// The file in a tree's git directory (so never in the tree) naming the
+/// untracked paths its check steps created, a `step<TAB>path` line each.
+const CHECK_WROTE: &str = "wsp-check-wrote";
+
+fn check_wrote_file(dir: &Path) -> Option<PathBuf> {
+    git(dir, &["rev-parse", "--absolute-git-dir"]).map(|d| PathBuf::from(d.trim()).join(CHECK_WROTE))
+}
+
+/// Path → the step that created it, as [`note_check_wrote`] left it.
+fn check_wrote(file: &Path) -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    text.lines().filter_map(|l| l.split_once('\t')).map(|(step, path)| (path.to_string(), step.to_string())).collect()
+}
+
+/// The untracked paths of a tree, as `git status` spells them, or `None` where
+/// git cannot be read: an empty set would say that nothing was there before a
+/// step. It takes no index lock: it is asked around every check step, beside a
+/// seat's commits.
+pub fn untracked_paths(dir: &Path) -> Option<BTreeSet<String>> {
+    untracked_in(dir, "all")
+}
+
+fn untracked_in(dir: &Path, mode: &str) -> Option<BTreeSet<String>> {
+    let mode = format!("--untracked-files={mode}");
+    let out = git(dir, &["--no-optional-locks", "status", "--porcelain", &mode])?;
+    Some(out.lines().filter_map(|l| l.strip_prefix("?? ")).map(|p| p.trim().to_string()).collect())
+}
+
+/// Records what the check step `step` created in `dir`: untracked after it and
+/// not `before` it (`wsp-848`). An entry whose path was gone by then is dropped.
+/// Where either reading failed, nothing is recorded: the member's own files
+/// would be taken for the step's.
+pub fn note_check_wrote(dir: &Path, step: &str, before: Option<&BTreeSet<String>>) {
+    let (Some(before), Some(after)) = (before, untracked_paths(dir)) else { return };
+    let Some(file) = check_wrote_file(dir) else { return };
+    let mut wrote = check_wrote(&file);
+    wrote.retain(|path, _| before.contains(path));
+    for path in after.difference(before) {
+        wrote.insert(path.clone(), step.replace(['\t', '\n'], " "));
+    }
+    if wrote.is_empty() {
+        let _ = std::fs::remove_file(file);
+        return;
+    }
+    let text: String = wrote.iter().map(|(path, step)| format!("{step}\t{path}\n")).collect();
+    let _ = std::fs::write(file, text);
+}
+
+/// How many names one line of a send-back lists before it counts the rest.
+const NAMED: usize = 8;
+
+fn capped(names: &[&str]) -> String {
+    let mut out = names.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > NAMED {
+        out.push_str(&format!(" and {} more", names.len() - NAMED));
+    }
+    out
+}
+
+/// What to call a path a check step created: the outermost directory over it
+/// that holds nothing tracked (`dirs`, as `git status` collapses them) and none
+/// of the member's `own` paths, else the path itself.
+fn named_as<'a>(path: &'a str, dirs: &BTreeSet<String>, own: &BTreeSet<&str>) -> &'a str {
+    // `git status` quotes a path with a space in it, and not its directory.
+    let bare = path.trim_matches('"');
+    let Some(top) = dirs.iter().map(|d| d.trim_matches('"')).find(|d| d.ends_with('/') && bare.starts_with(d)) else {
+        return path;
+    };
+    bare.match_indices('/')
+        .map(|(i, _)| &bare[..=i])
+        .filter(|d| d.len() >= top.len())
+        .find(|d| !own.range::<&str, _>(*d..).next().is_some_and(|o| o.starts_with(d)))
+        .unwrap_or(path)
+}
+
+/// What to say of a dirty tree some of whose paths a check step created: what
+/// to do, then what else is uncommitted, then whose the rest are. A directory
+/// the checks made is named once, and each list is capped: a build directory is
+/// thousands of files. `None` where none of them is a check's.
+fn check_wrote_said(dir: &Path) -> Option<String> {
+    let wrote = check_wrote(&check_wrote_file(dir)?);
+    let mut theirs: Vec<(&str, &str)> = Vec::new();
+    let mut own: Vec<String> = Vec::new();
+    for (code, path) in dirty_files(dir) {
+        match wrote.get_key_value(&path).filter(|_| code == "??") {
+            Some((path, step)) => theirs.push((path, step)),
+            None => own.push(path),
+        }
+    }
+    if theirs.is_empty() {
+        return None;
+    }
+    let dirs = untracked_in(dir, "normal").unwrap_or_default();
+    let owned: BTreeSet<&str> = own.iter().map(|p| p.trim_matches('"')).collect();
+    let mut steps_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (path, step) in theirs {
+        steps_of.entry(named_as(path, &dirs, &owned)).or_default().insert(step);
+    }
+    let mut by_steps: BTreeMap<BTreeSet<&str>, Vec<&str>> = BTreeMap::new();
+    for (name, steps) in steps_of {
+        by_steps.entry(steps).or_default().push(name);
+    }
+    let mut out = String::from(
+        "\n  do not commit what a check step wrote: look, delete what it wrote, and have it write under $WSP_SCRATCH; then `wsp submit` again",
+    );
+    if !own.is_empty() {
+        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        out.push_str(&format!("\n  also uncommitted, and no check's — commit what is work (`wsp commit-help`): {}", capped(&own)));
+    }
+    for (steps, mut names) in by_steps {
+        // Directories first, so loose files never count one of them away.
+        names.sort_by_key(|n| !n.ends_with('/'));
+        let s = if steps.len() == 1 { "" } else { "s" };
+        let steps = steps.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("\n  written by check step{s} {steps}, not your work: {}", capped(&names)));
+    }
+    Some(out)
+}
+
 /// Whether a tree has anything uncommitted, tracked or not.
 fn dirty(dir: &Path) -> bool {
     uncommitted(dir) > 0
@@ -1414,6 +1534,21 @@ pub fn ahead(repo: &Path, trunk_branch: &str, branch: &str) -> Vec<String> {
     git(repo, &["log", "--format=%h %s", &format!("{trunk_branch}..{branch}")])
         .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
         .unwrap_or_default()
+}
+
+/// Whether the row's work ever reached `branch`, by its reflog: a commit made on
+/// it, or a leg or piece of `row` ([`own_part`]) joined into it, which may be a
+/// fast-forward that makes no commit there. A branch cut and never committed on
+/// has only its creation, and the fast-forwards and rebases that keep it level
+/// with the trunk add no work of its own.
+pub fn committed_on(repo: &Path, branch: &str, row: &[&str]) -> bool {
+    const MADE: [&str; 4] = ["commit", "cherry-pick", "revert", "am"];
+    git(repo, &["reflog", "show", "--format=%gs", &format!("refs/heads/{branch}")]).is_some_and(|said| {
+        said.lines().any(|l| {
+            l.split([':', ' ']).next().is_some_and(|action| MADE.contains(&action))
+                || l.strip_prefix("merge ").and_then(|m| m.split_once(':')).is_some_and(|(from, _)| own_part(from, row))
+        })
+    })
 }
 
 /// What each landed branch put on the trunk, read back off the trunk's reflog.
@@ -2297,11 +2432,11 @@ fn holding(w: &Where, by_a_run: bool, ready: Option<&str>) -> Vec<String> {
         out.push(format!("uncommitted work in {} — `wsp commit-help` first", util::contract(&w.dir)));
     }
     if let Some(branch) = w.on() {
-        match ahead(&w.trunk, &w.branch, &branch).len() {
+        match unlanded(&w.trunk, &w.branch, &branch).len() {
             0 => {}
             n => out.push(match (by_a_run, ready) {
                 (true, Some(sha)) => format!("{} not on {} — ready at {}; a verifier lands it", n_commits(n), w.branch, &sha[..sha.len().min(10)]),
-                (true, None) => format!("{} not on {} — `wsp review` marks it ready; a verifier lands it", n_commits(n), w.branch),
+                (true, None) => format!("{} not on {} — `wsp submit` marks it ready; a verifier lands it", n_commits(n), w.branch),
                 _ => format!("{} not on {} — `wsp land {}`?", n_commits(n), w.branch, w.task),
             }),
         }
@@ -2330,8 +2465,11 @@ pub fn ready_from(store: &Store, task: &str, cwd: &Path) -> Result<Option<(Strin
         return Ok(None);
     }
     if dirty(&w.dir) {
+        if let Some(said) = check_wrote_said(&w.dir) {
+            return Err(format!("{} is not clean, so there is no commit to be ready at{said}", util::contract(&w.dir)));
+        }
         return Err(format!(
-            "{} has uncommitted work — commit it (`wsp commit-help`), then `wsp review` again: a verifier reads the tree at the commit you are ready at",
+            "{} has uncommitted work — commit it (`wsp commit-help`), then `wsp submit` again: a verifier reads the tree at the commit you are ready at",
             util::contract(&w.dir)
         ));
     }
@@ -2368,22 +2506,79 @@ pub fn rebase_ready(store: &Store, task: &str) -> Prepared {
     let Some(branch) = w.on() else { return Prepared::Unchanged };
     let tree = util::contract(&w.dir);
     if dirty(&w.dir) {
+        if let Some(said) = check_wrote_said(&w.dir) {
+            return Prepared::Refused(format!("wsp: {tree} is not clean, so the rebase onto {} could not be made{said}", w.branch));
+        }
         return Prepared::Refused(format!(
-            "wsp: {tree} has uncommitted work, so the rebase onto {} could not be made — commit it (`wsp commit-help`), then `wsp review` again",
+            "wsp: {tree} has uncommitted work, so the rebase onto {} could not be made — commit it (`wsp commit-help`), then `wsp submit` again",
             w.branch
         ));
     }
-    if git_ok(&w.dir, &["merge-base", "--is-ancestor", &w.branch, "HEAD"]).is_ok() {
+    // Nothing of its own to rebase: a row whose work is in another repository
+    // is ready at that commit, and moving this tree would name the trunk's.
+    if git_ok(&w.dir, &["merge-base", "--is-ancestor", &w.branch, "HEAD"]).is_ok()
+        || ahead(&w.dir, &w.branch, "HEAD").is_empty()
+    {
         return Prepared::Unchanged;
+    }
+    if let Some(said) = merge_refusal(&w.dir, &w.branch, &[&w.task, &branch], "wsp submit") {
+        return Prepared::Refused(format!("wsp: {said}"));
     }
     if let Err(e) = rebase_onto(&w.dir, &w.branch) {
         let said = abort_rebase(&w.dir, &w.branch, &e);
-        return Prepared::Refused(format!("wsp: {said}\nresolve it in {tree}, then `wsp review` again"));
+        return Prepared::Refused(format!("wsp: {said}\nresolve it in {tree}, then `wsp submit` again"));
     }
     match git(&w.dir, &["rev-parse", "HEAD"]) {
         Some(head) => Prepared::Rebased { head: head.trim().to_string(), branch },
         None => Prepared::Unchanged,
     }
+}
+
+/// What sends back a branch holding a merge to keep ([`brings_history`]) once
+/// `onto` has moved past it, or `None` for any other branch and for one that
+/// already contains `onto`. `git rebase` replays a merge's commits one by one
+/// and drops the merge, so such a branch is never rebased: its author merges
+/// `onto` in, and the land is then a fast-forward. `again` is the verb that
+/// follows.
+fn merge_refusal(dir: &Path, onto: &str, row: &[&str], again: &str) -> Option<String> {
+    if git_ok(dir, &["merge-base", "--is-ancestor", onto, "HEAD"]).is_ok() {
+        return None;
+    }
+    if !brings_history(dir, onto, row) {
+        return None;
+    }
+    Some(format!(
+        "{onto} moved past this branch, which holds a merge commit, so it was not rebased: a rebase drops the merge\n\
+         wsp: in {}: `git merge {onto}`, resolve what conflicts, commit, then `{again}` again. Do not run `git rebase {onto}`",
+        util::contract(dir)
+    ))
+}
+
+/// Whether the branch holds a merge past `onto` that brings in other history,
+/// which a rebase would lose. The merges that join `row`'s own leg and piece
+/// branches back are not ones: a branch holding only those is a linear one to
+/// every land, and rebased as one.
+fn brings_history(dir: &Path, onto: &str, row: &[&str]) -> bool {
+    git(dir, &["log", "--merges", "--format=%s", &format!("{onto}..HEAD")])
+        .is_some_and(|merges| !merges.lines().all(|subject| joins_own(subject, row)))
+}
+
+/// Whether a merge commit's subject says it joined a leg or a piece of the row
+/// into it ([`own_part`]). Read off the subject git writes, since the joined
+/// branch is deleted once it is merged.
+fn joins_own(subject: &str, row: &[&str]) -> bool {
+    subject.strip_prefix("Merge branch '").and_then(|s| s.split('\'').next()).is_some_and(|b| own_part(b, row))
+}
+
+/// Whether `branch` is a leg (`<row>.<leg>`) or a piece (`<row>-<n>`) of the row.
+/// `row` is every name the row goes by: its id, and its branch where a
+/// renumbering left them apart.
+fn own_part(branch: &str, row: &[&str]) -> bool {
+    row.iter().any(|row| {
+        let Some(rest) = branch.strip_prefix(row) else { return false };
+        rest.strip_prefix('.').is_some_and(|leg| !leg.is_empty())
+            || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// How many times a rebase is tried when git refuses it for a lock held by
@@ -2695,11 +2890,19 @@ fn land_task(store: &Store, w: &Where, mode: Mode) -> Result<Landed, Refusal> {
 
     let remote = shared_remote(store, &w.task);
     let result = landing(store, || {
-        // Rebase first, so what reaches the trunk is a fast-forward and the
-        // trunk can never gain a merge commit from here. This is also where two
+        // Rebase first, so what reaches the trunk is a fast-forward and no
+        // merge commit is ever made here. This is also where two
         // agents who edited one file meet, which is the arrangement working
         // rather than failing.
-        if mode != Mode::FastForward {
+        // A branch already containing the trunk with a merge to keep is not
+        // rebased at all: git would replay, and so drop, that merge.
+        let keeps = !rebase_in_progress(&w.dir)
+            && git_ok(&w.dir, &["merge-base", "--is-ancestor", &w.branch, "HEAD"]).is_ok()
+            && brings_history(&w.dir, &w.branch, &[&w.task, &on]);
+        if mode != Mode::FastForward && !keeps {
+            if let Some(said) = merge_refusal(&w.dir, &w.branch, &[&w.task, &on], "wsp land") {
+                return Ok(Err(Refusal::RebaseConflict(said)));
+            }
             if let Err(e) = rebase_onto(&w.dir, &w.branch) {
                 let said = if mode == Mode::ForRun {
                     abort_rebase(&w.dir, &w.branch, &e)
@@ -2724,6 +2927,9 @@ fn land_task(store: &Store, w: &Where, mode: Mode) -> Result<Landed, Refusal> {
                 return Ok(Err(r));
             }
         }
+        // The trunk before the land. Not `<tip>~N`: that walks first parents
+        // only, and overshoots where the commits landed hold a merge.
+        let before = git(&w.trunk, &["rev-parse", &w.branch]).map(|s| s.trim().to_string());
         // `--ff-only` in the trunk rather than a push: the trunk is a checked-out
         // working tree, and this is the one form of update that refuses rather
         // than silently overwriting a file somebody has open there.
@@ -2744,9 +2950,9 @@ fn land_task(store: &Store, w: &Where, mode: Mode) -> Result<Landed, Refusal> {
             }
             return Ok(Err(Refusal::NotFastForward(msg)));
         }
-        Ok(Ok(landed))
+        Ok(Ok((landed, before)))
     });
-    let landed = match result {
+    let (landed, base) = match result {
         Ok(Ok(l)) => l,
         Ok(Err(refusal)) => return Err(refusal),
         Err(e) => return Err(Refusal::NotFastForward(e)),
@@ -2756,7 +2962,9 @@ fn land_task(store: &Store, w: &Where, mode: Mode) -> Result<Landed, Refusal> {
     // of the commit procedure, and it is the check that has caught a wrong
     // commit twice — a fifth file riding along, invisible to `git diff --cached`
     // because that compares against HEAD as it was when you staged.
-    let files: Vec<String> = git(&w.trunk, &["show", "--stat", "--format=", &format!("{}~{}..{}", w.branch, landed.len(), w.branch)])
+    let files: Vec<String> = base
+        .as_ref()
+        .and_then(|b| git(&w.trunk, &["show", "--stat", "--format=", &format!("{b}..{}", w.branch)]))
         .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
         .unwrap_or_default();
 
@@ -2774,9 +2982,8 @@ fn land_task(store: &Store, w: &Where, mode: Mode) -> Result<Landed, Refusal> {
     // `--ff-only`, and naming the trunk is what a reader checking the claim
     // will compare against.
     let sha = git(&w.trunk, &["rev-parse", &on]).map(|s| s.trim().to_string()).unwrap_or_default();
-    // The commit before the ones that landed, so `wsp check` can read which
-    // paths this landing changed (`wsp-324`).
-    let base = git(&w.trunk, &["rev-parse", &format!("{sha}~{}", landed.len())]).map(|b| b.trim().to_string());
+    // `base`, the commit before the ones that landed, is so `wsp check` can read
+    // which paths this landing changed (`wsp-324`).
     if !sha.is_empty() {
         if let Some(mut t) = store.find_task(&w.task) {
             let line = format!("{} {sha} on {on}", crate::log::LANDED);
@@ -2948,7 +3155,7 @@ fn still_wants_review(status: Option<crate::model::Status>, task: &str) -> Optio
     use crate::model::Status::*;
     match status? {
         Inbox | Todo | Doing | Blocked | Parked => {
-            Some(format!("landed, not finished: end the row with `wsp review {task} \"...\"`"))
+            Some(format!("landed, not finished: end the row with `wsp submit {task}`"))
         }
         Review | Done => None,
     }
@@ -3080,7 +3287,7 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
                 }
                 Err(Refusal::Raced(said)) => Verdict::Blocked(format!(
                     "wsp: the hold could not land {task}: it lost the race to the shared remote {} times — {said}; nothing was landed, \
-                     `wsp review` again when the remote settles",
+                     `wsp submit` again when the remote settles",
                     races + 1
                 )),
                 Err(Refusal::NotFastForward(_)) if moved(&w) => continue,
@@ -3093,7 +3300,7 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
         if rebases == ROUNDS {
             return Verdict::Blocked(format!(
                 "wsp: {} moved {ROUNDS} times while its checks ran — the trunk is moving faster than they finish, so nothing was landed; \
-                 `wsp review` again when it settles",
+                 `wsp submit` again when it settles",
                 w.branch
             ));
         }
@@ -3101,12 +3308,15 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
         if dirty(&w.dir) {
             return Verdict::Dirty(dirty_refusal(&tree, &dirty_files(&w.dir)));
         }
+        if let Some(said) = merge_refusal(&w.dir, &w.branch, &[&w.task, &w.on().unwrap_or_default()], "wsp submit") {
+            return Verdict::Blocked(format!("wsp: {said}"));
+        }
         let old_head = git(&w.dir, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
         let old_base = git(&w.dir, &["merge-base", &w.branch, "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
         if let Err(e) = rebase_onto(&w.dir, &w.branch) {
             let said = abort_rebase(&w.dir, &w.branch, &e);
             return Verdict::Blocked(format!(
-                "wsp: {} moved since the rebase and the rebase does not apply: {said}\nresolve it in {tree}, then `wsp review` again",
+                "wsp: {} moved since the rebase and the rebase does not apply: {said}\nresolve it in {tree}, then `wsp submit` again",
                 w.branch
             ));
         }
@@ -3121,7 +3331,7 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
             Rerun::Unplanned(why) => {
                 return Verdict::Blocked(format!(
                     "wsp: {} moved and the rebase pulled in {} path(s), but the checks it can affect could not be planned: {why} — nothing was landed; \
-                     `wsp review` again once that is fixed",
+                     `wsp submit` again once that is fixed",
                     w.branch,
                     pulled_in.len()
                 ))
@@ -3247,7 +3457,7 @@ mod tests {
     fn a_land_on_a_row_still_being_worked_names_wsp_review_last() {
         use crate::model::Status;
         let line = still_wants_review(Some(Status::Doing), "wsp-9").unwrap();
-        assert!(line.contains("`wsp review wsp-9 ") && line.is_ascii(), "{line}");
+        assert!(line.contains("`wsp submit wsp-9`") && line.is_ascii(), "{line}");
         assert_eq!(still_wants_review(Some(Status::Review), "wsp-9"), None, "already reviewed");
         assert_eq!(still_wants_review(Some(Status::Done), "wsp-9"), None);
         assert_eq!(still_wants_review(None, "wsp-9"), None, "not in the store");
@@ -3360,6 +3570,122 @@ mod tests {
         assert!(said.contains("is as it was"), "{said}");
         assert!(!said.contains("a sibling of the main checkout"), "not the hook's line: {said}");
         assert!(!git(&wt, &["status"]).unwrap().contains("rebase in progress"), "left mid-rebase");
+    }
+
+    /// A branch holding a merge commit lands by fast-forward while it contains
+    /// the trunk; once the trunk moves past it, it is sent back to merge, and a
+    /// linear branch is still sent to rebase.
+    #[test]
+    fn a_merge_row_the_trunk_moved_past_is_told_to_merge_and_keeps_its_merge() {
+        let env = util::isolated("co-mergerow");
+        let dir = lane(&env, "p", "p-001");
+        let store = Store::open();
+        let tree = checkout_dir(&dir, "p-001");
+        ensure(&dir, &tree, "p-001", "master").unwrap();
+        let commit = |at: &Path, file: &str, text: &str| {
+            std::fs::write(at.join(file), text).unwrap();
+            run(at, &["add", file]);
+            run(at, &["commit", "--quiet", "-m", text]);
+        };
+        let head = |at: &Path| git(at, &["rev-parse", "HEAD"]).unwrap();
+        run(&tree, &["checkout", "--quiet", "-b", "side"]);
+        commit(&tree, "side.txt", "side");
+        run(&tree, &["checkout", "--quiet", "p-001"]);
+        commit(&tree, "shared.txt", "mine");
+        run(&tree, &["merge", "--quiet", "--no-ff", "-m", "merge side", "side"]);
+        commit(&dir, "shared.txt", "theirs");
+
+        let before = head(&tree);
+        let Prepared::Refused(said) = rebase_ready(&store, "p-001") else { panic!("not sent back") };
+        assert!(said.contains("`git merge master`") && said.contains("Do not run `git rebase master`"), "{said}");
+        let w = pick(vec![dir.clone()], "p-001").unwrap();
+        for mode in [Mode::Rebase, Mode::ForRun] {
+            let Err(r) = land_task(&store, &w, mode) else { panic!("landed") };
+            assert!(r.text().contains("`git merge master`"), "{}", r.text());
+        }
+        let Verdict::Blocked(said) = land_verdict(&store, "p-001") else { panic!("not blocked") };
+        assert!(said.contains("`git merge master`") && !said.contains("--continue"), "{said}");
+        assert_eq!(head(&tree), before, "the branch was moved");
+
+        assert!(git_ok(&tree, &["merge", "--quiet", "master"]).is_err(), "a conflict to resolve");
+        commit(&tree, "shared.txt", "both");
+        let merged = head(&tree);
+        assert!(land_task(&store, &w, Mode::Rebase).is_ok());
+        assert_eq!(head(&dir), merged, "a fast-forward, merges kept");
+
+        // A linear branch the trunk moved past into a conflict.
+        commit(&tree, "shared.txt", "mine again");
+        commit(&dir, "shared.txt", "theirs again");
+        let Prepared::Refused(said) = rebase_ready(&store, "p-001") else { panic!("not sent back") };
+        assert!(said.contains("`git rebase master`") && !said.contains("git merge"), "{said}");
+    }
+
+    /// A row whose only merges joined its own legs and pieces is rebased as a
+    /// linear one is, once the trunk moves past it.
+    #[test]
+    fn a_row_with_joined_legs_and_pieces_is_rebased_and_lands() {
+        let env = util::isolated("co-joinrow");
+        let dir = lane(&env, "p", "p-001");
+        let store = Store::open();
+        let tree = checkout_dir(&dir, "p-001");
+        ensure(&dir, &tree, "p-001", "master").unwrap();
+        let commit = |at: &Path, file: &str| {
+            std::fs::write(at.join(file), file).unwrap();
+            run(at, &["add", file]);
+            run(at, &["commit", "--quiet", "-m", file]);
+        };
+        // Two siblings joined as `leg_tree::join` does, their branches deleted.
+        let join = |round: &str| {
+            let names = [format!("p-001.{round}"), "p-001-2".to_string()];
+            for name in &names {
+                run(&tree, &["checkout", "--quiet", "-b", name, "p-001"]);
+                commit(&tree, &format!("{name}-{round}.txt"));
+                run(&tree, &["checkout", "--quiet", "p-001"]);
+            }
+            for name in &names {
+                run(&tree, &["merge", "--quiet", "--no-edit", name]);
+                run(&tree, &["branch", "--quiet", "-D", name]);
+            }
+            let merges = git(&tree, &["rev-list", "--merges", "master..HEAD"]).unwrap();
+            assert!(!merges.trim().is_empty(), "no merge to rebase over");
+        };
+        let rebased = |before: &str| {
+            assert!(git_ok(&dir, &["merge-base", "--is-ancestor", before, "HEAD"]).is_ok());
+            assert_eq!(git(&dir, &["rev-list", "--merges", &format!("{before}..HEAD")]).unwrap().trim(), "");
+        };
+        let trunk_moves = |file: &str| {
+            commit(&dir, file);
+            git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        };
+
+        join("a");
+        let before = trunk_moves("one.txt");
+        assert!(matches!(rebase_ready(&store, "p-001"), Prepared::Rebased { .. }), "not rebased");
+        let w = pick(vec![dir.clone()], "p-001").unwrap();
+        assert!(land_task(&store, &w, Mode::Rebase).is_ok());
+        rebased(&before);
+
+        join("b");
+        let before = trunk_moves("two.txt");
+        let Verdict::Landed { landed, .. } = land_verdict(&store, "p-001") else { panic!("not landed") };
+        assert_eq!(landed.base.as_deref(), Some(before.as_str()));
+        rebased(&before);
+
+        // The trunk unmoved: `wsp land` still flattens the joins.
+        for (round, mode) in [("c", Mode::Rebase), ("d", Mode::ForRun)] {
+            join(round);
+            let before = git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+            assert!(land_task(&store, &w, mode).is_ok());
+            rebased(&before);
+        }
+
+        // A holds verdict on an unmoved trunk fast-forwards them as they are,
+        // and the base and diffstat across those merges start at the trunk.
+        join("e");
+        let before = git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let Verdict::Landed { landed, .. } = land_verdict(&store, "p-001") else { panic!("not landed") };
+        assert_eq!(landed.base.as_deref(), Some(before.as_str()));
+        assert!(!landed.files.iter().any(|f| f.contains("d-d.txt")), "{:?}", landed.files);
     }
 
     /// `wsp-571`: an `index.lock` held for a moment is waited out, not a
@@ -4753,10 +5079,20 @@ mod tests {
 
         assert!(stale(&dir, &|_| false, &passed).is_empty(), "no note: the branch still holds work");
         assert_eq!(foresee(&dir, &tree, "master").kept.as_deref(), Some("p-001"));
+        let warned = || holding(&pick(vec![dir.clone()], "p-001").unwrap(), false, None);
+        assert_eq!(warned(), ["1 commit not on master — `wsp land p-001`?"]);
 
         let mut t = store.find_task("p-001").unwrap();
         t.log(&format!("{} abc on master · since def {} {tip}", crate::log::LANDED, crate::lands::MERGED));
         store.save_task(&t).unwrap();
+
+        assert!(warned().is_empty(), "a squash-merged tip was warned about: {:?}", warned());
+        // A commit past the noted tip is work again.
+        std::fs::write(tree.join("more.txt"), "more\n").unwrap();
+        run(&tree, &["add", "."]);
+        run(&tree, &["commit", "--quiet", "-m", "more"]);
+        assert_eq!(warned(), ["2 commits not on master — `wsp land p-001`?"]);
+        run(&tree, &["reset", "--quiet", "--hard", &tip]);
 
         let found = stale(&dir, &|_| false, &passed);
         assert_eq!(found.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Landed]);

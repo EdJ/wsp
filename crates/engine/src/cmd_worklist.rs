@@ -620,7 +620,14 @@ pub fn add(store: &Store, args: &Args) -> i32 {
     if let Some(code) = settle_other_lists(store, args, &mut w, &members, ordinal, why.as_deref()) {
         return code;
     }
+    // `wsp-859`: said, and logged where the barrier and the governor read.
+    let same_file = same_file_pairs(store, &groups[ordinal - 1].members, &members);
+    for line in same_file_lines(&same_file) {
+        w.log(&format!("same file in group {ordinal}: {line}"));
+    }
     save(store, &mut w, &groups, "add", &format!("add {}", members.join(" ")));
+    warn_same_file(&w.id, ordinal, &same_file);
+    warn_merge_rows(store, &w, &members);
 
     if args.json() {
         println!("{}", worklist_json(store, &w));
@@ -768,6 +775,51 @@ fn resolve_members(store: &Store, typed: &[String]) -> Result<Vec<String>, i32> 
         }
     }
     Ok(out)
+}
+
+/// `wsp-859`, the plan-side half of `wsp-068`'s rule: members of one group
+/// touch disjoint files. A pair in `group` with at least one of `incoming`,
+/// each with the files both rows name ([`crate::duplicate::shared_files`], the
+/// same reading of a row's prose as a follow-up's "covers <file>"). A pair
+/// that was in the group already is not said again.
+///
+/// A warning and not a refusal: a file named is a file the row expects to
+/// touch, not one it will, and two rows may name one file and edit far parts
+/// of it. The second to land is what pays, with a rebase.
+fn same_file_pairs(store: &Store, group: &[String], incoming: &[String]) -> Vec<(String, String, Vec<String>)> {
+    let tasks: Vec<crate::model::Task> = group.iter().filter_map(|m| store.task(m)).collect();
+    let mut out = Vec::new();
+    for (i, a) in tasks.iter().enumerate() {
+        for b in &tasks[i + 1..] {
+            if !incoming.contains(&a.id) && !incoming.contains(&b.id) {
+                continue;
+            }
+            let files = crate::duplicate::shared_files(a, b);
+            if !files.is_empty() {
+                out.push((a.id.clone(), b.id.clone(), files));
+            }
+        }
+    }
+    out
+}
+
+/// What [`same_file_pairs`] found, a line a pair: `a ~ b both name f`.
+fn same_file_lines(pairs: &[(String, String, Vec<String>)]) -> Vec<String> {
+    pairs.iter().map(|(a, b, files)| format!("{a} ~ {b} both name {}", files.join(", "))).collect()
+}
+
+/// The warning, on stderr, once the edit is saved: which pair and which file,
+/// and the move that keeps the rule.
+fn warn_same_file(list: &str, ordinal: usize, pairs: &[(String, String, Vec<String>)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    eprintln!("wsp: warning — group {ordinal} of `{list}` has rows naming one file; members of one group touch disjoint files (wsp-068):");
+    for line in same_file_lines(pairs) {
+        eprintln!("     {line}");
+    }
+    let (_, second, _) = &pairs[0];
+    eprintln!("     the second to land is sent back on a rebase conflict — `wsp worklist mv {list} {second} --after {ordinal}` runs it in the group after");
 }
 
 /// Refuse a member the list already holds, naming where it is.
@@ -1191,7 +1243,13 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
         return code;
     }
     w.log(&format!("{id} → group {at}{} · by {}", if fresh { " (new)" } else { "" }, crate::cmd_message::caller(store)));
+    // `wsp-859`: a fresh group holds only this row, so only a join can pair.
+    let same_file = if fresh { Vec::new() } else { same_file_pairs(store, &groups[at - 1].members, std::slice::from_ref(&id)) };
+    for line in same_file_lines(&same_file) {
+        w.log(&format!("same file in group {at}: {line}"));
+    }
     save(store, &mut w, &groups, "mv", &format!("mv {id} to group {at}"));
+    warn_same_file(&w.id, at, &same_file);
 
     if args.json() {
         println!("{}", worklist_json(store, &w));
@@ -3648,6 +3706,10 @@ pub fn show(store: &Store, args: &Args) -> i32 {
     // know it was never stated.
     println!("{}  {}", p.dim(&util::pad("under", 8)), home_line(&p, &w.id, worklist::home(store, &w).as_ref()));
     println!("{}  {}", p.dim(&util::pad("outputs", 8)), crate::outputs::line(&w));
+    // `wsp-866`: where a merge row reads the push go it must not ask for.
+    if let Some(said) = crate::merge_row::push_line(&w.section("Overview").unwrap_or_default()) {
+        println!("{}  {said}", p.dim(&util::pad("push", 8)));
+    }
     if let Some(u) = &w.for_user {
         println!("{}  for {u}", p.dim(&util::pad("for", 8)));
     }
@@ -3991,6 +4053,12 @@ const HELD: &str = "held —";
 /// The same, for a pause. Its own mark, so a hold written before a park reads
 /// back as the hold and not as the reason somebody paused.
 const PARKED: &str = "parked —";
+
+/// Whether the newest hold names `cause: env`: what held it is not the work
+/// (`wsp-557`). A check's `cause:` line is folded into the logged reason.
+pub fn held_on_env(w: &Worklist) -> bool {
+    last_logged(w, HELD).is_some_and(|said| said.contains("cause: env "))
+}
 
 fn last_logged(w: &Worklist, mark: &str) -> Option<String> {
     last_entry(w, mark).map(|(_, said, _)| said)
@@ -5262,19 +5330,6 @@ fn go_with(
     let mut groups = w.groups();
     let resuming = matches!(shut, Some((Gate::Held, _)));
 
-    // wsp-375: **the last barrier is where the list's outputs are due.** wsp
-    // writes the effort report, the work report is composed if the check did
-    // not put its own, and a declared output still missing holds the barrier.
-    if let Some((Gate::After(at), _)) = &shut {
-        if *at == groups.len() && !groups.is_empty() {
-            if let Err(miss) = crate::outputs::at_last_barrier(store, &w, &said, args.has("dry-run")) {
-                eprintln!("wsp: the last barrier of `{}` holds — declared output(s) missing: {}", w.id, miss.join(", "));
-                eprintln!("     in {} · a member-sourced output is written by that member; `wsp worklist output {} rm <name>` takes one off", crate::outputs::dir(&w.id).display(), w.id);
-                return 1;
-            }
-        }
-    }
-
     // Which barrier was crossed, taken from the gate rather than from the
     // ordinal. Starting a list crosses none: the groups a freshly-started list
     // has already "passed" are work that was finished before it existed, and
@@ -5289,6 +5344,19 @@ fn go_with(
         (Some((Gate::Held, _)), _) => pos.at.filter(|_| pos.at_barrier()),
         _ => None,
     };
+
+    // wsp-375: **the last barrier is where the list's outputs are due.** wsp
+    // writes the effort report, the work report is composed if the check did
+    // not put its own, and a declared output still missing holds the barrier.
+    // Asked of the barrier crossed, so a `go` from a hold on it is held the
+    // same (`wsp-951`): the close wsp runs next does not ask again.
+    if crossed == Some(groups.len()) {
+        if let Err(miss) = crate::outputs::at_last_barrier(store, &w, &said, args.has("dry-run")) {
+            eprintln!("wsp: the last barrier of `{}` holds — declared output(s) missing: {}", w.id, miss.join(", "));
+            eprintln!("     in {} · a member-sourced output is written by that member; `wsp worklist output {} rm <name>` takes one off", crate::outputs::dir(&w.id).display(), w.id);
+            return 1;
+        }
+    }
 
     // How much of the list was already finished before anybody started it.
     // A draft has no barriers behind its groups, so its position is the first
@@ -5422,7 +5490,15 @@ fn go_with(
         // it read, and a settlement written after that read is lost with it
         // (`wsp-326`'s first automatic pass left its check reading `running`).
         if let Some(n) = crossed {
+            // A `followup --next` has already put its group behind this one;
+            // the check was ordered on the list without it.
+            let ordered = groups.len() - usize::from(said_as == crate::barrier::State::Next);
+            crate::cycle::tell_gate_taken(store, &w.id, &groups[..ordered], n, true, &said);
             crate::barrier::settle(store, &w.id, n, said_as);
+            // Before the poke too: the close it starts reads the list's report.
+            if n == groups.len() {
+                crate::outputs::after_last_pass(store, &w);
+            }
         }
         crate::cycle::poke_list(store, &w.id, "go", crossed);
     }
@@ -6102,6 +6178,7 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
     // The check on the barrier the run stands at, if one is open, held it —
     // or was overruled by whoever did. Its seat is ended by the tick.
     if let Some(at) = pos.at {
+        crate::cycle::tell_gate_taken(store, &w.id, &groups, at, false, &said);
         crate::barrier::settle(store, &w.id, at, crate::barrier::State::Holds);
     }
     crate::cycle::poke_list(store, &w.id, "hold", None);
@@ -6576,7 +6653,7 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
     println!(
         "  {}",
         p.dim(&format!(
-            "wsp starts and verifies them, and a fresh check reads the group once they land — finish with `wsp review {row} -`"
+            "wsp starts and verifies them, and a fresh check reads the group once they land — finish with `wsp submit {row}`"
         ))
     );
     if !ending.is_empty() {
@@ -6724,26 +6801,81 @@ fn refuse_round(store: &Store, w: Worklist, at: usize, row: &str, prior: &str, m
     1
 }
 
-/// Every follow-up the list's log records: the check row that added it, and
-/// the rows it attached.
+/// One follow-up as the list's log records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUp {
+    /// The check row that added it.
+    pub by: String,
+    /// The rows it attached.
+    pub rows: Vec<String>,
+    /// The rows an `--anyway` went ahead of: each covers one of `rows`
+    /// already, and none was attached.
+    pub named: Vec<String>,
+}
+
+/// A row id as a log line spells one: a slug, a dash and a number.
+fn id_shaped(word: &str) -> bool {
+    word.rsplit_once('-').is_some_and(|(slug, n)| {
+        !slug.is_empty()
+            && slug.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Every follow-up the list's log records. Two lines are read:
+/// `<row> holds|passes: <ids> · …`, which attached them, and
+/// `<row>: anyway: <id> ~ <other> (<status>): <why>; … · <reason>`
+/// ([`log_anyway`]), whose words after the ids are prose.
 ///
 /// **The log and not a field on the group**, because the log is where the
 /// verb's record has to be anyway (naming the row that added it), and a
 /// second copy is a copy that can disagree. Read by member id rather than by
 /// ordinal, so a group renumbered by an edit ahead of it is still found.
-pub fn followups(w: &Worklist) -> Vec<(String, Vec<String>)> {
+pub fn follow_up_records(w: &Worklist) -> Vec<FollowUp> {
     let log = w.section("Log").unwrap_or_default();
-    log.lines()
+    let mut out: Vec<FollowUp> = Vec::new();
+    let lines = log
+        .lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
         .filter_map(|l| l.split_once(' ').map(|(_, rest)| rest.trim()))
-        .filter_map(|rest| rest.strip_prefix(FOLLOWUP))
-        .filter_map(|rest| {
-            let (head, tail) = rest.split_once(':')?;
-            let row = head.split_whitespace().next()?.to_string();
-            let ids = tail.split(" · ").next()?.split_whitespace().map(str::to_string).collect();
-            Some((row, ids))
-        })
-        .collect()
+        .filter_map(|rest| rest.strip_prefix(FOLLOWUP));
+    for rest in lines {
+        let Some((head, tail)) = rest.split_once(':') else { continue };
+        let Some(by) = head.split_whitespace().next() else { continue };
+        let add = |into: &mut Vec<String>, id: &str| {
+            if !into.iter().any(|x| x == id) {
+                into.push(id.to_string());
+            }
+        };
+        let (mut rows, mut named) = (Vec::new(), Vec::new());
+        match tail.trim_start().strip_prefix("anyway:") {
+            Some(found) => {
+                let words: Vec<&str> = found.split_whitespace().collect();
+                for pair in words.windows(3).filter(|p| p[1] == "~" && id_shaped(p[0]) && id_shaped(p[2])) {
+                    add(&mut rows, pair[0]);
+                    add(&mut named, pair[2]);
+                }
+                // The line that attached these rows is ahead of this one: what
+                // was gone ahead of is said there, not as a second follow-up.
+                if let Some(f) = out.iter_mut().rev().find(|f| f.by == by && rows.iter().all(|r| f.rows.contains(r))) {
+                    named.iter().for_each(|n| add(&mut f.named, n));
+                    continue;
+                }
+            }
+            None => tail.split_whitespace().take_while(|w| id_shaped(w)).for_each(|w| add(&mut rows, w)),
+        }
+        if !rows.is_empty() {
+            out.push(FollowUp { by: by.to_string(), rows, named });
+        }
+    }
+    out
+}
+
+/// [`follow_up_records`] as the check row that added each and the rows it
+/// attached.
+pub fn followups(w: &Worklist) -> Vec<(String, Vec<String>)> {
+    follow_up_records(w).into_iter().map(|f| (f.by, f.rows)).collect()
 }
 
 /// The check row whose follow-ups a group already holds, if any: the group's
@@ -7431,6 +7563,18 @@ fn size_gate(store: &Store, args: &Args, ids: &[String], verb: &str) -> Option<i
     }
 }
 
+/// A merge or hand-off row put in `w` or planned with it (`wsp-866`): the legs
+/// that ask its decisions first, and the list's `Push:` line, where either is
+/// missing. A warning, never a refusal.
+fn warn_merge_rows(store: &Store, w: &Worklist, ids: &[String]) {
+    let overview = w.section("Overview").unwrap_or_default();
+    for t in ids.iter().filter_map(|id| store.find_task(id)).filter(|t| t.status().is_open()) {
+        for line in crate::merge_row::planning(&t, &w.id, &overview) {
+            eprintln!("{line}");
+        }
+    }
+}
+
 /// `wsp worklist size-check [warn|refuse|off]`: the mode the size check runs in,
 /// and with a word, sets it. With none, says the mode and how many rows each
 /// signal has caught, off the `size-check` events.
@@ -7532,6 +7676,7 @@ pub fn status(store: &Store, args: &Args) -> i32 {
                 if let Some(code) = size_gate(store, args, &members, "planned") {
                     return code;
                 }
+                warn_merge_rows(store, &w, &members);
                 w.set_planned();
             } else {
                 w.set_status(WorklistStatus::Draft);
@@ -8371,6 +8516,70 @@ mod tests {
         store.worklist(id).expect("the list").groups()
     }
 
+    fn list_log(store: &Store, id: &str) -> String {
+        store.worklist(id).expect("the list").section("Log").unwrap_or_default()
+    }
+
+    const HOST_TCP: &str = "Likely files: crates/wire/src/host_tcp.rs (the accept loop).";
+
+    /// `wsp-859`: two rows naming one file put in one group, by `add --group`
+    /// or by `mv --group`, are warned and logged with the file and both rows.
+    /// A warning, not a refusal: the edit goes through.
+    #[test]
+    fn rows_naming_one_file_put_in_one_group_are_warned_with_the_file_and_both_rows() {
+        let (_env, store) = running("same-file");
+        row_with(&store, "o-1", HOST_TCP);
+        row_with(&store, "o-2", "Done when: crates/wire/src/host_tcp.rs reads the port from the config.");
+        row_with(&store, "o-3", HOST_TCP);
+        assert_eq!(run(&store, &["new", "sf", "Same file"]), 0);
+        no_outputs(&store, "sf");
+        assert_eq!(run(&store, &["add", "sf", "o-1"]), 0);
+        assert_eq!(flagged(&store, &["add", "sf", "o-2"], &[("group", "1")]), 0, "warned, not refused");
+        assert_eq!(groups_of(&store, "sf")[0].members, vec!["o-1", "o-2"]);
+        let log = list_log(&store, "sf");
+        assert!(log.contains("same file in group 1: o-1 ~ o-2 both name crates/wire/src/host_tcp.rs"), "{log}");
+
+        assert_eq!(run(&store, &["add", "sf", "o-3"]), 0);
+        assert_eq!(flagged(&store, &["mv", "sf", "o-3"], &[("group", "1")]), 0);
+        let log = list_log(&store, "sf");
+        assert!(log.contains("o-1 ~ o-3 both name crates/wire/src/host_tcp.rs"), "{log}");
+        assert!(log.contains("o-2 ~ o-3 both name crates/wire/src/host_tcp.rs"), "{log}");
+        assert_eq!(log.matches("o-1 ~ o-2").count(), 1, "a pair already in the group is not said again: {log}");
+
+        // Typed together into one new group is the same thing.
+        row_with(&store, "o-4", HOST_TCP);
+        row_with(&store, "o-5", HOST_TCP);
+        assert_eq!(run(&store, &["add", "sf", "o-4", "o-5"]), 0);
+        assert!(list_log(&store, "sf").contains("same file in group 2: o-4 ~ o-5"), "{}", list_log(&store, "sf"));
+    }
+
+    /// `wsp-859`: rows with disjoint files join one group as before, and the
+    /// same two rows naming one file in consecutive groups are accepted
+    /// without a word.
+    #[test]
+    fn disjoint_rows_share_a_group_and_one_file_in_consecutive_groups_is_said_nothing_of() {
+        let (_env, store) = running("same-file-not");
+        row_with(&store, "d-1", HOST_TCP);
+        row_with(&store, "d-2", "Likely files: crates/wire/src/host_unix.rs.");
+        assert_eq!(run(&store, &["new", "dj", "Disjoint"]), 0);
+        no_outputs(&store, "dj");
+        assert_eq!(run(&store, &["add", "dj", "d-1"]), 0);
+        assert_eq!(flagged(&store, &["add", "dj", "d-2"], &[("group", "1")]), 0);
+        assert_eq!(groups_of(&store, "dj")[0].members, vec!["d-1", "d-2"]);
+        assert!(!list_log(&store, "dj").contains("same file"), "{}", list_log(&store, "dj"));
+
+        row_with(&store, "c-1", HOST_TCP);
+        row_with(&store, "c-2", HOST_TCP);
+        assert_eq!(run(&store, &["new", "cg", "Consecutive"]), 0);
+        no_outputs(&store, "cg");
+        assert_eq!(run(&store, &["add", "cg", "c-1"]), 0);
+        assert_eq!(run(&store, &["add", "cg", "c-2"]), 0);
+        assert_eq!(groups_of(&store, "cg").len(), 2, "one group each");
+        assert!(!list_log(&store, "cg").contains("same file"), "{}", list_log(&store, "cg"));
+        let shared = crate::duplicate::shared_files(&store.task("c-1").unwrap(), &store.task("c-2").unwrap());
+        assert_eq!(shared, vec!["crates/wire/src/host_tcp.rs"], "the pair does overlap; it is the groups that keep them apart");
+    }
+
     /// `wsp-560`: the start names the groups a kind would narrow: not the last
     /// (always a full run), not one already finished, not one with a kind.
     #[test]
@@ -8982,6 +9191,104 @@ mod tests {
         assert!(store.tasks().iter().all(|t| !t.tags.iter().any(|g| g == crate::cycle::BARRIER_TAG)), "and no row anywhere");
         let lines = crate::barrier::lines(&Paint::plain(), &groups_of(&store, "run")[0]).join("\n");
         assert!(lines.contains("passed") && lines.contains("in cpd-9"), "{lines}");
+    }
+
+    fn gate_stop(store: &Store, at: usize, stop: &str) {
+        let mut w = store.worklist("run").unwrap();
+        let mut groups = w.groups();
+        groups[at - 1].stop = stop.into();
+        w.set_groups(&groups);
+        store.save_worklist(&w).unwrap();
+    }
+
+    /// What `wsp yours` lists, once the check's seat has ended.
+    fn yours_after_the_seat(store: &Store, seat: &str) -> Vec<String> {
+        crate::lapse::seat_ended(store, seat);
+        crate::message::for_the_person(store).into_iter().map(|m| m.text).collect()
+    }
+
+    /// `wsp-614`: the check takes a gate's default, and the person still has it
+    /// on `wsp yours` after the check's seat, the barrier and the list are gone.
+    #[test]
+    fn a_default_taken_stays_on_the_persons_list_after_the_check_and_the_list_end() {
+        let _env = util::isolated("gate-default");
+        let store = at_barrier_one_seated("gate-default");
+        no_outputs(&store, "run");
+        gate_stop(&store, 1, "Default: go if under 2.2 s");
+        gate_stop(&store, 2, "Default: go if under 3 s");
+
+        assert_eq!(run(&store, &["go", "run", "took", "go:", "1.9", "s"]), 0);
+        let told = yours_after_the_seat(&store, "cpd-9");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("took go: 1.9 s") && told[0].contains("`wsp worklist hold run \"why\"`"), "{told:?}");
+
+        task(&store, "wl-002", "review");
+        check_in(&store, "run", 2, "cpd-10");
+        assert_eq!(run(&store, &["go", "run", "took", "go:", "2.5", "s"]), 0);
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Done);
+        store.save_worklist(&w).unwrap();
+        let told = yours_after_the_seat(&store, "cpd-10");
+        assert_eq!(told.len(), 1, "the first is still there, and the last gate takes no default: {told:?}");
+    }
+
+    /// A default taken is reported, not asked: the run that went on is not
+    /// waiting on the person, and the item holds nothing.
+    #[test]
+    fn a_go_by_default_leaves_the_running_list_waiting_on_nobody() {
+        let _env = util::isolated("gate-notice");
+        let store = at_barrier_one_seated("gate-notice");
+        no_outputs(&store, "run");
+        gate_stop(&store, 1, "Default: go if under 2.2 s");
+        assert_eq!(run(&store, &["go", "run", "took", "go:", "1.9", "s"]), 0);
+
+        let items = crate::message::for_the_person(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(crate::cmd_message::unblocks(&store, &items[0]), None);
+        let w = store.worklist("run").unwrap();
+        let at = worklist::position(&store, &w, Reading::Landed);
+        assert!(!worklist::phase(&store, &w, &at).flags.waiting_on_ed);
+    }
+
+    /// `followup --next` writes its group before it passes, and the last
+    /// barrier is still the one its check was told takes no default.
+    #[test]
+    fn a_default_is_not_reported_by_a_followup_past_the_last_barrier() {
+        let _env = util::isolated("gate-last-followup");
+        let store = at_barrier_one_seated("gate-last-followup");
+        no_outputs(&store, "run");
+        assert_eq!(run(&store, &["go", "run", "holds"]), 0);
+        task(&store, "wl-002", "review");
+        check_in(&store, "run", 2, "cpd-10");
+        gate_stop(&store, 2, "Default: go if under 3 s");
+        task(&store, "wl-900", "todo");
+
+        let from = verdict("gate-last-followup", "holds, with a tail");
+        assert_eq!(follow(&store, &["followup", "run", "wl-900"], &[("next", "true"), ("from", &from)], &["cpd-10"]), 0);
+        assert_eq!(store.worklist("run").unwrap().groups().len(), 3);
+        let items = crate::message::for_the_person(&store);
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    /// And a hold by the check says how to go on; a gate with no default, or one
+    /// no check is reading, tells nothing.
+    #[test]
+    fn a_default_that_holds_is_told_and_a_gate_with_none_is_not() {
+        let _env = util::isolated("gate-hold");
+        let store = at_barrier_one_seated("gate-hold");
+        gate_stop(&store, 1, "Default: stop unless under 2.2 s");
+        assert_eq!(flagged(&store, &["hold", "run", "3.1 s. cause: work — too slow"], &[("caption", "3.1 s is too slow")]), 0);
+        let told = yours_after_the_seat(&store, "cpd-9");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("was held") && told[0].contains("`wsp worklist go run \"why\"`"), "{told:?}");
+
+        assert_eq!(run(&store, &["go", "run", "go", "on"]), 0);
+        assert_eq!(yours_after_the_seat(&store, "cpd-9").len(), 1, "the person's own turn back tells them nothing");
+
+        let store = at_barrier_one_seated("gate-none");
+        gate_stop(&store, 1, "the edit is under 2.2 s");
+        assert_eq!(run(&store, &["go", "run", "it", "holds"]), 0);
+        assert!(yours_after_the_seat(&store, "cpd-9").is_empty());
     }
 
     /// Follow-ups from a seat: the seat is the check's name in the log, the

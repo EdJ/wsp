@@ -50,7 +50,7 @@ use crate::base::args::Args;
 
 #[cfg(test)]
 pub use crate::checks::{push, text};
-pub use crate::checks::{wait_after, RETRY_BACKOFF, TRIES, instant, Check, Ending, Run, State, Suite};
+pub use crate::checks::{reseated_silent, wait_after, RETRY_BACKOFF, TRIES, instant, Check, Ending, Run, State, Suite};
 
 /// What `wsp wip` and the seat's own label call a check: against its list,
 /// since there is no row to name it by.
@@ -148,7 +148,7 @@ pub fn would_open(g: &Group, gone: &dyn Fn(&str) -> bool) -> bool {
     match running(g) {
         None => true,
         Some(c) => match c.pane.as_deref() {
-            Some(p) => gone(p),
+            Some(p) => c.ending == Ending::Ended || gone(p),
             None => c.wait_before_next_try().is_some_and(|w| util::epoch_secs() - util::epoch_of(&c.at) > w),
         },
     }
@@ -234,7 +234,9 @@ pub fn open_within(
     let changed = change(store, &w.id, at, |g| {
         if let Some(c) = g.checks.iter_mut().rev().find(|c| c.open()) {
             match c.pane.as_deref() {
-                Some(p) if gone(p) => {
+                // Ended with the check still open: the id may be another
+                // seat's by now (`wsp-945`).
+                Some(p) if c.ending == Ending::Ended || gone(p) => {
                     if !admit() {
                         return false;
                     }
@@ -358,7 +360,8 @@ pub fn unseat(store: &Store, list: &str, at: usize) -> Option<Unseated> {
     let mut out = None;
     change(store, list, at, |g| {
         let Some(c) = g.checks.iter_mut().rev().find(|c| c.open()) else { return false };
-        let seat = c.pane.take();
+        // An ended entry's id may be another seat's by now (`wsp-945`).
+        let seat = c.pane.take().filter(|_| c.ending != Ending::Ended);
         c.ending = Ending::Standing;
         c.at = util::now_iso();
         out = Some(Unseated { seat, tries: c.tries, spent: c.spent() && !std::mem::replace(&mut c.gave_up, true) });
@@ -472,6 +475,26 @@ pub fn settle(store: &Store, list: &str, at: usize, state: State) -> Option<Stri
     seat
 }
 
+/// Change the open check on group `at` that is seated in `seat`.
+fn change_open_in(store: &Store, list: &str, at: usize, seat: &str, f: impl FnOnce(&mut Check)) -> bool {
+    change(store, list, at, |g| g.checks.iter_mut().rev().find(|c| c.open() && c.pane.as_deref() == Some(seat)).map(f).is_some())
+}
+
+/// The check in `seat` said nothing (`wsp-903`). Written **before** the seat is
+/// ended: the ending is another process, and a step that reads it first
+/// replaces the entry, which must already count.
+pub fn mark_silent(store: &Store, list: &str, at: usize, seat: &str) -> bool {
+    change_open_in(store, list, at, seat, |c| c.silent = true)
+}
+
+/// And its seat is ended: abandoned, so the next step opens another.
+pub fn abandon(store: &Store, list: &str, at: usize, seat: &str) -> bool {
+    change_open_in(store, list, at, seat, |c| {
+        c.state = State::Abandoned;
+        c.ending = Ending::Ended;
+    })
+}
+
 /// Record the ending of the check that ran in `seat`, wherever it is.
 /// `despawn` calls it for every seat it ends, so the record follows the
 /// ending however it came about.
@@ -485,6 +508,33 @@ pub fn mark_ended(store: &Store, seat: &str, ok: bool) -> bool {
         }
         any
     })
+}
+
+/// `seat` is a new seat: every check still owed an ending under that id was an
+/// earlier occupant's, and is written `ended` (`wsp-945`). Returns what was
+/// dropped, for the log.
+pub fn retire(store: &Store, seat: &str) -> Vec<String> {
+    let owed = |c: &Check| c.pane.as_deref() == Some(seat) && c.ending != Ending::Ended;
+    let mut dropped = Vec::new();
+    for w in store.worklists() {
+        for (i, g) in w.groups().iter().enumerate() {
+            if !g.checks.iter().any(owed) {
+                continue;
+            }
+            let wrote = change(store, &w.id, i + 1, |g| {
+                let mut any = false;
+                for c in g.checks.iter_mut().filter(|c| owed(c)) {
+                    c.ending = Ending::Ended;
+                    any = true;
+                }
+                any
+            });
+            if wrote {
+                dropped.push(format!("the check on barrier {} of {}", i + 1, w.id));
+            }
+        }
+    }
+    dropped
 }
 
 /// Whether group `i` (0-based) has nothing left for a check to decide: its list
@@ -529,6 +579,9 @@ pub fn lines(p: &Paint, g: &Group) -> Vec<String> {
             }
             if let Some(b) = &c.by {
                 parts.push(format!("by {b}, no agent"));
+            }
+            if c.silent {
+                parts.push("silent".into());
             }
             p.dim(&parts.join(" · "))
         })
@@ -584,7 +637,7 @@ fn legacy(row: &Task, w: &Worklist, g: &Group, later: bool) -> Check {
         .find_map(|l| l.split("spawned at ").nth(1))
         .and_then(|r| r.split_whitespace().next())
         .map(str::to_string);
-    Check { at: row.created.clone(), state, read: None, pane, on, ending: Ending::Ended, was: Some(row.id.clone()), tries: 1, gave_up: false, suite: None, run: None, by: None }
+    Check { at: row.created.clone(), state, read: None, pane, on, ending: Ending::Ended, was: Some(row.id.clone()), tries: 1, gave_up: false, suite: None, run: None, by: None, silent: false }
 }
 
 /// What [`migrate`] would do.
@@ -788,6 +841,7 @@ mod tests {
             suite: Some(Suite::Red),
             run: Some(Run { pid: 25037, lease: "25037-1763639349.run".into() }),
             by: Some("wsp".into()),
+            silent: true,
         };
         let bare = Check::opened(None, None);
         let g = Group {

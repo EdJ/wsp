@@ -851,6 +851,90 @@ pub fn structure_steps(read: &dyn Fn(&str) -> Option<String>, changed: &[String]
     out
 }
 
+// ---- the rule steps at review (wsp-858) -------------------------------------
+//
+// wsp-844 and wsp-345 each reached their verifier with the layering test red
+// and were sent back for it, 8-13 minutes of a 33 minute list. The rule steps
+// below are the ones a row's own diff calls for and no `## Checks` line names,
+// so `wsp review` runs them in the member's seat, at the commit it is putting
+// up, and a red one keeps the row from review and from its verifier.
+
+/// What a rule step said in the member's seat at review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AtReview {
+    Green,
+    /// Red: the tail of its output, and whether the step ran to its own failing
+    /// exit (not hung, malformed or without tests).
+    Red(String, bool),
+    /// Not run, or not run to its end: why, for the review's output.
+    Skipped(String),
+}
+
+/// The most a rule step may take in a seat at review. The layering test is a
+/// second on a warm `target/`; past this the build is the cost, and the
+/// verifier's and the barrier's runs are left to find it.
+pub const REVIEW_RULE_LIMIT: Duration = Duration::from_secs(4 * 60);
+
+/// The rule-derived steps (help, layering, readonly) the diff from `base` to
+/// `sha` in `repo` calls for: the same [`structure_steps`] and
+/// [`layering_step`] a landing's check plans, and no rule of its own.
+pub fn rule_steps_at(repo: &Path, base: &str, sha: &str) -> Vec<Step> {
+    let mut changed: Vec<String> = git(repo, &["diff", "--name-only", base, sha])
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    changed.sort();
+    changed.dedup();
+    let at_sha = |path: &str| git(repo, &["show", &format!("{sha}:{path}")]);
+    let mut steps = structure_steps(&at_sha, &changed);
+    let in_base = |path: &str| git(repo, &["cat-file", "-e", &format!("{base}:{path}")]).is_some();
+    if let Some(l) = layering_step(&|p| at_sha(p).is_some(), &in_base, &changed) {
+        if !steps.iter().any(|s| s.command == l.command) {
+            steps.push(l);
+        }
+    }
+    steps
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own command for every rule step at review, and its limit: the
+    /// real ones are `cargo test`, which a unit test does not build.
+    pub static TEST_RULE_RUN: std::cell::RefCell<Option<(String, Duration)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run one rule step in the member's `tree`, its output to `log`: skipped on a
+/// cold `target/` (a build of minutes in the seat), and stopped at
+/// [`REVIEW_RULE_LIMIT`] and said as skipped, never as red.
+pub fn run_at_review(tree: &Path, step: &Step, log: &Path) -> AtReview {
+    if Start::of(tree, Vec::new()).target == "cold" {
+        return AtReview::Skipped(format!("{} not run in the seat: the tree's target/ is cold, a build of minutes — the verifier's check runs it", step.name));
+    }
+    #[allow(unused_mut)]
+    let mut step = Step { limit: REVIEW_RULE_LIMIT, ..step.clone() };
+    #[cfg(test)]
+    if let Some((command, limit)) = TEST_RULE_RUN.with(|r| r.borrow().clone()) {
+        step.command = command;
+        step.limit = limit;
+    }
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let ran = run_step(tree, &step, log, &Runner::Inproc);
+    match &ran.done {
+        Done::Passed => AtReview::Green,
+        Done::Failed { timed_out: true, .. } => AtReview::Skipped(format!(
+            "{} not finished in the seat: stopped at its {}s limit at review — the verifier's check runs it",
+            step.name,
+            step.limit.as_secs()
+        )),
+        d if d.is_red() => AtReview::Red(ran.tail.clone(), matches!(d, Done::Failed { .. })),
+        _ => AtReview::Skipped(format!("{} not run in the seat: {}", step.name, why_failed(&ran))),
+    }
+}
+
 /// The steps of a re-plan after the trunk moved that the rebase can have
 /// affected, given `pulled_in` (what the rebase brought from the trunk) and
 /// `ours` (what the branch changes): a project rule whose glob matches a pulled-in
@@ -929,13 +1013,34 @@ pub fn target(store: &Store, t: &Task, at: Option<&str>) -> Result<Target, Strin
     if roots.is_empty() {
         return Err(format!("project {project} has no roots to find {sha} in"));
     }
+    let row_tree = at.and_then(|_| crate::cmd_checkout::member_tree(store, &t.id));
     for root in &roots {
         let Some(repo) = crate::cmd_verify::toplevel(&util::expand(root)) else { continue };
-        if let Some(full) = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")]) {
-            return Ok(Target { sha: full.trim().to_string(), repo, project, since: None });
+        let full = match at {
+            Some(_) => commit_named(&repo, row_tree.as_deref(), &sha),
+            None => commit_in(&repo, &sha),
+        };
+        if let Some(sha) = full {
+            return Ok(Target { sha, repo, project, since: None });
         }
     }
     Err(format!("{sha} is in none of {project}'s roots ({})", roots.join(", ")))
+}
+
+fn commit_in(dir: &Path, rev: &str) -> Option<String> {
+    git(dir, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).map(|s| s.trim().to_string())
+}
+
+/// The commit the caller means by `rev`, in the repository at `repo`. `HEAD`
+/// and its like are each tree's own, and the root's is the trunk, so `rev` is
+/// read in the tree the verb is run from when that is a tree of `repo`, else in
+/// the row's own tree, else in `repo`.
+fn commit_named(repo: &Path, row_tree: Option<&Path>, rev: &str) -> Option<String> {
+    let common = |dir: &Path| git(dir, &["rev-parse", "--git-common-dir"]).and_then(|c| dir.join(c.trim()).canonicalize().ok());
+    let ours = common(repo)?;
+    let here = std::env::current_dir().ok();
+    let tree = here.as_deref().into_iter().chain(row_tree).find(|d| common(d).as_ref() == Some(&ours));
+    commit_in(tree.unwrap_or(repo), rev)
 }
 
 /// The member's own tree, when the commit to check is the ready commit it
@@ -1308,7 +1413,9 @@ impl<'a> Jobs<'a> {
     /// where it wraps one, which may send a job of its own first
     /// ([`Jobs::metadata`]).
     pub fn run_of(&self, step: &Step, dir: &Path) -> JobRun {
-        let script = runner_script(&step.command, |cd| self.metadata(step, dir, cd));
+        // The opt-out is a shell comment, and the wrapped script goes on after
+        // the command, so it is taken off first.
+        let script = runner_script(without_opt_out(&step.command), |cd| self.metadata(step, dir, cd));
         self.sh_job(step, dir, script.unwrap_or_else(|| step.command.clone()))
     }
 
@@ -1462,6 +1569,10 @@ pub enum Done {
     /// there rather than left to its limit (`wsp-609`): the process tree it had,
     /// one `pid command` per line.
     Hung(String),
+    /// A test runner ran no test at all ([`ran_no_tests`], `wsp-969`): the
+    /// step checked nothing, whatever it exited with. The reason, naming what
+    /// the command selected.
+    NoTests(String),
     /// The tree the step was to run in was not there (`wsp-067`): the volume
     /// went away or the tree was removed under the run. An environment fault, as
     /// "limit too tight" is, and not a failed step: the row is not sent back for
@@ -1469,12 +1580,21 @@ pub enum Done {
     TreeMissing(String),
     /// An earlier step failed, so this one was not run.
     Skipped,
+    /// Red, and every failure in its output is a known trunk red
+    /// ([`TrunkRed`], compound-react-127): the red and the row that owns it.
+    /// Reads as a pass, and is recorded as no green.
+    HeldOver(String),
 }
 
 impl Done {
     /// Anything that stops a run: a red step or one that could not start.
     pub fn is_red(&self) -> bool {
-        matches!(self, Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_))
+        matches!(self, Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_))
+    }
+
+    /// Passed, or red on nothing but a known trunk red.
+    pub fn is_green(&self) -> bool {
+        matches!(self, Done::Passed | Done::HeldOver(_))
     }
 
     /// Anything after which the next step is not run: a red step, or a tree
@@ -1525,7 +1645,7 @@ pub fn hung_after() -> Duration {
 #[cfg(test)]
 thread_local! {
     /// A test's own hung threshold, kept to its thread.
-    static HUNG_AFTER: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    pub static HUNG_AFTER: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Debug)]
@@ -1654,7 +1774,7 @@ fn excludes_by_glob(command: &str) -> bool {
 }
 
 /// Flags without a value that mean the same to both.
-const SAME: &[&str] = &["--lib", "--bins", "--tests", "--workspace", "--all", "--all-features", "--no-default-features", "-r", "--release"];
+const SAME: &[&str] = &["--no-fail-fast", "--lib", "--bins", "--tests", "--workspace", "--all", "--all-features", "--no-default-features", "-r", "--release"];
 
 /// Flags with a value, as `cargo test` and then nextest spell them: nextest's
 /// own `--profile` is its run profile.
@@ -1704,7 +1824,8 @@ pub fn by_nextest(command: &str) -> Option<ByNextest> {
     }
     let words: Vec<&str> = rest.split_whitespace().collect();
     let ["cargo", "test", args @ ..] = words.as_slice() else { return None };
-    // A filter matching nothing passes, as it does under `cargo test`.
+    // A filter matching nothing exits 0, as under `cargo test`, so the doctests
+    // still follow; [`ran_no_tests`] judges the run from its output.
     let mut out: Vec<String> = ["cargo", "nextest", "run", "--no-tests=pass", "--ignore-default-filter"].map(String::from).to_vec();
     let mut doc = Doc::default();
     let (mut narrowed, mut filters, mut after_dashes) = (false, 0, false);
@@ -1813,7 +1934,12 @@ pub fn runner_script(command: &str, metadata: impl FnOnce(Option<&str>) -> Optio
         if !packages.is_empty() {
             let named: String = packages.iter().map(|p| format!(" -p {p}")).collect();
             let rest: String = doc.rest.iter().map(|w| format!(" {w}")).collect();
-            run = format!("{run} && cargo test --doc{named}{rest}");
+            run = if run.contains(" --no-fail-fast") {
+                // The doctests run whatever nextest said, so none is hidden.
+                format!("{{ {run}; a=$?; cargo test --doc{named}{rest} && [ $a -eq 0 ]; }}")
+            } else {
+                format!("{run} && cargo test --doc{named}{rest}")
+            };
             line = BY_NEXTEST_AND_DOC;
         }
     }
@@ -1945,6 +2071,13 @@ fn ran_of_job(dir: &Path, step: &Step, log: &Path, end: &JobEnded, start: Instan
     if end.timed_out {
         return ran(Done::Failed { exit: None, timed_out: true }, tail);
     }
+    if !may_run_no_tests(step) {
+        if let Some(runner) = ran_no_tests(log, end.exit == Some(0)) {
+            let why = no_tests_why(runner, &step.command);
+            tail = format!("{tail}\n{why}");
+            return ran(Done::NoTests(why), tail);
+        }
+    }
     match end.exit {
         Some(0) => ran(Done::Passed, tail),
         Some(code) => match failed_to_start(Some(code), &tail) {
@@ -1956,6 +2089,105 @@ fn ran_of_job(dir: &Path, step: &Step, log: &Path, end: &JobEnded, start: Instan
             ran(Done::Failed { exit: None, timed_out: false }, tail)
         }
     }
+}
+
+/// The comment that ends a step's command when running no test is what it is
+/// for: `label (5m): cargo test --features x # may-run-0-tests`.
+pub const MAY_RUN_NO_TESTS: &str = "# may-run-0-tests";
+
+/// `command` without its [`MAY_RUN_NO_TESTS`].
+fn without_opt_out(command: &str) -> &str {
+    command.trim_end().strip_suffix(MAY_RUN_NO_TESTS).map_or(command, str::trim_end)
+}
+
+/// Whether `step` may run no test: it says so, or it is one wsp derived from
+/// the changed paths ([`crate::affected::derived`], the only rule step with no
+/// `on`), which names no filter to be stale and which nobody can opt out: a
+/// crate with no tests, or a source no Vitest file reaches.
+fn may_run_no_tests(step: &Step) -> bool {
+    without_opt_out(&step.command) != step.command || (step.of == Of::Rule && step.on.is_empty())
+}
+
+/// The test runner whose output in `log` says it ran no test at all, summed
+/// over every binary and run of that runner: libtest's `running N tests` and
+/// nextest's `N tests run` together, Vitest's `Tests` line and its "No test
+/// files found", Playwright's `Running N tests`. A command that failed
+/// (`passed` false) is read this way only where the runner failed for want of
+/// tests; any other failure stays its own.
+fn ran_no_tests(log: &Path, passed: bool) -> Option<&'static str> {
+    use std::io::{BufRead, BufReader};
+    const CARGO: usize = 0;
+    const VITEST: usize = 1;
+    const PLAYWRIGHT: usize = 2;
+    let mut ran: [Option<u64>; 3] = [None; 3];
+    let mut refused = [false; 3];
+    let mut add = |runner: usize, n: u64| ran[runner] = Some(ran[runner].unwrap_or(0) + n);
+    for line in BufReader::new(std::fs::File::open(log).ok()?).split(b'\n').map_while(Result::ok) {
+        let line = plain_text(&String::from_utf8_lossy(&line));
+        let line = line.trim();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["running", n, "test" | "tests"] => n.parse().into_iter().for_each(|n| add(CARGO, n)),
+            ["Running", n, "test" | "tests", "using", ..] => n.parse().into_iter().for_each(|n| add(PLAYWRIGHT, n)),
+            ["Summary", ..] if line.contains(" run: ") => {
+                let count = line.split_once("] ").and_then(|(_, r)| r.split_whitespace().next());
+                count.and_then(|n| n.split('/').next()?.parse().ok()).into_iter().for_each(|n| add(CARGO, n));
+            }
+            _ => {}
+        }
+        // Vitest's summary line has two spaces after `Tests`.
+        if let Some(counts) = line.strip_prefix("Tests  ") {
+            let words: Vec<&str> = counts.split_whitespace().collect();
+            let n = words.windows(2).filter(|w| w[1] == "passed" || w[1] == "failed").filter_map(|w| w[0].parse::<u64>().ok()).sum();
+            add(VITEST, n);
+        }
+        if line.starts_with("No test files found") {
+            add(VITEST, 0);
+            refused[VITEST] = true;
+        }
+        if line.starts_with("Error: No tests found") || line.starts_with("Error: no tests found") {
+            add(PLAYWRIGHT, 0);
+            refused[PLAYWRIGHT] = true;
+        }
+        if line == "error: no tests to run" {
+            add(CARGO, 0);
+            refused[CARGO] = true;
+        }
+    }
+    ["cargo test", "vitest", "playwright"]
+        .into_iter()
+        .enumerate()
+        .find(|&(i, _)| ran[i] == Some(0) && (passed || refused[i]))
+        .map(|(_, name)| name)
+}
+
+/// A line without its terminal colour codes.
+fn plain_text(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(|c| c.is_ascii_alphabetic());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Why a step that ran no test failed, naming the filter: what its command
+/// gives the runner.
+fn no_tests_why(runner: &str, command: &str) -> String {
+    let filter = ["cargo nextest run", "cargo test", "vitest run", "vitest", "playwright test"]
+        .iter()
+        .find_map(|r| command.split_once(r))
+        .map(|(_, rest)| rest.split(['&', ';', '|', '\n']).next().unwrap_or_default().trim())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| command.trim());
+    format!(
+        "{runner} ran 0 tests: the filter `{filter}` matches no test — fix the line (a module may have moved to another crate), \
+         or end it with `{MAY_RUN_NO_TESTS}` if running none is meant"
+    )
 }
 
 /// Whether an exit says the command never ran: not found (127) or not
@@ -2034,6 +2266,12 @@ pub fn run_every(dir: &Path, steps: &[Step], log: &Path, reuse: Option<&Reuse>, 
 /// and is not written again), and a pass is recorded when the tree was clean at
 /// that commit before the step ran.
 pub fn run_again(dir: &Path, step: &Step, log: &Path, reuse: Option<&Reuse>, runner: &Runner<'_>) -> Ran {
+    run_again_as(dir, step, step, log, reuse, runner)
+}
+
+/// [`run_again`] for `step`, running `as_run`'s command: the ledger, the entry
+/// and what the check wrote are the declared step's.
+fn run_again_as(dir: &Path, step: &Step, as_run: &Step, log: &Path, reuse: Option<&Reuse>, runner: &Runner<'_>) -> Ran {
     let inputs = reuse.and_then(|r| crate::affected::key(dir, r.sha, &step.command));
     if let Some(r) = reuse {
         if let Some(green) = r.greens.lookup_by(r.sha, inputs.as_deref(), &step.command, r.env) {
@@ -2041,7 +2279,9 @@ pub fn run_again(dir: &Path, step: &Step, log: &Path, reuse: Option<&Reuse>, run
         }
     }
     let clean = reuse.is_some_and(|r| greens::clean_at(dir, r.sha));
-    let mut first = run_step(dir, step, log, runner);
+    // What the step creates in the tree is noted as the check's (`wsp-848`).
+    let before = crate::cmd_checkout::untracked_paths(dir);
+    let mut first = run_step(dir, as_run, log, runner);
     // `wsp-067`: a missing tree is waited for, and the step run once more when
     // it is back; still gone, the step stays "tree missing".
     if matches!(first.done, Done::TreeMissing(_)) {
@@ -2053,16 +2293,16 @@ pub fn run_again(dir: &Path, step: &Step, log: &Path, reuse: Option<&Reuse>, run
         if !dir.is_dir() {
             return Ran { took: first.took + waited.elapsed(), ..first };
         }
-        first = run_step(dir, step, log, runner);
+        first = run_step(dir, as_run, log, runner);
     }
-    let ran = if matches!(first.done, Done::Failed { timed_out: false, .. }) {
-        let second = run_step(dir, step, log, runner);
+    let mut ran = if matches!(first.done, Done::Failed { timed_out: false, .. }) {
+        let second = run_step(dir, as_run, log, runner);
         Ran { took: first.took + second.took, first: Some((why_failed(&first), first.tail.clone())), ..second }
     } else if matches!(first.done, Done::Failed { timed_out: true, .. }) && still_building(log) {
         // `wsp-364`: stopped in a cold build. The second run has room for the
         // build, and what is judged is its run once cargo said it had built.
         let why = format!("stopped at its {}s limit while cargo was still building (a cold `target/`)", step.limit.as_secs());
-        let wide = Step { limit: step.limit * 2 + COLD_BUILD_LIMIT, ..step.clone() };
+        let wide = Step { limit: step.limit * 2 + COLD_BUILD_LIMIT, ..as_run.clone() };
         let second = run_step(dir, &wide, log, runner);
         let build = built_in(log).map(|b| first.took + b.min(second.took));
         let mut ran = Ran { step: step.clone(), took: first.took + second.took, first: Some((why, first.tail.clone())), build, ..second };
@@ -2071,16 +2311,335 @@ pub fn run_again(dir: &Path, step: &Step, log: &Path, reuse: Option<&Reuse>, run
         }
         ran
     } else if matches!(first.done, Done::Failed { timed_out: true, .. }) {
-        let wide = Step { limit: step.limit * 2, ..step.clone() };
+        let wide = Step { limit: step.limit * 2, ..as_run.clone() };
         let second = run_step(dir, &wide, log, runner);
         Ran { step: step.clone(), took: first.took + second.took, first: Some((why_failed(&first), first.tail.clone())), ..second }
     } else {
         first
     };
+    ran.step = Step { limit: ran.step.limit, ..step.clone() };
+    crate::cmd_checkout::note_check_wrote(dir, &step.name, before.as_ref());
     if let (Some(r), true, Done::Passed) = (reuse, clean, &ran.done) {
         r.greens.record_by(r.sha, inputs.as_deref(), &step.command, r.env, secs(ran.took), r.who, ran.first.is_some());
     }
     ran
+}
+
+// ---- a trunk red that has its own row (compound-react-127) -------------------
+//
+// A row says it owns a red the trunk has with a line in its log, `wsp note
+// <row> "trunk red: <test>"`. While that row is open, another row's check that
+// fails on nothing but the named tests passes over them, and the first check
+// that names one pulls the row into the running group
+// ([`crate::cycle::pull_trunk_red`]). Decision d1, 2026-11-23.
+
+/// What opens the log line a row declares its trunk red with.
+pub const TRUNK_RED: &str = "trunk red:";
+
+/// A red the trunk has, and the open row that owns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrunkRed {
+    pub row: String,
+    /// The test, or its `file:line`, as the runner's output writes it.
+    pub name: String,
+}
+
+/// The names `t`'s log declares as its trunk reds.
+fn declared_reds(t: &Task) -> Vec<String> {
+    t.section("Log")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (_, said) = l.trim().strip_prefix("- ")?.split_once(' ')?;
+            let name = said.strip_prefix(TRUNK_RED)?;
+            // A person's note is signed `· <engineer>` at its end.
+            let name = name.split(" · ").next().unwrap_or(name).trim().trim_matches('`');
+            (name.len() >= 3).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// The trunk reds `own`'s check may hold over: those declared by another row of
+/// its project that has not landed. Never one `own` declares itself.
+pub fn known_reds(store: &Store, own: &Task) -> Vec<TrunkRed> {
+    let mine = declared_reds(own);
+    store
+        .tasks_shared()
+        .iter()
+        .filter(|t| t.id != own.id && t.project == own.project && t.status() != Status::Done)
+        .filter(|t| crate::repair::landed_since_sent_back(t).is_none())
+        .flat_map(|t| declared_reds(t).into_iter().map(|name| TrunkRed { row: t.id.clone(), name }))
+        .filter(|r| !mine.contains(&r.name))
+        .collect()
+}
+
+/// Whether `line` names `red` as a whole word, so `a::b` is not `a::bc`.
+fn names_red(line: &str, red: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(red).any(|(i, _)| !line[..i].chars().next_back().is_some_and(part) && !line[i + red.len()..].chars().next().is_some_and(part))
+}
+
+/// The tests a runner's output says failed, and whether those are all that did.
+struct Failures {
+    tests: Vec<String>,
+    /// False where something could be red and unnamed: a build error, a crash,
+    /// a run cut short (cargo stopping at its first failing target too), or a
+    /// summary counting more failures than are named.
+    whole: bool,
+}
+
+/// The test one case line of a quiet `check.mjs` report names: `✗ <file> ›
+/// <title>`, without the message after it, which may name another test. The
+/// title ends at its first `: `, as the line does not say where the message
+/// starts. `None` for a case that is no test (a global error, tests not run).
+fn quiet_case(line: &str) -> Option<String> {
+    let case = line.strip_prefix("✗ ")?;
+    let (file, title) = match case.split_once(" › ") {
+        Some((file, title)) => (file, Some(title)),
+        None => (case.split_once(": ").map_or(case, |(f, _)| f).trim_end_matches(':'), None),
+    };
+    if file.contains(' ') || !file.contains('.') {
+        return None;
+    }
+    Some(match title {
+        Some(t) => format!("{file} › {}", t.split_once(": ").map_or(t, |(t, _)| t).trim_end_matches(':')),
+        None => file.to_string(),
+    })
+}
+
+/// Whether a `check red:` line's stages are Playwright alone, and how many
+/// failures it counts there. `check.mjs` stops before Playwright when an
+/// earlier stage is red, so any other red stage leaves tests unrun.
+fn quiet_playwright_only(stages: &str) -> Option<usize> {
+    let stages = stages.rsplit_once(" (").map_or(stages, |(s, _)| s);
+    stages.strip_prefix("playwright ")?.strip_suffix(" failing")?.parse().ok()
+}
+
+/// Read libtest's, nextest's, Vitest's and Playwright's output, and a quiet
+/// `check.mjs` report (compound-react's), for what failed.
+fn failures_in(output: &str) -> Failures {
+    const NEXTEST: &[&str] = &["FAIL", "TIMEOUT", "ABORT", "SIGSEGV", "SIGABRT", "SIGKILL", "LEAK-FAIL"];
+    let (mut libtest, mut nextest, mut vitest, mut playwright) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut libtest_said, mut nextest_said, mut vitest_said, mut playwright_said) = (0, 0, 0, 0);
+    let (mut bad_binaries, mut reruns, mut whole) = (0, 0, true);
+    let (mut doc_reruns, mut gone_past) = (0, 0);
+    let mut in_playwright = false;
+    // The quiet report: its tests, and whether the lines now are its cases.
+    let (mut quiet, mut quiet_said, mut in_cases, mut several) = (Vec::new(), 0, false, false);
+    // The number before `word` in a summary.
+    let count = |line: &str, word: &str| -> usize {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words.windows(2).filter(|w| w[1].trim_end_matches([',', ';']) == word).filter_map(|w| w[0].parse::<usize>().ok()).sum()
+    };
+    for line in output.lines() {
+        let line = plain_text(line);
+        let line = line.trim();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let Some(stages) = line.strip_prefix("check red: ") {
+            // Every failure it counts has to be a named test below it.
+            match quiet_playwright_only(stages) {
+                Some(n) => quiet_said += n,
+                None => whole = false,
+            }
+            (in_cases, several) = (true, stages.contains(" failing, "));
+            continue;
+        }
+        // The cases end at the blank line before their detail; each stage of
+        // several opens with `== <stage>`.
+        if several && line.starts_with("== ") {
+            in_cases = true;
+            continue;
+        }
+        if in_cases {
+            if line.starts_with("✗ ") {
+                quiet.extend(quiet_case(line));
+                continue;
+            }
+            in_cases = false;
+        }
+        if in_playwright {
+            if line.contains(" › ") {
+                playwright.push(line.to_string());
+                continue;
+            }
+            in_playwright = false;
+        }
+        match words.as_slice() {
+            [n, "failed"] => {
+                if let Ok(n) = n.parse::<usize>() {
+                    playwright_said += n;
+                    in_playwright = true;
+                }
+            }
+            [_, "interrupted"] | [_, "did", "not", "run"] => whole = false,
+            [first, second, ..] if NEXTEST.contains(first) && second.starts_with('[') => {
+                if let Some((_, rest)) = line.split_once("] ") {
+                    let rest = rest.trim_start();
+                    let rest = rest.strip_prefix('(').and_then(|r| r.split_once(") ")).map_or(rest, |(_, r)| r);
+                    let test = rest.trim().to_string();
+                    if !nextest.contains(&test) {
+                        nextest.push(test);
+                    }
+                }
+            }
+            ["FAIL", ..] => {
+                let test = line["FAIL".len()..].trim().to_string();
+                if !test.is_empty() && !vitest.contains(&test) {
+                    vitest.push(test);
+                }
+            }
+            _ => {}
+        }
+        if let Some(test) = line.strip_prefix("test ").and_then(|l| l.strip_suffix(" ... FAILED")) {
+            libtest.push(test.to_string());
+        }
+        if line.starts_with("test result: FAILED.") {
+            libtest_said += count(line, "failed");
+            bad_binaries += 1;
+        }
+        if line.starts_with("Summary [") && line.contains(" run: ") {
+            nextest_said += count(line, "failed") + count(line, "timed");
+            whole &= count(line, "exec") == 0;
+        }
+        if line.starts_with("Tests  ") {
+            vitest_said += count(line, "failed");
+        }
+        if line.starts_with("error: test failed, to rerun pass") {
+            reruns += 1;
+        }
+        if line.starts_with("error: doctest failed, to rerun pass") {
+            doc_reruns += 1;
+        }
+        // Only a `--no-fail-fast` run ends by counting its failed targets.
+        if let ["error:", n, "target" | "targets", "failed:"] = words.as_slice() {
+            gone_past += n.parse().unwrap_or(0);
+        }
+        let cut = line.starts_with("error[E")
+            || line.starts_with("error: could not compile")
+            || line.starts_with("Errors  ")
+            || line.starts_with("Canceling due to")
+            || line.contains("not run due to")
+            || line.contains("was not a part of any test")
+            || line.contains("(signal:");
+        whole &= !cut;
+    }
+    whole &= libtest.len() >= libtest_said && nextest.len() >= nextest_said && vitest.len() >= vitest_said && playwright.len() >= playwright_said && quiet.len() == quiet_said;
+    // A test binary that failed with no result of its own crashed.
+    whole &= reruns <= bad_binaries;
+    // Cargo stopped at a failed target, and those after it never ran.
+    whole &= reruns + doc_reruns <= gone_past;
+    let tests: Vec<String> = [libtest, nextest, vitest, playwright, quiet].concat();
+    whole &= !tests.is_empty();
+    Failures { tests, whole }
+}
+
+/// Whether `command` is one command (after a `cd <dir> &&`), so no later part
+/// of it was left unrun by the failure.
+fn one_command(command: &str) -> bool {
+    let (_, rest) = split_cd(without_opt_out(command));
+    !rest.replace("2>&1", "").trim().contains(['\n', ';', '|', '&'])
+}
+
+/// `step` as it runs while a trunk red is known: a cargo run goes past its
+/// first failing binary, so a second red is seen and not hidden behind the
+/// known one. A cargo run this does not reach (a script, an alias) stops there,
+/// and [`failures_in`] reads its output as not whole.
+pub fn past_failures(reds: &[TrunkRed], step: &Step) -> Step {
+    let mut out = step.clone();
+    if reds.is_empty() || step.command.contains("--no-fail-fast") {
+        return out;
+    }
+    if let Some(at) = cargo_run_end(&step.command) {
+        out.command.insert_str(at, " --no-fail-fast");
+    }
+    out
+}
+
+/// Where the `test` or `nextest run` of `command`'s first `cargo` ends, past a
+/// `+toolchain`. What stands before the `cargo` (`env`, `NAME=value`) is not
+/// read.
+fn cargo_run_end(command: &str) -> Option<usize> {
+    let mut words = command.split_whitespace().skip_while(|w| *w != "cargo").skip(1).skip_while(|w| w.starts_with('+'));
+    let last = match words.next()? {
+        w @ "test" => w,
+        "nextest" => words.next().filter(|w| *w == "run")?,
+        _ => return None,
+    };
+    Some(last.as_ptr() as usize - command.as_ptr() as usize + last.len())
+}
+
+/// The spec file a failed test's line names, without its `:line:column`.
+fn spec_file(test: &str) -> Option<&str> {
+    test.split_whitespace().map(|w| w.split(':').next().unwrap_or(w)).find(|f| {
+        let mut parts = f.rsplit('.');
+        matches!(parts.next(), Some("ts" | "tsx" | "js" | "jsx" | "mts" | "mjs" | "cts" | "cjs")) && matches!(parts.next(), Some("spec" | "test"))
+    })
+}
+
+/// Whether a spec file's `source` puts tests in serial mode, comment lines aside.
+fn runs_serially(source: &str) -> bool {
+    let code: String = source.lines().map(str::trim).filter(|l| !["//", "/*", "*"].iter().any(|c| l.starts_with(c))).collect();
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\'' || c == '`' { '"' } else { c }).collect();
+    code.contains("describe.serial") || code.split("describe.configure(").skip(1).any(|a| a.split(')').next().unwrap_or(a).contains("mode:\"serial\""))
+}
+
+/// Whether a failure of `test` may have left tests of its file unrun: its spec
+/// file, looked for under `dir`, runs in serial mode, where Playwright skips
+/// what follows a failure and the quiet report lists no skipped test. A spec
+/// file that cannot be read there counts too, as nothing shows it is not.
+fn may_have_skipped(dir: &Path, test: &str) -> bool {
+    let Some(file) = spec_file(test) else { return false };
+    let listed = git(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
+    let under = format!("/{file}");
+    let mut found = listed.split('\0').filter(|f| *f == file || f.ends_with(&under)).peekable();
+    found.peek().is_none() || found.any(|f| std::fs::read_to_string(dir.join(f)).map_or(true, |s| runs_serially(&s)))
+}
+
+/// What a red step's `log` says of the known reds: the rows it names are pulled
+/// into `row`'s running group, and `Some` says what the step is held over,
+/// where those are all that failed and none is in a serial-mode spec file of
+/// `tree`, the checkout the step ran in.
+pub fn weigh_red(store: &Store, row: &str, reds: &[TrunkRed], tree: &Path, step: &Step, log: &Path) -> Option<String> {
+    if reds.is_empty() {
+        return None;
+    }
+    let output = std::fs::read(log).ok()?;
+    let failed = failures_in(&String::from_utf8_lossy(&output));
+    let named: Vec<&TrunkRed> = reds.iter().filter(|r| failed.tests.iter().any(|t| names_red(t, &r.name))).collect();
+    let mut rows: Vec<&str> = named.iter().map(|r| r.row.as_str()).collect();
+    rows.dedup();
+    for red in rows {
+        crate::cycle::pull_trunk_red(store, row, red);
+    }
+    let ran_in = split_cd(without_opt_out(&step.command)).0.map_or_else(|| tree.to_path_buf(), |d| tree.join(d));
+    let all = failed.whole
+        && one_command(&step.command)
+        && failed.tests.iter().all(|t| named.iter().any(|r| names_red(t, &r.name)))
+        && !failed.tests.iter().any(|t| may_have_skipped(&ran_in, t));
+    all.then(|| named.iter().map(|r| format!("`{}` ({})", r.name, r.row)).collect::<Vec<_>>().join(", "))
+}
+
+/// [`run_all`] for the row `row`'s own check: a step red on nothing but a known
+/// trunk red does not fail it, and does not stop the steps after it.
+pub fn run_row(store: &Store, row: &Task, dir: &Path, steps: &[Step], log: &Path, reuse: Option<&Reuse>, runner: &Runner<'_>, mut each: impl FnMut(&Ran)) -> Vec<Ran> {
+    let reds = known_reds(store, row);
+    let mut out: Vec<Ran> = Vec::new();
+    for s in steps {
+        let ran = if out.last().is_some_and(|r| r.done.stops()) {
+            Ran { step: s.clone(), done: Done::Skipped, took: Duration::ZERO, tail: String::new(), first: None, reused: None, build: None, via: None }
+        } else {
+            let mut ran = run_again_as(dir, s, &past_failures(&reds, s), log, reuse, runner);
+            if matches!(ran.done, Done::Failed { timed_out: false, .. }) {
+                if let Some(what) = weigh_red(store, &row.id, &reds, dir, s, log) {
+                    ran.done = Done::HeldOver(what);
+                }
+            }
+            ran
+        };
+        each(&ran);
+        out.push(ran);
+    }
+    out
 }
 
 /// How many steps of a run were reused from the ledger and how many ran.
@@ -2097,7 +2656,7 @@ pub fn tally_line(ran: &[Ran]) -> String {
 }
 
 pub fn passed(ran: &[Ran]) -> bool {
-    ran.iter().all(|r| r.done == Done::Passed)
+    ran.iter().all(|r| r.done.is_green())
 }
 
 pub fn secs(d: Duration) -> u64 {
@@ -2121,6 +2680,7 @@ pub fn why_failed(r: &Ran) -> String {
         Done::Failed { exit: Some(n), .. } => format!("exit {n}"),
         Done::Failed { exit: None, .. } => "no exit status".into(),
         Done::Malformed(why) => format!("malformed: {why}"),
+        Done::NoTests(why) => why.clone(),
         Done::Hung(pids) => format!("hung (no output, no CPU) — pids {}", pids.lines().filter_map(|l| l.split_whitespace().next()).collect::<Vec<_>>().join(" ")),
         Done::TreeMissing(path) => format!("tree missing: {path}"),
         _ => String::new(),
@@ -2153,6 +2713,7 @@ pub fn account(ran: &[Ran]) -> String {
             }
             (Done::Passed, Some((why, _))) => ("✓", format!("{}s · passed on a second run, the first was {why}", secs(r.took))),
             (Done::Malformed(why), _) => ("✗", format!("malformed — the line cannot start: {why}")),
+            (Done::NoTests(_), _) => ("✗", format!("{}s · {}", secs(r.took), why_failed(r))),
             (Done::Hung(_), _) => ("✗", format!("{}s · {}", secs(r.took), why_failed(r))),
             (Done::TreeMissing(_), _) => ("?", format!("{}s · {} — an environment fault, not a failed step", secs(r.took), why_failed(r))),
             (Done::Failed { .. }, first) => {
@@ -2160,6 +2721,7 @@ pub fn account(ran: &[Ran]) -> String {
                 ("✗", format!("{}s · {}{twice}", secs(r.took), why_failed(r)))
             }
             (Done::Skipped, _) => ("–", "skipped".to_string()),
+            (Done::HeldOver(what), _) => ("✓", format!("{}s · red only on the trunk red {what}, held over until that row lands", secs(r.took))),
         };
         let via = r.via.map(|v| format!(" · by {v}")).unwrap_or_default();
         out.push(format!("{mark} {} · {}{via} · {rest} · {}", r.step.name, r.step.command.lines().next().unwrap_or_default(), why_in(&r.step)));
@@ -2196,7 +2758,8 @@ pub fn owed(ran: &[Ran], sha: &str) -> String {
     let tail: Vec<&str> = r.tail.lines().collect();
     let tail = tail[tail.len().saturating_sub(12)..].join("\n");
     format!(
-        "wsp check failed at {}: `{}` ({}) — {}, {}s. Run it yourself and fix what it reports; the whole run is under ## Verification.\n\n{tail}",
+        "wsp check failed at {}: `{}` ({}) — {}, {}s. Run it yourself and fix what it reports; the whole run is under ## Verification. \
+         A test red on the trunk too is not yours to fix: the row that owns it says so with `wsp note <that row> \"{TRUNK_RED} <test>\"`.\n\n{tail}",
         &sha[..sha.len().min(12)],
         r.step.name,
         r.step.command.lines().next().unwrap_or_default(),
@@ -2266,7 +2829,8 @@ pub enum Settled {
     Passed,
     /// Failed, and the row was at review: it is back at `doing`.
     SentBack,
-    /// Failed, and the row was not at review: recorded, nobody moved.
+    /// Failed, and the row was not at review, or the verifier's hold had
+    /// already weighed the red ([`weighed_by_hold`]): recorded, nobody moved.
     Failed,
     /// A step could not start: the line is wrong, not the work, so the row is
     /// recorded and left where it is, and its owner is asked to fix the line.
@@ -2281,9 +2845,34 @@ pub enum Settled {
     Lost,
 }
 
+/// Whether a red at `read` is one the verifier's hold already weighed
+/// (`compound-react-121`): the newest pass holds that commit, as read or as
+/// landed, and every red step's command had failed in the last run at the commit
+/// the pass read, before it decided. `this` is the running entry's stamp. A red
+/// the hold did not see, one the rebase brought in, is not weighed.
+fn weighed_by_hold(t: &Task, runs: &[Run], this: &str, read: &str, ran: &[Ran]) -> bool {
+    let Some(pass) = v::passes(t).pop().filter(|p| p.state == v::State::Holds) else { return false };
+    if !pass.landed.as_deref().or(pass.own()).is_some_and(|c| v::same_commit(c, read)) {
+        return false;
+    }
+    let decided = pass.decided.as_deref().map(util::epoch_of);
+    let seen = |r: &&Run| {
+        r.at != this
+            && decided.is_none_or(|d| util::epoch_of(&r.at) <= d)
+            && r.read.as_deref().is_some_and(|x| [pass.read.as_deref(), pass.own()].into_iter().flatten().any(|c| v::same_commit(x, c)))
+    };
+    let Some(before) = runs.iter().rev().find(seen).filter(|r| r.state == RunState::Failed) else { return false };
+    // By command, not name: a label is often rewritten to name the red.
+    ran.iter().filter(|r| r.done.is_red()).all(|r| {
+        let command = format!(" · {} · ", r.step.command.lines().next().unwrap_or_default());
+        before.text.lines().any(|l| l.starts_with("✗ ") && l.contains(&command))
+    })
+}
+
 /// Write the outcome over its `running` entry — and, when it failed on a row at
 /// review, send the row back in the same write, so no reader ever sees a failed
-/// landing as finished.
+/// landing as finished. A red the verifier's hold already weighed sends nothing
+/// back ([`weighed_by_hold`]).
 pub fn settle(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration) -> Settled {
     settle_started(store, id, at, ran, took, None)
 }
@@ -2348,6 +2937,12 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
         } else if state == RunState::Waiting {
             t.updated = util::now_iso();
             t.log(&format!("wsp: check {WAITING}{} — the row stays where it is", busy.as_deref().unwrap_or_default()));
+        } else if state == RunState::Failed && t.status() == Status::Review && weighed_by_hold(&t, &runs, at, read.as_deref().unwrap_or_default(), ran) {
+            t.updated = util::now_iso();
+            t.log(&format!(
+                "wsp: check red at {}, as the verifier's hold had already weighed — the row stays at review",
+                read.as_deref().unwrap_or_default()
+            ));
         } else if state == RunState::Failed && t.status() == Status::Review {
             let mut owes = owed(ran, read.as_deref().unwrap_or_default());
             if !earlier.is_empty() && ran.iter().any(|r| matches!(r.done, Done::Failed { timed_out: true, .. })) {
@@ -2445,7 +3040,11 @@ pub fn check(store: &Store, args: &Args) -> i32 {
     };
     let at = args.get("at");
     let tg = match target(store, &t, at.as_deref()) {
-        Ok(tg) => Target { since: args.get("since"), ..tg },
+        Ok(tg) => {
+            let row_tree = args.get("since").and_then(|_| crate::cmd_checkout::member_tree(store, &t.id));
+            let since = args.get("since").map(|s| commit_named(&tg.repo, row_tree.as_deref(), &s).unwrap_or(s));
+            Target { since, ..tg }
+        }
         Err(why) => {
             if auto {
                 crate::store::log_line(store, &format!("check {}: not run — {why}", t.id));
@@ -2566,16 +3165,20 @@ pub fn check(store: &Store, args: &Args) -> i32 {
             println!("  {}", p.dim(&format!("narrowed: {l}")));
         }
     }
-    let ran = run_all(&tree, &steps, &dir.join("last.log"), ledger.as_ref(), &runner, |r| {
+    let ran = run_row(store, &t, &tree, &steps, &dir.join("last.log"), ledger.as_ref(), &runner, |r| {
         if !auto && !args.json() {
             let (mark, tail) = match &r.done {
                 Done::Passed if r.reused.is_some() => (p.green("✓"), " · reused".to_string()),
                 Done::Passed => (p.green("✓"), String::new()),
-                Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
+                Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
                 Done::TreeMissing(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
                 Done::Skipped => (p.dim("–"), " · skipped".to_string()),
+                Done::HeldOver(what) => (p.green("✓"), format!(" · held over the trunk red {what}")),
             };
-            println!("  {mark} {} · {}s{tail}", r.step.name, secs(r.took));
+            // A named commit may have been named by a symbol, so each step says
+            // which commit it was.
+            let of = at.as_ref().map(|_| format!(" · at {}", &tg.sha[..12])).unwrap_or_default();
+            println!("  {mark} {} · {}s{of}{tail}", r.step.name, secs(r.took));
         }
     });
     drop(lock);
@@ -2980,7 +3583,7 @@ fn barrier(store: &Store, args: &Args, project: &str) -> i32 {
         eprintln!("wsp: {} has no root to run in", found.id);
         return 1;
     };
-    let Some(sha) = args.get("at").map(|a| git(&repo, &["rev-parse", "--verify", "--quiet", &format!("{a}^{{commit}}")])).unwrap_or_else(|| {
+    let Some(sha) = args.get("at").map(|a| commit_named(&repo, None, &a)).unwrap_or_else(|| {
         let trunk = crate::cmd_checkout::trunk(&repo)?;
         let branch = crate::cmd_checkout::trunk_branch(&trunk)?;
         git(&trunk, &["rev-parse", &branch])
@@ -3026,9 +3629,10 @@ fn barrier(store: &Store, args: &Args, project: &str) -> i32 {
     let ran = run_all(&tree, &steps, &dir.join("last.log"), None, &runner, |r| {
         let (mark, tail) = match &r.done {
             Done::Passed => (p.green("✓"), String::new()),
-            Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
+            Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
             Done::TreeMissing(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
             Done::Skipped => (p.dim("–"), " · skipped".to_string()),
+            Done::HeldOver(what) => (p.green("✓"), format!(" · held over the trunk red {what}")),
         };
         println!("  {mark} {} · {}s{tail}", r.step.name, secs(r.took));
     });
@@ -3639,7 +4243,11 @@ pub fn rerun(
         Ok(r) => r,
         Err(why) => return Rerun::NoLock(why),
     };
-    let ran = run_all(dir, &steps, &lockdir.join("land.log"), reuse.as_ref(), &runner, |_| {});
+    let log = lockdir.join("land.log");
+    let ran = match store.find_task(task) {
+        Some(t) => run_row(store, &t, dir, &steps, &log, reuse.as_ref(), &runner, |_| {}),
+        None => run_all(dir, &steps, &log, reuse.as_ref(), &runner, |_| {}),
+    };
     drop(lock);
     if !passed(&ran) {
         return Rerun::Failed(owed(&ran, new_head));
@@ -3813,6 +4421,53 @@ mod tests {
         assert_eq!(asked(&said), ["test -p on --lib cycle::"], "{said}");
         assert_eq!((&ran.done, ran.via), (&Done::Passed, Some("cargo test")));
         assert!(line(&ran).starts_with(&format!("✓ s · {command} · by cargo test · ")), "{}", line(&ran));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// wsp-969's done-when: a step whose runner ran no test fails and says
+    /// which filter, whatever it exited with; one that ran any, or says it may
+    /// run none, or is wsp's own derived step, does not.
+    #[test]
+    fn a_step_whose_test_runner_ran_no_test_fails_naming_the_filter() {
+        let _env = util::isolated("check-no-tests");
+        let (dir, log) = scratch_log("no-tests");
+        let run = |output: &str, exit: u8, tail: &str| {
+            std::fs::write(dir.join("out"), output).unwrap();
+            run_step(&dir, &sh(&format!("cat out; exit {exit} {tail}"), 30), &log, &Runner::Inproc)
+        };
+        let empty = [
+            ("cargo test", 0, "running 0 tests\n\ntest result: ok. 0 passed; 9 filtered out\nrunning 0 tests\n"),
+            ("cargo test", 0, "    Starting 0 tests across 1 binary (9 tests skipped)\n\u{1b}[32;1m     Summary\u{1b}[0m [   0.003s] 0 tests run: 0 passed, 9 skipped\nrunning 0 tests\n"),
+            ("cargo test", 4, "     Summary [   0.003s] 0 tests run: 0 passed, 9 skipped\nerror: no tests to run\n"),
+            ("vitest", 0, "No test files found, exiting with code 0\n"),
+            ("vitest", 1, "No test files found, exiting with code 1\n"),
+            ("vitest", 0, " Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n"),
+            ("playwright", 1, "Error: No tests found\n"),
+        ];
+        for (runner, exit, output) in empty {
+            let ran = run(output, exit, "");
+            let Done::NoTests(why) = &ran.done else { panic!("{output}: {:?}", ran.done) };
+            assert!(why.starts_with(&format!("{runner} ran 0 tests: the filter ")), "{why}");
+            assert!(ran.done.is_red() && ran.tail.ends_with(why.as_str()), "{}", ran.tail);
+            assert!(account(std::slice::from_ref(&ran)).starts_with("✗ s · "), "{}", account(&[ran]));
+        }
+        for some in [
+            "running 0 tests\nrunning 2 tests\nrunning 0 tests\n",
+            "     Summary [   1.2s] 3 tests run: 3 passed, 9 skipped\nrunning 0 tests\n",
+            "      Tests  2 passed | 1 skipped (3)\n",
+            "Running 4 tests using 2 workers\n",
+            "Compiling x\n",
+        ] {
+            assert_eq!(run(some, 0, "").done, Done::Passed, "{some}");
+        }
+        // Another failure stays itself, and the opt-out is read.
+        assert_eq!(run("running 0 tests\n", 1, "").done, Done::Failed { exit: Some(1), timed_out: false });
+        assert_eq!(run("running 0 tests\n", 0, MAY_RUN_NO_TESTS).done, Done::Passed);
+        let derived = Step { of: Of::Rule, ..sh("echo 'running 0 tests'", 30) };
+        assert_eq!(run_step(&dir, &derived, &log, &Runner::Inproc).done, Done::Passed);
+        assert!(no_tests_why("cargo test", "cd x && cargo test --bin wsp cycle:: && true").contains("`--bin wsp cycle::`"));
+        let wrapped = runner_script(without_opt_out(&format!("cargo test -p on --lib {MAY_RUN_NO_TESTS}")), |_| None).unwrap();
+        assert!(wrapped.ends_with("cargo test -p on --lib; fi"), "{wrapped}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4320,6 +4975,101 @@ mod tests {
         std::env::remove_var("WSP_CHECK_PROBE");
     }
 
+    // ---- what a row's step leaves in its tree (wsp-848) ----
+
+    /// A row's own tree, made by wsp, with one commit of the member's on it.
+    fn member_world(name: &str) -> (util::Isolated, Store, PathBuf) {
+        let (env, store, _) = world(name, "- x: true", "exit 0\n");
+        let tree = PathBuf::from(crate::cmd_checkout::tree_for(&env.path("repo").display().to_string(), "pj-001").unwrap());
+        std::fs::write(tree.join("mine"), "1\n").unwrap();
+        git_run(&tree, &["add", "mine"]);
+        git_run(&tree, &["commit", "--quiet", "-m", "pj-001: mine"]);
+        (env, store, tree)
+    }
+
+    fn sent_back(store: &Store) -> String {
+        match crate::cmd_checkout::rebase_ready(store, "pj-001") {
+            crate::cmd_checkout::Prepared::Refused(why) => why,
+            _ => panic!("a dirty tree was not sent back"),
+        }
+    }
+
+    #[test]
+    fn what_a_check_step_created_is_named_as_the_checks_and_not_to_be_committed() {
+        let (env, store, tree) = member_world("wrote");
+        let step = Step { name: "shots".into(), ..sh("echo a > out.txt && mkdir shots && echo b > shots/one", 10) };
+        assert!(passed(&run_all(&tree, &[step], &env.path("log"), None, &Runner::Inproc, |_| {})));
+        let said = sent_back(&store);
+        assert!(said.contains("written by check step `shots`, not your work: shots/, out.txt"), "{said}");
+        assert!(said.contains("do not commit what a check step wrote"), "{said}");
+        assert!(!said.contains("commit it") && !said.contains("commit-help"), "{said}");
+        let review = crate::cmd_checkout::ready_from(&store, "pj-001", &tree).unwrap_err();
+        assert!(review.contains("do not commit") && review.contains("not your work: shots/, out.txt"), "{review}");
+        // The member's own edit beside them is still theirs to commit.
+        std::fs::write(tree.join("mine"), "2\n").unwrap();
+        let said = sent_back(&store);
+        assert!(said.contains("no check's — commit what is work (`wsp commit-help`): mine"), "{said}");
+    }
+
+    #[test]
+    fn a_build_directory_a_step_wrote_is_named_once_and_the_send_back_stays_short() {
+        let (env, store, tree) = member_world("build");
+        std::fs::create_dir(tree.join("src-tauri")).unwrap();
+        std::fs::write(tree.join("src-tauri/lib"), "1\n").unwrap();
+        git_run(&tree, &["add", "src-tauri"]);
+        git_run(&tree, &["commit", "--quiet", "-m", "pj-001: tauri"]);
+        let writes = "for d in OUT src-tauri/target-served; do mkdir -p $d/deps && for i in $(seq 60); do echo > $d/deps/$i; echo > \"$d/a $i\"; done; done";
+        let step = Step { name: "baseline".into(), ..sh(writes, 10) };
+        assert!(passed(&run_all(&tree, &[step], &env.path("log"), None, &Runner::Inproc, |_| {})));
+        let said = sent_back(&store);
+        assert!(said.ends_with("written by check step `baseline`, not your work: OUT/, src-tauri/target-served/"), "{said}");
+        let first: String = said.chars().take(300).collect();
+        assert!(first.contains("do not commit") && first.contains("$WSP_SCRATCH"), "{said}");
+        assert!(said.len() < 600, "{said}");
+
+        // A directory with a file of the member's in it is not named whole, and
+        // the list under it is capped without crowding that file out.
+        std::fs::write(tree.join("OUT/deps/mine"), "1\n").unwrap();
+        crate::cmd_checkout::note_check_wrote(&tree, "later", None);
+        let said = sent_back(&store);
+        assert!(said.contains("(`wsp commit-help`): OUT/deps/mine\n"), "{said}");
+        assert!(!said.contains("OUT/,") && !said.contains("OUT/deps/,") && said.contains(" more"), "{said}");
+        assert!(said.contains("src-tauri/target-served/") && said.len() < 900, "{said}");
+    }
+
+    #[test]
+    fn nothing_is_the_checks_where_the_tree_could_not_be_read_before_the_step() {
+        let (_env, store, tree) = member_world("unread");
+        std::fs::write(tree.join("new"), "new\n").unwrap();
+        crate::cmd_checkout::note_check_wrote(&tree, "x", None);
+        let said = sent_back(&store);
+        assert!(said.contains("commit it (`wsp commit-help`)") && !said.contains("check step"), "{said}");
+    }
+
+    #[test]
+    fn a_members_own_uncommitted_edit_is_sent_back_to_be_committed() {
+        let (env, store, tree) = member_world("own-edit");
+        std::fs::write(tree.join("mine"), "2\n").unwrap();
+        std::fs::write(tree.join("new"), "new\n").unwrap();
+        // A step that ran over them claims neither.
+        assert!(passed(&run_all(&tree, &[sh("true", 10)], &env.path("log"), None, &Runner::Inproc, |_| {})));
+        let said = sent_back(&store);
+        assert!(said.contains("has uncommitted work, so the rebase onto") && said.contains("commit it (`wsp commit-help`)"), "{said}");
+        assert!(!said.contains("check step"), "{said}");
+    }
+
+    #[test]
+    fn a_row_step_sees_wsp_scratch_outside_its_tree() {
+        let (env, _store, tree) = member_world("scratch");
+        let log = env.path("log");
+        let ran = run_step(&tree, &sh(r#"printf %s "$WSP_SCRATCH""#, 10), &log, &Runner::Inproc);
+        assert_eq!(ran.done, Done::Passed);
+        let seen = PathBuf::from(std::fs::read_to_string(&log).unwrap().trim());
+        assert!(seen.is_absolute() && !seen.starts_with(&tree), "{}", seen.display());
+        // With none of a seat's own to hand down, as in a verifier's run.
+        assert!(!scratch_in(None, &tree).starts_with(&tree));
+    }
+
     // ---- the row ----
 
     use crate::model::Project;
@@ -4360,6 +5110,230 @@ mod tests {
         t.set_status(Status::Review);
         crate::log::note(&store, &mut t, &format!("{} {sha} on pj-001", crate::repair::LANDED)).unwrap();
         (env, store, sha)
+    }
+
+    #[test]
+    fn only_an_output_whose_every_failure_is_named_reads_as_whole() {
+        let read = |s: &str| {
+            let f = failures_in(s);
+            (f.tests.len(), f.whole)
+        };
+        let stopped = "test a::tp1 ... FAILED\ntest result: FAILED. 3 passed; 1 failed; 0 ignored\nerror: test failed, to rerun pass `--lib`\n";
+        assert_eq!(read(stopped), (1, false), "cargo stopped at its first failing target");
+        let libtest = format!("{stopped}error: 1 target failed:\n    `--lib`\n");
+        assert_eq!(read(&libtest), (1, true));
+        assert_eq!(read(&format!("{libtest}{stopped}")), (2, false), "a later run that stopped");
+        let doc = "test src/lib.rs - f (line 1) ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\nerror: doctest failed, to rerun pass `--doc`\n";
+        assert_eq!(read(doc), (1, false));
+        assert_eq!(read(&format!("{doc}error: 1 target failed:\n    `--doc`\n")), (1, true));
+        assert_eq!(read("test result: FAILED. 3 passed; 2 failed;\ntest a::tp1 ... FAILED\n"), (1, false), "one failure unnamed");
+        assert_eq!(read(&format!("{libtest}error: could not compile `x`\n")), (1, false));
+        assert_eq!(read(&format!("{libtest}error: test failed, to rerun pass `--test b`\n")), (1, false), "a binary that crashed");
+        let nextest = "        FAIL [   0.012s] (1/2) pj a::tp1\n     Summary [ 1.0s] 2 tests run: 1 passed, 1 failed, 0 skipped\n        FAIL [   0.012s] pj a::tp1\n";
+        assert_eq!(read(nextest), (1, true));
+        assert_eq!(read(&format!("{nextest}warning: 3/5 tests were not run due to test failure\n")), (1, false));
+        let playwright = "  ✘  1 [chromium] › tests/taskpage.spec.ts:99:5 › TP1 (1.2s)\n\n  1 failed\n    [chromium] › tests/taskpage.spec.ts:99:5 › TP1 ───\n  4 passed (9s)\n";
+        assert_eq!(read(playwright), (1, true));
+        assert_eq!(read(&format!("{playwright}  2 did not run\n")), (1, false));
+        let vitest = " FAIL  src/x.test.ts > suite > name\n      Tests  1 failed | 5 passed (6)\n";
+        assert_eq!(read(vitest), (1, true));
+        assert_eq!(read("error: something else\n"), (0, false), "a red that names no test");
+
+        assert!(names_red("[chromium] › tests/taskpage.spec.ts:99:5 › TP1", "taskpage.spec.ts:99"));
+        assert!(!names_red("tests/taskpage.spec.ts:990:5", "taskpage.spec.ts:99"));
+        assert!(!names_red("a::tp10", "a::tp1"));
+        assert!(one_command("cd web && npx playwright test 2>&1"));
+        assert!(!one_command("cargo test -p a && cargo test -p b"));
+    }
+
+    /// `check.mjs`'s red output, as `npm run check` prints it.
+    fn quiet_report(stages: &str, cases: &str) -> String {
+        format!("\n> web-chrome@0.0.0 check\n> node scripts/check.mjs\n\ncheck red: {stages} (types 0s, vitest 0s, playwright 0s)\n{cases}\n\nError: element not found\n  shot: test-results/failed-shots/tp1.png\n")
+    }
+
+    const QUIET_TP1: &str = "✗ taskpage.spec.ts:99 › TP1: Error: element not found";
+
+    #[test]
+    fn a_quiet_check_report_is_whole_only_with_playwright_alone_and_every_case_a_test() {
+        let read = |stages: &str, cases: &str| {
+            let f = failures_in(&quiet_report(stages, cases));
+            (f.tests, f.whole)
+        };
+        let tp1 = || vec!["taskpage.spec.ts:99 › TP1".to_string()];
+        assert_eq!(read("playwright 1 failing", QUIET_TP1), (tp1(), true));
+        assert_eq!(read("playwright 2 failing", QUIET_TP1), (tp1(), false), "one unnamed");
+        assert_eq!(read("playwright 41 failing", &format!("{QUIET_TP1}\n… and 1 more failing")), (tp1(), false));
+        // A message naming the known red does not make another test it.
+        let other = "✗ board.spec.ts:7 › B1: Error: see taskpage.spec.ts:99";
+        assert_eq!(read("playwright 1 failing", other), (vec!["board.spec.ts:7 › B1".to_string()], true));
+        for no_test in ["✗ Error: boom", "✗ 3 of 9 reported passed were not run, first taskpage.spec.ts:99 › TP1", "Executable doesn't exist"] {
+            assert_eq!(read("playwright 1 failing", no_test), (vec![], false), "{no_test}");
+        }
+        // An earlier stage red: named, so its row is pulled, and never whole.
+        let vitest = "✗ src/a.test.ts › a works: AssertionError: no";
+        assert_eq!(read("vitest 1 failing", vitest), (vec!["src/a.test.ts › a works".to_string()], false));
+        let both = format!("== types\nsrc/a.ts(1,1): error TS1: no\n== vitest\n{vitest}");
+        assert_eq!(read("types 1 failing, vitest 1 failing", &both), (vec!["src/a.test.ts › a works".to_string()], false));
+    }
+
+    #[test]
+    fn a_quiet_check_report_red_on_the_known_test_alone_is_held_over_and_pulls_its_row() {
+        let other = "✗ board.spec.ts:7 › B1: Error: no";
+        for (name, stages, cases, code) in [
+            ("alone", "playwright 1 failing", QUIET_TP1.to_string(), 0),
+            ("second", "playwright 2 failing", format!("{QUIET_TP1}\n{other}"), 1),
+            ("vitest", "vitest 1 failing", "✗ taskpage.spec.ts:99 › TP1: Error: no".to_string(), 1),
+        ] {
+            let script = format!("cat <<'EOF'\n{}EOF\nexit 1\n", quiet_report(stages, &cases));
+            let (env, store) = trunk_red_world(&format!("trunk-quiet-{name}"), &script);
+            spec(&env, &store, "taskpage.spec.ts", "test(\"TP1\", () => {});\n");
+            let mut red = store.find_task("pj-002").unwrap();
+            red.log("trunk red: taskpage.spec.ts:99");
+            store.save_task(&red).unwrap();
+            assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), code, "{name}");
+            assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-002", "pj-001"], "{name}");
+        }
+    }
+
+    /// An `e2e/<name>` spec file in [`trunk_red_world`]'s tree, at the commit
+    /// `pj-001` is checked at.
+    fn spec(env: &util::Isolated, store: &Store, name: &str, source: &str) {
+        let dir = env.path("repo").join("e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), source).unwrap();
+        git_run(&env.path("repo"), &["add", "e2e"]);
+        git_run(&env.path("repo"), &["commit", "--quiet", "-m", "pj-001: a spec"]);
+        let sha = git(&env.path("repo"), &["rev-parse", "HEAD"]).unwrap();
+        let mut t = store.find_task("pj-001").unwrap();
+        crate::log::note(store, &mut t, &format!("{} {} on pj-001", crate::repair::LANDED, sha.trim())).unwrap();
+    }
+
+    #[test]
+    fn a_known_red_in_a_serial_mode_spec_file_is_not_held_over() {
+        let serial = "import { test } from \"@playwright/test\";\ntest.describe.configure({ mode: \"serial\" });\n";
+        let parallel = "// not test.describe.configure({ mode: \"serial\" })\ntest.describe.configure({ mode: 'parallel' });\n";
+        for (name, source, code) in [
+            ("serial", Some(serial), 1),
+            ("serial-block", Some("test.describe.serial(\"s\", () => {});\n"), 1),
+            ("serial-wrapped", Some("test.describe.configure({\n  retries: 1,\n  mode: 'serial',\n});\n"), 1),
+            ("parallel", Some(parallel), 0),
+            ("unread", None, 1),
+        ] {
+            let script = format!("cat <<'EOF'\n{}EOF\nexit 1\n", quiet_report("playwright 1 failing", "✗ plugin.spec.ts:12 › P1: Error: no"));
+            let (env, store) = trunk_red_world(&format!("trunk-spec-{name}"), &script);
+            if let Some(source) = source {
+                spec(&env, &store, "plugin.spec.ts", source);
+            }
+            let mut red = store.find_task("pj-002").unwrap();
+            red.log("trunk red: plugin.spec.ts:12");
+            store.save_task(&red).unwrap();
+            assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), code, "{name}");
+            // Held over or not, the red's row is pulled in.
+            assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-002", "pj-001"], "{name}");
+        }
+    }
+
+    #[test]
+    fn while_a_trunk_red_is_known_a_cargo_run_goes_past_its_first_failure() {
+        let red = [TrunkRed { row: "pj-002".into(), name: "a::tp1".into() }];
+        let run = |reds: &[TrunkRed], c: &str| past_failures(reds, &step(&format!("- t: {c}"))).command;
+        assert_eq!(run(&red, "cargo test -p a"), "cargo test --no-fail-fast -p a");
+        assert_eq!(run(&red, "cd x && cargo nextest run"), "cd x && cargo nextest run --no-fail-fast");
+        assert_eq!(run(&red, "npx playwright test"), "npx playwright test");
+        assert_eq!(run(&red, "FOO=1 cargo test -p a"), "FOO=1 cargo test --no-fail-fast -p a");
+        assert_eq!(run(&red, "env FOO=\"b c\" cargo test"), "env FOO=\"b c\" cargo test --no-fail-fast");
+        assert_eq!(run(&red, "cargo +stable test"), "cargo +stable test --no-fail-fast");
+        assert_eq!(run(&red, "cd x && A=1 cargo +nightly nextest run -p a"), "cd x && A=1 cargo +nightly nextest run --no-fail-fast -p a");
+        assert_eq!(run(&red, "cargo build"), "cargo build");
+        assert_eq!(run(&[], "cargo test"), "cargo test");
+        let script = runner_script("cargo test --no-fail-fast -p a", |_| Some(r#"{"packages":[{"name":"a","id":"a","targets":[{"doctest":true}]}],"workspace_members":["a"],"workspace_default_members":["a"]}"#.into())).unwrap();
+        assert!(script.contains("a=$?; cargo test --doc -p a --no-fail-fast && [ $a -eq 0 ]; }"), "{script}");
+    }
+
+    /// `pj-001`'s check, red on `a::tp1`, which the open row `pj-002` declares,
+    /// with `pj-001` in a running list.
+    fn trunk_red_world(name: &str, script: &str) -> (util::Isolated, Store) {
+        let (env, store, _) = world(name, "- script: sh check.sh", script);
+        let mut red = Task::new("tp1 is red on the trunk", "pj-002");
+        red.project = Some("pj".into());
+        red.log("trunk red: `a::tp1`");
+        store.save_task(&red).unwrap();
+        let mut w = crate::model::Worklist::new("run", "run");
+        w.set_status(crate::model::WorklistStatus::Running);
+        w.set_groups(&[crate::model::Group { members: vec!["pj-001".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+        (env, store)
+    }
+
+    const TP1_RED: &str = "echo 'test a::tp1 ... FAILED'; echo 'test result: FAILED. 3 passed; 1 failed;'; exit 101\n";
+
+    #[test]
+    fn a_check_holds_over_a_known_trunk_red_and_pulls_its_row_into_the_running_group() {
+        let (_env, store) = trunk_red_world("trunk-held", TP1_RED);
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 0);
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(t.status(), Status::Review, "not sent back");
+        assert!(v::runs(&t)[0].text.contains("held over until that row lands"), "{}", v::runs(&t)[0].text);
+        assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-002", "pj-001"]);
+        assert!(store.find_task("pj-002").unwrap().section("Log").unwrap().contains(crate::cycle::TRUNK_RED_PULLED));
+
+        // The red's own row owes it, and so does everybody once that row is done.
+        assert!(known_reds(&store, &store.find_task("pj-002").unwrap()).is_empty());
+        let mut red = store.find_task("pj-002").unwrap();
+        red.set_status(Status::Done);
+        store.save_task(&red).unwrap();
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[("again", "true")])), 1);
+    }
+
+    #[test]
+    fn a_check_with_another_red_beside_the_known_one_still_fails_and_still_pulls_the_row() {
+        let (_env, store) = trunk_red_world(
+            "trunk-other",
+            "echo 'test a::tp1 ... FAILED'; echo 'test a::mine ... FAILED'; echo 'test result: FAILED. 3 passed; 2 failed;'; exit 101\n",
+        );
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1);
+        assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Doing);
+        assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-002", "pj-001"]);
+    }
+
+    #[test]
+    fn an_env_prefixed_cargo_step_runs_past_the_known_red_and_fails_on_the_next() {
+        use std::os::unix::fs::PermissionsExt;
+        let (env, store) = trunk_red_world("trunk-prefixed", "");
+        // A `cargo` that stops at its first failing binary unless told not to.
+        let bin = env.path("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("cargo"),
+            r#"#!/bin/sh
+red() { echo "test $1 ... FAILED"; echo 'test result: FAILED. 0 passed; 1 failed;'; echo "error: test failed, to rerun pass '--test $2'"; }
+red a::tp1 a
+case " $* " in *' --no-fail-fast '*) red b::mine b; echo 'error: 2 targets failed:' ;; esac
+exit 101
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut p = Project::new("pj");
+        p.roots = vec![env.path("repo").display().to_string()];
+        p.body = format!("## Checks\n- script: PATH={}:$PATH cargo test\n", bin.display());
+        store.save_project(&p).unwrap();
+
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1);
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(t.status(), Status::Doing);
+        assert!(t.body.contains("test b::mine ... FAILED"), "the second binary ran: {}", t.body);
+    }
+
+    #[test]
+    fn a_check_whose_cargo_run_stopped_at_the_known_red_fails() {
+        // A script's cargo, which keeps fail-fast: a later binary never ran.
+        let (_env, store) = trunk_red_world(
+            "trunk-stopped",
+            "echo 'test a::tp1 ... FAILED'; echo 'test result: FAILED. 3 passed; 1 failed;'; echo 'error: test failed, to rerun pass `--test a`'; exit 101\n",
+        );
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1);
+        assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Doing);
     }
 
     #[test]
@@ -4533,6 +5507,38 @@ mod tests {
         let run = &v::runs(&t)[0];
         assert_eq!(run.state, RunState::Failed);
         assert!(run.text.contains("✗ tests · sh check.sh · 2s · exit 7") && run.text.contains("  | boom"), "{}", run.text);
+    }
+
+    #[test]
+    fn a_hold_weighs_only_the_reds_that_had_failed_at_the_commit_it_read() {
+        let (_env, store, sha) = world("weighed", "- tests: sh check.sh", "exit 7\n");
+        let red = |command: &str| {
+            vec![Ran {
+                step: Step { name: "tests, red from one".into(), command: command.into(), limit: DEFAULT_LIMIT, of: Of::Project, on: Vec::new(), barrier: false, end: false },
+                done: Done::Failed { exit: Some(7), timed_out: false },
+                took: Duration::from_secs(2),
+                tail: String::new(),
+                first: None,
+                reused: None,
+                build: None,
+                via: None,
+            }]
+        };
+        let read: String = sha.chars().take(12).collect();
+        let landed = "ddde618483b4";
+        let mut t = store.find_task("pj-001").unwrap();
+        let before = Run { at: "2026-01-01T00:00:00Z".into(), state: RunState::Failed, read: Some(read.clone()), took: Some(2), text: "✗ tests · sh check.sh · 2s · exit 7".into() };
+        v::save_runs(&store, &mut t, &[before]).unwrap();
+        let mut pass = v::Pass::opened(Some(read), None);
+        (pass.state, pass.decided, pass.landed) = (v::State::Holds, Some("2026-01-01T00:05:00Z".into()), Some(landed.into()));
+        v::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+
+        let at = begin(&store, "pj-001", landed, 3600, false).unwrap();
+        assert_eq!(settle(&store, "pj-001", &at, &red("sh check.sh"), Duration::ZERO), Settled::Failed);
+        assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Review);
+        let at = begin(&store, "pj-001", landed, 3600, true).unwrap();
+        assert_eq!(settle(&store, "pj-001", &at, &red("sh other.sh"), Duration::ZERO), Settled::SentBack, "a red the hold did not see");
     }
 
     fn timed_out() -> Vec<Ran> {
@@ -5418,6 +6424,46 @@ mod tests {
         let t = store.find_task("pj-001").unwrap();
         assert_eq!(t.body, before);
         assert_eq!(t.status(), Status::Review, "a replay moves nobody");
+    }
+
+    /// `wsp-948`: `--at HEAD` from a row's tree one commit ahead of the trunk
+    /// is that tree's HEAD, not the root's. The verb prints to stdout, so the
+    /// test runs itself again as a child and reads what the child printed.
+    #[test]
+    fn at_head_from_a_rows_tree_checks_that_trees_head_and_prints_it() {
+        const CHILD: &str = "WSP_TEST_AT_HEAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let me = "check::tests::at_head_from_a_rows_tree_checks_that_trees_head_and_prints_it";
+            let out = wsp_base::calls::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture", "--test-threads", "1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            let head = said.split("tree-head=").nth(1).and_then(|s| s.get(..40)).expect("the child ran");
+            let step = said.lines().find(|l| l.contains("script")).unwrap_or_default();
+            assert!(step.contains(&format!("at {}", &head[..12])), "{said}");
+            return;
+        }
+        let (env, store, base) = world("at-head", "- script: sh check.sh", "exit 1\n");
+        let own = env.path("repo").join(crate::cmd_checkout::WORKTREES).join("pj-001");
+        git_run(&env.path("repo"), &["worktree", "add", "--quiet", "-b", "pj-001", &own.display().to_string()]);
+        std::fs::write(own.join("check.sh"), "exit 0\n").unwrap();
+        git_run(&own, &["commit", "--quiet", "-am", "pj-001: one ahead"]);
+        let head = git(&own, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        assert_ne!(head, base);
+        let t = store.find_task("pj-001").unwrap();
+        let named = |rev: &str| target(&store, &t, Some(rev)).unwrap().sha;
+        assert_eq!(named("HEAD"), head, "from elsewhere, the row's tree");
+        std::env::set_current_dir(env.path("repo")).unwrap();
+        assert_eq!(named("HEAD"), base, "from a tree of the repository, that tree");
+        std::env::set_current_dir(&own).unwrap();
+        assert_eq!(named("HEAD"), head);
+        assert_eq!(named("HEAD~1"), base);
+        println!("tree-head={head}");
+        // The step is red at the base and green at the tree's HEAD.
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[("at", "HEAD")])), 0);
     }
 
     #[test]

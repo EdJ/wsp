@@ -847,14 +847,15 @@ impl Phase {
 
 /// Is the person owed something on this list: the group the run is at is
 /// `manual`, or a question only the person may close is open about the list,
-/// one of its groups, or one of its members.
+/// one of its groups, or one of its members. What wsp only reports to them
+/// ([`crate::lapse::is_standing_notice`]) is owed nothing by the run.
 fn waiting_on_ed(store: &Store, w: &Worklist, at: Option<usize>) -> bool {
     let groups = w.groups();
     if at.and_then(|n| groups.get(n.wrapping_sub(1))).is_some_and(|g| g.agent == crate::model::MANUAL) {
         return true;
     }
     use crate::message::About;
-    crate::message::for_the_person(store).iter().any(|m| match &m.about {
+    crate::message::for_the_person(store).iter().filter(|m| !crate::lapse::is_standing_notice(m)).any(|m| match &m.about {
         About::Scope(s) | About::Group { scope: s, .. } => *s == w.id,
         About::Task(t) => groups.iter().any(|g| g.members.iter().any(|m| m == t)),
         About::Nothing => false,
@@ -1434,10 +1435,16 @@ fn landing_and_tip(repos: &mut Repos, t: &Task) -> (Landing, Option<String>) {
     // not have: on a branch that does not exist it reports nothing outstanding,
     // which is indistinguishable from landed. The form is `ensure`'s, which is
     // what creates the branch in the first place.
-    let hit = trunks.iter().find_map(|trunk| {
-        let branch = repos.branches(&t.id).into_iter().find(|b| branch_tip(&trunk.dir, b).is_some())?;
-        Some((trunk.clone(), branch))
-    });
+    let hits: Vec<(Trunk, String)> = trunks
+        .iter()
+        .filter_map(|trunk| {
+            let branch = repos.branches(&t.id).into_iter().find(|b| branch_tip(&trunk.dir, b).is_some())?;
+            Some((trunk.clone(), branch))
+        })
+        .collect();
+    // The one holding work first: the row's tree in one repository stays level
+    // with its trunk while the work is on another repository's branch.
+    let hit = hits.iter().find(|(trunk, branch)| commits_ahead(trunk, branch) > 0).or(hits.first()).cloned();
     let Some((trunk, branch)) = hit else {
         return (Landing::NoBranch, None);
     };
@@ -1588,6 +1595,12 @@ pub fn verified_by_a_run(store: &Store, task: &str) -> bool {
 /// a member named by the worklist's own text — or `None` while any of it is
 /// still outstanding.
 ///
+/// **Only a branch the row's work reached answers**
+/// ([`cmd_checkout::committed_on`]). One cut at the trunk tip and never
+/// committed on is level with the trunk too, and its tip is the trunk's: a row
+/// with no commit, or whose work is on another repository's branch, would be
+/// recorded as landed there. A branch ahead in any repository is outstanding.
+///
 /// **The branch's own tip, not the trunk's.** `wsp land` fast-forwards, so on
 /// every landing `wsp` performs the two are the same value; on a landing
 /// performed by anything else the branch's tip is still the right answer,
@@ -1599,24 +1612,34 @@ pub fn verified_by_a_run(store: &Store, task: &str) -> bool {
 /// Through `Store::task_now` for the reason `touched` is: expanding a
 /// renumbering needs the *current* id, and the worklist's older name expands to
 /// nothing and would answer about a repository the work is not in.
+///
+/// **`ahead()`, not `cmd_checkout::unlanded`.** A squash-merged tip is not a
+/// commit on the trunk, so there is none to answer with; and the "· merged" note
+/// that would cover it is on a landing line, which the one caller
+/// (`repair`'s unrecorded landing) already passes the row by for.
 pub fn landed_at_of(store: &Store, id: &str) -> Option<(String, String)> {
     let mut repos = Repos::new(store);
     let task = store.task_now(&repos.renamed, id)?;
     let trunks = task.project.as_deref().map(|p| repos.of(p)).unwrap_or_default();
+    let names = repos.branches(&task.id);
+    let row: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut landed = None;
     for trunk in trunks {
-        for branch in repos.branches(&task.id) {
+        for branch in &names {
             let spec = format!("refs/heads/{branch}");
             if git(&trunk.dir, &["rev-parse", "--verify", "--quiet", &spec]).is_none() {
                 continue;
             }
             if !cmd_checkout::ahead(&trunk.dir, &trunk.branch, &branch).is_empty() {
-                continue;
+                return None;
             }
-            let tip = git(&trunk.dir, &["rev-parse", &spec])?;
-            return Some((tip.trim().to_string(), trunk.branch.clone()));
+            if landed.is_none() && cmd_checkout::committed_on(&trunk.dir, branch, &row) {
+                let tip = git(&trunk.dir, &["rev-parse", &spec])?;
+                landed = Some((tip.trim().to_string(), trunk.branch.clone()));
+            }
         }
     }
-    None
+    landed
 }
 
 // ---- where a task sits in a run -----------------------------------------

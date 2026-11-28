@@ -25,6 +25,17 @@
 //!   dirty tree, a refused close are all a flag to the person, at once.
 //! - **A session that ended with its leg open** is settled on the tick that
 //!   sees it, with no idle timer.
+//! - **A leg whose seat ended leaving no baton and no tree** (`wsp-850`) has
+//!   nothing to close or guess at: it is reset and started again, once
+//!   ([`ended_empty`]). The second time it is flagged and left. `wsp leg reset`
+//!   forgives the count ([`forgive_ended`]).
+//! - **A barrier check seat that says nothing** (`wsp-903`): idle, no verdict
+//!   file, no shell of its own, a tell that was delivered and no turn since it,
+//!   as a model request that never returned leaves it. [`SILENT_AFTER`] from
+//!   the tell wsp ends it and the run seats another, once per verdict
+//!   ([`reseat_silent`]). The second one is flagged and left. A check that
+//!   answered the tell, that has a shell of its own, or that nothing can say
+//!   of, is not silent, and is flagged as before.
 //!
 //! # The other three closing verbs (`wsp-374`)
 //!
@@ -79,6 +90,9 @@ pub const TELL_AFTER: i64 = 3 * 60;
 
 /// How long after the tell the leg may still be open before wsp acts, in seconds.
 pub const SECOND_WINDOW: i64 = 5 * 60;
+
+/// How long after the tell a silent check seat is left before wsp ends it.
+pub const SILENT_AFTER: i64 = 10 * 60;
 
 /// A close this long after the baton was written is called late.
 pub const LATE_AFTER: i64 = 2 * 60;
@@ -139,7 +153,7 @@ pub fn caption_of(baton: &str) -> String {
 /// ASCII, because a leg's order goes out in argv.
 pub fn how_to_close(task: &str, last: bool) -> String {
     let what = match last {
-        true => "it ends the row, as `wsp review` did",
+        true => "it ends the row",
         false => "it closes the leg, as `wsp leg done` did, with the file as the baton",
     };
     format!("{} ({what}).", submit_words(task))
@@ -447,6 +461,9 @@ struct Seen {
     stop: Option<i64>,
     /// Its on-screen prompt was raised (`wsp-616`): once per spell at it.
     prompted: bool,
+    /// A check's tell did not reach its seat (`wsp-903`), so its having taken
+    /// no turn since says nothing.
+    undelivered: bool,
 }
 
 fn record_path(store: &Store) -> PathBuf {
@@ -465,6 +482,7 @@ fn read(store: &Store) -> std::collections::BTreeMap<String, Seen> {
                 flagged: e["flagged"].as_bool().unwrap_or(false),
                 stop: e["stop"].as_i64(),
                 prompted: e["prompted"].as_bool().unwrap_or(false),
+                undelivered: e["undelivered"].as_bool().unwrap_or(false),
             },
         );
     }
@@ -474,7 +492,7 @@ fn read(store: &Store) -> std::collections::BTreeMap<String, Seen> {
 fn write(store: &Store, seen: &std::collections::BTreeMap<String, Seen>) {
     let v: serde_json::Map<String, Value> = seen
         .iter()
-        .map(|(k, s)| (k.clone(), json!({ "idle_since": s.idle_since, "told": s.told, "flagged": s.flagged, "stop": s.stop, "prompted": s.prompted })))
+        .map(|(k, s)| (k.clone(), json!({ "idle_since": s.idle_since, "told": s.told, "flagged": s.flagged, "stop": s.stop, "prompted": s.prompted, "undelivered": s.undelivered })))
         .collect();
     let _ = std::fs::create_dir_all(&store.state);
     let _ = std::fs::write(record_path(store), Value::Object(v).to_string());
@@ -498,9 +516,10 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
             let Some(seat) = l.pane.clone() else { continue };
             let baton = fresh_baton(store, &t.id, &l.name, l.started.as_deref());
             let start = l.started.as_deref().map(util::epoch_of);
-            let item = Item { key: format!("{}/{}", t.id, l.name), row: &t.id, seat: &seat, written: baton, start, raise: None };
+            // Keyed by seat too: a leg started again is a new item, owed its own tell and flag.
+            let item = Item { key: format!("{}/{}/{seat}", t.id, l.name), row: &t.id, seat: &seat, written: baton, start, raise: None };
             let tell = |idle: i64| tell_to_close(store, &t.id, &l.name, &seat, idle);
-            let close = |why: Why| settle(store, &t.id, &l.name, &seat, baton, why, now);
+            let close = |why: Why| settle(store, seats, &t.id, &l.name, &seat, baton, why, now);
             advance(store, seats, &mut asks, &mut seen, &mut open, &item, now, &tell, &close);
         }
     }
@@ -513,7 +532,9 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
             let what = format!("the {} verifier's pass", t.id);
             let raise = Raise { about: crate::message::About::Task(t.id.clone()), what: what.clone(), list: crate::cycle::list_of(store, t) };
             let item = Item { key: format!("verify/{}/{seat}", t.id), row: &t.id, seat: &seat, written, start, raise: Some(raise) };
-            let tell = |idle: i64| tell_verdict(store, Kind::Verifier, &t.id, &seat, idle, &what, start);
+            let tell = |idle: i64| {
+                tell_verdict(store, Kind::Verifier, &t.id, &seat, idle, &what, start);
+            };
             let close = |why: Why| settle_verifier(store, &t.id, &seat, start, why, now);
             advance(store, seats, &mut asks, &mut seen, &mut open, &item, now, &tell, &close);
         }
@@ -524,6 +545,7 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
         for (i, g) in groups.iter().enumerate() {
             let Some(c) = crate::barrier::running(g) else { continue };
             let Some(seat) = c.standing().map(str::to_string) else { continue };
+            let again = w.status() == WorklistStatus::Running && !crate::barrier::reseated_silent(&g.checks);
             // A barrier already passed has nothing for this check to decide:
             // the tick ends its seat, and it is not told to close or closed
             // with a `go` (`wsp-385`).
@@ -536,10 +558,26 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
             let written = fresh_verdict(store, &key, Kind::Check, start);
             let what = format!("the {} barrier {at} check", w.id);
             let raise = Raise { about: crate::message::About::Scope(w.id.clone()), what: what.clone(), list: Some(w.clone()) };
-            let item = Item { key: format!("check/{key}"), row: &w.id, seat: &seat, written, start, raise: Some(raise) };
-            let tell = |idle: i64| tell_verdict(store, Kind::Check, &key, &seat, idle, &what, start);
-            let close = |why: Why| settle_check(store, &w, at, &seat, start, why, now);
+            // Keyed by seat and opening: a check seated again is owed its own
+            // tell and flag.
+            let item_key = format!("check/{key}/{seat}/{}", c.at);
+            let told = seen.get(&item_key).filter(|s| !s.undelivered).and_then(|s| s.told);
+            let item = Item { key: item_key.clone(), row: &w.id, seat: &seat, written, start, raise: Some(raise) };
+            let undelivered = std::cell::Cell::new(false);
+            let tell = |idle: i64| undelivered.set(!tell_verdict(store, Kind::Check, &key, &seat, idle, &what, start));
+            let close = |why: Why| {
+                let silent = told.filter(|t| matches!(why, Why::Idle(_)) && written.is_none() && silent_since(store, seats, &w.id, &seat, *t));
+                match silent.filter(|_| again) {
+                    // Not dealt with: the next tick asks again.
+                    Some(t) if now - t < SILENT_AFTER => false,
+                    Some(_) => reseat_silent(store, &w, at, &seat, why),
+                    None => settle_check(store, &w, at, &seat, start, why, now),
+                }
+            };
             advance(store, seats, &mut asks, &mut seen, &mut open, &item, now, &tell, &close);
+            if let Some(s) = seen.get_mut(&item_key).filter(|_| undelivered.get()) {
+                s.undelivered = true;
+            }
         }
     }
     seen.retain(|k, _| open.contains(k));
@@ -757,7 +795,8 @@ fn leg_exit(store: &Store, row: &str, baton: &str) -> Result<Option<String>, Vec
 /// Close the leg for a seat that did not, if that is safe, else flag the person.
 /// Returns whether the item is dealt with (closed or flagged), which is when it
 /// is not looked at again.
-fn settle(store: &Store, row: &str, leg: &str, seat: &str, baton_at: Option<i64>, why: Why, now: i64) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn settle(store: &Store, seats: &dyn Seats, row: &str, leg: &str, seat: &str, baton_at: Option<i64>, why: Why, now: i64) -> bool {
     let path = baton_path(store, row, leg);
     let baton = std::fs::read_to_string(&path).unwrap_or_default();
     let (_, tree) = tree_of(store, seat);
@@ -774,7 +813,11 @@ fn settle(store: &Store, row: &str, leg: &str, seat: &str, baton_at: Option<i64>
         };
         format!("{head}; {baton}; {} ({note})", why.words())
     };
-    let safe = matches!(tree, Tree::Clean(_) | Tree::NotGit) && baton_at.is_some() && !baton.trim().is_empty();
+    let handed = baton_at.is_some() && !baton.trim().is_empty();
+    if matches!(why, Why::Ended) && matches!(tree, Tree::Unknown) && !handed {
+        return ended_empty(store, seats, row, leg, seat, &evidence("it ended this way before, so it is not started again"), now);
+    }
+    let safe = matches!(tree, Tree::Clean(_) | Tree::NotGit) && handed;
     if !safe {
         flag(store, row, leg, seat, &evidence("wsp does not guess, so it is not closed"));
         return true;
@@ -813,6 +856,69 @@ fn settle(store: &Store, row: &str, leg: &str, seat: &str, baton_at: Option<i64>
     }
 }
 
+/// How many times a leg's seat ended with no baton and no tree before wsp stops
+/// starting it again and flags the person.
+const ENDED_EMPTY_TRIES: u64 = 2;
+
+fn ended_path(store: &Store) -> PathBuf {
+    store.state.join("closing-ended.json")
+}
+
+/// Change the counts of empty endings, keyed `row/leg`, under the store lock.
+fn ended_counts<T>(store: &Store, f: impl FnOnce(&mut serde_json::Map<String, Value>) -> T) -> T {
+    store.locked(|| {
+        let mut m: serde_json::Map<String, Value> =
+            std::fs::read_to_string(ended_path(store)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let before = m.clone();
+        let out = f(&mut m);
+        if m != before {
+            let _ = std::fs::create_dir_all(&store.state);
+            let _ = std::fs::write(ended_path(store), Value::Object(m).to_string());
+        }
+        out
+    })
+}
+
+/// Forget a leg's empty endings: a person reset it, so its next start is the first.
+pub fn forgive_ended(store: &Store, row: &str, leg: &str) {
+    ended_counts(store, |m| {
+        m.remove(&format!("{row}/{leg}"));
+    });
+}
+
+/// A leg whose seat ended with no baton and no tree (`wsp-850`): the first time
+/// it is reset and started again, with a line on the row's log; the next time it
+/// is flagged and left running, so nothing starts it a third time. Returns
+/// whether the item is dealt with, as [`settle`] does.
+fn ended_empty(store: &Store, seats: &dyn Seats, row: &str, leg: &str, seat: &str, evidence: &str, now: i64) -> bool {
+    let key = format!("{row}/{leg}");
+    let times = ended_counts(store, |m| {
+        let n = m.get(&key).and_then(Value::as_u64).unwrap_or(0) + 1;
+        m.insert(key.clone(), json!(n));
+        n
+    });
+    if times >= ENDED_EMPTY_TRIES {
+        flag(store, row, leg, seat, evidence);
+        return true;
+    }
+    if crate::leg_seat::reset(store, row, leg).is_none() {
+        return true;
+    }
+    let line = format!("leg {leg}'s seat ended at {} with no baton; reset and restarted, attempt {}", clock(now), times + 1);
+    store.locked(|| {
+        if let Some(mut t) = store.find_task(row) {
+            let _ = crate::log::note(store, &mut t, &line);
+        }
+    });
+    crate::store::log_line(store, &format!("{row}: {line} ({seat})"));
+    store.git_commit(&format!("wsp: {row} leg {leg} reset, its seat ended with no baton"));
+    // A row no list runs is started here; a list's row is its list's step.
+    if crate::cycle::start_inside(store, row, seats).is_empty() {
+        crate::cycle::poke_task(store, row, "leg-reset");
+    }
+    false
+}
+
 /// The item needs a person: a note about the row, in the log and to the list's
 /// governor.
 fn flag(store: &Store, row: &str, leg: &str, seat: &str, evidence: &str) {
@@ -847,10 +953,11 @@ fn flag_about(store: &Store, row: &str, what: &str, seat: &str, evidence: &str, 
 }
 
 /// Said once to a verifier's or a check's seat that has sat with its item open.
-fn tell_verdict(store: &Store, kind: Kind, key: &str, seat: &str, idle_min: i64, what: &str, start: Option<i64>) {
+/// Whether the seat has it.
+fn tell_verdict(store: &Store, kind: Kind, key: &str, seat: &str, idle_min: i64, what: &str, start: Option<i64>) -> bool {
     let text = exit_tell(store, kind, key, start, what, SECOND_WINDOW / 60);
     crate::store::log_line(store, &format!("{what}: {seat} idle {idle_min} min with it open — told to close it"));
-    crate::repair::tell_member(store, seat, &text);
+    crate::repair::tell_member(store, seat, &text)
 }
 
 /// What a verdict file and the tree say, as a flag's evidence.
@@ -930,7 +1037,7 @@ fn flag_member(store: &Store, t: &crate::model::Task, seat: &str, evidence: &str
     if !flag_once(store, &format!("member/{}/{}", t.id, start.unwrap_or(0))) {
         return;
     }
-    let fix = format!("The close is `wsp review {}` from the member's seat once the tree is committed and the verdict is written, or `wsp reopen {} \"what is owed\"`.", t.id, t.id);
+    let fix = format!("The close is `wsp submit {}` from the member's seat once the tree is committed and the verdict is written, or `wsp reopen {} \"what is owed\"`.", t.id, t.id);
     flag_about(store, &t.id, "the member", seat, evidence, &fix, None, governor);
 }
 
@@ -1017,6 +1124,42 @@ fn settle_verifier(store: &Store, member: &str, seat: &str, start: Option<i64>, 
 }
 
 // ---- a barrier check --------------------------------------------------------------
+
+/// Whether the idle `seat` has neither ended a turn nor begun one since
+/// `since`, and has no shell of its own: what it was told then is unread, and
+/// nothing it started will wake it. A seat nothing can say a turn of is not:
+/// the port's `None` holds.
+fn silent_since(store: &Store, seats: &dyn Seats, row: &str, seat: &str, since: i64) -> bool {
+    seats.turn_end(seat).is_none_or(|e| e.at < since)
+        && seats.turn_began_since(store, seat, since) == Some(false)
+        // No questions handed in: `advance` has already held a seat on one.
+        && crate::waiting::reading(Some(State::Idle), &Default::default(), &seats.shells(&[seat]), seat, row).is_none()
+}
+
+/// A check seat that said nothing (`wsp-903`): end it, abandon its entry as
+/// silent and step the list, which seats another. A seat that will not end is
+/// flagged, so that two never read one barrier. Returns whether the item is
+/// dealt with, as [`settle_check`] does.
+fn reseat_silent(store: &Store, w: &Worklist, at: usize, seat: &str, why: Why) -> bool {
+    let what = format!("the barrier {at} check");
+    if !crate::barrier::mark_silent(store, &w.id, at, seat) {
+        return true;
+    }
+    if let Err(e) = crate::cycle::despawn_seat(seat) {
+        let evidence = format!("no verdict and no turn since wsp told it; {} (it could not be ended to start another: {})", why.words(), util::truncate(&e, 200));
+        let fix = format!("End it with `wsp despawn --pane {seat}`; `wsp worklist advance {}` then starts the check again.", w.id);
+        flag_about(store, &w.id, &what, seat, &evidence, &fix, Some(w), true);
+        return true;
+    }
+    // Nothing to change where a step already replaced the ended entry.
+    crate::barrier::abandon(store, &w.id, at, seat);
+    let line = format!("{what}'s seat {seat} was silent ({}, no verdict, no turn since wsp told it); ended, and a new one is started, once", why.words());
+    crate::store::log_line(store, &format!("{}: {line}", w.id));
+    crate::cycle::tell(store, w, &format!("{}: {line}.", w.id));
+    // A wake and not the bare `advance`, which is a person asking again.
+    crate::cycle::wake_after(store, &w.id, 0);
+    true
+}
 
 /// `worklist go`/`hold` given no words: read the verdict from the barrier's file,
 /// when its first line is the verb's own word.
@@ -1206,6 +1349,76 @@ mod tests {
         assert!(!running(&store));
         let log = store.find_task("m-1").unwrap().section("Log").unwrap();
         assert!(log.contains("closed by wsp: session ended"), "{log}");
+    }
+
+    /// `staged`'s row with its leg started 131 s ago and its seat's binding
+    /// gone, which is a seat that ended 60 s ago leaving no tree and no baton.
+    fn staged_empty(env: &util::Isolated) -> Store {
+        let (store, _tree) = staged(env);
+        let mut t = store.find_task("m-1").unwrap();
+        let mut ls = legs::legs(&t);
+        ls[0].started = Some(util::iso_at(util::epoch_secs() - 131));
+        legs::write(&mut t, &ls);
+        store.save_task(&t).unwrap();
+        store.clear_binding("cpd-1");
+        crate::cycle::tests::SPAWNED.with(|s| s.borrow_mut().clear());
+        store
+    }
+
+    fn spawned_legs() -> usize {
+        crate::cycle::tests::SPAWNED.with(|s| s.borrow().len())
+    }
+
+    /// The restarted leg seated in `seat`, bound to no tree.
+    fn reseat(store: &Store, seat: &str) {
+        let stand = crate::leg_seat::Standing { room: None, cwd: None, kind: "claude" };
+        assert!(crate::leg_seat::attach(store, "m-1", "build", seat, &stand));
+    }
+
+    #[test]
+    fn a_leg_whose_seat_ended_with_no_baton_and_no_tree_is_reset_and_started_again() {
+        let env = util::isolated("closing-ended-empty");
+        let store = staged_empty(&env);
+        tick_at(&store, &Fake(RefCell::new(None), true), util::epoch_secs());
+        assert_eq!(spawned_legs(), 1, "started again on that tick");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(legs::legs(&t)[0].pane, None, "the ended seat is off the entry");
+        let log = t.section("Log").unwrap();
+        assert!(log.contains("leg build's seat ended at ") && log.contains("with no baton; reset and restarted, attempt 2"), "{log}");
+        assert!(crate::message::raised(&store).is_empty(), "nobody is asked the first time");
+    }
+
+    #[test]
+    fn a_leg_that_ends_empty_twice_flags_the_person_once_and_is_not_started_a_third_time() {
+        let env = util::isolated("closing-ended-twice");
+        let store = staged_empty(&env);
+        // On a list with no seat of its own.
+        let mut w = Worklist::new("a run", "cr-1");
+        w.set_status(WorklistStatus::Running);
+        w.set_groups(&[crate::model::Group { members: vec!["m-1".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+        assert!(!store.governors().contains_key("cr-1"), "no seat on the list");
+        let gone = Fake(RefCell::new(None), true);
+        tick_at(&store, &gone, util::epoch_secs());
+        assert_eq!(legs::legs(&store.find_task("m-1").unwrap())[0].state, LegState::Pending, "reset, for the list's step to start");
+        // The list's step opens and seats it; this stands in for that.
+        crate::leg_seat::open(&store, "m-1", "build").unwrap();
+        reseat(&store, "cpd-2");
+        let started = spawned_legs();
+        let now = util::epoch_secs();
+        tick_at(&store, &gone, now);
+        tick_at(&store, &gone, now + 600);
+        assert!(running(&store), "left as it is for the person");
+        assert_eq!(legs::legs(&store.find_task("m-1").unwrap())[0].pane.as_deref(), Some("cpd-2"));
+        assert_eq!(spawned_legs(), started, "not started a third time");
+        let theirs = crate::message::raised_to_the_person(&store);
+        assert_eq!(theirs.len(), 1, "flagged once, and it is the person's: {theirs:?}");
+        assert!(theirs[0].text.contains("ended this way before"), "{}", theirs[0].text);
+        let said = crate::cycle::tests::SAID.with(|s| s.borrow().clone());
+        assert_eq!(said.iter().filter(|l| l.contains("leg build of m-1: needs a person")).count(), 1, "{said:?}");
+        // A person's reset forgives the count.
+        forgive_ended(&store, "m-1", "build");
+        assert!(ended_counts(&store, |m| m.is_empty()));
     }
 
     #[test]
@@ -1955,6 +2168,14 @@ mod tests {
     fn a_check_seat_idle_with_no_verdict_is_told_once_then_escalated_and_nothing_is_passed_or_held() {
         let env = util::isolated("closing-c-noverdict");
         let store = staged_check(&env);
+        // Already seated again once for a silent one (`wsp-903`).
+        let mut w = store.worklist("run").unwrap();
+        let mut groups = w.groups();
+        let mut before = crate::barrier::Check::opened(None, None);
+        (before.state, before.silent) = (crate::barrier::State::Abandoned, true);
+        groups[0].checks.insert(0, before);
+        w.set_groups(&groups);
+        store.save_worklist(&w).unwrap();
         let fake = Fake(RefCell::new(Some(State::Idle)), false);
         clear_told();
         let t0 = util::epoch_secs();
@@ -1970,6 +2191,135 @@ mod tests {
         assert!(governor_told().iter().any(|t| t.contains("not closing")), "{:?}", governor_told());
         tick_at(&store, &fake, t0 + TELL_AFTER + SECOND_WINDOW + 600);
         assert_eq!(raised_texts(&store).len(), 1, "flagged once");
+    }
+
+    /// Idle, and its start was heard with no turn begun since: what a seat
+    /// whose model request never returned reads as. With this many shells.
+    struct Hung(usize);
+    impl Seats for Hung {
+        fn shells(&self, _seats: &[&str]) -> crate::waiting::Shells {
+            match self.0 {
+                0 => Default::default(),
+                n => crate::waiting::Shells::one("cpd-4", n),
+            }
+        }
+        fn state(&self, _seat: &str) -> Option<State> {
+            Some(State::Idle)
+        }
+        fn turn_began_since(&self, _store: &Store, _seat: &str, _since: i64) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    /// The tick that tells an idle check seat, the one that closes it and the
+    /// one that would end it as silent.
+    fn left_idle(store: &Store, seats: &dyn Seats, t0: i64) {
+        for after in [0, TELL_AFTER, TELL_AFTER + SECOND_WINDOW, TELL_AFTER + SILENT_AFTER] {
+            tick_at(store, seats, t0 + after);
+        }
+    }
+
+    /// `wsp-903`: two hung model requests held crate-split's barrier 4 for 55m.
+    #[test]
+    fn a_silent_check_seat_is_ended_and_seated_again_once_and_the_second_is_flagged() {
+        let env = util::isolated("closing-c-silent");
+        let store = staged_check(&env);
+        let fake = Hung(0);
+        clear_told();
+        crate::cycle::tests::ENDED.with(|s| s.borrow_mut().clear());
+        crate::cycle::tests::WAKES.with(|s| s.borrow_mut().clear());
+        let ended = || crate::cycle::tests::ENDED.with(|s| s.borrow().clone());
+        let checks = || store.worklist("run").unwrap().groups()[0].checks.clone();
+        let t0 = util::epoch_secs();
+        for after in [0, TELL_AFTER, TELL_AFTER + SECOND_WINDOW, TELL_AFTER + SILENT_AFTER - 1] {
+            tick_at(&store, &fake, t0 + after);
+        }
+        assert!(ended().is_empty() && checks()[0].open() && !checks()[0].silent, "not before ten minutes: {:?}", checks());
+        assert!(raised_texts(&store).is_empty(), "{:?}", raised_texts(&store));
+        tick_at(&store, &fake, t0 + TELL_AFTER + SILENT_AFTER);
+        assert_eq!(ended(), ["cpd-4"]);
+        assert!(checks().len() == 1 && !checks()[0].open() && checks()[0].silent, "{:?}", checks());
+        assert!(raised_texts(&store).is_empty(), "the first is wsp's to mend: {:?}", raised_texts(&store));
+        assert!(governor_told().iter().any(|t| t.contains("was silent")), "{:?}", governor_told());
+        assert_eq!(crate::cycle::tests::WAKES.with(|s| s.borrow().len()), 1, "the list is stepped");
+        assert!(!held(&store), "nothing is passed or held");
+
+        // The step opens another, in the same pane id for the worst case.
+        let w = store.worklist("run").unwrap();
+        assert!(crate::barrier::open_within(&store, &w, 1, None, None, crate::barrier::Mechanical::No, &|_: &str| false, &|| true).is_some());
+        assert!(crate::barrier::name_seat(&store, "run", 1, "cpd-5"));
+        left_idle(&store, &fake, t0 + 3600);
+        assert_eq!(ended(), ["cpd-4"], "not ended a second time");
+        assert!(checks()[1].open(), "{:?}", checks());
+        assert_eq!(raised_texts(&store).len(), 1, "the second is the person's: {:?}", raised_texts(&store));
+
+        // A verdict since gives the barrier its one again.
+        crate::barrier::settle(&store, "run", 1, crate::barrier::State::Holds);
+        assert!(!crate::barrier::reseated_silent(&checks()));
+    }
+
+    /// A check that ends a turn after the tell has read it: waiting, not silent.
+    #[test]
+    fn a_check_seat_that_answered_the_tell_is_flagged_and_not_ended() {
+        struct Answered(i64);
+        impl Seats for Answered {
+            fn state(&self, _seat: &str) -> Option<State> {
+                Some(State::Idle)
+            }
+            fn turn_end(&self, _seat: &str) -> Option<crate::waiting::TurnEnd> {
+                Some(crate::waiting::TurnEnd { at: self.0, words: None, denied: false })
+            }
+            fn turn_began_since(&self, _store: &Store, _seat: &str, _since: i64) -> Option<bool> {
+                Some(false)
+            }
+        }
+        let env = util::isolated("closing-c-answered");
+        let store = staged_check(&env);
+        crate::cycle::tests::ENDED.with(|s| s.borrow_mut().clear());
+        let t0 = util::epoch_secs();
+        tick_at(&store, &Answered(t0), t0);
+        tick_at(&store, &Answered(t0 + 60), t0 + 90);
+        tick_at(&store, &Answered(t0 + 60), t0 + SECOND_WINDOW);
+        assert!(crate::cycle::tests::ENDED.with(|s| s.borrow().is_empty()));
+        assert_eq!(raised_texts(&store).len(), 1, "{:?}", raised_texts(&store));
+    }
+
+    /// No Stop record and nothing folded: nobody can say it took no turn.
+    #[test]
+    fn a_check_seat_nothing_can_say_a_turn_of_is_flagged_and_not_ended() {
+        let env = util::isolated("closing-c-unsaid");
+        let store = staged_check(&env);
+        crate::cycle::tests::ENDED.with(|s| s.borrow_mut().clear());
+        left_idle(&store, &Fake(RefCell::new(Some(State::Idle)), false), util::epoch_secs());
+        assert!(crate::cycle::tests::ENDED.with(|s| s.borrow().is_empty()));
+        assert_eq!(raised_texts(&store).len(), 1, "{:?}", raised_texts(&store));
+    }
+
+    /// Its own shell will wake it: a suite it runs while its request hangs.
+    #[test]
+    fn a_check_seat_with_a_shell_of_its_own_is_flagged_and_not_ended() {
+        let env = util::isolated("closing-c-shell");
+        let store = staged_check(&env);
+        crate::cycle::tests::ENDED.with(|s| s.borrow_mut().clear());
+        left_idle(&store, &Hung(1), util::epoch_secs());
+        assert!(crate::cycle::tests::ENDED.with(|s| s.borrow().is_empty()));
+        assert_eq!(raised_texts(&store).len(), 1, "{:?}", raised_texts(&store));
+        let checks = store.worklist("run").unwrap().groups()[0].checks.clone();
+        assert!(checks[0].open() && !checks[0].silent, "{checks:?}");
+    }
+
+    /// A seat that never got the tell has not left it unread.
+    #[test]
+    fn a_check_seat_the_tell_did_not_reach_is_not_ended() {
+        let env = util::isolated("closing-c-undelivered");
+        let store = staged_check(&env);
+        crate::cycle::tests::ENDED.with(|s| s.borrow_mut().clear());
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(true));
+        left_idle(&store, &Hung(0), util::epoch_secs());
+        crate::cycle::tests::TELL_PROSE_REFUSED.with(|r| r.set(false));
+        assert!(crate::cycle::tests::ENDED.with(|s| s.borrow().is_empty()));
+        let checks = store.worklist("run").unwrap().groups()[0].checks.clone();
+        assert!(checks[0].open() && !checks[0].silent, "{checks:?}");
     }
 
     #[test]

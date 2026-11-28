@@ -58,8 +58,8 @@
 //! row. Either way the seat is ended (D1, `wsp-615`): from this call it holds no
 //! place under the cap, and [`crate::ending::end_exit`] ends it at its `Stop`,
 //! the tree kept — a verifier's and a check's seat the same. The answer to a
-//! decision ask reopens the row with the answer as its `sent back:` reason
-//! ([`answered`]).
+//! decision ask reopens the row with the answer as its `sent back:` reason, and
+//! each answer is a decision on the row ([`answered`]).
 
 use crate::closing;
 use crate::exit::{Ask, Exit, Kind, Outcome, Refusal, To};
@@ -142,7 +142,7 @@ pub fn submit_from(store: &Store, args: &Args, kind: Option<&str>, me: Option<St
     };
     // A check's row is its list (or the barrier's subject), not a task.
     if kind == Kind::Check {
-        return submit_check(store, args, needle);
+        return submit_check(store, args, needle, me.as_deref());
     }
     let t = match store.task_or_why(needle) {
         Ok(t) => t,
@@ -809,22 +809,46 @@ fn end_at_stop(store: &Store, seat: &str) -> i32 {
 /// time from the ask to the decision is written on the row and as a
 /// `decision-waited` event, so a slow decision is seen in the effort and the
 /// retro. Nothing for any other question.
+///
+/// **Every ask of an exit is settled on its own** (`wsp-613`). A seat's answer
+/// is kept as a decision under the ask it answered — never under the row's
+/// `blocked:` line, which is the exit's first ask only — and so is one given
+/// after an earlier answer already reopened the row. A person's is a decision
+/// already, from the close. The `decided:` line keeps a repeat from counting.
 pub fn answered(store: &Store, q: &Message, answer: &str) {
     let Some(w) = q.waiting.as_ref().filter(|w| w.pane.is_empty() && !w.task.is_empty()) else { return };
-    let Some(t) = store.find_task(&w.task) else { return };
-    let ours = t.section("Log").is_some_and(|l| l.lines().any(|x| x.contains("asked (") && x.ends_with(&format!(" · {}", q.id))));
-    if t.status() != Status::Blocked || !ours {
-        return;
-    }
     let secs = (util::epoch_secs() - util::epoch_of(&q.at)).max(0);
-    log_on(store, &t.id, &[format!("decided: {} answered {}m after it was asked", q.id, secs / 60)]);
-    store.log_event("decision-waited", serde_json::json!({ "id": t.id, "question": q.id, "asked": q.at, "secs": secs }));
     let answer = fold(answer);
     let reason = match answer.is_empty() {
         true => format!("decided ({})", q.id),
         false => answer,
     };
-    let _ = crate::cmd_task::reopen(store, &Args::synth("reopen", &[&t.id, &reason], &[]));
+    let done = format!("decided: {} answered ", q.id);
+    let took = store.locked(|| {
+        let mut t = store.find_task(&w.task)?;
+        let log = t.section("Log")?;
+        let ours = log.lines().any(|x| x.contains("asked (") && x.ends_with(&format!(" · {}", q.id)));
+        let counted = log.lines().any(|x| x.trim().trim_start_matches("- ").split_once(' ').is_some_and(|(_, l)| l.starts_with(&done)));
+        if !ours || counted {
+            return None;
+        }
+        t.log(&format!("{done}{}m after it was asked", secs / 60));
+        let kept = (!q.for_person).then(|| crate::decisions::decide_task(&mut t, &format!("answering its block ({}): {reason}", fold(&q.text)), &[]));
+        t.touch();
+        store.save_task(&t).ok()?;
+        Some((t, kept))
+    });
+    let Some((t, kept)) = took else { return };
+    store.log_event("decision-waited", serde_json::json!({ "id": t.id, "question": q.id, "asked": q.at, "secs": secs }));
+    if let Some(d) = kept {
+        println!("  {}", Paint::new().dim(&format!("kept as decision {d} on {}: every later seat reads it", t.id)));
+    }
+    if t.status() != Status::Blocked {
+        store.git_commit(&format!("wsp: {} — {} is answered", t.id, q.id));
+        return;
+    }
+    // The answer is a decision on the row by now, so the reopen keeps no second.
+    let _ = crate::cmd_task::reopen_keeping(store, &Args::synth("reopen", &[&t.id, &reason], &[]), false);
 }
 
 fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str, from: &str, me: Option<&str>) -> i32 {
@@ -856,11 +880,14 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     }
     said.extend(c.full_suite.iter().cloned());
     log_on(store, &id, &std::mem::take(&mut said));
-    // `checks:` is what writes `## Checks`.
+    // `checks:` is what writes `## Checks`. The review core reads the section it
+    // gates on, so it is written first and put back if the submit is refused.
+    let mut before: Option<String> = None;
     if !e.checks.is_empty() {
         let lines: String = e.checks.iter().map(|l| format!("- {} ({}): {}\n", l.label, member_limit(&l.time), l.command)).collect();
         let ok = store.locked(|| {
             let Some(mut t) = store.find_task(&id) else { return false };
+            before = Some(t.section(crate::check::SECTION).unwrap_or_default());
             crate::model::set_section_in(&mut t.body, crate::check::SECTION, lines.trim_end());
             store.save_task(&t).is_ok()
         });
@@ -869,6 +896,17 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
             return 1;
         }
     }
+    let put_back = || {
+        let Some(before) = &before else { return };
+        let ok = store.locked(|| {
+            let Some(mut t) = store.find_task(&id) else { return false };
+            crate::model::set_section_in(&mut t.body, crate::check::SECTION, before);
+            store.save_task(&t).is_ok()
+        });
+        if !ok {
+            eprintln!("wsp: {id}: could not put ## Checks back as it was");
+        }
+    };
     let outcome = e.outcome();
     match &outcome {
         Outcome::Blocked(asks) => {
@@ -878,6 +916,7 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
                     Ok(q) => raised.push(format!("asked ({}): {} · {q}", a.to.word(), fold(&a.text))),
                     Err(why) => {
                         eprintln!("wsp: {id}: could not raise the ask: {why}");
+                        put_back();
                         return 1;
                     }
                 }
@@ -896,6 +935,7 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
             });
             if !ok {
                 eprintln!("wsp: {id}: write failed");
+                put_back();
                 return 1;
             }
             store.git_commit(&format!("wsp: blocked {id} — {}", t.title));
@@ -908,6 +948,7 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
             let src = format!("{} characters from {from}, by wsp submit", text.len());
             let code = crate::cmd_task::accept(store, &core, &fold(text), Some(&src));
             if code != 0 {
+                put_back();
                 return code;
             }
         }
@@ -1288,18 +1329,42 @@ fn check_body(e: &Exit) -> String {
     j.text
 }
 
+/// The barrier a check's submit is for, and its seat's entry on it: the one
+/// `<list>-check-<n>` names, else the one `me` was seated on, else the one the
+/// list stands at. **The seat's before the list's** (`wsp-898`): a check that
+/// ran `worklist go` first leaves the list standing at the next group.
+fn check_barrier(store: &Store, w: &crate::model::Worklist, needle: &str, me: Option<&str>) -> (usize, Option<crate::barrier::Check>) {
+    let groups = w.groups();
+    let named = crate::barrier::parse_subject(needle).filter(|(l, n)| *l == w.id && *n <= groups.len()).map(|(_, n)| n);
+    let seated = groups
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| named.is_none_or(|n| n == i + 1))
+        .flat_map(|(i, g)| g.checks.iter().filter(|c| me.is_some() && c.pane.as_deref() == me).map(move |c| (i + 1, c)))
+        // A pane id seen twice: the later check is the one in it.
+        .max_by(|a, b| a.1.at.cmp(&b.1.at));
+    if let Some((n, c)) = seated {
+        return (n, Some(c.clone()));
+    }
+    let at = named.unwrap_or_else(|| crate::worklist::position(store, w, crate::worklist::Reading::Landed).at.unwrap_or(0));
+    let open = groups.get(at.saturating_sub(1)).and_then(crate::barrier::running).cloned();
+    (at, open)
+}
+
 /// `wsp submit <list>` from a barrier check's seat: `go` and `hold` are the
 /// verbs, run with the exit's account; `followup` stays a flag to the person,
 /// because the rows it names are not ones wsp can guess.
-fn submit_check(store: &Store, args: &Args, needle: &str) -> i32 {
+fn submit_check(store: &Store, args: &Args, needle: &str, me: Option<&str>) -> i32 {
     use crate::exit::Verdict;
     let Some(w) = check_list(store, needle) else {
         eprintln!("wsp: no list `{needle}` — a check submits for its list (or `<list>-check-<n>`)");
         return 1;
     };
-    let pos = crate::worklist::position(store, &w, crate::worklist::Reading::Landed);
-    let at = pos.at.unwrap_or(0);
-    let open = w.groups().into_iter().nth(at.saturating_sub(1)).and_then(|g| crate::barrier::running(&g).map(|c| util::epoch_of(&c.at)));
+    let (at, check) = check_barrier(store, &w, needle, me);
+    let open = check.map(|c| util::epoch_of(&c.at));
+    // A barrier already passed has nothing for `go` or `hold` to move, and
+    // either verb would act on whatever the list stands at now.
+    let decided = at >= 1 && crate::barrier::moot(&w, &w.groups(), at - 1);
     let key = crate::barrier::subject(&w.id, at);
     let kept = closing::verdict_path(store, &key, closing::Kind::Check);
     let (text, from) = match read_exit_at(args, &key, kept.clone(), open) {
@@ -1319,6 +1384,7 @@ fn submit_check(store: &Store, args: &Args, needle: &str) -> i32 {
     let verdict = e.verdict.unwrap_or(Verdict::Followup);
     if args.has("dry-run") {
         let what = match verdict {
+            Verdict::Go | Verdict::Hold if decided => "was already decided: the seat closed, nothing else moved",
             Verdict::Go => "passed: `wsp worklist go`",
             Verdict::Hold => "held: `wsp worklist hold`",
             _ => "a follow-up, flagged to the person",
@@ -1337,7 +1403,22 @@ fn submit_check(store: &Store, args: &Args, needle: &str) -> i32 {
             return 1;
         }
         crate::cycle::tell(store, &w, &format!("barrier {at}'s check asks for a follow-up: {} — the person is flagged", e.summary));
-        println!("✓ {} barrier {at} submitted — a follow-up, flagged to the person; the barrier stays open", w.id);
+        let barrier = if decided { "the barrier was already decided" } else { "the barrier stays open" };
+        println!("✓ {} barrier {at} submitted — a follow-up, flagged to the person; {barrier}", w.id);
+        return 0;
+    }
+    if decided {
+        let said = format!("{} barrier {at} was already decided — this `{}` moved nothing", w.id, verdict.word());
+        let seat = closing(store, &key, "check", me);
+        crate::store::log_line(store, &said);
+        // A hold that arrives late is still something somebody should read.
+        if verdict == Verdict::Hold {
+            crate::cycle::tell(store, &w, &format!("{said}: {}", e.summary));
+        }
+        if let Some(line) = end_my_seat(store, &key, "check", seat.as_deref()) {
+            crate::store::log_line(store, &format!("{} barrier {at}: {line}", w.id));
+        }
+        println!("✓ {said}");
         return 0;
     }
     let file = kept.with_extension("body");
@@ -1353,7 +1434,7 @@ fn submit_check(store: &Store, args: &Args, needle: &str) -> i32 {
     let a = Args::synth("worklist", &[verb, w.id.as_str()], &[("from", &path), ("caption", &e.summary)]);
     // Recorded first: `go` arranges the ending of every check standing on the
     // barrier, and this one is its exit's to end.
-    let seat = closing(store, &key, "check", None);
+    let seat = closing(store, &key, "check", me);
     let code = match verdict {
         Verdict::Go => crate::cmd_worklist::go(store, &a),
         _ => crate::cmd_worklist::hold(store, &a),
@@ -1884,8 +1965,34 @@ mod tests {
         let log = t.section("Log").unwrap();
         assert!(log.contains(&format!("decided: {} answered 0m after it was asked", q.id)), "the wait is on the row: {log}");
         assert!(log.contains("sent back: keep the old panel"), "the answer is its reason: {log}");
+        assert!(crate::model::decisions_of(&t.body).is_empty(), "a person's answer is decided where it is answered, not twice");
         answered(&store, &q, "keep the old panel");
         assert_eq!(store.task("wsp-101").unwrap().section("Log").unwrap().matches("decided:").count(), 1, "once");
+    }
+
+    /// `wsp-613`: two governor asks from one exit, answered second-first. Each
+    /// answer is a decision under its own ask, the one that arrives after the
+    /// row was reopened too, and a repeat records nothing.
+    #[test]
+    fn each_of_a_governors_answers_is_a_decision_under_the_ask_it_answered() {
+        let (env, store, _tree) = member("submit-two-asks", ARTEFACTS);
+        let text = "summary: half done\n\nTwo calls are owed.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n- governor: Accept the in-tree runs?\n- governor: Drop the old panel?\n\nowed:\n- the UI half\n";
+        assert_eq!(run(&env, &store, text, &[]), 0);
+        // No seat governs here, so the asks went up; a governor's are not the person's.
+        let ask = |words: &str| {
+            let mut q = crate::message::raised_to_the_person(&store).into_iter().find(|q| q.text.contains(words)).expect("the ask");
+            q.for_person = false;
+            q
+        };
+        let (runs, panel) = (ask("in-tree runs"), ask("old panel"));
+        answered(&store, &panel, "yes, drop it");
+        assert_ne!(store.task("wsp-101").unwrap().status_raw, "blocked", "the first answer reopens the row");
+        answered(&store, &runs, "accept them");
+        answered(&store, &runs, "accept them");
+        answered(&store, &panel, "yes, drop it");
+        let d: Vec<String> = crate::model::decisions_of(&store.task("wsp-101").unwrap().body).into_iter().map(|d| d.text).collect();
+        assert_eq!(d, ["answering its block (Drop the old panel?): yes, drop it", "answering its block (Accept the in-tree runs?): accept them"]);
+        assert_eq!(log(&store).matches("sent back:").count(), 1, "reopened once");
     }
 
     #[test]
@@ -1979,5 +2086,67 @@ mod tests {
         let warned = review_of(bare);
         assert!(warned.iter().any(|l| l.contains("no `done-when:`")), "{warned:#?}");
         assert_eq!(warned, submit_of(&exit_of_review(bare)));
+    }
+
+    /// A running list `run` of two groups, group 1's check open in `cpd-4`.
+    fn checked(tag: &str) -> (crate::util::Isolated, Store) {
+        let env = crate::util::isolated(tag);
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, status) in [("c-1", "done"), ("c-2", "doing")] {
+            let mut t = Task::new("c", id);
+            t.status_raw = status.into();
+            store.save_task(&t).unwrap();
+        }
+        let group = |m: &str| Group { members: vec![m.into()], agent: "claude".into(), ..Default::default() };
+        let mut w = Worklist::new("run", "run");
+        w.set_status(WorklistStatus::Running);
+        w.set_groups(&[group("c-1"), group("c-2")]);
+        store.save_worklist(&w).unwrap();
+        assert!(crate::barrier::open_within(&store, &w, 1, None, None, crate::barrier::Mechanical::No, &|_: &str| false, &|| true).is_some());
+        assert!(crate::barrier::name_seat(&store, "run", 1, "cpd-4"));
+        (env, store)
+    }
+
+    /// The check in `cpd-4` runs `worklist go`, then submits `verdict`.
+    fn go_then_submit(env: &crate::util::Isolated, store: &Store, verdict: &str) -> i32 {
+        let go = Args::synth("worklist", &["go", "run", "the group holds"], &[("caption", "Group one holds")]);
+        assert_eq!(crate::cmd_worklist::go(store, &go), 0);
+        let file = env.path("exit.md");
+        let cause = if verdict == "hold" { "\ncause: work — a test fails\n" } else { "" };
+        std::fs::write(&file, format!("verdict: {verdict}\nsummary: what the check read\n\nIt read group one.\n\nchecked:\n- suite (2m): cargo test — pass\n{cause}")).unwrap();
+        let from = file.display().to_string();
+        let args = Args::synth("submit", &["run"], &[("from", &from)]);
+        submit_from(store, &args, Some("check"), Some("cpd-4".into()))
+    }
+
+    fn check_records(store: &Store) -> (String, String) {
+        let read = |name: &str| std::fs::read_to_string(store.state_file(name)).unwrap_or_default();
+        (read("exits.json"), read("cycle.log"))
+    }
+
+    #[test]
+    fn a_check_that_ran_go_before_submit_is_booked_under_its_own_barrier() {
+        let (env, store) = checked("submit-check-after-go");
+        assert_eq!(go_then_submit(&env, &store, "go"), 0);
+        let (exits, log) = check_records(&store);
+        assert!(exits.contains("run-check-1") && !exits.contains("run-check-2"), "{exits}");
+        assert!(log.contains("run barrier 1 was already decided"), "{log}");
+        assert!(log.contains("run barrier 1: submit: the check seat cpd-4 is closing"), "{log}");
+        assert!(!log.contains("barrier 2"), "{log}");
+        let groups = store.worklist("run").unwrap().groups();
+        assert!(groups[1].verdict.is_empty() && groups[1].checks.is_empty(), "{:?}", groups[1]);
+    }
+
+    #[test]
+    fn a_hold_submitted_after_the_barrier_was_passed_leaves_the_next_group_running() {
+        let (env, store) = checked("submit-check-late-hold");
+        assert_eq!(go_then_submit(&env, &store, "hold"), 0);
+        let w = store.worklist("run").unwrap();
+        assert_eq!(w.status(), WorklistStatus::Running, "nothing is held");
+        assert!(w.groups()[1].verdict.is_empty());
+        let (exits, log) = check_records(&store);
+        assert!(exits.contains("run-check-1") && !exits.contains("run-check-2"), "{exits}");
+        assert!(log.contains("run barrier 1 was already decided — this `hold` moved nothing"), "{log}");
     }
 }
