@@ -624,6 +624,24 @@ pub fn judge_among(
     Verdict::Spare("it stands there by working directory alone: nothing in the tree started it".into())
 }
 
+/// [`judge_among`], except that while a check of this row runs (`ours` not
+/// empty) nothing standing in its tree is stopped, whatever its ancestry
+/// (`wsp-833`: a cargo below a process spared by working directory was still
+/// TERMed, exit 143). The tree is swept on a later cycle, once no check runs.
+pub fn judge_row(
+    pid: u32,
+    tree: &Path,
+    in_tree: &[u32],
+    ours: &[u32],
+    table: &[(u32, u32, String)],
+    orphans: bool,
+) -> Verdict {
+    if let Some(run) = ours.first() {
+        return Verdict::Spare(format!("it is in the tree of a row whose check is running, pid {run}: running check's tree is left alone"));
+    }
+    judge_among(pid, tree, in_tree, ours, table, orphans)
+}
+
 /// `lefts` with each tree's pids sorted by [`verdict`] into what is stopped and
 /// what is spared. A tree with neither is dropped.
 pub fn sorted(lsof: &str, lefts: Vec<Left>, table: &[(u32, u32, String)]) -> Vec<Left> {
@@ -647,7 +665,7 @@ pub fn sorted_with(lsof: &str, lefts: Vec<Left>, table: &[(u32, u32, String)], o
             // trees of their own) does not.
             let ours: Vec<u32> = all.iter().filter(|(_, row)| *row == l.row).map(|r| r.0).collect();
             for p in std::mem::take(&mut l.pids) {
-                match judge_among(p, Path::new(&l.tree), &in_tree, &ours, table, orphans) {
+                match judge_row(p, Path::new(&l.tree), &in_tree, &ours, table, orphans) {
                     Verdict::Stop => stop.push(p),
                     Verdict::Spare(why) => spare.push((p, why)),
                 }
@@ -1740,6 +1758,28 @@ mod tests {
             assert!(matches!(&v, Verdict::Spare(why) if why.contains("running check's")), "{pid}: {v:?}");
         }
         assert_eq!(judge_among(90, tree, &in_tree, &[81], &table, true), Verdict::Stop);
+    }
+
+    /// `wsp-833`: check -> wsp -> sh -> cargo build, all in the tree, are
+    /// spared while the check runs; with no check running a stray is stopped.
+    #[test]
+    fn a_tree_with_a_running_check_is_left_alone_and_one_without_is_swept() {
+        let tree = Path::new("/r/.worktrees/c-1");
+        let table = [
+            proc(60, 1, "/opt/homebrew/bin/tmux"),
+            proc(61, 60, "/bin/zsh"),
+            proc(81, 1, "sh"),
+            proc(82, 81, "/usr/local/bin/wsp"),
+            proc(83, 82, "sh"),
+            proc(84, 83, "cargo"),
+            proc(90, 61, "cargo"),
+        ];
+        let in_tree = [82, 83, 84, 90];
+        for pid in [82, 83, 84, 90] {
+            let v = judge_row(pid, tree, &in_tree, &[81], &table, true);
+            assert!(matches!(v, Verdict::Spare(_)), "{pid}: {v:?}");
+        }
+        assert_eq!(judge_row(90, tree, &in_tree, &[], &table, true), Verdict::Stop);
     }
 
     /// `wsp-834`: check root -> wsp -> a process spared by cwd alone -> nextest.
