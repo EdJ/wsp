@@ -71,7 +71,7 @@ fn blocked_since(t: &Task) -> Option<String> {
 }
 
 /// One row's node.
-fn row_json(store: &Store, id: &str, policy: Option<String>, now: i64) -> Value {
+pub(crate) fn row_json(store: &Store, id: &str, policy: Option<String>, now: i64) -> Value {
     let Some(t) = store.task(id) else {
         return json!({ "id": id, "title": null, "state": QUEUED, "missing": true });
     };

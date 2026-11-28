@@ -92,6 +92,7 @@ pub fn tick(store: &Store) -> Option<String> {
 pub fn tick_on(store: &Store, machine: Option<Machine>) -> Option<String> {
     // An increment that has come to stand at its align gets its showcase pass (wsp-825).
     crate::cmd_initiative::file_showcase_passes(store);
+    crate::cmd_initiative::pass_on_its_own(store);
     let lists = store.worklists();
     if !lists.iter().any(still_planned) {
         // The cheap, common case: no list is planned, and nothing is read but

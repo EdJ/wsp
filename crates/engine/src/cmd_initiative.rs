@@ -1749,7 +1749,91 @@ pub fn align_json(store: &Store, i: &Initiative, inc: &Increment) -> serde_json:
         "record": inc.aligned.as_ref().map(|a| a.json()),
         "showcase_pass": pass_json(store, inc),
         "design_check": inc.design_check.as_ref().map(|d| d.json()).unwrap_or_else(|| json!({ "state": "pending", "items": [] })),
+        "passed_on_its_own": inc.aligned.as_ref().is_some_and(|a| a.state == "passed" && a.by == OWN_PASS),
+        "held": if st.word == "standing" { own_pass_hold(store, i, inc).map(|h| json!(h)).unwrap_or(json!(null)) } else { json!(null) },
     })
+}
+
+/// Who a pass is recorded by when wsp passes the align itself (`wsp-822`).
+pub const OWN_PASS: &str = "wsp (on its own)";
+
+/// Why wsp may not pass an increment's align itself, or `None` when it may:
+/// the showcase pass and design check are done, every criterion has a passing
+/// check, the design check is clean, and nothing needs the person.
+pub fn own_pass_hold(store: &Store, i: &Initiative, inc: &Increment) -> Option<String> {
+    if inc.lists.is_empty() || align_state(store, inc).word != "standing" {
+        return Some("not standing at its align".into());
+    }
+    if pass_json(store, inc)["state"] != "done" {
+        return Some("the showcase pass is not done".into());
+    }
+    match &inc.design_check {
+        None => return Some("the design check has not run".into()),
+        Some(d) if d.state != "clean" => {
+            let first = d.items.first().map(|(s, b, g)| format!("{s}: built {b}, design {g}")).unwrap_or_default();
+            return Some(format!("design check found {} difference(s): {first}", d.items.len().max(1)));
+        }
+        _ => {}
+    }
+    let crit = i.criteria();
+    for c in &inc.criteria {
+        match crit.iter().find(|r| &r.id == c) {
+            Some(r) if r.checks.iter().any(|k| k.covers(&r.edited)) => {}
+            Some(_) => return Some(format!("criterion {c} has no passing check")),
+            None => return Some(format!("criterion {c} is missing")),
+        }
+    }
+    for l in &inc.lists {
+        let Some(w) = store.worklist(l) else { continue };
+        for g in w.groups() {
+            for m in &g.members {
+                if crate::initiative_run::row_json(store, m, None, 0)["state"] == crate::initiative_run::STUCK {
+                    return Some(format!("needs input: row {m} is stuck"));
+                }
+            }
+        }
+    }
+    if let Some((n, t)) = newest_change(i) {
+        return Some(format!("needs input: open question (change {n}): {}", util::truncate(&t, 60)));
+    }
+    None
+}
+
+/// Pass the align itself for each increment that stands at it covered and
+/// clean (`wsp-822`). The next increment starts as it does for a person's
+/// pass: its lists stop being held ([`align_hold`]). Returns `(initiative, increment)` passed.
+pub fn pass_on_its_own(store: &Store) -> Vec<(String, String)> {
+    let mut passed = Vec::new();
+    for mut i in all(store).into_iter().filter(|i| i.state == "building") {
+        let mut incs = i.increments();
+        let mut changed = false;
+        for k in 0..incs.len() {
+            let inc = incs[k].clone();
+            if inc.aligned.is_some() || own_pass_hold(store, &i, &inc).is_some() {
+                continue;
+            }
+            let text = format!("every criterion has a passing check and the design check is clean ({})", inc.criteria.join(", "));
+            incs[k].aligned = Some(Align {
+                state: "passed".into(),
+                by: OWN_PASS.into(),
+                at: util::now_iso(),
+                criteria: criteria_version(&i, &inc),
+                commits: align_commits(store, &inc),
+                text: text.clone(),
+            });
+            crate::model::append_decision(&mut i.body, &format!("aligned {} (on its own): {text}", inc.id), &[]);
+            store.log_event("initiative-align", json!({ "id": i.id, "increment": inc.id, "what": "pass", "own": true }));
+            passed.push((i.id.clone(), inc.id.clone()));
+            changed = true;
+        }
+        if changed {
+            i.put_increments(&incs);
+            if save(store, &i).is_ok() {
+                store.git_commit(&format!("wsp: {} aligned on its own", i.id));
+            }
+        }
+    }
+    passed
 }
 
 /// The showcase-pass row of an increment and where it stands: `none` before
@@ -2425,6 +2509,78 @@ mod tests {
         assert_eq!(a["design_check"], json!({ "state": "differences", "items": [{ "screen": "home", "built": "blue", "design": "green" }] }));
         assert_eq!(a["showcase_pass"]["state"], json!("done"));
         assert!(file_showcase_passes(&store).is_empty());
+    }
+
+    /// An increment standing at its align with the showcase pass done.
+    fn standing(tag: &str, cover_c2: bool, design: &str) -> Store {
+        let store = two_increments(tag, true);
+        run(&store, &["set", "init-1", "state=building"], &[]);
+        file_showcase_passes(&store);
+        if cover_c2 {
+            let dw = "Phase 2.\nTrue when: align lists C2 as covered.\nChecked by: cargo test";
+            record_checks(&store, "q-1", "n1", dw, &[("unit".to_string(), "cargo test x".to_string(), true)], "abc1234", "2999-01-01T00:00:00Z");
+        }
+        let items = r#"[{"screen":"home","built":"blue","design":"green"}]"#;
+        let flags: Vec<(&str, &str)> = if design == "differences" { vec![("items", items)] } else { vec![] };
+        assert_eq!(run(&store, &["align", "design", "init-1", "I1", design], &flags), 0);
+        store
+    }
+
+    fn i1(store: &Store) -> serde_json::Value {
+        let i = find(store, "init-1").unwrap();
+        align_json(store, &i, &i.increments()[0])
+    }
+
+    #[test]
+    fn a_covered_clean_increment_passes_its_own_align_and_starts_the_next() {
+        let store = standing("own-pass", true, "clean");
+        assert!(align_hold(&store, "n2").is_some(), "held before");
+        assert_eq!(pass_on_its_own(&store), vec![("init-1".to_string(), "I1".to_string())]);
+        let a = i1(&store);
+        assert_eq!(a["state"], json!("passed"), "{a}");
+        assert_eq!(a["passed_on_its_own"], json!(true));
+        assert_eq!(a["record"]["by"], json!(OWN_PASS));
+        assert_eq!(a["showcase_pass"]["state"], json!("done"));
+        assert!(!a["record"]["criteria_version"].as_str().unwrap_or("").is_empty());
+        assert!(align_hold(&store, "n2").is_none(), "n2 starts");
+        assert!(pass_on_its_own(&store).is_empty(), "once");
+    }
+
+    #[test]
+    fn an_uncovered_criterion_a_design_difference_or_a_stuck_row_each_hold_the_pass() {
+        let store = standing("own-hold-c", false, "clean");
+        assert!(pass_on_its_own(&store).is_empty());
+        let a = i1(&store);
+        assert_eq!(a["state"], json!("standing"), "{a}");
+        assert_eq!(a["passed_on_its_own"], json!(false));
+        assert_eq!(a["held"], json!("criterion C2 has no passing check"), "{a}");
+
+        let store = standing("own-hold-d", true, "differences");
+        assert!(pass_on_its_own(&store).is_empty());
+        assert!(i1(&store)["held"].as_str().unwrap().contains("design check found 1 difference"));
+
+        let store = standing("own-hold-s", true, "clean");
+        let mut t = store.task("q-1").unwrap();
+        t.status_raw = "blocked".into();
+        store.save_task(&t).unwrap();
+        assert!(pass_on_its_own(&store).is_empty());
+        assert!(i1(&store)["held"].as_str().unwrap().starts_with("needs input"), "{}", i1(&store));
+
+        let store = standing("own-hold-q", true, "clean");
+        let mut i = find(&store, "init-1").unwrap();
+        add_change(&mut i, "rethink the header");
+        save(&store, &i).unwrap();
+        assert!(pass_on_its_own(&store).is_empty());
+        assert!(i1(&store)["held"].as_str().unwrap().contains("open question"));
+    }
+
+    #[test]
+    fn a_persons_pass_is_recorded_as_the_persons() {
+        let store = standing("own-person", true, "clean");
+        assert_eq!(run(&store, &["align", "pass", "init-1", "I1", "good"], &[]), 0);
+        let a = i1(&store);
+        assert_eq!(a["passed_on_its_own"], json!(false), "{a}");
+        assert_ne!(a["record"]["by"], json!(OWN_PASS));
     }
 
     #[test]
