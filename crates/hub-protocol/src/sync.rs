@@ -24,9 +24,20 @@
 //!   ([`crate::Machine`]): the user's other machine is refused `held`, the
 //!   text naming the machine that holds it. A hello that named none holds
 //!   and matches by user alone.
-//! - `msg.send { to, from, seat?, text, re? }` → [`Answer::Queued`];
-//!   `msg.take {}` → [`Answer::Messages`]; `msg.ack { ids }` →
-//!   [`Answer::Acked`].
+//! - `msg.send { to, from, seat?, text, re?, as_agent?, kind?, deliver? }` →
+//!   [`Answer::Queued`]; `msg.take {}` → [`Answer::Messages`];
+//!   `msg.ack { ids }` → [`Answer::Acked`].
+//! - `msg.leg { id, leg, as_agent?, text? }` → [`Answer::Message`]: a 1:1
+//!   message moved to another leg, by the leg table in docs/personal-agents.md
+//!   ("Phase 1 on the hub"), which is the rule the hub applies ([`MsgLeg`]).
+//! - `msg.list { box, leg?, after? }` → [`Answer::Messages`]: the caller's
+//!   sent or received messages, kept as records after they are taken
+//!   ([`MsgList`]).
+//!
+//! `msg.leg` and `msg.list` came after the rest: a hub older than them
+//! answers both `unsupported`. Nothing an older peer sends changes, so they
+//! bump no `PROTOCOL`. A move is announced by a `msg.leg` event in the feeds
+//! of both ends.
 //!
 //! None carries an idempotency key: a put is idempotent by hash, a move by
 //! its `from`, and a retire by what it leaves (a repeat finds the subject
@@ -34,7 +45,7 @@
 
 use serde::{Deserialize, Serialize};
 use wsp_objects::{ObjectId, WorkspaceId};
-use wsp_store_contract::{At, RowId, Subject, Token};
+use wsp_store_contract::{AskKind, At, Deliver, Leg, Principal, RowId, Subject, Token};
 
 #[cfg(doc)]
 use crate::Answer;
@@ -56,6 +67,8 @@ pub const SYNC_VERBS: &[&str] = &[
     "msg.take",
     "msg.ack",
     "refs.retire",
+    "msg.leg",
+    "msg.list",
 ];
 
 /// The most ids one `ids.alloc` hands out; more is refused `invalid`.
@@ -97,6 +110,10 @@ pub enum SyncCall {
     MsgAck { ids: Vec<String> },
     #[serde(rename = "refs.retire")]
     Retire(RefRetire),
+    #[serde(rename = "msg.leg")]
+    MsgLeg(MsgLeg),
+    #[serde(rename = "msg.list")]
+    MsgList(MsgList),
 }
 
 impl SyncCall {
@@ -116,6 +133,8 @@ impl SyncCall {
             SyncCall::MsgTake(_) => "msg.take",
             SyncCall::MsgAck { .. } => "msg.ack",
             SyncCall::Retire(_) => "refs.retire",
+            SyncCall::MsgLeg(_) => "msg.leg",
+            SyncCall::MsgList(_) => "msg.list",
         }
     }
 }
@@ -213,10 +232,17 @@ impl LeaseRelease {
 }
 
 /// `msg.send`'s `args`: a tell to an address the sending spoke does not hold.
+///
+/// `as_agent`, `kind` and `deliver` came after the rest: each is left out
+/// when it is the default, so a send that says none of them is the bytes it
+/// was, and one written before them reads as a tell, delivered when the
+/// person is active, from the connection's own principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MsgSend {
     /// The address as the sender wrote it: `seat:<row>`, `governor:<list>`,
-    /// `primary:<user>`.
+    /// `primary:<user>`, or `agent:<user>` (that user's personal agent: a 1:1
+    /// message the hub keeps as a record, readable by its two ends; see
+    /// docs/personal-agents.md, "Phase 1 on the hub").
     pub to: String,
     /// The sender as an address its own spoke resolves: what a reply names.
     pub from: String,
@@ -227,9 +253,45 @@ pub struct MsgSend {
     /// The message this one answers, by the hub's id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub re: Option<String>,
+    /// Speak as the agent: the hub stamps `agent:<user>` where the
+    /// connection is `person:<user>`. No field names another user, so only a
+    /// user's own login can send as that user's agent. False: the hub stamps
+    /// the connection's principal, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_agent: bool,
+    /// What the message is: a tell (the default, what every message was
+    /// before this field), an ask, a note or a flag.
+    #[serde(default = "tell", skip_serializing_if = "is_tell")]
+    pub kind: AskKind,
+    /// How the recipient's agent hands it to its person.
+    #[serde(default, skip_serializing_if = "Deliver::is_when_active")]
+    pub deliver: Deliver,
 }
 
-/// One message the hub routes: what `msg.take` hands a spoke.
+impl MsgSend {
+    /// A tell from the connection's own principal, delivered when the person
+    /// is active: what `msg.send` was before its additive fields, the same
+    /// bytes.
+    pub fn tell(to: String, from: String, seat: Option<String>, text: String, re: Option<String>) -> MsgSend {
+        MsgSend { to, from, seat, text, re, as_agent: false, kind: AskKind::Tell, deliver: Deliver::WhenActive }
+    }
+}
+
+/// [`AskKind::Tell`], the default a message's `kind` reads as.
+fn tell() -> AskKind {
+    AskKind::Tell
+}
+
+fn is_tell(kind: &AskKind) -> bool {
+    *kind == AskKind::Tell
+}
+
+/// One message the hub routes: what `msg.take` hands a spoke, and what
+/// `msg.leg` and `msg.list` answer.
+///
+/// `by`, `kind`, `deliver`, `leg`, `answered_by` and `why` came after the
+/// rest: each is left out when it is the default, so a message written
+/// before them reads as a tell at leg `delivered`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMessage {
     /// The hub's id for it, unique on the hub.
@@ -249,6 +311,79 @@ pub struct HubMessage {
     pub re: Option<String>,
     /// When the hub queued it.
     pub at: At,
+    /// The principal the hub stamped from the sending connection's token, in
+    /// the text form: `person:<from_user>`, or `agent:<from_user>` where the
+    /// send asked [`MsgSend::as_agent`]. Absent from a hub older than it.
+    #[serde(default, with = "crate::principal::optional", skip_serializing_if = "Option::is_none")]
+    pub by: Option<Principal>,
+    /// As sent ([`MsgSend::kind`]).
+    #[serde(default = "tell", skip_serializing_if = "is_tell")]
+    pub kind: AskKind,
+    /// As sent ([`MsgSend::deliver`]).
+    #[serde(default, skip_serializing_if = "Deliver::is_when_active")]
+    pub deliver: Deliver,
+    /// Where it is on its two legs; `delivered` until a `msg.leg` moves it.
+    #[serde(default, skip_serializing_if = "Leg::is_delivered")]
+    pub leg: Leg,
+    /// Who answered it, in the text form, once it is at leg `answered`: the
+    /// principal the hub stamped, so a person's answer reads as theirs and
+    /// the agent's as the agent's.
+    #[serde(default, with = "crate::principal::optional", skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<Principal>,
+    /// The agent's line on why it queued the message for its person (the
+    /// `text` of the `msg.leg` that moved it to `queued`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// `msg.leg`'s `args`: move the 1:1 message `id` to `leg`. Answered with the
+/// message as it now stands ([`Answer::Message`]).
+///
+/// Which move is legal, and from whom, is the leg table in
+/// docs/personal-agents.md ("Phase 1 on the hub"), which the hub applies: the
+/// actor is the principal it stamps, as for [`MsgSend::as_agent`]. Any other
+/// move is refused, by name, with nothing written; a caller who is neither
+/// end reads `not_found`. A hub older than this verb answers `unsupported`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgLeg {
+    /// The hub's id for the message.
+    pub id: String,
+    /// The leg to move it to.
+    pub leg: Leg,
+    /// Move it as the agent: the hub stamps `agent:<user>` where the
+    /// connection is `person:<user>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_agent: bool,
+    /// To `queued`: the agent's line on why ([`HubMessage::why`]); to
+    /// `answered`: the answer, which goes back to the sender as a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// `msg.list`'s `args`: the caller's user's 1:1 messages in one box, oldest
+/// first, answered [`Answer::Messages`]. Each carries the leg it is at, by
+/// the leg table in docs/personal-agents.md ("Phase 1 on the hub"). A hub
+/// older than this verb answers `unsupported`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgList {
+    /// Sent by the caller's user, or received by it (as person or agent).
+    #[serde(rename = "box")]
+    pub mailbox: MsgBox,
+    /// Only those at this leg; absent, every leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg: Option<Leg>,
+    /// Only those after this one, by the hub's id, so a list can be read on
+    /// from where it was last read; absent, from the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// Which of the caller's boxes [`MsgList`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MsgBox {
+    Sent,
+    Received,
 }
 
 /// What `refs.move` did.

@@ -35,3 +35,10 @@
 {"type":"request","v":1,"id":35,"by":"person:ann","verb":"hub.info","args":{}}
 {"type":"request","v":1,"id":36,"key":"k-36","by":"person:ann","verb":"hub.user.admin","args":{"name":"bo","admin":true}}
 {"type":"request","v":1,"id":37,"by":"person:ann","verb":"lease.release","args":{"row":"wsp-071","token":7,"workspace":"shared:team","admin":true}}
+{"type":"request","v":1,"id":38,"by":"person:ann","verb":"msg.send","args":{"to":"agent:bo","from":"agent","seat":"%7","text":"ship friday?","re":"hm-0","as_agent":true,"kind":"ask","deliver":{"by":1800000600000}}}
+{"type":"request","v":1,"id":39,"by":"person:ann","verb":"msg.send","args":{"to":"agent:bo","from":"person","text":"the port moved","deliver":"urgent"}}
+{"type":"request","v":1,"id":40,"by":"person:ann","verb":"msg.send","args":{"to":"agent:bo","from":"person","text":"api on 7488","kind":"note","deliver":"agent_only"}}
+{"type":"request","v":1,"id":41,"by":"person:ann","verb":"msg.leg","args":{"id":"hm-1","leg":"queued","as_agent":true,"text":"needs your yes"}}
+{"type":"request","v":1,"id":42,"by":"person:ann","verb":"msg.leg","args":{"id":"hm-1","leg":"shown"}}
+{"type":"request","v":1,"id":43,"by":"person:ann","verb":"msg.list","args":{"box":"sent","leg":"answered","after":"hm-1"}}
+{"type":"request","v":1,"id":44,"by":"person:ann","verb":"msg.list","args":{"box":"received"}}

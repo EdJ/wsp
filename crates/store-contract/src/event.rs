@@ -206,6 +206,15 @@ pub enum EventKind {
     // payload `{"workspace", "row", "holder", "token"}`.
     #[serde(rename = "lease.expired")]
     LeaseExpired,
+    // The hub's 1:1 messages (wsp-983): a message moved to another leg
+    // (`msg.leg`, or the hub's own expiry sweep), written once into the feed
+    // of each end, the sender's user and the recipient's. The subject is the
+    // user whose feed it is in, the workspace private, the principal the one
+    // the hub stamped for the move, the payload `{"id", "leg"}`: the hub's id
+    // for the message and the leg it is at now (the contract's `Leg`). A
+    // reader that does not know the kind reads it as `Unknown`.
+    #[serde(rename = "msg.leg")]
+    MsgLeg,
     // Text (2.5).
     #[serde(rename = "text.set")]
     TextSet,
