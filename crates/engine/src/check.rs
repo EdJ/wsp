@@ -535,11 +535,18 @@ fn plain(c: &str) -> bool {
 /// The steps a rule makes of the changed paths: itself when it names no
 /// capture, and one per distinct capture otherwise.
 fn expand(rule: &Step, changed: &[String]) -> Vec<Step> {
+    expand_live(rule, changed, &|_| true)
+}
+
+/// [`expand`], where a capture only one deleted path names makes no step: a
+/// crate the landing removed (`crates/hub/**`) has nothing left to run
+/// `cargo test -p` on. `exists` says whether a changed path is still there.
+fn expand_live(rule: &Step, changed: &[String], exists: &dyn Fn(&str) -> bool) -> Vec<Step> {
     let named = (1..=9).any(|n| rule.command.contains(&format!("{{{n}}}")));
     let mut seen: Vec<Vec<String>> = Vec::new();
     for path in changed {
         if let Some(caps) = rule.on.iter().find_map(|g| captures(g, path)) {
-            if caps.iter().all(|c| plain(c)) && !seen.contains(&caps) {
+            if caps.iter().all(|c| plain(c)) && !seen.contains(&caps) && (!named || exists(path) || changed.iter().any(|q| exists(q) && rule.on.iter().find_map(|g| captures(g, q)).as_ref() == Some(&caps))) {
                 seen.push(caps);
             }
         }
@@ -682,7 +689,7 @@ pub fn plan(store: &Store, t: &Task, tg: &Target, at: Option<&str>) -> Plan {
     let changed = if wants_paths { changed_paths(tg, t, at.is_none()) } else { Vec::new() };
     for r in rules.into_iter().filter(|r| !r.barrier && !r.end) {
         let made = match r.of {
-            Of::Rule => expand(&r, &changed),
+            Of::Rule => expand_live(&r, &changed, &|p| git_ok(&tg.repo, &["cat-file", "-e", &format!("{}:{p}", tg.sha)]).is_ok()),
             _ => vec![r],
         };
         for m in made {
@@ -6016,6 +6023,14 @@ exit 101
         let plain_rule = step("- all on src/**: cargo build");
         assert_eq!(expand(&plain_rule, &changed).len(), 0, "no path of src/ changed");
         assert_eq!(expand(&plain_rule, &["src/x.rs".to_string(), "src/y.rs".to_string()]).len(), 1, "named nothing: once");
+    }
+
+    #[test]
+    fn a_capture_whose_every_path_is_gone_makes_no_step() {
+        let rule = step("- crate on crates/*/**: cargo test -p {1}");
+        let changed: Vec<String> = ["crates/hub/src/a.rs", "crates/hub/Cargo.toml", "crates/sup/x.rs", "crates/sup/gone.rs"].iter().map(|s| s.to_string()).collect();
+        let cmds: Vec<_> = expand_live(&rule, &changed, &|p| p == "crates/sup/x.rs").into_iter().map(|s| s.command).collect();
+        assert_eq!(cmds, ["cargo test -p sup"]);
     }
 
     #[test]
