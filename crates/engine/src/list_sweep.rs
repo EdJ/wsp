@@ -35,7 +35,7 @@ use std::path::Path;
 
 use crate::check_tree;
 use crate::cmd_checkout::{self, Tree};
-use crate::model::{Worklist, WorklistStatus};
+use crate::model::Worklist;
 use crate::store::Store;
 use crate::util;
 
@@ -159,6 +159,7 @@ pub fn finish(store: &Store, w: &mut Worklist) -> Swept {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use crate::model::WorklistStatus;
     use crate::model::{Group, Project, Status, Task};
     use wsp_base::calls::Command;
 
