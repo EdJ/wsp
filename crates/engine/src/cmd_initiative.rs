@@ -387,13 +387,14 @@ pub fn initiative(store: &Store, args: &Args) -> i32 {
         "criterion" | "criteria" => records(store, args, true),
         "assume" | "assumption" => records(store, args, false),
         "increment" | "inc" => increment(store, args),
+        "showcase" => crate::cmd_showcase::showcase(store, args),
         "plan" => plan(store, args),
         "approve" => approve(store, args),
         "changes" => changes(store, args),
         "align" => align(store, args),
         "run" => crate::initiative_run::run(store, args),
         other => {
-            eprintln!("wsp initiative: unknown subcommand `{other}` (add|ls|show|edit|set|link|brief|criterion|assume|increment|plan|approve|changes|align|run)");
+            eprintln!("wsp initiative: unknown subcommand `{other}` (add|ls|show|edit|set|link|brief|criterion|assume|increment|showcase|plan|approve|changes|align|run)");
             2
         }
     }

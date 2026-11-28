@@ -39,6 +39,7 @@ pub mod cmd_initiative;
 pub mod initiative_run;
 pub mod cmd_mandate;
 pub mod cmd_message;
+pub mod cmd_showcase;
 pub mod cmd_migrate;
 pub mod cmd_submit;
 pub mod cmd_task;
