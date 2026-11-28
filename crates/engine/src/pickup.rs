@@ -90,6 +90,8 @@ pub fn tick(store: &Store) -> Option<String> {
 /// [`tick`] with the machine given, which is how the tests say what the
 /// machine says. `None` reads it.
 pub fn tick_on(store: &Store, machine: Option<Machine>) -> Option<String> {
+    // An increment that has come to stand at its align gets its showcase pass (wsp-825).
+    crate::cmd_initiative::file_showcase_passes(store);
     let lists = store.worklists();
     if !lists.iter().any(still_planned) {
         // The cheap, common case: no list is planned, and nothing is read but

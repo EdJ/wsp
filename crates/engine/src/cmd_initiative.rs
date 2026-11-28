@@ -177,11 +177,44 @@ pub struct Increment {
     pub lists: Vec<String>,
     /// What the person said at the align (`wsp-793`): passed, or sent back.
     pub aligned: Option<Align>,
+    /// The showcase-pass row filed when the increment came to stand at its
+    /// align (`wsp-825`); empty until then. Kept so a rerun files no second.
+    pub pass_row: String,
+    /// What the pass's design check found, once it has run.
+    pub design_check: Option<DesignCheck>,
+}
+
+/// The design check of an increment (`wsp-825`): the showcase screenshots
+/// against the boards the plan names. `state` is `clean` or `differences`;
+/// each item is `{screen, built, design}`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DesignCheck {
+    pub state: String,
+    pub items: Vec<(String, String, String)>,
+}
+
+impl DesignCheck {
+    fn json(&self) -> serde_json::Value {
+        json!({ "state": self.state, "items": self.items.iter().map(|(s, b, d)| json!({ "screen": s, "built": b, "design": d })).collect::<Vec<_>>() })
+    }
+    fn from_json(v: &serde_json::Value) -> Option<DesignCheck> {
+        let s = |x: &serde_json::Value, k: &str| x[k].as_str().unwrap_or("").to_string();
+        v.is_object().then(|| DesignCheck {
+            state: s(v, "state"),
+            items: v["items"].as_array().map(|a| a.iter().map(|x| (s(x, "screen"), s(x, "built"), s(x, "design"))).collect()).unwrap_or_default(),
+        })
+    }
 }
 
 impl Increment {
     fn json(&self) -> serde_json::Value {
         let mut v = json!({ "id": self.id, "caption": self.caption, "criteria": self.criteria, "lists": self.lists });
+        if !self.pass_row.is_empty() {
+            v["pass_row"] = json!(self.pass_row);
+        }
+        if let Some(d) = &self.design_check {
+            v["design_check"] = d.json();
+        }
         if let Some(a) = &self.aligned {
             v["aligned"] = a.json();
         }
@@ -275,6 +308,8 @@ impl Initiative {
                 criteria: strs(&v["criteria"]),
                 lists: strs(&v["lists"]),
                 aligned: Align::from_json(&v["aligned"]),
+                pass_row: v["pass_row"].as_str().unwrap_or("").into(),
+                design_check: DesignCheck::from_json(&v["design_check"]),
             })
             .collect()
     }
@@ -1712,7 +1747,77 @@ pub fn align_json(store: &Store, i: &Initiative, inc: &Increment) -> serde_json:
         "criteria": criteria,
         "criteria_version": criteria_version(i, inc),
         "record": inc.aligned.as_ref().map(|a| a.json()),
+        "showcase_pass": pass_json(store, inc),
+        "design_check": inc.design_check.as_ref().map(|d| d.json()).unwrap_or_else(|| json!({ "state": "pending", "items": [] })),
     })
+}
+
+/// The showcase-pass row of an increment and where it stands: `none` before
+/// it is filed, `pending` while its row is open, `done` once it is.
+fn pass_json(store: &Store, inc: &Increment) -> serde_json::Value {
+    if inc.pass_row.is_empty() {
+        return json!({ "row": null, "state": "none" });
+    }
+    let done = inc.design_check.is_some() || store.task(&inc.pass_row).is_some_and(|t| t.status_raw == "done");
+    json!({ "row": inc.pass_row, "state": if done { "done" } else { "pending" } })
+}
+
+const PASS_DOC: &str = include_str!("../../../docs/showcase-pass.md");
+
+/// The pass row's order: the doc's order section, then the increment's stop list.
+pub fn pass_order(i: &Initiative, inc: &Increment) -> String {
+    let mut o = format!("# Showcase pass · {} · {} {}\n\n", i.id, inc.id, inc.caption);
+    o.push_str(&order_section(PASS_DOC));
+    o.push_str("\n\n---\n\n## The criteria\n\n");
+    for r in i.criteria().iter().filter(|r| inc.criteria.contains(&r.id)) {
+        o.push_str(&rec_line("- ", r));
+        o.push('\n');
+    }
+    o.push_str(&format!("\nRecord the design check with `wsp initiative align design {} {} clean|differences [--items JSON]`.\n", i.id, inc.id));
+    o
+}
+
+/// File one showcase-pass row for each increment of a building initiative that
+/// now stands at its align (every list complete, no word said) and has none
+/// yet (`wsp-825`). Returns the rows filed. A rerun files nothing: the row's id
+/// is kept on the increment.
+pub fn file_showcase_passes(store: &Store) -> Vec<String> {
+    let mut filed = Vec::new();
+    for mut i in all(store).into_iter().filter(|i| i.state == "building") {
+        let mut incs = i.increments();
+        let mut changed = false;
+        for k in 0..incs.len() {
+            let inc = incs[k].clone();
+            if inc.lists.is_empty() || !inc.pass_row.is_empty() || inc.aligned.is_some() || align_state(store, &inc).word != "standing" {
+                continue;
+            }
+            let project = i.projects.first().cloned().or_else(|| inc.lists.iter().filter_map(|l| store.worklist(l)).find_map(|w| w.project));
+            let Ok(id) = store.alloc_task_id(project.as_deref()) else { continue };
+            let mut t = crate::model::Task::new(&format!("Showcase pass {} {}: {}", i.id, inc.id, util::truncate(&inc.caption, 50)), &id);
+            t.project = project.clone();
+            t.tags = vec!["showcase-pass".into()];
+            if project.is_none() {
+                t.status_raw = "inbox".into();
+            }
+            crate::model::set_section_in(&mut t.body, "Overview", pass_order(&i, &inc).trim());
+            if store.save_task(&t).is_err() {
+                continue;
+            }
+            store.log_event("task-added", json!({ "id": t.id, "project": t.project, "title": t.title }));
+            if !i.tasks.contains(&id) {
+                i.tasks.push(id.clone());
+            }
+            incs[k].pass_row = id.clone();
+            changed = true;
+            filed.push(id);
+        }
+        if changed {
+            i.put_increments(&incs);
+            let _ = save(store, &i);
+            store.git_commit(&format!("wsp: {} showcase pass filed", i.id));
+        }
+    }
+    filed
 }
 
 /// The initiative as JSON with each increment's align state beside it.
@@ -1753,6 +1858,9 @@ fn align_text(a: &serde_json::Value) -> String {
     if !commits.is_empty() {
         o.push_str(&format!("\n  commits {}", commits.iter().map(|c| c.chars().take(10).collect::<String>()).collect::<Vec<_>>().join(" ")));
     }
+    if let Some(r) = a["showcase_pass"]["row"].as_str() {
+        o.push_str(&format!("\n  showcase pass {r} {} · design check {}", s(&a["showcase_pass"]["state"]), s(&a["design_check"]["state"])));
+    }
     if let Some(r) = a["record"].as_object() {
         let g = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         o.push_str(&format!("\n  {} by {} at {} (criteria {}): {}", if g("state") == "passed" { "passed" } else { "sent back" }, g("by"), g("at"), g("criteria_version"), g("text")));
@@ -1778,9 +1886,49 @@ fn word_from(args: &Args, at: usize) -> Result<String, i32> {
     Ok(t.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// `wsp initiative align design <id> I<n> clean|differences [--items JSON]`: record
+/// the design check on the increment. Items are `[{screen, built, design}]`; a
+/// `differences` state needs at least one.
+fn design(store: &Store, args: &Args, i: &mut Initiative, incs: &mut [Increment], pos: usize) -> i32 {
+    const USAGE: &str = "wsp initiative align design <id> I<n> clean|differences [--items '[{\"screen\":\"…\",\"built\":\"…\",\"design\":\"…\"}]']";
+    let state = args.rest.get(4).map(|s| s.as_str()).unwrap_or("");
+    if !matches!(state, "clean" | "differences") {
+        eprintln!("usage: {USAGE}");
+        return 2;
+    }
+    let items = match args.get("items").filter(|t| t != "true") {
+        None => Vec::new(),
+        Some(t) => match serde_json::from_str::<serde_json::Value>(&t) {
+            Ok(v) if v.is_array() => DesignCheck::from_json(&json!({ "items": v })).map(|d| d.items).unwrap_or_default(),
+            _ => {
+                eprintln!("wsp: --items is a JSON array of {{screen, built, design}}");
+                return 2;
+            }
+        },
+    };
+    if state == "differences" && items.is_empty() {
+        eprintln!("wsp: `differences` names each one: --items '[{{\"screen\":…,\"built\":…,\"design\":…}}]'");
+        return 2;
+    }
+    if state == "clean" && !items.is_empty() {
+        eprintln!("wsp: `clean` has no items");
+        return 2;
+    }
+    incs[pos].design_check = Some(DesignCheck { state: state.into(), items });
+    i.put_increments(incs);
+    if let Err(e) = save(store, i) {
+        eprintln!("wsp: write failed: {e}");
+        return 1;
+    }
+    store.log_event("initiative-align", json!({ "id": i.id, "increment": incs[pos].id, "what": "design", "state": state }));
+    store.git_commit(&format!("wsp: {} {} design check {state}", i.id, incs[pos].id));
+    println!("◆ {}  {} design check {state}", i.id, incs[pos].id);
+    0
+}
+
 /// `wsp initiative align show <id> [I<n>] [--json] | pass <id> I<n> "verdict"|- [--fix-next "note"] | back <id> I<n> "note"|-`
 fn align(store: &Store, args: &Args) -> i32 {
-    const USAGE: &str = "wsp initiative align show <id> [I<n>] [--json] | pass <id> I<n> \"verdict\"|- [--fix-next \"note\"] | back <id> I<n> \"note\"|-";
+    const USAGE: &str = "wsp initiative align show <id> [I<n>] [--json] | pass <id> I<n> \"verdict\"|- [--fix-next \"note\"] | back <id> I<n> \"note\"|- | design <id> I<n> clean|differences [--items JSON]";
     let (Some(verb), Some(needle)) = (args.rest.get(1).map(|s| s.as_str()), args.rest.get(2)) else {
         eprintln!("usage: {USAGE}");
         return 2;
@@ -1789,7 +1937,7 @@ fn align(store: &Store, args: &Args) -> i32 {
         eprintln!("wsp: no initiative `{needle}`");
         return 1;
     };
-    if !matches!(verb, "show" | "pass" | "back") {
+    if !matches!(verb, "show" | "pass" | "back" | "design") {
         eprintln!("wsp initiative align: unknown `{verb}` — {USAGE}");
         return 2;
     }
@@ -1829,6 +1977,9 @@ fn align(store: &Store, args: &Args) -> i32 {
         return 0;
     }
 
+    if verb == "design" {
+        return design(store, args, &mut i, &mut incs, pos);
+    }
     let text = match word_from(args, 4) {
         Ok(t) => t,
         Err(c) => return c,
@@ -2244,6 +2395,36 @@ mod tests {
         // A row of a list outside the increment records nothing.
         record_checks(&store, "q-2", "n2", dw, &step(true), "zzz", "3001-01-01T00:00:00Z");
         assert_eq!(cov(&store)["criteria"][1]["checks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_last_list_completing_files_one_showcase_pass_and_the_design_check_is_recorded() {
+        let store = two_increments("showcase-pass", false);
+        run(&store, &["set", "init-1", "state=building"], &[]);
+        assert!(file_showcase_passes(&store).is_empty(), "n1 still runs: no pass");
+        let mut w = store.worklist("n1").unwrap();
+        w.status_raw = "done".into();
+        store.save_worklist(&w).unwrap();
+        let filed = file_showcase_passes(&store);
+        assert_eq!(filed.len(), 1, "{filed:?}");
+        let i = find(&store, "init-1").unwrap();
+        assert_eq!(i.increments()[0].pass_row, filed[0]);
+        assert!(i.tasks.contains(&filed[0]));
+        let a = align_json(&store, &i, &i.increments()[0]);
+        assert_eq!(a["showcase_pass"], json!({ "row": filed[0], "state": "pending" }), "{a}");
+        assert_eq!(a["design_check"]["state"], json!("pending"));
+        let t = store.task(&filed[0]).unwrap();
+        assert!(t.body.contains("align design") && t.body.contains("C1"), "{}", t.body);
+        assert!(file_showcase_passes(&store).is_empty(), "a rerun files no second row");
+        assert_eq!(store.tasks().iter().filter(|t| t.tags.contains(&"showcase-pass".to_string())).count(), 1);
+
+        assert_eq!(run(&store, &["align", "design", "init-1", "I1", "differences"], &[]), 2, "a difference is named");
+        assert_eq!(run(&store, &["align", "design", "init-1", "I1", "differences"], &[("items", r#"[{"screen":"home","built":"blue","design":"green"}]"#)]), 0);
+        let i = find(&store, "init-1").unwrap();
+        let a = align_json(&store, &i, &i.increments()[0]);
+        assert_eq!(a["design_check"], json!({ "state": "differences", "items": [{ "screen": "home", "built": "blue", "design": "green" }] }));
+        assert_eq!(a["showcase_pass"]["state"], json!("done"));
+        assert!(file_showcase_passes(&store).is_empty());
     }
 
     #[test]
