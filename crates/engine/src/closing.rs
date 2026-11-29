@@ -2369,6 +2369,55 @@ mod tests {
         assert!(check_args(&store, &crate::base::args::Args::synth("worklist", &["hold", "run"], &[]), "hold", &w).is_some());
     }
 
+    /// `wsp-977`: on a row run as legs, who is asked is read off the seat's
+    /// role on the row (a leg's entry, a pass's pane), never off the row's
+    /// status alone. Every seat here reads idle. A done leg's seat is asked for
+    /// nothing, on the row at `doing` and on the row at `review` beside its
+    /// verifier, which alone is asked for a verdict.
+    #[test]
+    fn a_finished_legs_seat_is_asked_for_nothing_and_only_the_verifier_for_a_verdict() {
+        use crate::cycle::tests::{add_leg, leg_done, list, scratch, seat_leg_in, IdleAnHour};
+        let (env, store) = scratch("legs-asked");
+        crate::cycle::tests::staged(&store, "m-1", Status::Doing);
+        add_leg(&store, "m-1", "finish", &["plan"], None, None);
+        list(&store, &[(&["m-1"], "claude")]);
+        let run_leg = |name: &str, seat: &str| {
+            crate::leg_seat::open(&store, "m-1", name).unwrap();
+            seat_leg_in(&store, "m-1", name, seat, &env.home());
+            leg_done(&store, "m-1", name);
+        };
+        let asked = || crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        let ticks = || {
+            let now = util::epoch_secs();
+            tick_at(&store, &IdleAnHour, now);
+            tick_at(&store, &IdleAnHour, now + TELL_AFTER);
+        };
+        asked();
+
+        run_leg("plan", "cpd-1");
+        // A claim in the leg seat's name is what puts the row before the
+        // member's idle check.
+        store.set_claim("m-1", json!({ "workspace_id": "cpd-1", "host": "manager", "epoch": 1 }));
+        ticks();
+        crate::repair::tick(&store, &IdleAnHour, &mut crate::repair::Pass::new());
+        assert_eq!(asked(), [], "a done leg's seat, the row at doing");
+
+        run_leg("finish", "cpd-2");
+        let mut t = store.find_task("m-1").unwrap();
+        t.set_status(Status::Review);
+        let mut pass = crate::verification::Pass::opened(None, None);
+        pass.pane = Some("cpd-9".into());
+        crate::verification::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+        let seated: Vec<_> = legs::legs(&t).into_iter().filter_map(|l| l.pane).collect();
+        assert_eq!(seated, ["cpd-1", "cpd-2"], "both done legs still name their seats");
+
+        ticks();
+        let said = asked();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0 == "cpd-9" && said[0].1.contains("the m-1 verifier's pass"), "{said:?}");
+    }
+
     #[test]
     fn a_verdict_parses_to_a_word_and_a_body_and_nothing_else_does() {
         let v = parse_verdict(Kind::Verifier, "Verdict: Holds.\n\nIt does.\nmore").unwrap();
