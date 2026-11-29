@@ -18,9 +18,16 @@
 //! that does names no project; the report counts each. Only the passes and
 //! attempts of rows written since the window opened are asked after.
 //!
+//! **A session two rows shared on one seat**, whose line names no transcript,
+//! is read for neither (`wsp-1030`: no line says which part is whose). The seat
+//! still held it, so after every entry that reads one, it is placed on the
+//! later claim, the one it ended in (`wsp-1039`). That places the session; each
+//! attempt's figures stay its own claim's.
+//!
 //! **A landed row** is one with a verifier's `holds` decided in the 30 days;
 //! the cost per landed row is the 30 days' cost over them.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -64,6 +71,20 @@ fn session_key(seat: &str, ended: i64) -> String {
     format!("{seat}@{ended}")
 }
 
+/// A row's claim or leg: where it sat, since when, and where the row is.
+struct Claim {
+    pane: String,
+    opened: i64,
+    row: String,
+    place: Place,
+}
+
+/// Whether a ledger line names a transcript that says when its session began.
+fn names_a_transcript(line: &Value) -> bool {
+    let named = ["transcript", "session_id"].iter().find_map(|k| line[*k].as_str().filter(|v| !v.is_empty()));
+    named.and_then(crate::timeline::first_act).is_some()
+}
+
 /// The sessions the store's entries have placed so far.
 struct Placer {
     sessions: Sessions,
@@ -83,6 +104,28 @@ impl Placer {
         }
         let Some(ended) = self.sessions.reading(pane, opened).and_then(|r| r["ended"].as_str().map(util::epoch_of)) else { return };
         self.out.entry(session_key(pane, ended)).or_insert_with(place);
+    }
+
+    /// Place each session two rows shared: the first line of the seat since the
+    /// earlier row's claim, ended after the later one's, naming no transcript.
+    /// The latest claim is asked first, so it holds a session more rows shared.
+    fn put_shared(&mut self, state: &Path, mut claims: Vec<Claim>) {
+        claims.sort_by_key(|c| Reverse(c.opened));
+        for (i, c) in claims.iter().enumerate() {
+            if self.latest.get(&c.pane).is_none_or(|t| *t < c.opened) {
+                continue;
+            }
+            let Some(before) = claims[i + 1..].iter().find(|b| b.pane == c.pane && b.row != c.row && b.opened < c.opened) else { continue };
+            let first = crate::cmd_burn::ledger_lines(state, &c.pane)
+                .into_iter()
+                .map(|l| (l["ended"].as_str().map_or(0, util::epoch_of), l))
+                .filter(|l| l.0 >= before.opened)
+                .min_by_key(|l| l.0);
+            let Some((ended, line)) = first else { continue };
+            if ended >= c.opened && !names_a_transcript(&line) {
+                self.out.entry(session_key(&c.pane, ended)).or_insert_with(|| c.place.clone());
+            }
+        }
     }
 }
 
@@ -162,11 +205,14 @@ fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>,
             }
         }
     }
+    let mut claims = Vec::new();
     for t in &tasks {
         for a in attempts_of(t).into_iter().filter(|a| !a.never_took() && !a.pane.is_empty()) {
             placer.put(&a.pane, &a.at, || row(t));
+            claims.push(Claim { opened: util::epoch_of(&a.at), pane: a.pane, row: t.id.clone(), place: row(t) });
         }
     }
+    placer.put_shared(&store.state, claims);
     (placer.out, landed.len())
 }
 
@@ -475,6 +521,26 @@ mod tests {
         std::fs::remove_file(st.join("spent.jsonl")).unwrap();
         line(&st, "cpd-7", "2026-11-10T10:30:00Z", "claude-opus-5-5", 9_000_000, 900);
         assert_eq!(lists(&report(&store, util::epoch_of(NOW))), [("later".to_string(), 9.0)]);
+    }
+
+    /// `wsp-1039`: one seat releases a row and claims a second, and banks one
+    /// line that names no transcript. The session is the later row's.
+    #[test]
+    fn a_session_two_rows_shared_is_placed_on_the_later_claim() {
+        let env = util::isolated("spend-two-rows");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, project, hour) in [("t-1", "first", 1), ("t-2", "second", 2)] {
+            let mut t = Task::new(id, id);
+            t.project = Some(project.into());
+            t.body = format!("## Log\n- 2026-11-10T0{hour}:00:00Z claimed by pane cpd-7\n- 2026-11-10T0{hour}:30:00Z released after 30m · ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out\n");
+            store.save_task(&t).unwrap();
+        }
+        let line = json!({ "seat": "cpd-7", "ended": "2026-11-10T03:00:00Z", "session_id": "", "transcript": "", "cost": 2_000_000 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        let r = report(&store, util::epoch_of(NOW));
+        assert_eq!(r["unplaced"]["sessions"], 0, "{r}");
+        assert_eq!(r["projects"], json!([{ "id": "second", "cost": 2.0, "output": 0, "sessions": 1 }]));
     }
 
     #[test]
