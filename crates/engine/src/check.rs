@@ -671,10 +671,10 @@ pub fn plan(store: &Store, t: &Task, tg: &Target, at: Option<&str>) -> Plan {
         }
     }
     let rules = project_steps(store, t);
-    // The changed paths are read for the help snapshot too (`wsp-564`), so a
-    // repository that carries `fixtures/help.txt` always has them.
+    // The changed paths are read for the built-in rules too (`wsp-564`), so a
+    // repository that keeps one of their files always has them.
     let at_sha = |path: &str| git(&tg.repo, &["show", &format!("{}:{path}", tg.sha)]);
-    let wants_paths = rules.iter().any(|s| s.of == Of::Rule && !s.barrier && !s.end) || [HELP_FIXTURE, LAYERING_FILE, READONLY_FILE].iter().any(|f| at_sha(f).is_some());
+    let wants_paths = rules.iter().any(|s| s.of == Of::Rule && !s.barrier && !s.end) || [HELP_FIXTURE, VIEW_TEST_FILE, LAYERING_FILE, READONLY_FILE].iter().any(|f| at_sha(f).is_some());
     // A broad `cargo test` step is narrowed by what changed (`wsp-433`), so
     // the paths are read for one too.
     let narrowable = |c: &str| c.trim_start().starts_with("cargo test") || c.trim_start().starts_with("cargo nextest run");
@@ -809,6 +809,54 @@ pub fn help_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> O
     })
 }
 
+/// The test that holds the `--json` projections to `tests/fixtures/view/`.
+pub const VIEW_TEST_FILE: &str = "tests/view_golden.rs";
+pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden";
+
+/// The paths that can move what [`VIEW_TEST_FILE`] records: the projections,
+/// the code that reads their inputs, and the record itself.
+/// `crates/engine/src/cmd_task.rs` (`ls`, `show`) is left out on purpose
+/// (`wsp-1047`): most rows of the engine touch it, and what it draws with is in
+/// `crates/view`.
+pub const VIEW_GLOBS: &[&str] = &[
+    "crates/view/**",
+    "src/readings.rs",
+    "src/spend.rs",
+    "crates/engine/src/cmd_message.rs",
+    "crates/engine/src/cmd_worklist.rs",
+    "crates/engine/src/mirror.rs",
+    "crates/seats/src/cmd_agent.rs",
+    "crates/seats/src/cmd_machine.rs",
+    "crates/trees/src/throttle.rs",
+    "tests/fixtures/view/**",
+    "tests/view_seed/**",
+    VIEW_TEST_FILE,
+];
+
+/// The view snapshot test, when a path the landing changed is one of
+/// [`VIEW_GLOBS`] and the repository keeps the test (`wsp-1047`). Two rows
+/// added a `--json` key and landed with the recorded bytes stale: their checks
+/// ran their own modules' tests, and nothing ran this one until an install's
+/// full verify.
+///
+/// `read` gives a path's content at the commit under check.
+pub fn view_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> Option<Step> {
+    read(VIEW_TEST_FILE)?;
+    let on: Vec<String> = changed.iter().filter(|p| VIEW_GLOBS.iter().any(|g| captures(g, p).is_some())).cloned().collect();
+    if on.is_empty() {
+        return None;
+    }
+    Some(Step {
+        name: "view golden".into(),
+        command: VIEW_COMMAND.into(),
+        limit: Duration::from_secs(20 * 60),
+        of: Of::Rule,
+        on,
+        barrier: false,
+        end: false,
+    })
+}
+
 /// The layering test a repository keeps, and the readonly classification.
 pub const LAYERING_FILE: &str = "tests/layering.rs";
 pub const LAYERING_COMMAND: &str = "cargo test --test layering";
@@ -821,7 +869,8 @@ fn adds_module_or_verb(path: &str, content: &str) -> bool {
     path.ends_with(".rs") && (matches!(path, "src/main.rs" | "src/registry.rs" | "src/verbs.rs") || content.contains("const VERBS"))
 }
 
-/// The layering and readonly tests, when a path the landing changed can add a
+/// The help and view snapshot tests ([`help_step`], [`view_step`]), and the
+/// layering and readonly tests, when a path the landing changed can add a
 /// module or a verb (`wsp-569`). Both ran only at the group's barrier, which
 /// stops at the first failure and holds the whole group; a row that adds a
 /// module (an upward `use`) or a verb (unclassified in `src/readonly.rs`) finds
@@ -830,7 +879,7 @@ fn adds_module_or_verb(path: &str, content: &str) -> bool {
 ///
 /// `read` gives a path's content at the commit under check.
 pub fn structure_steps(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> Vec<Step> {
-    let mut out: Vec<Step> = help_step(read, changed).into_iter().collect();
+    let mut out: Vec<Step> = help_step(read, changed).into_iter().chain(view_step(read, changed)).collect();
     let on: Vec<String> = changed.iter().filter(|p| adds_module_or_verb(p, &read(p).unwrap_or_default())).cloned().collect();
     if on.is_empty() {
         return out;
@@ -875,7 +924,7 @@ pub enum AtReview {
 /// verifier's and the barrier's runs are left to find it.
 pub const REVIEW_RULE_LIMIT: Duration = Duration::from_secs(4 * 60);
 
-/// The rule-derived steps (help, layering, readonly) the diff from `base` to
+/// The rule-derived steps (help, view golden, layering, readonly) the diff from `base` to
 /// `sha` in `repo` calls for: the same [`structure_steps`] and
 /// [`layering_step`] a landing's check plans, and no rule of its own.
 pub fn rule_steps_at(repo: &Path, base: &str, sha: &str) -> Vec<Step> {
@@ -5879,6 +5928,28 @@ exit 101
         // The snapshot updated beside it: the step still runs, and its test passes.
         let both = commit_files(&repo, &[("src/cmd_new.rs", "pub const VERBS: &[crate::verbs::Verb] = &[];\n// more\n"), (HELP_FIXTURE, "help 2\n")]);
         assert!(names(&at(&both)).iter().any(|s| s.name == "help"));
+    }
+
+    #[test]
+    fn a_projection_source_in_the_diff_adds_the_view_golden_test_and_cmd_task_alone_does_not() {
+        let (env, store, _) = world("view-step", "- ok: true", "exit 0\n");
+        let repo = env.path("repo");
+        let t = store.find_task("pj-001").unwrap();
+        let kept = commit_files(&repo, &[(VIEW_TEST_FILE, "// view\n")]);
+        let commands = |base: &str, sha: &str| {
+            let tg = Target { since: Some(base.to_string()), ..target(&store, &t, Some(sha)).unwrap() };
+            plan(&store, &t, &tg, Some(sha)).steps.into_iter().map(|s| s.command).collect::<Vec<_>>()
+        };
+        let mut at = kept;
+        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("tests/fixtures/view/yours.json", true), ("crates/engine/src/cmd_task.rs", false)] {
+            let sha = commit_files(&repo, &[(path, "// changed\n")]);
+            let steps = commands(&at, &sha);
+            assert_eq!(steps.iter().any(|c| c == VIEW_COMMAND), runs, "{path}: {steps:?}");
+            assert_eq!(rule_steps_at(&repo, &at, &sha).iter().any(|s| s.command == VIEW_COMMAND), runs, "{path} at review");
+            at = sha;
+        }
+        // A repository without the test: not its business.
+        assert!(view_step(&|_| None, &["src/spend.rs".to_string()]).is_none());
     }
 
     #[test]
