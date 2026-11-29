@@ -781,13 +781,19 @@ pub fn preview_text(p: &crate::hub_switch::Preview, logged_in: bool, json: bool)
 /// What `wsp hub disable` (and `wsp logout`, which disables first) prints.
 pub fn disabled_text(d: &crate::hub_switch::Disabled, json: bool) -> String {
     if json {
-        return json!({
+        let mut v = json!({
             "enabled": false, "was_off": d.was_off, "parked": d.parked, "unreachable": d.unreachable,
             "unsent": d.unsent, "released": d.released, "not_released": d.not_released,
             "ending": d.ending.iter().map(|(r, s)| json!({ "row": r, "seat": s })).collect::<Vec<_>>(),
             "not_ended": d.not_ended.iter().map(|(r, s, why)| json!({ "row": r, "seat": s, "why": why })).collect::<Vec<_>>(),
-        })
-        .to_string();
+        });
+        // Only where an agent seat was recorded, so a wsp with none says what it did.
+        match &d.agent_seat {
+            Some(Ok(seat)) => v["agent_seat"] = json!({ "seat": seat, "ending": true }),
+            Some(Err(why)) => v["agent_seat"] = json!({ "ending": false, "why": why }),
+            None => {}
+        }
+        return v.to_string();
     }
     let mut out = vec![if d.was_off { "the hub connection was off already; what was left is done again".to_string() } else { "hub connection disabled: no shared work is taken here".to_string() }];
     if !d.parked.is_empty() {
@@ -798,6 +804,11 @@ pub fn disabled_text(d: &crate::hub_switch::Disabled, json: bool) -> String {
     }
     for (row, seat, why) in &d.not_ended {
         out.push(format!("{row}: its agent on {seat} could not be set to end ({why}); end it with `wsp despawn --pane {seat} --keep-tree`"));
+    }
+    match &d.agent_seat {
+        Some(Ok(seat)) => out.push(format!("your agent's seat {seat} ends when its turn is over; it is seated again once the connection is back")),
+        Some(Err(why)) => out.push(format!("your agent's seat could not be set to end ({why}); the daemon tries again")),
+        None => {}
     }
     match &d.unreachable {
         None => out.push(format!("journal flushed; {} lease(s) given back", d.released.len())),

@@ -6798,6 +6798,9 @@ pub mod tests {
         /// of what was *asked for*, like `ROTATED` beside it, because the verb it
         /// launches is one process per fill and a test cannot run it.
         pub static RESEATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// The keys the agent seat's keep-alive (wsp-878) launched
+        /// `wsp agent seat --key` with on this thread, for `RESEATED`'s reason.
+        pub static AGENT_STARTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// Set, and every despawn in this thread is refused with it.
         pub static DESPAWN_FAILS: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and a member's seat takes no tell on this thread (`deliver` is false).

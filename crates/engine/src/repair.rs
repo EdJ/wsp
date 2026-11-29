@@ -427,6 +427,9 @@ pub fn tick(store: &Store, seats: &dyn Seats, pass: &mut Pass) {
     for (scope, trigger) in seat_scopes(store) {
         seat_vacant(store, seats, &scope, &trigger);
     }
+    // And the person's own agent seat, while it is owed (wsp-878).
+    wsp_base::calls::phase("agent-seat");
+    agent_seat_tick(store, seats);
     // **Last, so the room it reads is the room this pass left**: every ending
     // above has freed its place, and a start taken before them would be
     // judged against seats that have already stopped. A list it starts is a
@@ -1122,6 +1125,109 @@ fn how_it_reads(store: &Store, seats: &dyn Seats, scope: &str) -> Option<&'stati
         }
         Occupancy::Unreadable => None,
     }
+}
+
+// ---- the person's agent seat (wsp-878) -------------------------------------
+
+/// Whether this wsp owes its person's agent a seat: the agent is enabled here,
+/// the wsp is logged in to a hub, and the hub connection is on
+/// (docs/personal-agents.md, "Phase 1 on the hub").
+pub fn agent_seat_owed(store: &Store) -> bool {
+    wsp_store::agent_seat::setting(store).enabled
+        && crate::address::logged_in_user().is_some()
+        && crate::addon::get().active(store)
+}
+
+/// The keep-alive of the agent seat: the governors' reseat ([`seat_vacant`])
+/// for a second kind of standing seat, which holds no row and no claim.
+///
+/// - **Owed, and the recorded pane reads gone** (or `Empty` for
+///   [`EMPTY_TICKS`] passes): the record is cleared and a start is launched in
+///   the same pass, so an ended seat is reseated within a tick.
+/// - **Owed, and nothing recorded**: a start is claimed on the record
+///   ([`wsp_store::agent_seat::claim`]) and `wsp agent seat --key <key>` is
+///   launched through this machine's manager. The key is the duplicate guard:
+///   a pass while that process runs finds the claim, a replay of the process
+///   finds its key already begun, and the pane is written before the agent
+///   starts. A launch that fails keeps the claim, says why in `cycle.log`, and
+///   is tried again once the claim goes stale.
+/// - **Not owed, and a pane recorded**: its ending is arranged for its next
+///   idle ([`end_agent_seat`]), as `wsp hub disable` ends shared rows' seats.
+/// - **A pane nobody can read** is left alone, as a governor's is.
+fn agent_seat_tick(store: &Store, seats: &dyn Seats) {
+    use wsp_store::agent_seat;
+    let owed = agent_seat_owed(store);
+    if let Some(rec) = agent_seat::read(store) {
+        let word = match seats.state(&rec.pane) {
+            None if !seats.absent(&rec.pane) => return,
+            None | Some(State::Gone) => "gone",
+            Some(State::Empty) => "empty",
+            Some(_) => {
+                agent_seat::forget_empty(store);
+                if !owed {
+                    end_agent_seat(store, seats, "no longer owed");
+                }
+                return;
+            }
+        };
+        if word == "empty" && owed && agent_seat::count_empty(store) < EMPTY_TICKS {
+            return;
+        }
+        // A pane with a shell and no agent is closed, not left as a stray.
+        if word == "empty" {
+            let _ = seats.end_when_idle(store, &rec.pane);
+        }
+        agent_seat::clear(store);
+        stamp(store, &format!("the agent seat {} reads {word}: its record is cleared", rec.pane));
+    } else if !owed {
+        // A start that failed and nothing owes again: nothing is left to back off.
+        if agent_seat::start(store).is_some_and(|s| s.failed.is_some()) {
+            agent_seat::clear(store);
+        }
+        return;
+    }
+    if !owed {
+        return;
+    }
+    let Some(key) = agent_seat::claim(store) else { return };
+    let user = crate::address::logged_in_user().unwrap_or_default();
+    stamp(store, &format!("agent:{user} is owed a seat — starting one ({key})"));
+    if crate::base::under_test() {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cycle::tests::AGENT_STARTS.with(|s| s.borrow_mut().push(key.clone()));
+    }
+    if let Err(why) = crate::cycle::try_launch(store, &["agent", "seat", "--key", &key]) {
+        let why = format!("`wsp agent seat` could not be started: {why}");
+        agent_seat::start_failed(store, &key, &why);
+        stamp(store, &format!("agent:{user}: the seat's start failed — {why}"));
+    }
+}
+
+/// End the agent seat at its next idle, and clear its record once that is
+/// arranged: `wsp agent disable`, `wsp hub disable` and `wsp logout` call it
+/// with why, and the keep-alive does for a seat no longer owed. The despawn it
+/// arranges owns the pane from then on, so the pane stops speaking as the
+/// agent at once. `None` when no seat is recorded; `Err` keeps the record, so
+/// the next pass tries again.
+pub fn end_agent_seat(store: &Store, seats: &dyn Seats, why: &str) -> Option<Result<String, String>> {
+    end_agent_seat_with(store, &|pane| seats.end_when_idle(store, pane), why)
+}
+
+/// [`end_agent_seat`] with the ending's own act, for a caller that ends seats
+/// its own way (`wsp hub disable`'s, which a test replaces).
+pub fn end_agent_seat_with(store: &Store, end: &dyn Fn(&str) -> Result<(), String>, why: &str) -> Option<Result<String, String>> {
+    let rec = wsp_store::agent_seat::read(store)?;
+    Some(match end(&rec.pane) {
+        Ok(()) => {
+            wsp_store::agent_seat::clear(store);
+            stamp(store, &format!("the agent seat {} ends at its next idle: {why}", rec.pane));
+            Ok(rec.pane)
+        }
+        Err(e) => {
+            stamp(store, &format!("the agent seat {}'s ending could not be arranged ({why}): {e}", rec.pane));
+            Err(e)
+        }
+    })
 }
 
 // ---- a member whose agent is not working on it ----------------------------
@@ -6047,5 +6153,132 @@ mod fd_tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Other tests run beside this one, so allow their few; a leak is 60+.
         assert!(after < before + 40, "fds {before} -> {after}");
+    }
+
+}
+
+// ---- the agent seat's keep-alive (wsp-878) --------------------------------
+
+#[cfg(test)]
+mod agent_seat_keepalive {
+    use crate::cycle::Seats;
+    use crate::place::State;
+    use crate::repair::agent_seat_tick;
+    use crate::repair::tests::stamped;
+    use crate::store::Store;
+
+    /// A login, with the hub connection on or off.
+    struct Hub(bool);
+
+    impl crate::addon::SharedWork for Hub {
+        fn user(&self) -> Option<String> {
+            Some("jesper".into())
+        }
+        fn active(&self, _: &Store) -> bool {
+            self.0
+        }
+    }
+
+    /// Seats whose state the test sets, which records the endings it is asked for.
+    #[derive(Default)]
+    struct AgentPanes {
+        states: std::cell::RefCell<std::collections::BTreeMap<String, State>>,
+        gone: std::cell::RefCell<Vec<String>>,
+        ended: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Seats for AgentPanes {
+        fn state(&self, seat: &str) -> Option<State> {
+            self.states.borrow().get(seat).copied()
+        }
+        fn absent(&self, seat: &str) -> bool {
+            self.gone.borrow().iter().any(|s| s == seat)
+        }
+        fn end_when_idle(&self, _: &Store, seat: &str) -> Result<(), String> {
+            self.ended.borrow_mut().push(seat.to_string());
+            Ok(())
+        }
+    }
+
+    fn agent_starts() -> Vec<String> {
+        crate::cycle::tests::AGENT_STARTS.with(|s| s.borrow_mut().drain(..).collect())
+    }
+
+    /// What `wsp agent seat --key` does when it gets its pane up: begins on
+    /// the key, records the pane, and seats it.
+    fn started(store: &Store, key: &str, pane: &str, panes: &AgentPanes) {
+        assert!(wsp_store::agent_seat::begin(store, key));
+        assert!(wsp_store::agent_seat::opened(store, key, pane));
+        wsp_store::agent_seat::seat(store, pane);
+        panes.states.borrow_mut().insert(pane.to_string(), State::Idle);
+    }
+
+    #[test]
+    fn an_enabled_agent_is_owed_one_seat_reseated_when_it_ends_and_ended_when_not_owed() {
+        let store = crate::testkit::store("agent-keepalive");
+        let panes = AgentPanes::default();
+        agent_starts();
+        stamped();
+
+        // Disabled, or no login: nothing owed, nothing started.
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty());
+        wsp_store::agent_seat::update_setting(&store, |s| s.enabled = true).unwrap();
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "no login: not owed");
+
+        let hub = crate::addon::scoped(std::sync::Arc::new(Hub(true)));
+        agent_seat_tick(&store, &panes);
+        let first = agent_starts();
+        assert_eq!(first.len(), 1, "one start");
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "a pass while the start runs starts nothing twice");
+        started(&store, &first[0], "cpd-1", &panes);
+        assert!(!wsp_store::agent_seat::begin(&store, &first[0]), "a replayed start begins nothing");
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "a live seat is left alone");
+
+        // The seat ends: the record is cleared and one start goes out in the same pass.
+        panes.states.borrow_mut().remove("cpd-1");
+        panes.gone.borrow_mut().push("cpd-1".into());
+        agent_seat_tick(&store, &panes);
+        let second = agent_starts();
+        assert_eq!(second.len(), 1, "reseated within a tick");
+        assert!(stamped().iter().any(|l| l.contains("the agent seat cpd-1 reads gone")));
+        started(&store, &second[0], "cpd-2", &panes);
+
+        // A pane nobody can read is left alone.
+        panes.states.borrow_mut().remove("cpd-2");
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty());
+        assert_eq!(wsp_store::agent_seat::read(&store).map(|s| s.pane).as_deref(), Some("cpd-2"));
+        panes.states.borrow_mut().insert("cpd-2".into(), State::Working);
+
+        // The hub connection goes off: the seat is ended at its next idle, the record cleared.
+        drop(hub);
+        let _off = crate::addon::scoped(std::sync::Arc::new(Hub(false)));
+        agent_seat_tick(&store, &panes);
+        assert_eq!(*panes.ended.borrow(), vec!["cpd-2".to_string()]);
+        assert_eq!(wsp_store::agent_seat::read(&store), None);
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty() && panes.ended.borrow().len() == 1, "ended once, nothing started");
+    }
+
+    #[test]
+    fn an_agent_seat_reading_empty_waits_its_ticks_and_its_shell_is_closed() {
+        let store = crate::testkit::store("agent-keepalive-empty");
+        let panes = AgentPanes::default();
+        let _hub = crate::addon::scoped(std::sync::Arc::new(Hub(true)));
+        wsp_store::agent_seat::update_setting(&store, |s| s.enabled = true).unwrap();
+        agent_starts();
+        agent_seat_tick(&store, &panes);
+        let key = agent_starts().remove(0);
+        started(&store, &key, "cpd-5", &panes);
+        panes.states.borrow_mut().insert("cpd-5".into(), State::Empty);
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "one empty reading is between agents");
+        agent_seat_tick(&store, &panes);
+        assert_eq!(agent_starts().len(), 1, "the second is an end");
+        assert_eq!(*panes.ended.borrow(), vec!["cpd-5".to_string()], "and the empty pane is closed");
     }
 }

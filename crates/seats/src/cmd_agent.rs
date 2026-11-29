@@ -3342,7 +3342,7 @@ pub fn agent(store: &Store, args: &Args) -> i32 {
     match args.rest.first().map(String::as_str) {
         Some("kinds") => kinds(args),
         // The person's own agent on this wsp (wsp-878).
-        Some("enable" | "disable" | "status") => crate::personal_agent::run(store, args),
+        Some("enable" | "disable" | "status" | "seat") => crate::personal_agent::run(store, args),
         // The pi extension this binary carries, printed as is. `wsp install`
         // asks the binary it has just installed for it, rather than writing
         // its own copy, because the process doing the installing is the old one.
@@ -3664,6 +3664,9 @@ pub struct Wip {
     /// `finished` item offers, as the mirror reads them
     /// ([`crate::mirror::holders_of`]).
     pub holders: std::collections::BTreeMap<String, crate::classify::Holder>,
+    /// The pane this wsp's agent seat is recorded in (wsp-878), drawn as the
+    /// agent's seat: idle between messages, never as needing anybody.
+    pub agent_seat: Option<String>,
 }
 
 /// What a reading asks of the host: the idle members' shells, their memory,
@@ -4151,11 +4154,13 @@ impl Wip {
         let checking = checking(&lists, &tasks);
         let said = store.said();
         let spawned_file = store.spawned();
+        let agent_seat = wsp_store::agent_seat::read(store).map(|s| s.pane);
         let agents = agents
             .into_iter()
             .filter(|(s, quiet)| {
                 let held = holding(&tasks, &bindings, &claims, &agents_held, s.seat.as_str()).is_some()
                     || governs_seat(&governors, s.seat.as_str())
+                    || agent_seat.as_deref() == Some(s.seat.as_str())
                     || verifying.contains_key(s.seat.as_str())
                     || checking.contains_key(s.seat.as_str());
                 // A census that dates nothing (the API's, the manager's) is
@@ -4199,6 +4204,7 @@ impl Wip {
             stuck,
             silent: crate::far::Silence::read(store),
             holders,
+            agent_seat,
         }
     }
 }
@@ -4577,6 +4583,9 @@ pub enum Role {
     /// work — compound draws it at that row, or under that governor with none
     /// (`docs/ux-design.md` §18 rule 6).
     Helper { scope: String, task: Option<String> },
+    /// This wsp's agent seat (wsp-878): its person's own agent, `agent:<user>`,
+    /// which holds no row and sits idle between messages.
+    AgentSeat,
     /// None of the above.
     #[default]
     Agent,
@@ -4599,6 +4608,7 @@ impl Role {
             Role::Piece { task, piece } => json!({ "is": "piece", "task": task, "piece": piece }),
             Role::Helper { scope, task: None } => json!({ "is": "helper", "scope": scope }),
             Role::Helper { scope, task: Some(t) } => json!({ "is": "helper", "scope": scope, "task": t }),
+            Role::AgentSeat => json!({ "is": "agent_seat" }),
             Role::Agent => json!({ "is": "agent" }),
         }
     }
@@ -4821,6 +4831,12 @@ pub fn wip_rows(w: &Wip) -> Vec<WipRow> {
             (Role::Member { task, placing: None }, Some(scope)) => Role::Helper { scope: scope.to_string(), task: Some(task) },
             (role, _) => role,
         };
+        // The agent seat holds nothing a role above names: the record does.
+        let agent_seat = w.agent_seat.as_deref() == Some(seat);
+        let role = match role {
+            Role::Agent if agent_seat => Role::AgentSeat,
+            role => role,
+        };
         let (answers_to, answers_to_empty) = answers_to(w, &role, seat, r.project.as_deref(), &running, &homes);
         let refusing = w.refusing.get(seat).filter(|_| !a.state.turn_in_flight()).cloned();
         let unsent = !a.state.turn_in_flight() && w.unsent.contains(seat) && refusing.is_none();
@@ -4847,6 +4863,13 @@ pub fn wip_rows(w: &Wip) -> Vec<WipRow> {
                 sw.line = format!("{} — {fix}", sw.line);
             }
         }
+        // The agent seat idles between messages and that is its whole job: it
+        // waits on nobody, and only a dialog on its screen is said (wsp-878).
+        let on_prompt = waiting.as_ref().is_some_and(|x| x.why == crate::waiting::Why::Prompt);
+        let (needs_you, waiting, wait) = match agent_seat && !on_prompt {
+            true => (false, None, None),
+            false => (needs_you && !agent_seat, waiting, wait),
+        };
 
         rows.push(WipRow {
             project: r.project.unwrap_or_else(|| "—".into()),
@@ -4992,8 +5015,9 @@ fn answers_to(
     };
     let (list, project, task) = match role {
         // The primary interface answers to the person, which is `null` with
-        // nobody named as the walk's start: it is on no walk at all.
-        Role::Governor { list: false, .. } | Role::Primary => return (None, None),
+        // nobody named as the walk's start: it is on no walk at all. So does
+        // the person's own agent seat (wsp-878).
+        Role::Governor { list: false, .. } | Role::Primary | Role::AgentSeat => return (None, None),
         Role::Governor { list: true, id } => {
             let home = homes.get(id).map(String::as_str);
             return match crate::governors::seat_above(&w.governors, &w.index, id, home) {
@@ -8464,6 +8488,7 @@ mod tests {
             stuck: Default::default(),
             silent: Default::default(),
             holders: Default::default(),
+            agent_seat: None,
         };
         assert_eq!(wip_json(&w)["agents"][0]["said"], "running the suite", "the key compound's header reads");
         let text = wip_lines(&w, &Paint::new(), false).join("\n");
@@ -8700,6 +8725,7 @@ mod tests {
             stuck: Default::default(),
             silent: Default::default(),
             holders: Default::default(),
+            agent_seat: None,
         }
     }
 
@@ -8720,6 +8746,24 @@ mod tests {
         assert!(row.task_id.is_empty(), "it holds nothing: the member's own agent is who holds t-004");
         let text = wip_lines(&w, &Paint::new(), false).join("\n");
         assert!(text.contains("t-004 · verifying"), "{text}");
+    }
+
+    /// wsp-878. The agent seat holds no row and idles between messages: `wip`
+    /// draws it as the agent's seat, never as needing anybody, and every other
+    /// seat as it did.
+    #[test]
+    fn wip_draws_the_agent_seat_as_the_agents_idle_between_messages() {
+        let before: Vec<Value> = wip_rows(&wip_world()).iter().map(|r| r.role.json()).collect();
+        let mut w = wip_world();
+        w.agents.push(seated_agent("w4:p1", "idle", "agent:jesper"));
+        w.agent_seat = Some("w4:p1".into());
+        let rows = wip_rows(&w);
+        let row = rows.iter().find(|r| r.pane == "w4:p1").unwrap();
+        assert_eq!(row.role.json(), json!({ "is": "agent_seat" }));
+        assert!(!row.needs_you && row.wait.is_none() && row.waiting.is_none(), "idle between messages is its job");
+        assert!(row.answers_to.is_none());
+        let after: Vec<Value> = rows.iter().filter(|r| r.pane != "w4:p1").map(|r| r.role.json()).collect();
+        assert_eq!(after, before, "every other seat is drawn as before");
     }
 
     /// `wsp-230`. A barrier check holds no claim and no binding either, so it

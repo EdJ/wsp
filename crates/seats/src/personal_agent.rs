@@ -3,8 +3,11 @@
 //!
 //! These write and read the setting ([`wsp_store::agent_seat::Setting`], beside
 //! the seat's record so the engine's reconciler can read both) and seat
-//! nothing: the seat is the keep-alive's. `status` only reads the record, so
-//! it says what was seated, not whether that pane still answers.
+//! nothing: the seat is the keep-alive's (`crate::repair`'s, which launches
+//! `wsp agent seat --key <key>`, [`crate::cmd_spawn::seat_agent`]). `disable`
+//! ends a recorded seat at its next idle and clears the record. `status` only
+//! reads the record, so it says what was seated, not whether that pane still
+//! answers.
 
 use serde_json::json;
 use wsp_store::agent_seat::{self, AgentSeat, Setting};
@@ -17,8 +20,18 @@ const USAGE: &str = "usage: wsp agent enable [--kind K] [--model M] [--effort E]
 /// What a verb says and the code it exits with: stdout for 0, stderr otherwise.
 type Said = (String, i32);
 
-/// The three verbs, `args.rest` still starting with the one asked for.
+/// The three verbs, `args.rest` still starting with the one asked for, and
+/// the daemon's `seat --key K`, which says its own lines.
 pub fn run(store: &Store, args: &Args) -> i32 {
+    if args.rest.first().map(String::as_str) == Some("seat") {
+        return match (args.get("key").filter(|k| !k.is_empty()), args.rest.len()) {
+            (Some(key), 1) => crate::cmd_spawn::seat_agent(store, &key),
+            _ => {
+                eprintln!("wsp agent seat: usage: wsp agent seat --key K — the daemon's start of the agent seat, under the key it claimed");
+                2
+            }
+        };
+    }
     let (text, code) = answer(store, args);
     match code {
         0 => println!("{text}"),
@@ -34,7 +47,7 @@ fn answer(store: &Store, args: &Args) -> Said {
     }
     match verb {
         "enable" => enable(store, args),
-        "disable" => disable(store),
+        "disable" => disable(store, crate::cycle::seats()),
         "status" => status(store, args.json()),
         _ => (format!("wsp agent: {USAGE}"), 2),
     }
@@ -91,13 +104,22 @@ fn enable(store: &Store, args: &Args) -> Said {
     }
 }
 
-fn disable(store: &Store) -> Said {
-    if !agent_seat::setting(store).enabled {
-        return ("the agent is already disabled on this wsp".into(), 0);
+/// Turn the agent off, and end its seat at the seat's next idle: the record
+/// is cleared once that is arranged, so the pane stops speaking as the agent.
+/// An ending that could not be arranged is said, and the keep-alive tries it
+/// again on its next pass, since nothing owes the seat any more.
+fn disable(store: &Store, seats: &dyn crate::cycle::Seats) -> Said {
+    let was = agent_seat::setting(store).enabled;
+    if was {
+        if let Err(e) = agent_seat::update_setting(store, |s| s.enabled = false) {
+            return (format!("wsp agent disable: the setting was not written: {e}"), 1);
+        }
     }
-    match agent_seat::update_setting(store, |s| s.enabled = false) {
-        Ok(_) => ("the agent is disabled on this wsp".into(), 0),
-        Err(e) => (format!("wsp agent disable: the setting was not written: {e}"), 1),
+    let said = if was { "the agent is disabled on this wsp" } else { "the agent is already disabled on this wsp" };
+    match crate::repair::end_agent_seat(store, seats, "the agent was disabled") {
+        None => (said.into(), 0),
+        Some(Ok(pane)) => (format!("{said}; its seat {pane} ends at its next idle"), 0),
+        Some(Err(e)) => (format!("{said}, but its seat's ending could not be arranged: {e} — the daemon tries again"), 1),
     }
 }
 
@@ -179,6 +201,20 @@ mod tests {
         }
     }
 
+    /// Seats that record which panes they were asked to end at their next idle.
+    #[derive(Default)]
+    struct Ended(std::cell::RefCell<Vec<String>>);
+
+    impl crate::cycle::Seats for Ended {
+        fn state(&self, _: &str) -> Option<crate::place::State> {
+            None
+        }
+        fn end_when_idle(&self, _: &Store, seat: &str) -> Result<(), String> {
+            self.0.borrow_mut().push(seat.to_string());
+            Ok(())
+        }
+    }
+
     fn login() -> addon::Scoped {
         addon::scoped(Arc::new(LoggedIn { connected: true }))
     }
@@ -218,11 +254,12 @@ mod tests {
         assert!(said.starts_with("enabled, seat cpd-7 since "), "{said}");
         assert_eq!(json_status(&store)["seat"]["pane"], "cpd-7");
 
-        assert_eq!(go(&store, &["disable"], &[]).1, 0);
+        let ended = Ended::default();
+        let (said, code) = disable(&store, &ended);
+        assert_eq!((said.as_str(), code), ("the agent is disabled on this wsp; its seat cpd-7 ends at its next idle", 0));
         assert!(!agent_seat::setting(&store).enabled);
-        // The record is the keep-alive's to clear, and a seat still up is said.
-        let said = go(&store, &["status"], &[]).0;
-        assert!(said.starts_with("disabled, seat cpd-7 "), "{said}");
+        assert_eq!(*ended.0.borrow(), vec!["cpd-7".to_string()], "the seat is ended at its next idle");
+        assert_eq!(go(&store, &["status"], &[]).0, "disabled\nruns on claude (default)", "and its record cleared");
         assert!(go(&store, &["disable"], &[]).0.contains("already disabled"));
     }
 
