@@ -3793,6 +3793,42 @@ fn unanswered(f: &HubFacts) -> bool {
     }
 }
 
+/// Box `b`'s records, oldest first.
+fn by_at(all: serde_json::Map<String, serde_json::Value>) -> Vec<(String, serde_json::Value)> {
+    let mut v: Vec<(String, serde_json::Value)> = all.into_iter().collect();
+    v.sort_by_key(|(id, r)| (r.get("at").and_then(|a| a.as_i64()).unwrap_or(0), id.clone()));
+    v
+}
+
+/// What `pending` lists as waiting: received messages to an agent at one of
+/// `wants`' legs, not muted, and (wsp-649) passing the agent seat's lens.
+pub(crate) fn pending_waiting(store: &Store, wants: &[wsp_store_contract::Leg]) -> Vec<(String, serde_json::Value)> {
+    by_at(hub_box(store, HubBox::Received))
+        .into_iter()
+        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && wants.contains(&HubFacts::of(r).leg) && !is_muted(r))
+        // The agent seat's lens (wsp-649): a message its mandate does not let it read is left out.
+        .filter(|(id, r)| crate::agent_gate::ask_listable(store, HubBox::Received, id, r))
+        .collect()
+}
+
+/// What `pending` lists as sent and not answered: the caller's own (the
+/// agent's, or this seat's), and (wsp-649) passing the agent seat's lens.
+pub(crate) fn pending_sent(store: &Store, agent: bool, seat: Option<&str>) -> Vec<(String, serde_json::Value)> {
+    let mine = |r: &serde_json::Value| {
+        let as_agent = r.get("as_agent").and_then(|v| v.as_bool()).unwrap_or(false);
+        let from_seat = r.get("seat").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        match agent {
+            true => as_agent,
+            false => !as_agent && from_seat == seat,
+        }
+    };
+    by_at(hub_box(store, HubBox::Sent))
+        .into_iter()
+        .filter(|(_, r)| mine(r) && unanswered(&HubFacts::of(r)))
+        .filter(|(id, r)| crate::agent_gate::ask_listable(store, HubBox::Sent, id, r))
+        .collect()
+}
+
 /// `wsp pending [--json]`: what waits on the caller, from the two boxes here,
 /// with no dial. In the agent's seat its inbox (received, at `delivered`); for
 /// the person outside a seat, what is queued for them; for anyone, what they
@@ -3809,15 +3845,7 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
         (false, None) => (crate::cmd_whoami::person(), &[Leg::Queued, Leg::Shown]),
         (false, Some(pane)) => (pane.clone(), &[]),
     };
-    let by_at = |all: serde_json::Map<String, serde_json::Value>| {
-        let mut v: Vec<(String, serde_json::Value)> = all.into_iter().collect();
-        v.sort_by_key(|(id, r)| (r.get("at").and_then(|a| a.as_i64()).unwrap_or(0), id.clone()));
-        v
-    };
-    let waiting: Vec<(String, serde_json::Value)> = by_at(hub_box(store, HubBox::Received))
-        .into_iter()
-        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && wants.contains(&HubFacts::of(r).leg) && !is_muted(r))
-        .collect();
+    let waiting = pending_waiting(store, wants);
     // What is listed here is read: the person has been shown each one still
     // queued. The lines below print the record as it was read.
     if !agent && the_person_reading() {
@@ -3825,16 +3853,7 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
             mark_shown(store, id);
         }
     }
-    let mine = |r: &serde_json::Value| {
-        let as_agent = r.get("as_agent").and_then(|v| v.as_bool()).unwrap_or(false);
-        let from_seat = r.get("seat").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-        match agent {
-            true => as_agent,
-            false => !as_agent && from_seat == seat.as_deref(),
-        }
-    };
-    let sent_open: Vec<(String, serde_json::Value)> =
-        by_at(hub_box(store, HubBox::Sent)).into_iter().filter(|(_, r)| mine(r) && unanswered(&HubFacts::of(r))).collect();
+    let sent_open = pending_sent(store, agent, seat.as_deref());
     if args.json() {
         let w: Vec<serde_json::Value> = waiting
             .iter()

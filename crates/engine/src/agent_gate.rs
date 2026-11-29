@@ -15,7 +15,7 @@
 //!
 //! | verb | line |
 //! |---|---|
-//! | `show`, `ls`, `find`, `pending`, `who`, `whoami` | a read: allowed, and each record it shows passes `may_read`. `show <id>` of a refused row is refused; `ls` and `find` leave such a row out ([`listable`]) |
+//! | `show`, `ls`, `find`, `pending`, `who`, `whoami` | a read: allowed, and each record it shows passes `may_read`. `show <id>` of a refused row is refused; `ls` and `find` leave such a row out, and `show` a linked row's title ([`listable`]); `pending` leaves out a message `may_read` refuses ([`ask_listable`]) |
 //! | `ask` | `ask <id>` of a hub message is a read of it; `ask withdraw <id>` is `ask.withdraw` (its sender read from the person's message records), `ask queue <id>` is `ask.queue`, `ask shown <id>` is `ask.shown`, `ask --cancel <id>` is `ask.withdraw`; anything else raises, `ask.raise` |
 //! | `tell` | `ask.raise` (a tell) |
 //! | `reply`, `answer` | `ask.answer` |
@@ -26,6 +26,7 @@
 //! | `add` | `row.add` |
 //! | `edit` | `row.edit` |
 //! | `worklist` | `list.go` (every form: the agent does not drive a list) |
+//! | `brief --session` | a read: the seat hook's brief at start (claude-code/wsp-session.sh). wsp-666 dials it as `agent:<user>` and the server leaves the private scope out there, so the door lets it through. Plain `brief` has no line |
 //! | `report <HookEvent>` | the seat's harness reporting what the seat is doing (claude-code/wsp-session.sh), not the agent's act: let through. `report <message> "why"`, the hub safeguard, has no line |
 //! | any other | **no line: refused**, the read-only verbs (`peek`, `timeline`, `wip`, ...) as much as the actions. A verb added later is refused for the agent until the row that builds it adds its line here (pa3's `wsp file` and `wsp notes`, pa4's `wsp vote`) |
 //!
@@ -95,6 +96,7 @@ pub const LINES: &[(&str, Map)] = &[
     ("edit", edit),
     ("worklist", worklist),
     ("report", report),
+    ("brief", brief),
 ];
 
 /// `verb`'s line in [`LINES`], if it has one.
@@ -320,6 +322,15 @@ fn report(_: &Store, args: &Args) -> Act {
     }
 }
 
+/// `brief --session`, the seat hook's brief at start, is a read; plain `brief`
+/// has no line.
+fn brief(_: &Store, args: &Args) -> Act {
+    match args.flags.contains_key("session") {
+        true => Act::Read(None),
+        false => Act::NoLine,
+    }
+}
+
 // ── Records ────────────────────────────────────────────────────────────────
 
 /// Whether the person is a member of `shared:<ws>`, as far as the add-on knows.
@@ -339,8 +350,13 @@ pub fn record_of_task(t: &Task, member: &dyn Fn(&SharedName) -> bool, marks: &BT
 /// A hub message kept here as `may_read` takes it: who sent it, whom it is to.
 fn record_of_message(store: &Store, b: crate::cmd_message::HubBox, id: &str, rec: &serde_json::Value) -> Record {
     let agent = UserName(crate::address::logged_in_user().unwrap_or_default().trim().to_string());
+    message_record(store, &agent, b, id, rec)
+}
+
+/// [`record_of_message`] for `agent`, as the lens knows it.
+fn message_record(store: &Store, agent: &UserName, b: crate::cmd_message::HubBox, id: &str, rec: &serde_json::Value) -> Record {
     let ask = AskId(id.to_string());
-    let from = sender_of(store, &agent, &ask).unwrap_or(Principal::Person(agent.0.clone()));
+    let from = sender_of(store, agent, &ask).unwrap_or(Principal::Person(agent.0.clone()));
     let to = match b {
         crate::cmd_message::HubBox::Received => {
             rec.get("to").and_then(|v| v.as_str()).and_then(|s| wsp_api::principal::parse(s).ok())
@@ -403,6 +419,24 @@ impl Lens {
 /// door let an agent's read through, and then only a row `may_read` allows.
 pub fn listable(t: &Task) -> bool {
     LENS.with(|l| l.borrow().as_ref().is_none_or(|lens| lens.may(t)))
+}
+
+/// Whether a list of messages (`pending`) may show message `id`, kept in box
+/// `b` as `rec`, in this call: always, unless the door let an agent's read
+/// through, and then only one `may_read` allows (its own, one to it, or one
+/// the person marked shareable).
+pub fn ask_listable(store: &Store, b: crate::cmd_message::HubBox, id: &str, rec: &serde_json::Value) -> bool {
+    LENS.with(|l| {
+        l.borrow().as_ref().is_none_or(|lens| {
+            let r = message_record(store, &lens.agent, b, id, rec);
+            let marked = lens.marks.contains(&Subject::Ask(AskId(id.to_string())));
+            let r = match r {
+                Record::Ask { id, from, to, .. } => Record::Ask { id, from, to, marked },
+                other => other,
+            };
+            rule::may_read(&lens.agent, &lens.mandate, &r).is_ok()
+        })
+    })
 }
 
 /// Whether this call reads through an agent's lens: a list that would read
@@ -544,11 +578,60 @@ mod tests {
             ("pending", vec!["pending"]),
             ("whoami", vec!["whoami"]),
             ("ls", vec!["ls"]),
+            ("brief", vec!["brief", "--session"]),
         ] {
             assert_eq!(gate(&s, &args(&argv), verb, &ed()), Ok(()), "{verb}");
             Lens::clear();
         }
         assert!(refusals(&s).is_empty());
+    }
+
+    /// The seat hook's `brief --session` is a read; plain `brief` has no line.
+    #[test]
+    fn the_seat_hooks_brief_passes_and_plain_brief_has_no_line() {
+        let s = store("gate-brief");
+        assert_eq!(gate(&s, &args(&["brief", "--session"]), "brief", &ed()), Ok(()));
+        Lens::clear();
+        let err = gate(&s, &args(&["brief"]), "brief", &ed()).unwrap_err();
+        assert!(err.why.contains("`wsp brief` has no line"), "{}", err.why);
+        assert_eq!(refusals(&s).len(), 1);
+    }
+
+    /// `pending` under the agent's lens, by `cmd_message`'s own selection:
+    /// a message to the agent and one it sent are listed; one to another
+    /// agent, and one the hub stamped as the person's, are left out until the
+    /// person marks them shareable. The person, with no lens, sees all four.
+    #[test]
+    fn pending_leaves_out_a_message_the_mandate_does_not_let_the_agent_read() {
+        use crate::cmd_message::{pending_sent, pending_waiting};
+        use wsp_store_contract::Leg;
+        let s = store("gate-pending");
+        let hub = s.state.join("hub");
+        std::fs::create_dir_all(&hub).unwrap();
+        let msg = |to: &str, by: &str, at: i64| serde_json::json!({ "to": to, "by": by, "leg": "delivered", "kind": "ask", "text": "lunch?", "at": at, "as_agent": true });
+        let inbox = serde_json::json!({ "m-1": msg("agent:ed", "person:bo", 1), "m-2": msg("agent:bo", "person:bo", 2) });
+        let sent = serde_json::json!({ "s-1": msg("person:bo", "agent:ed", 3), "s-2": msg("person:bo", "person:ed", 4) });
+        std::fs::write(hub.join("inbox.json"), inbox.to_string()).unwrap();
+        std::fs::write(hub.join("sent.json"), sent.to_string()).unwrap();
+        let ids = |v: Vec<(String, serde_json::Value)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let listed = |s: &Store| {
+            check(s, &args(&["pending"]), "pending", &ed()).unwrap();
+            let both = (ids(pending_waiting(s, &[Leg::Delivered])), ids(pending_sent(s, true, None)));
+            Lens::clear();
+            both
+        };
+
+        Lens::clear();
+        assert_eq!(ids(pending_waiting(&s, &[Leg::Delivered])), ["m-1", "m-2"]);
+        assert_eq!(ids(pending_sent(&s, true, None)), ["s-1", "s-2"]);
+
+        assert_eq!(listed(&s), (vec!["m-1".to_string()], vec!["s-1".to_string()]));
+
+        for id in ["m-2", "s-2"] {
+            crate::agent_mandate::mark(&s, &ed(), &person(), Subject::Ask(AskId(id.into())), true).unwrap();
+        }
+        assert_eq!(listed(&s), (vec!["m-1".to_string(), "m-2".to_string()], vec!["s-1".to_string(), "s-2".to_string()]));
+        assert!(refusals(&s).is_empty(), "a message a list leaves out is no refusal");
     }
 
     /// `ask withdraw` reads the message's sender from the person's records: one
