@@ -143,6 +143,8 @@ pub(crate) struct Sessions {
     windowed: Vec<(String, i64)>,
     /// The claims a spawn wrote, as `(pane, epoch)`.
     spawned: Vec<(String, i64)>,
+    /// `cycle.log`'s lines ending a verifier's seat, as `(pane, epoch)`.
+    verifier_ends: Vec<(String, i64)>,
 }
 
 impl Sessions {
@@ -190,7 +192,12 @@ impl Sessions {
                 put(at, pane, None);
             }
         }
-        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned };
+        let verifier_ends = cycle
+            .lines()
+            .filter_map(|l| l.split_once(" ended "))
+            .filter_map(|(at, rest)| rest.split_once(", which verified ").map(|(pane, _)| (pane.to_string(), util::epoch_of(at))))
+            .collect();
+        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned, verifier_ends };
         // What a governor's seat claims or verifies while it lives is the
         // governor's own use of its id, not a reuse.
         let theirs: Vec<(usize, String)> = s
@@ -275,6 +282,29 @@ impl Sessions {
         });
         // A live record carries no `ended`; `reading_in` falls back to the ledger.
         banked.or_else(|| crate::cmd_burn::reading_in(&self.state, pane).filter(|r| next.is_none() && r.get("ended").is_none() && own(r)))
+    }
+
+    /// A verifier pass's seconds (`wsp-973`): from its spawn to its verdict;
+    /// with none (superseded, running), to when its seat ended, by the ledger,
+    /// else by `cycle.log`. `None` where neither is read: the pass ran, so it
+    /// is never 0 for want of a verdict.
+    pub(crate) fn pass_seconds(&self, p: &crate::verification::Pass) -> Option<i64> {
+        let opened = util::epoch_of(&p.at);
+        let end = match p.decided.as_deref() {
+            Some(d) => util::epoch_of(d),
+            None => self.verifier_end(p.pane.as_deref()?, opened)?,
+        };
+        Some((end - opened).max(0))
+    }
+
+    /// When the seat of the pass opened on `pane` at `opened` ended, before the
+    /// id's next reuse. A governor's session says nothing of a pass in it.
+    fn verifier_end(&self, pane: &str, opened: i64) -> Option<i64> {
+        let banked = self.governed(pane, opened).is_none().then(|| self.reading(pane, opened)).flatten();
+        banked.as_ref().and_then(ended_of).or_else(|| {
+            let next = self.next_use(pane, opened);
+            self.verifier_ends.iter().filter(|(p, t)| p == pane && *t >= opened && next.is_none_or(|n| *t <= n)).map(|e| e.1).min()
+        })
     }
 }
 
@@ -454,7 +484,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
     for (gi, t) in &tasks {
         for p in crate::verification::passes(t) {
             let Some(pane) = p.pane.as_deref() else { continue };
-            let seconds = p.decided.as_deref().map_or(0, |d| (util::epoch_of(d) - util::epoch_of(&p.at)).max(0));
+            let seconds = sessions.pass_seconds(&p);
             let mut e = entry(*gi, Some(&t.id), "verifier", pane);
             e.tier = p.spent.as_ref().map_or_else(|| p.on.clone().unwrap_or_default(), |s| s.ran.clone());
             let opened = util::epoch_of(&p.at);
@@ -465,7 +495,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
                 let r = counted.read(&sessions, &mut e, opened);
                 if !e.shared {
                     let clause = p.spent.as_ref().map(|s| (s.ran.as_str(), &s.spend, s.turns));
-                    e.fig = fig_of(r, clause, Some(seconds));
+                    e.fig = fig_of(r, clause, seconds);
                 }
             }
             out.push(e);
@@ -743,9 +773,9 @@ pub fn verifier_rows(store: &Store, tasks: &[crate::model::Task]) -> Vec<Value> 
         .flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p)))
         .filter_map(|(t, p)| {
             let pane = p.pane.as_deref()?;
-            let seconds = p.decided.as_deref().map_or(0, |d| (util::epoch_of(d) - util::epoch_of(&p.at)).max(0));
+            let seconds = sessions.pass_seconds(&p);
             let clause = p.spent.as_ref().map(|s| (s.ran.as_str(), &s.spend, s.turns));
-            let f = fig_of(sessions.reading(pane, util::epoch_of(&p.at)), clause, Some(seconds));
+            let f = fig_of(sessions.reading(pane, util::epoch_of(&p.at)), clause, seconds);
             Some(json!({
                 "task": t.id, "role": "verifier", "leg": null, "at": p.at, "pane": pane,
                 "ran_at": p.spent.as_ref().map(|s| s.ran.clone()).unwrap_or_default(),
@@ -1154,6 +1184,35 @@ mod tests {
         assert_eq!(read_as(&es, "verifier"), [unread("cpd-8"), own("cpd-8", 800)]);
         let rows = verifier_rows(&store, &[store.find_task("m-1").unwrap()]);
         assert_eq!(rows[0]["usd_micros"], Value::Null);
+    }
+
+    /// m-1's superseded pass on cpd-7, spawned 20:24:27, and its running one on
+    /// cpd-8: the seconds each reads in the cost block and in `attempts --json`,
+    /// and the group's `(seconds, seconds_unread)`.
+    fn unjudged(store: &Store) -> (Vec<Option<i64>>, Vec<Option<i64>>, (Option<i64>, Option<u64>)) {
+        let j = cost_json("run", &entries(store, "run").unwrap(), 2);
+        let seats = j["groups"][0]["members"][0]["seats"].as_array().unwrap().iter().map(|s| s["seconds"].as_i64()).collect();
+        let rows = verifier_rows(store, &[store.find_task("m-1").unwrap()]).iter().map(|r| r["seconds"].as_i64()).collect();
+        let total = &j["groups"][0]["total"];
+        (seats, rows, (total["seconds"].as_i64(), total["seconds_unread"].as_u64()))
+    }
+
+    #[test]
+    fn a_pass_with_no_verdict_reads_to_its_seats_end_or_unread_and_never_0() {
+        let (env, store) = fixture("cost-superseded");
+        let st = env.state();
+        verifier_at(&store, "m-1", "2026-11-27T20:24:27Z", "cpd-7");
+        assert!(crate::verification::supersede(&store, "m-1", "cpd-7"));
+        verifier_at(&store, "m-1", "2026-11-27T20:26:00Z", "cpd-8");
+        seat(&st, "cpd-8", 2, 40);
+        assert_eq!(unjudged(&store), (vec![None, None], vec![None, None], (Some(0), Some(2))), "no ending recorded");
+
+        std::fs::write(st.join("cycle.log"), "2026-11-27T20:25:50Z ended cpd-7, which verified m-1 (superseded)\n").unwrap();
+        assert_eq!(unjudged(&store), (vec![Some(83), None], vec![Some(83), None], (Some(83), Some(1))), "cycle.log's line");
+
+        std::fs::remove_file(st.join("cycle.log")).unwrap();
+        ledger(&st, &[spent("cpd-7", "2026-11-27T20:25:50Z", 5, 100)]);
+        assert_eq!(unjudged(&store), (vec![Some(83), None], vec![Some(83), None], (Some(83), Some(1))), "the ledger's ended");
     }
 
     /// cr-sync (`compound-react-124`): both of a row's seats banked into one
