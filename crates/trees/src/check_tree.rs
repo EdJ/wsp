@@ -427,10 +427,12 @@ pub type Ask = dyn Fn(&[u32]) -> Vec<(u32, String)>;
 /// under its shell too); each running job of `jobs` (the manager's job table),
 /// by its group's leader, the job's `pgid`, under its key's row; and every
 /// job's leader whose own command line names its job ([`job_row`], `wsp-444`):
-/// the check's own steps and the builds they send through the throttle. What
-/// descends from one is that row's check's, never a leftover in its tree: the
-/// verifier's `wsp check` runs from outside the tree, and its cargo was TERMed
-/// with exit 143.
+/// the check's own steps. What descends from one is that row's check's, never a
+/// leftover in its tree: the verifier's `wsp check` runs from outside the tree,
+/// and its cargo was TERMed with exit 143.
+///
+/// And the builds those send through the throttle ([`add_throttled`],
+/// `wsp-1057`), which descend from none of them.
 ///
 /// The leader's command line is what decides, whoever runs the job: a step a
 /// manager runs descends from `wsp-manager`, not from the `wsp check` that
@@ -442,7 +444,13 @@ pub type Ask = dyn Fn(&[u32]) -> Vec<(u32, String)>;
 /// seat's `wsp check`) has the same leader.
 pub fn runners(table: &[(u32, u32, String)], ask: &Ask, jobs: &[wsp_host_api::JobRow]) -> Vec<(u32, String)> {
     let running = jobs.iter().filter(|j| j.state == wsp_host_api::JobState::Running);
-    let mut out: Vec<(u32, String)> = running.map(|j| (j.pgid, j.key.row.0.clone())).collect();
+    // Each throttle job there is, as `(its leader, the shim that sent it)`.
+    let mut sent: Vec<(u32, u32)> = Vec::new();
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for j in running {
+        out.push((j.pgid, j.key.row.0.clone()));
+        sent.extend(crate::throttle::shim_of(&j.key.job).map(|shim| (j.pgid, shim)));
+    }
     // A `wsp` script's executable is its shell where `ps` names the
     // interpreter, and a job's leader is the `sh` of its wrapper.
     let wsps: Vec<u32> = table.iter().filter(|(_, _, e)| base_of(e) == "wsp" || shell_named(e)).map(|r| r.0).collect();
@@ -450,9 +458,36 @@ pub fn runners(table: &[(u32, u32, String)], ask: &Ask, jobs: &[wsp_host_api::Jo
         for (pid, command) in ask(&wsps) {
             out.extend(checked_rows(&command).into_iter().map(|row| (pid, row)));
             out.extend(job_row(&command).map(|row| (pid, row)));
+            sent.extend(job_shim(&command).map(|shim| (pid, shim)));
         }
     }
+    add_throttled(&mut out, &sent, table);
     out
+}
+
+/// Adds to `out` ([`runners`]) each throttle job of `sent`, as `(its leader,
+/// the shim that sent it)`, whose shim descends from one of `out`'s, under that
+/// one's rows. A check's step has no `WSP_TASK`, so the build its shim sends
+/// is keyed under no row, and it is the manager that runs it: by its processes
+/// and its key's row it is nobody's, and a check's `cargo nextest` was TERMed
+/// in the tree it was checking. Asked again until nothing is added: a test the
+/// build runs sends builds through the shim too.
+fn add_throttled(out: &mut Vec<(u32, String)>, sent: &[(u32, u32)], table: &[(u32, u32, String)]) {
+    loop {
+        let all: Vec<u32> = out.iter().map(|r| r.0).collect();
+        let mut found = Vec::new();
+        for &(leader, shim) in sent {
+            let Some(&(_, up, _)) = table.iter().find(|r| r.0 == shim) else { continue };
+            // From above the shim: it is a `wsp`, where the climb would end.
+            let Some(run) = runner_above(up, &all, table) else { continue };
+            let rows = out.iter().filter(|r| r.0 == run).map(|r| (leader, r.1.clone()));
+            found.extend(rows.filter(|r| !out.contains(r)));
+        }
+        if found.is_empty() {
+            return;
+        }
+        out.extend(found);
+    }
 }
 
 /// The row of the job whose leader `command` is ([`wsp_host::jobs::wrapped_key`]):
@@ -474,6 +509,13 @@ fn manager_jobs() -> Vec<wsp_host_api::JobRow> {
         Ok(Some(host)) => host.jobs().unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// The shim that sent the throttle job whose leader `command` is: read off its
+/// file key's last part ([`crate::throttle::shim_of`]). `None` for any other.
+fn job_shim(command: &str) -> Option<u32> {
+    let key = wsp_host::jobs::wrapped_key(command)?;
+    crate::throttle::shim_of(&unescape(key.split('+').nth(2)?))
 }
 
 /// A part of a job's file name with its `%XX` bytes read back.
@@ -1848,6 +1890,90 @@ mod tests {
         }
         assert_eq!(job_row(&wrapper("c%2B1", 1)).as_deref(), Some("c+1"), "the key's row, unescaped");
         assert_eq!(job_row("sh -c cd spikes/web-chrome && npm run check"), None);
+    }
+
+    /// `wsp-1057`: the table at 10:56:18Z. A check's step has no `WSP_TASK`, so
+    /// the build its `cargo` shim sends through the throttle is a job keyed
+    /// under `throttle`, run by the manager and no descendant of the check; only
+    /// its key's last part, the shim's pid, says it is the check's. It was
+    /// TERMed, `cargo-nextest` and tests with it. A build a test of it sends
+    /// through the shim again is the check's too; one a person's shell or
+    /// another row's check sent still goes.
+    #[test]
+    fn what_a_checks_throttled_build_runs_in_the_tree_is_spared_as_the_checks() {
+        use wsp_host_api::{At, JobClass, JobRow, JobState};
+        let tree = Path::new("/r/.worktrees/c-1");
+        let table = [
+            proc(1399, 1, "systemd"),
+            proc(80, 1399, "/home/e/.local/bin/wsp-manager"),
+            // The check's job, and its step's shim.
+            proc(30525, 80, "sh"),
+            proc(30526, 30525, "sh"),
+            proc(30527, 30526, "wsp"),
+            // The shim's build, a job of the manager's.
+            proc(30585, 80, "sh"),
+            proc(30587, 30585, "cargo-nextest"),
+            proc(34496, 30587, "/r/.worktrees/c-1/target/debug/deps/wsp_engine-5f31"),
+            // A test's own `cargo` through the shim.
+            proc(35000, 34496, "wsp"),
+            proc(35010, 80, "sh"),
+            proc(35011, 35010, "cargo-nextest"),
+            // A person's shell's build.
+            proc(500, 1399, "zsh"),
+            proc(501, 500, "wsp"),
+            proc(510, 80, "sh"),
+            proc(511, 510, "cargo-nextest"),
+            // Another row's check's build.
+            proc(600, 80, "sh"),
+            proc(601, 600, "wsp"),
+            proc(610, 80, "sh"),
+            proc(611, 610, "cargo-nextest"),
+        ];
+        // (the job's leader, its row, its job): the nested one first, so that
+        // it is found whatever the order.
+        let jobs = [
+            (35010, "throttle", "throttle:nextest@3.35000"),
+            (30525, "c-1", "check:engine_check@1.1"),
+            (30585, "throttle", "throttle:nextest@2.30527"),
+            (510, "throttle", "throttle:nextest@4.501"),
+            (600, "c-2", "check:engine_check@5.1"),
+            (610, "throttle", "throttle:nextest@6.601"),
+        ];
+        let in_tree: Vec<u32> = table.iter().map(|r| r.0).filter(|p| ![1399, 80].contains(p)).collect();
+        // Said by the leaders' command lines, and by the manager's job table.
+        let by_command = move |pids: &[u32]| -> Vec<(u32, String)> {
+            let line = |p: u32| match jobs.iter().find(|j| j.0 == p) {
+                Some((_, row, job)) => {
+                    let file = wsp_host::jobs::file_key(&crate::host::job_key(row, 0, job));
+                    format!("sh -c e=$1; shift \"$@\" s=$? kill -KILL 0 sh /x/state/jobs/{file}.exit env -i cargo nextest run")
+                }
+                None => "(gone)".to_string(),
+            };
+            pids.iter().map(|p| (*p, line(*p))).collect()
+        };
+        let silent = |_: &[u32]| -> Vec<(u32, String)> { Vec::new() };
+        let listed: Vec<JobRow> = jobs
+            .iter()
+            .map(|&(pgid, row, job)| JobRow {
+                key: crate::host::job_key(row, 0, job),
+                class: JobClass::Build,
+                pgid,
+                started: At(0),
+                state: JobState::Running,
+            })
+            .collect();
+        for run in [runners(&table, &by_command, &[]), runners(&table, &silent, &listed)] {
+            let ours: Vec<u32> = run.iter().filter(|(_, r)| r == "c-1").map(|r| r.0).collect();
+            for orphans in [false, true] {
+                for pid in [30525, 30526, 30585, 30587, 34496, 35010, 35011] {
+                    let v = judge_among(pid, tree, &in_tree, &ours, &table, orphans);
+                    assert!(matches!(&v, Verdict::Spare(why) if why.contains("running check's")), "{pid}: {v:?} {run:?}");
+                }
+                for pid in [511, 611] {
+                    assert_eq!(judge_among(pid, tree, &in_tree, &ours, &table, orphans), Verdict::Stop, "{pid} {run:?}");
+                }
+            }
+        }
     }
 
     #[test]

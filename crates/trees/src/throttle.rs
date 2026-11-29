@@ -1448,8 +1448,14 @@ pub fn job_argv(real: &Path, args: &[String], env: &[(String, String)], nice: Op
     argv
 }
 
+/// The shim process that sent the throttle job named `job` ([`job_key_now`]),
+/// while it waits for it. `None` for any other job's name.
+pub fn shim_of(job: &str) -> Option<u32> {
+    job.strip_prefix("throttle:")?.rsplit_once('.')?.1.parse().ok()
+}
+
 /// The run's key, made once: unique per run (wsp-040), under its row when
-/// there is one.
+/// there is one. Its name ends in this process's pid ([`shim_of`]).
 fn job_key_now(task: &str, tool: &str, args: &[String]) -> JobKey {
     let row = if task.is_empty() { "throttle" } else { task };
     let what = subcommand(args).unwrap_or(tool);
