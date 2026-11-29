@@ -7,7 +7,7 @@ re-exports each module at its old path (`crate::cycle`, `crate::cmd_task`, …),
 
 ## Holds
 
-The `engine` row of the layering map, 80 modules: the run (`worklist`, `cycle`, `repair`, `verification`, `legs`,
+The `engine` row of the layering map, 86 modules: the run (`worklist`, `cycle`, `repair`, `verification`, `legs`,
 `leg_seat`, `stage`, `barrier*`, `check`, `closing`, `ending`, `hold*`), the row and list verbs (`cmd_task`,
 `cmd_worklist`, `cmd_message`, `cmd_submit`, …), orders, `fold`, `mirror`, `deliver`, the import door (`door`), the
 shared-work add-on interface (`addon`), which the add-on fills (it is in `wsp-spoke`, which depends on this crate and
