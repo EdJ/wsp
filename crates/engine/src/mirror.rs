@@ -1196,7 +1196,10 @@ fn seat_facts(store: &Store) -> BTreeMap<String, String> {
 /// A list's declared outputs as `{name, kind, file, present}` and the
 /// directory they are in, read from disk. Installed by `main` (`cmd_report`
 /// is above the mirror); unset, a list says no outputs.
-pub static LIST_OUTPUTS: std::sync::OnceLock<fn(&Worklist) -> (Vec<serde_json::Value>, String)> = std::sync::OnceLock::new();
+pub static LIST_OUTPUTS: std::sync::OnceLock<ListOutputs> = std::sync::OnceLock::new();
+
+/// [`LIST_OUTPUTS`]'s shape.
+pub type ListOutputs = fn(&Worklist) -> (Vec<serde_json::Value>, String);
 
 /// What `worklist show --json` reads beside the head, per list of `listed`
 /// in its order: `(key, value)` pairs under [`wsp_view::worklist::key`]'s
@@ -1207,6 +1210,41 @@ pub static LIST_SHOW: std::sync::OnceLock<ListShow> = std::sync::OnceLock::new()
 
 /// [`LIST_SHOW`]'s shape.
 pub type ListShow = fn(&Store, &[crate::worklist::Listed]) -> Vec<Vec<(&'static str, String)>>;
+
+// A test that wants the two installed installs them on its own thread
+// ([`scoped_list_hooks`]): tests run in threads of one process, and a set of
+// the statics turns up between two reads of a test beside it, which then
+// disagree (wsp-822).
+#[cfg(test)]
+thread_local! {
+    static HOOKS_HERE: std::cell::Cell<Option<(ListOutputs, ListShow)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `outputs` and `show` as [`LIST_OUTPUTS`] and [`LIST_SHOW`] for this thread
+/// alone, until the guard drops.
+#[cfg(test)]
+pub(crate) fn scoped_list_hooks(outputs: ListOutputs, show: ListShow) -> ListHooks {
+    HOOKS_HERE.set(Some((outputs, show)));
+    ListHooks
+}
+
+#[cfg(test)]
+pub(crate) struct ListHooks;
+
+#[cfg(test)]
+impl Drop for ListHooks {
+    fn drop(&mut self) {
+        HOOKS_HERE.set(None);
+    }
+}
+
+fn list_hooks() -> (Option<ListOutputs>, Option<ListShow>) {
+    #[cfg(test)]
+    if let Some((outputs, show)) = HOOKS_HERE.get() {
+        return (Some(outputs), Some(show));
+    }
+    (LIST_OUTPUTS.get().copied(), LIST_SHOW.get().copied())
+}
 
 /// What `worklist ls --json` reads that the files alone do not say, written
 /// into each list's `fields` (wsp-308; keys in [`wsp_view::worklist::key`]):
@@ -1224,11 +1262,12 @@ pub fn list_facts_of(store: &Store, lists: Vec<Worklist>, out: &mut [Entity], sh
     use wsp_view::worklist::key as k;
     let listed = crate::worklist::listing(store, lists);
     let waits = crate::waits::read(store, &listed);
+    let (outputs_of, show_of) = list_hooks();
     for (order, l) in listed.iter().enumerate() {
         let Some(Entity::List(e)) = out.iter_mut().find(|e| matches!(e, Entity::List(x) if x.id.0 == l.list.id)) else { continue };
         let phase = l.phase(store);
         let caption = caption::of_worklist(&l.list);
-        let (outputs, dir) = LIST_OUTPUTS.get().map(|f| f(&l.list)).unwrap_or_default();
+        let (outputs, dir) = outputs_of.map(|f| f(&l.list)).unwrap_or_default();
         let f = &mut e.fields;
         put(f, k::CAPTION_FROM, caption.from);
         put(f, k::PHASE, phase.status.word());
@@ -1252,7 +1291,7 @@ pub fn list_facts_of(store: &Store, lists: Vec<Worklist>, out: &mut [Entity], sh
             put(f, k::WAITS, &waits[n].1.as_ref().map(|w| w.text()).unwrap_or_default());
         }
     }
-    let Some(show) = LIST_SHOW.get() else { return };
+    let Some(show) = show_of else { return };
     let listed: Vec<crate::worklist::Listed> = listed.into_iter().filter(|l| shown.takes(l)).collect();
     if listed.is_empty() {
         return;

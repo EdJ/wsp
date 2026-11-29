@@ -8195,8 +8195,7 @@ mod tests {
     #[test]
     fn show_over_state_is_show_json_for_every_list() {
         let (_env, store) = running("show-state");
-        let _ = crate::mirror::LIST_OUTPUTS.set(crate::outputs::list_outputs);
-        let _ = crate::mirror::LIST_SHOW.set(show_facts);
+        let _hooks = crate::mirror::scoped_list_hooks(crate::outputs::list_outputs, show_facts);
         for (id, on) in [("e-1", vec![]), ("x-9", vec![]), ("e-2", vec!["e-1"]), ("e-3", vec!["x-9"]), ("e-4", vec!["e-1"])] {
             let mut t = Task::new(id, id);
             t.after = on.into_iter().map(String::from).collect();
@@ -8275,8 +8274,7 @@ mod tests {
     #[test]
     fn a_json_read_builds_show_facts_only_for_the_lists_it_prints() {
         let (_env, store) = running("show-one");
-        let _ = crate::mirror::LIST_OUTPUTS.set(crate::outputs::list_outputs);
-        let _ = crate::mirror::LIST_SHOW.set(show_facts);
+        let _hooks = crate::mirror::scoped_list_hooks(crate::outputs::list_outputs, show_facts);
         for (list, ids) in [("one", ["o-1", "o-2"]), ("two", ["t-1", "t-2"]), ("six", ["x-1", "x-2"])] {
             for id in ids {
                 task(&store, id, "todo");
