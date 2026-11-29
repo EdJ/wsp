@@ -618,6 +618,9 @@ MACHINES
                                     off, what the disconnect parked, what is unsent
   wsp hub state [--json]               the admin's snapshot: the hub's name, who asks,
                                        where its trail starts; people, workspaces, leases
+  wsp hub stats [--json]               how the hub itself is doing (admin): connections,
+                                       uptime, requests and refusals of the last hour,
+                                       its database and disk, its last sweep
   wsp hub user add <name> [--admin]    a hub user and its token, printed once (admin, logged in);
                 [--no-token]           with --no-token none: they log in with GitHub
   wsp hub user ls [--json]             the hub's people: role, state, token records

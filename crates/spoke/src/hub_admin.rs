@@ -478,6 +478,39 @@ pub fn info_lines(info: Option<&wsp_hub_protocol::HubInfo>) -> Vec<String> {
     lines
 }
 
+/// `hub.stats` as a short table: when the hub started, its connections
+/// against the limits and by person and machine, the requests of the last
+/// hour and of each of the last 30 minutes (oldest first), the refusals by
+/// code, its database and disk, and its last sweep.
+pub fn stats_lines(s: &wsp_hub_protocol::HubStats) -> Vec<String> {
+    let c = &s.connections;
+    let mut lines = vec![
+        format!("hub         up since {} (now {})", s.started_at, s.now),
+        format!("connections {} of {} at most ({} per peer)", c.total, c.max, c.max_per_peer),
+    ];
+    for p in &c.peers {
+        let on = p.machine.as_deref().map(|m| format!(" on {m}")).unwrap_or_default();
+        lines.push(format!("            {}{on}: {}", p.principal, p.count));
+    }
+    let minutes: Vec<String> = s.requests.per_minute.iter().map(|m| m.count.to_string()).collect();
+    lines.push(format!("requests    {} in the last hour; the last {} minutes, oldest first: {}", s.requests.last_hour, minutes.len(), minutes.join(" ")));
+    let codes: Vec<String> = s.refusals.by_code.iter().map(|c| format!("{} {}", crate::hub_client::words::code(c.code), c.count)).collect();
+    lines.push(match codes.is_empty() {
+        true => format!("refusals    {} in the last hour", s.refusals.last_hour),
+        false => format!("refusals    {} in the last hour: {}", s.refusals.last_hour, codes.join(", ")),
+    });
+    let d = &s.database;
+    lines.push(match (d.disk_bytes, d.disk_free_bytes) {
+        (Some(size), Some(free)) => format!("database    {} B, on a disk of {size} B with {free} B free", d.bytes),
+        _ => format!("database    {} B; the hub cannot tell its disk", d.bytes),
+    });
+    lines.push(match &s.sweep {
+        Some(w) => format!("sweep       last at {}: {} lease(s) ended, {} event(s) dropped", w.at, w.leases_ended, w.events_dropped),
+        None => "sweep       none yet since the hub started".into(),
+    });
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
