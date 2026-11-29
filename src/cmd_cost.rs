@@ -144,6 +144,8 @@ pub(crate) struct Sessions {
     windowed: Vec<(String, i64)>,
     /// The claims a spawn wrote, as `(pane, epoch)`.
     spawned: Vec<(String, i64)>,
+    /// Every attempt, claim or leg, as `(pane, epoch)`.
+    claimed: Vec<(String, i64)>,
     /// `cycle.log`'s lines ending a verifier's seat, as `(pane, epoch)`.
     verifier_ends: Vec<(String, i64)>,
 }
@@ -154,6 +156,7 @@ impl Sessions {
         let mut seated = Vec::new();
         let mut windowed = Vec::new();
         let mut spawned = Vec::new();
+        let mut claimed = Vec::new();
         let mut put = |at: &str, pane: &str, holder: Option<String>| uses.push(Use { at: util::epoch_of(at), pane: pane.to_string(), holder });
         for c in store.worklists().iter().flat_map(|w| w.groups()).flat_map(|g| g.checks) {
             if let Some(pane) = c.pane.as_deref() {
@@ -165,6 +168,7 @@ impl Sessions {
         for t in store.tasks().into_iter().chain(store.archived_tasks()) {
             for a in attempts_of(&t) {
                 put(&a.at, &a.pane, Some(format!("row:{}", t.id)));
+                claimed.push((a.pane.clone(), util::epoch_of(&a.at)));
                 if !a.spend.nothing() {
                     windowed.push((a.pane.clone(), util::epoch_of(&a.at)));
                 }
@@ -198,7 +202,7 @@ impl Sessions {
             .filter_map(|l| l.split_once(" ended "))
             .filter_map(|(at, rest)| rest.split_once(", which verified ").map(|(pane, _)| (pane.to_string(), util::epoch_of(at))))
             .collect();
-        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned, verifier_ends };
+        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned, claimed, verifier_ends };
         // What a governor's seat claims or verifies while it lives is the
         // governor's own use of its id, not a reuse.
         let theirs: Vec<(usize, String)> = s
@@ -261,7 +265,7 @@ impl Sessions {
         if pane.is_empty() {
             return "no seat is recorded for it";
         }
-        if self.reading(pane, opened).is_some() {
+        if self.session(pane, opened).is_some() {
             return "its seat's session took an earlier row, and no line says which part is its own";
         }
         let next = self.next_use(pane, opened);
@@ -272,13 +276,21 @@ impl Sessions {
         }
     }
 
-    /// The reading of the entry that opened on `pane` at `opened` (epoch): the
-    /// session of that id that started at or after then and ended before the
-    /// id's next reuse, which is a use by another holder than the entry's. The
-    /// first such ledger line; else, while the id has not been reused, the live
-    /// record. `None` is unmeasured: another session's figures are never read
-    /// for it.
+    /// The reading of the entry that opened on `pane` at `opened` (epoch): its
+    /// [`session`](Self::session). A row's attempt reads nothing where that may
+    /// hold an earlier row's window too and names no transcript to say when it
+    /// began (`wsp-956`, `wsp-1030`), so a caller keeps the claim's own window.
     pub(crate) fn reading(&self, pane: &str, opened: i64) -> Option<Value> {
+        let attempt = self.claimed.iter().any(|c| c.0 == pane && c.1 == opened);
+        self.session(pane, opened).filter(|r| !(attempt && session_start(r).is_none() && self.took_an_earlier_row(pane, opened)))
+    }
+
+    /// The session that ran from the entry's opening: the one of that id that
+    /// started at or after then and ended before the id's next reuse, which is
+    /// a use by another holder than the entry's. The first such ledger line;
+    /// else, while the id has not been reused, the live record. `None` is
+    /// unmeasured: another session's figures are never read for it.
+    fn session(&self, pane: &str, opened: i64) -> Option<Value> {
         let next = self.next_use(pane, opened);
         let own = |r: &Value| session_start(r).is_none_or(|t| t >= opened);
         let banked = crate::cmd_burn::ledger_lines(&self.state, pane).into_iter().find(|l| {
@@ -325,9 +337,7 @@ struct Counted(BTreeMap<String, Vec<(i64, i64)>>);
 
 impl Counted {
     /// The reading for `e`, opened at `opened`; marks it shared, and reads
-    /// nothing, where its seat was still in a session already counted. A row's
-    /// attempt also reads nothing where the session found may hold an earlier
-    /// row's window.
+    /// nothing, where its seat was still in a session already counted.
     fn read(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
         let seen = self.0.entry(e.seat.clone()).or_default();
         if seen.iter().any(|&(from, to)| from <= opened && opened < to) {
@@ -335,9 +345,6 @@ impl Counted {
             return None;
         }
         let r = sessions.reading(&e.seat, opened)?;
-        if matches!(e.role, "worker" | "rework") && session_start(&r).is_none() && sessions.took_an_earlier_row(&e.seat, opened) {
-            return None;
-        }
         seen.push((opened, ended_of(&r).unwrap_or(i64::MAX)));
         Some(r)
     }

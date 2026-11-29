@@ -839,6 +839,27 @@ mod tests {
         assert_eq!(a[1].packet_bytes, Some(4210));
     }
 
+    /// `wsp-1030`: one seat releases a row and claims a second, and banks one
+    /// line that names no transcript. Each row keeps its own claim's window.
+    #[test]
+    fn two_rows_on_one_seat_each_give_only_their_own_window() {
+        let env = util::isolated("attempts-two-rows");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, hour, tokens) in [("t-1", 1, "1k"), ("t-2", 2, "2k")] {
+            let mut t = Task::new(id, id);
+            t.body = format!("## Log\n- 2026-10-18T0{hour}:00:00Z claimed by pane cpd-7\n- 2026-10-18T0{hour}:30:00Z released after 30m · ran opus-5-5/high · 3 turns · 1M cache {tokens} in {tokens} out\n");
+            store.save_task(&t).unwrap();
+        }
+        let line = serde_json::json!({ "seat": "cpd-7", "ended": "2026-10-18T03:00:00Z", "session_id": "", "transcript": "", "turns": 6, "input": 1, "output": 2, "cache_read": 3, "cache_write": 4, "cost": 900 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        let rows: Vec<Attempt> = ["t-1", "t-2"].iter().flat_map(|id| attempts_of(&store.find_task(id).unwrap())).collect();
+        let sessions = crate::cmd_cost::Sessions::of(&store);
+        let json = attempts_json_with(&rows, &|pane, opened| sessions.reading(pane, opened));
+        let own: Vec<_> = json.iter().map(|o| (o["output_tokens"].as_u64(), o["exact"].as_bool())).collect();
+        assert_eq!(own, [(Some(1_000), Some(false)), (Some(2_000), Some(false))], "{json:?}");
+    }
+
     /// wsp-316: `--task` and `--list` name rows outright, and what they print
     /// is what `--all --json` prints for those rows.
     #[test]
