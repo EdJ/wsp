@@ -559,6 +559,11 @@ fn expand_live(rule: &Step, changed: &[String], exists: &dyn Fn(&str) -> bool) -
         .map(|caps| {
             let mut command = rule.command.clone();
             for (i, c) in caps.iter().enumerate() {
+                // `main.rs` is the crate root, not a module: its tests are the
+                // root's `tests::`, so `{1}::` for `main` means `tests::`.
+                if c == "main" {
+                    command = command.replace(&format!("{{{}}}::", i + 1), "tests::");
+                }
                 command = command.replace(&format!("{{{}}}", i + 1), c);
             }
             Step { name: format!("{}:{}", rule.name, caps.join(":")), command, ..rule.clone() }
@@ -6222,6 +6227,14 @@ exit 101
         let changed: Vec<String> = ["crates/hub/src/a.rs", "crates/hub/Cargo.toml", "crates/sup/x.rs", "crates/sup/gone.rs"].iter().map(|s| s.to_string()).collect();
         let cmds: Vec<_> = expand_live(&rule, &changed, &|p| p == "crates/sup/x.rs").into_iter().map(|s| s.command).collect();
         assert_eq!(cmds, ["cargo test -p sup"]);
+    }
+
+    #[test]
+    fn main_rs_runs_the_crate_roots_tests_not_a_main_module() {
+        let rule = step("- mod on src/*.rs: cargo test {1}::");
+        let changed = vec!["src/main.rs".to_string(), "src/ok.rs".to_string()];
+        let cmds: Vec<_> = expand(&rule, &changed).into_iter().map(|s| s.command).collect();
+        assert_eq!(cmds, ["cargo test tests::", "cargo test ok::"]);
     }
 
     #[test]
