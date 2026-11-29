@@ -929,6 +929,31 @@ mod tests {
         assert_eq!(record(&store.find_task("m-1").unwrap()).pieces[0].state, State::Running, "the piece is still open");
     }
 
+    /// `wsp-958`: `review` and `block` stop reading flags after the row, so `--from FILE`
+    /// is two words of the line and both are taken from a piece's seat.
+    #[test]
+    fn review_and_block_from_a_file_in_a_pieces_pane_leave_the_row_where_it_is() {
+        let (env, store) = scratch("from-file");
+        let overview = file(&env, "overview.md", "Do it.");
+        let add = |title: &str, batch: &str| run(&store, &parse(&["piece", "add", "m-1", title, "--batch", batch, "--overview", &overview, "--done-when", "d"]), None);
+        assert_eq!(add("one", "next"), 0);
+        assert_eq!(add("two", "1"), 0);
+        let cwd = env.home().display().to_string();
+        for (n, pane) in [(1, "cpd-1"), (2, "cpd-2")] {
+            crate::piece_seat::open(&store, "m-1", n).unwrap();
+            let stand = crate::piece_seat::Standing { room: None, cwd: Some(&cwd), kind: "claude", spawned: "" };
+            assert!(crate::piece_seat::attach(&store, "m-1", n, pane, &stand));
+        }
+        let prose = file(&env, "prose.md", "Did it. Nothing left.");
+        for (n, verb, pane, state) in [(1, "review", "cpd-1", State::Done), (2, "block", "cpd-2", State::Blocked)] {
+            let line = parse(&[verb, "m-1", "--from", &prose]);
+            assert_eq!(from_a_piece_in(&store, &line, Some(pane.into())), Some(0), "{verb}");
+            let row = store.find_task("m-1").unwrap();
+            assert_eq!(record(&row).pieces[n - 1].state, state, "{verb}");
+            assert_eq!(row.status(), Status::Doing, "{verb} did not move the row");
+        }
+    }
+
     /// `docs/pieces.md`, *Ids* and *Seen and told* (wsp-508): a piece id works in
     /// `show` and `note`, and every `wsp piece` verb takes `<row>-<n>` as well as
     /// `<row> <n>` — on a row with a running piece, and on a landed row whose
