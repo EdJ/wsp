@@ -3036,8 +3036,15 @@ impl Store {
     /// A test asserts *through* this list and never against its own copy of
     /// it: a test that keeps its own copy of a hand-kept list is the same
     /// mistake with a green tick over it.
+    ///
+    /// The hub's two boxes are named by their path under the state dir
+    /// (`hub/inbox.json` received, `hub/sent.json` sent through the hub) and
+    /// [`Store::state_file`] resolves them like the rest: a leg the hub reports
+    /// is written onto one of them, and it has to re-read the attention half
+    /// at once. A missing `hub/` dir is zero, as a missing file is, so a
+    /// standalone wsp stamps exactly what it did before them.
     pub fn attention_files() -> &'static [&'static str] {
-        &["flags.json", "messages.json"]
+        &["flags.json", "messages.json", "hub/inbox.json", "hub/sent.json"]
     }
 
     // ---- messages ---------------------------------------------------------
@@ -4633,6 +4640,48 @@ mod tests {
 
         assert_eq!(store.fingerprint(), before, "a message is not a change to the work");
         assert!(store.attention_stamp() > quiet, "…and it is a change the panel can see");
+    }
+
+    /// `wsp-1018`: a leg the hub reports is written onto a record in one of
+    /// the hub's boxes, and the attention stamp moves for either box. With no
+    /// `hub/` dir at all the stamp is what the two top-level files give, so a
+    /// standalone wsp is unchanged. Asserted through
+    /// [`Store::attention_files`], not a copy of it.
+    #[test]
+    fn attention_stamp_moves_for_a_leg_on_either_hub_box() {
+        let store = scratch("hub-attention-1018");
+        for name in ["hub/inbox.json", "hub/sent.json"] {
+            assert!(Store::attention_files().contains(&name), "{name} is outside the stamp");
+        }
+
+        // No hub dir: the stamp is the one the top-level files alone give.
+        store.save_message(&crate::message::Message::new(
+            crate::message::Party::pane("w4J:p1", "ws"),
+            crate::message::Kind::Note,
+            "before any hub",
+        ))
+        .unwrap();
+        assert!(!store.state_file("hub").exists());
+        let top_only = ["flags.json", "messages.json"]
+            .iter()
+            .filter_map(|n| fs::metadata(store.state_file(n)).and_then(|m| m.modified()).ok())
+            .filter_map(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(store.attention_stamp(), top_only, "a missing hub dir is zero");
+
+        fs::create_dir_all(store.state_file("hub")).unwrap();
+        for (name, id) in [("hub/inbox.json", "h-1"), ("hub/sent.json", "h-2")] {
+            let path = store.state_file(name);
+            let record = serde_json::json!({ id: { "body": "over the hub" } });
+            fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
+            let before = store.attention_stamp();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let leg = serde_json::json!({ id: { "body": "over the hub", "leg": "delivered" } });
+            fs::write(&path, serde_json::to_string(&leg).unwrap()).unwrap();
+            assert!(store.attention_stamp() > before, "a leg on {name} did not move the stamp");
+        }
     }
 
     /// The renumbering exposure, from the second record type's side.
