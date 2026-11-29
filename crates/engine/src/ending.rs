@@ -482,6 +482,9 @@ pub fn stop_finished(store: &Store, seats: &dyn Seats, ended: &std::collections:
     }
     let all = |l: &[crate::check_tree::Left]| l.iter().flat_map(|t| t.pids.clone()).collect::<Vec<u32>>();
     let named = crate::check_tree::commands(&all(&found));
+    for t in &found {
+        crate::check::note_tree_stop(store, &t.row, &t.pids);
+    }
     crate::check_tree::signal("TERM", &all(&found));
     std::thread::sleep(std::time::Duration::from_millis(TERM_GRACE_MS));
     let still = left_in_finished_by(store, seats, ended).unwrap_or_default();
@@ -538,13 +541,14 @@ pub fn stop_in_tree(store: &Store, row: &str, submit: bool, why: &str) -> Vec<St
 }
 
 /// [`stop_in_tree`] over what `look` finds, asked again after the `TERM`.
-fn stop_tree(store: &Store, why: &str, look: &dyn Fn() -> Option<crate::check_tree::Left>) -> Vec<String> {
+pub(crate) fn stop_tree(store: &Store, why: &str, look: &dyn Fn() -> Option<crate::check_tree::Left>) -> Vec<String> {
     let Some(found) = look() else { return Vec::new() };
     let mut said = say_spared(store, std::slice::from_ref(&found));
     if found.pids.is_empty() {
         return said;
     }
     let named = crate::check_tree::commands(&found.pids);
+    crate::check::note_tree_stop(store, &found.row, &found.pids);
     crate::check_tree::signal("TERM", &found.pids);
     std::thread::sleep(std::time::Duration::from_millis(TERM_GRACE_MS));
     let still: Vec<u32> = look().map(|l| l.pids).unwrap_or_default().into_iter().filter(|p| found.pids.contains(p)).collect();

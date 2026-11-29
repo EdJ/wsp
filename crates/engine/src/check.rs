@@ -1613,6 +1613,41 @@ pub fn key_text(key: &JobKey) -> String {
     format!("{}/{}/{}", key.row.0, key.attempt, key.job)
 }
 
+// ---- wsp's own stops --------------------------------------------------------
+
+/// Where the stops of row `id`'s tree are recorded, a `<ms> <pids>` line each.
+fn stops_file(store: &Store, id: &str) -> PathBuf {
+    store.state_file("checks").join(format!("{id}.stopped"))
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// Record that wsp is about to stop `pids` in row `id`'s tree. Written before
+/// the signal: the check they end settles before the stop's own line is said.
+pub fn note_tree_stop(store: &Store, id: &str, pids: &[u32]) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(store.state_file("checks"));
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(stops_file(store, id)) {
+        let _ = writeln!(f, "{} {}", now_ms(), pids.join(" "));
+    }
+}
+
+/// The pids wsp stopped in row `id`'s tree within the last `during`.
+fn stopped_during(store: &Store, id: &str, during: Duration) -> Option<String> {
+    let since = now_ms().saturating_sub(during.as_millis());
+    let said = std::fs::read_to_string(stops_file(store, id)).ok()?;
+    let pids: Vec<&str> = said
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(at, _)| at.parse::<u128>().is_ok_and(|at| at >= since))
+        .map(|(_, pids)| pids)
+        .collect();
+    (!pids.is_empty()).then(|| pids.join(" "))
+}
+
 // ---- running ----------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1635,6 +1670,11 @@ pub enum Done {
     /// "limit too tight" is, and not a failed step: the row is not sent back for
     /// it. The path that was missing.
     TreeMissing(String),
+    /// Red in a run during which wsp stopped processes in the row's tree
+    /// ([`note_tree_stop`], `wsp-1051`): the stop may be what ended it, so it
+    /// is not judged. The red as it read, and the pids stopped. Set when the
+    /// run is settled, never by a run.
+    Stopped(String),
     /// An earlier step failed, so this one was not run.
     Skipped,
     /// Red, and every failure in its output is a known trunk red
@@ -2740,6 +2780,7 @@ pub fn why_failed(r: &Ran) -> String {
         Done::NoTests(why) => why.clone(),
         Done::Hung(pids) => format!("hung (no output, no CPU) — pids {}", pids.lines().filter_map(|l| l.split_whitespace().next()).collect::<Vec<_>>().join(" ")),
         Done::TreeMissing(path) => format!("tree missing: {path}"),
+        Done::Stopped(why) => why.clone(),
         _ => String::new(),
     }
 }
@@ -2777,12 +2818,13 @@ pub fn account(ran: &[Ran]) -> String {
                 let twice = if first.is_some() { " both times" } else { "" };
                 ("✗", format!("{}s · {}{twice}", secs(r.took), why_failed(r)))
             }
+            (Done::Stopped(_), _) => ("?", format!("{}s · stopped, not judged: {}", secs(r.took), why_failed(r))),
             (Done::Skipped, _) => ("–", "skipped".to_string()),
             (Done::HeldOver(what), _) => ("✓", format!("{}s · red only on the trunk red {what}, held over until that row lands", secs(r.took))),
         };
         let via = r.via.map(|v| format!(" · by {v}")).unwrap_or_default();
         out.push(format!("{mark} {} · {}{via} · {rest} · {}", r.step.name, r.step.command.lines().next().unwrap_or_default(), why_in(&r.step)));
-        if r.done.is_red() || matches!(r.done, Done::TreeMissing(_)) {
+        if r.done.is_red() || matches!(r.done, Done::TreeMissing(_) | Done::Stopped(_)) {
             out.extend(r.tail.lines().map(|l| format!("  | {l}")));
         } else if let Some((_, tail)) = &r.first {
             out.extend(tail.lines().map(|l| format!("  ~ {l}")));
@@ -2898,6 +2940,9 @@ pub enum Settled {
     /// A step's tree was not there (`wsp-067`): an environment fault, not a
     /// verdict. The row stays where it is and the gate runs the check again.
     TreeMissing,
+    /// wsp stopped processes in the row's tree during a red run (`wsp-1051`):
+    /// not a verdict. The row stays where it is and the gate runs it again.
+    Stopped,
     /// The row or its entry is gone.
     Lost,
 }
@@ -2953,9 +2998,23 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
         Done::TreeMissing(path) => Some(path.clone()),
         _ => None,
     });
+    // `wsp-1051`: a red in a run that wsp's own tree stop reached into is the
+    // stop's as far as anyone can tell, so it is run again and not judged.
+    let stop = stopped_during(store, id, took).filter(|_| ran.iter().any(|r| r.done.is_red()));
+    let judged: Vec<Ran> = ran
+        .iter()
+        .map(|r| match (&stop, &r.done) {
+            (Some(pids), Done::Failed { .. }) => {
+                Ran { done: Done::Stopped(format!("{} while wsp stopped this tree's processes (TERM {pids})", why_failed(r))), ..r.clone() }
+            }
+            _ => r.clone(),
+        })
+        .collect();
+    let ran = &judged[..];
+    let stopped = ran.iter().any(|r| matches!(r.done, Done::Stopped(_)));
     let state = if passed(ran) {
         RunState::Passed
-    } else if busy.is_some() || missing.is_some() {
+    } else if busy.is_some() || missing.is_some() || stopped {
         RunState::Waiting
     } else {
         RunState::Failed
@@ -2991,6 +3050,10 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
             t.updated = util::now_iso();
             t.log(&format!("wsp: check tree missing: {path} — an environment fault, not the work; the row stays where it is and the check runs again"));
             out = Settled::TreeMissing;
+        } else if stopped {
+            t.updated = util::now_iso();
+            t.log("wsp: check stopped by wsp's own tree stop, not judged — the row stays where it is and the check runs again");
+            out = Settled::Stopped;
         } else if state == RunState::Waiting {
             t.updated = util::now_iso();
             t.log(&format!("wsp: check {WAITING}{} — the row stays where it is", busy.as_deref().unwrap_or_default()));
@@ -3220,6 +3283,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
                 Done::Passed => (p.green("✓"), String::new()),
                 Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
                 Done::TreeMissing(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
+                Done::Stopped(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
                 Done::Skipped => (p.dim("–"), " · skipped".to_string()),
                 Done::HeldOver(what) => (p.green("✓"), format!(" · held over the trunk red {what}")),
             };
@@ -3243,7 +3307,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
             serde_json::json!({ "task": t.id, "commit": tg.sha, "passed": ok, "took": took.as_secs(), "reused": tally(&ran).0, "ran": tally(&ran).1, "steps": account(&ran) })
         );
     } else if !auto {
-        if !ok {
+        if !ok && settled != Settled::Stopped {
             let skip = if matches!(settled, Settled::Malformed | Settled::TreeMissing) { 0 } else { 2 };
             for l in owed(&ran, &tg.sha).lines().skip(skip) {
                 println!("    {}", p.dim(l));
@@ -3252,6 +3316,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
         let tail = match (&settled, record) {
             (Settled::SentBack, _) => format!(" · {} is back at doing with this as what is owed", t.id),
             (Settled::Waiting, _) => format!(" · timed out under load, rerunning once the load falls; {} stays where it is", t.id),
+            (Settled::Stopped, _) => format!(" · stopped by wsp's own tree stop, not judged; {} stays where it is and the check runs again", t.id),
             (Settled::TreeMissing, _) => format!(" · a tree was missing, not a failure; {} stays where it is", t.id),
             (_, false) => " · nothing written on the row".to_string(),
             _ => String::new(),
@@ -3678,7 +3743,7 @@ fn barrier(store: &Store, args: &Args, project: &str) -> i32 {
         let (mark, tail) = match &r.done {
             Done::Passed => (p.green("✓"), String::new()),
             Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
-            Done::TreeMissing(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
+            Done::TreeMissing(_) | Done::Stopped(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
             Done::Skipped => (p.dim("–"), " · skipped".to_string()),
             Done::HeldOver(what) => (p.green("✓"), format!(" · held over the trunk red {what}")),
         };
@@ -4179,7 +4244,8 @@ pub fn gate(store: &Store, member: &Task) -> Gate {
     let same = |read: &Option<String>| read.as_deref().is_some_and(|x| v::same_commit(x, &sha));
     let mine = v::runs(member).into_iter().rev().find(|r| same(&r.read));
     if mine.as_ref().is_some_and(|r| r.state == RunState::Waiting) {
-        // Timed out under load: owed a rerun, and the rerun waits for the load.
+        // Timed out under load, a tree missing or stopped by wsp: owed a
+        // rerun, and the rerun waits for the load.
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         if !crate::throttle::load1().is_none_or(|l| crate::throttle::load_released(l, cores)) {
             return Gate::Wait;
@@ -4762,6 +4828,50 @@ mod tests {
         let at = begin(&store, "pj-001", &sha, 3600, false).unwrap();
         assert_eq!(settle(&store, "pj-001", &at, &[ran], Duration::from_secs(15)), Settled::Passed);
         assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Review, "not sent back");
+    }
+
+    /// `wsp-1051`: a step wsp's own tree stop TERMs (and TERMed again on its
+    /// second run) is recorded as stopped, owed a rerun, and the row is not
+    /// sent back. A red with no stop during its run still sends it back.
+    #[test]
+    fn a_step_wsps_tree_stop_terms_is_recorded_as_stopped_and_the_row_is_not_sent_back() {
+        let (_env, store, sha) = world("tree-stop", "- s: true", "exit 0\n");
+        let (dir, log) = scratch_log("tree-stop");
+        let pid_file = dir.join("step.pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let at_pid = pid_file.display();
+        let step = sh(&format!("if [ -f '{at_pid}' ]; then kill -TERM $$; fi; echo $$ > '{at_pid}.tmp' && mv '{at_pid}.tmp' '{at_pid}'; exec sleep 30"), 60);
+        let at = begin(&store, "pj-001", &sha, 3600, false).unwrap();
+        let started = Instant::now();
+        let run = {
+            let (dir, log) = (dir.clone(), log.clone());
+            std::thread::spawn(move || run_again(&dir, &step, &log, None, &Runner::Inproc))
+        };
+        let pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "the step never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let looked = std::cell::Cell::new(false);
+        crate::ending::stop_tree(&store, "despawn of cpd-1", &|| {
+            let left = crate::check_tree::Left { row: "pj-001".into(), tree: dir.display().to_string(), pids: vec![pid], spared: Vec::new() };
+            (!looked.replace(true)).then_some(left)
+        });
+        let ran = run.join().unwrap();
+        assert!(ran.done.is_red(), "the run itself reads red: {:?}", ran.done);
+        assert_eq!(settle(&store, "pj-001", &at, std::slice::from_ref(&ran), started.elapsed()), Settled::Stopped);
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(t.status(), Status::Review, "not sent back");
+        let entry = &v::runs(&t)[0];
+        assert_eq!(entry.state, RunState::Waiting, "owed a rerun, not a verdict");
+        assert!(entry.text.contains("stopped, not judged") && entry.text.contains(&format!("TERM {pid}")), "{}", entry.text);
+        assert!(!t.section("Log").unwrap().contains("sent back"));
+
+        std::thread::sleep(Duration::from_millis(20));
+        let at = begin(&store, "pj-001", &sha, 3600, false).expect("the rerun may start");
+        assert_eq!(settle(&store, "pj-001", &at, &[ran], Duration::ZERO), Settled::SentBack, "the stop was before this run");
     }
 
     /// The same step declared at 1s, with a run of 3s after the build, is past
