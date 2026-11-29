@@ -2164,8 +2164,9 @@ pub(crate) fn note_tell_delivered(store: &Store, id: &str) {
 
 /// Held by `wsp spawn` from before it puts a new seat on a row until that
 /// seat's first order is recorded (`wsp-1043`): the order carries what is owed,
-/// so the idle retry types the row's seat nothing meanwhile. A lock on a file,
-/// so a spawn that dies lets go of it.
+/// so neither the idle retry nor [`crate::cmd_task::deliver_reason`]
+/// (`wsp-1044`) types the row's seat anything meanwhile. A lock on a file, so a
+/// spawn that dies lets go of it.
 pub fn hold_for_first_order(store: &Store, id: &str) -> Option<std::fs::File> {
     let path = first_order_lock(store, id);
     std::fs::create_dir_all(path.parent()?).ok()?;
@@ -5635,6 +5636,47 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         drop(starting);
         retry_undelivered_tells(&store, &idle);
         assert_eq!(member_told().len(), 1);
+    }
+
+    /// `wsp-1044`: a reason written while a reseated seat's first order is not
+    /// yet recorded is not typed to its pane. The order composed after it carries
+    /// it once; one composed before it leaves it to the idle retry.
+    #[test]
+    fn a_send_back_written_while_a_seat_is_starting_is_left_to_its_first_order() {
+        let (_env, store) = scratch("startingreopen");
+        member(&store, "m-1", Status::Review);
+        let reopen = |reason: &str| {
+            let args = crate::base::args::Args::synth("reopen", &["m-1", reason], &[("no-seat", "true")]);
+            assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        };
+        let order = || crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        reopen("the first thing owed");
+        let _ = member_told();
+
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        claim(&store, "m-1", "cpd-1");
+        reopen("the second thing owed");
+        assert!(member_told().is_empty());
+        let said = order();
+        assert_eq!(said.matches("the first thing owed").count(), 1, "{said}");
+        assert_eq!(said.matches("the second thing owed").count(), 1, "{said}");
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+
+        // Written after the order was composed: typed once the spawn is over.
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        let said = order();
+        reopen("the third thing owed");
+        assert!(member_told().is_empty());
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].1.matches("the third thing owed").count(), 1, "{told:?}");
     }
 
     /// `wsp-1041`: an order composed before a newer send-back records nothing,

@@ -3244,8 +3244,9 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         false => spawn_key(store, work.task.as_deref()),
     };
     // From before the claim binds the seat to the row until its first order is
-    // recorded, the idle retry leaves the seat to that order (`wsp-1043`). A
-    // verifier binds nothing, so it holds nothing back.
+    // recorded, no send-back is typed to it: the idle retry (`wsp-1043`) and a
+    // reason just written (`wsp-1044`) leave the seat to that order. A verifier
+    // binds nothing, so it holds nothing back.
     let starting = work.task.as_deref().filter(|_| !verifying).and_then(|t| crate::repair::hold_for_first_order(store, t));
     let claimed = match &work.task {
         // No claim: the member's own claim is its agent's, and a verifier is
