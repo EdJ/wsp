@@ -232,12 +232,10 @@ fn read(_: &Store, _: &Args) -> Act {
 }
 
 /// `show <needle>`: a direct read of the row the needle names by id,
-/// resolved as `show` resolves it. A piece id (`<row>-<n>`) is a read of its
-/// row, live or archived, as `pieces::addressed` finds it (by suffix too,
-/// since `show_piece` prints its row's title); else the row the
-/// needle resolves to, live or archived, when the needle is that row's id or
-/// an id it was renamed from ([`names_by_id`]). Those `may_read` refuses are
-/// refused with the why.
+/// resolved as `show` resolves it: the needle is that row's id or an id it was
+/// renamed from ([`names_by_id`]), live or archived. A piece id (`<row>-<n>`)
+/// is a direct read of its row when the row half names the row so. Those
+/// `may_read` refuses are refused with the why.
 ///
 /// Any other needle is a search, as `find` is: a title match, and a suffix
 /// (`show 5`), pass as a read of nothing, and `show` names only the rows the
@@ -245,19 +243,24 @@ fn read(_: &Store, _: &Args) -> Act {
 /// rows is "no such task", with no title, no id and no refusal. A suffix
 /// reveals only an id, but it is judged as a search all the same: the agent
 /// learns no private row's id it did not already write out whole.
+///
+/// A piece's row half is judged the same way: `utf-8-1` or `1-1`, whose row
+/// half finds a private row only by title or suffix, passes as a read of
+/// nothing, and `pieces::addressed` resolves that half through the same lens,
+/// so it names no row and `show` says "no such task `utf-8-1`".
 fn show(store: &Store, args: &Args) -> Act {
     let id = nth(args, 0);
     let marks = crate::agent_mandate::marked(store);
-    let resolved = |needle: &str, by_id_only: bool| match store.resolve_task(needle) {
-        crate::store::Found::One(t) | crate::store::Found::Archived(t, _) if !by_id_only || names_by_id(store, needle, &t) => {
+    let resolved = |needle: &str| match store.resolve_task(needle) {
+        crate::store::Found::One(t) | crate::store::Found::Archived(t, _) if names_by_id(store, needle, &t) => {
             Some(record_of_task(&t, &|ws| member(store, ws), &marks))
         }
         _ => None,
     };
-    // A piece's row however `addressed` resolves it: `show_piece` prints that
-    // row's title with no lens of its own, so a suffix is judged here too.
-    let piece = crate::store::split_piece_id(&id).and_then(|(row, _)| resolved(row, false));
-    Act::Read(piece.or_else(|| resolved(&id, true)))
+    // A piece's row when its row half names it by id; a title or suffix half
+    // is a search, which `addressed` resolves through the lens.
+    let piece = crate::store::split_piece_id(&id).and_then(|(row, _)| resolved(row));
+    Act::Read(piece.or_else(|| resolved(&id)))
 }
 
 /// Whether `needle` names `t` by id: its id, or an id it was renamed from
@@ -739,6 +742,42 @@ mod tests {
 
         // Named by id it is a direct read, refused with the why, and recorded.
         let err = gate(&s, &args(&["show", "wsp-1"]), "show", &ed()).unwrap_err();
+        assert_eq!(err.why, "row wsp-1 is private to ed and not marked shareable");
+        Lens::clear();
+        assert_eq!(refusals(&s).len(), 1);
+    }
+
+    /// A piece needle whose row half finds a private row only by title is a
+    /// search too (the fifth block): `show utf-8-1`, as text and as `--json`,
+    /// is "no such task" with neither the row's id nor its title, and no
+    /// refusal is recorded; so is a suffix half (`show 1-1`). The person, with
+    /// no lens, is told the row has no such piece; `show wsp-1-1` from the
+    /// agent is still refused with the why.
+    #[test]
+    fn a_piece_needle_whose_row_half_is_a_title_word_finds_nothing() {
+        let s = store("gate-show-piece-title");
+        let mut t = Task::new("fix utf-8 decoding", "wsp-1");
+        t.workspace = WorkspaceId::Private;
+        s.save_task(&t).unwrap();
+        assert!(matches!(s.resolve_task("utf-8"), crate::store::Found::One(..)), "one row's title holds the word");
+
+        Lens::clear();
+        assert_eq!(crate::cmd_task::show_json(&s, "utf-8-1").unwrap_err(), "wsp: wsp-1 has no piece 1", "the person's answer");
+
+        for needle in ["utf-8-1", "1-1"] {
+            for argv in [vec!["show", needle], vec!["show", needle, "--json"]] {
+                let a = args(&argv);
+                assert_eq!(gate(&s, &a, "show", &ed()), Ok(()), "{argv:?} is a search");
+                let why = crate::cmd_task::show_json(&s, needle).unwrap_err();
+                assert_eq!(why, format!("wsp: no such task `{needle}`"), "{argv:?}");
+                assert!(!why.contains("decoding") && !why.contains("wsp-1"), "{why}");
+                assert_eq!(crate::cmd_task::show(&s, &a), 1, "{argv:?}: `show` prints nothing of the row");
+                Lens::clear();
+            }
+        }
+        assert!(refusals(&s).is_empty(), "a search that finds nothing readable is no refusal");
+
+        let err = gate(&s, &args(&["show", "wsp-1-1"]), "show", &ed()).unwrap_err();
         assert_eq!(err.why, "row wsp-1 is private to ed and not marked shareable");
         Lens::clear();
         assert_eq!(refusals(&s).len(), 1);
