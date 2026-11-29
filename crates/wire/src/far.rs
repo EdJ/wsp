@@ -1639,19 +1639,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sup = dir.join("compound-sup");
-        wsp_testkit::script(&sup, "#!/bin/sh\necho 'sup 1'; echo 'pid 2'; echo 'socket /run/x.sock'; echo 'render /run/x.rsock'; sleep 8\n");
+        let release = dir.join("release");
+        wsp_testkit::script(
+            &sup,
+            &format!(
+                "#!/bin/sh\necho 'sup 1'; echo 'pid 2'; echo 'socket /run/x.sock'; echo 'render /run/x.rsock'; {}",
+                "i=0; while [ ! -e RELEASE ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.1; done\n".replace("RELEASE", &release.display().to_string())
+            ),
+        );
         let mut m = Machine::new("mb2", "mb2");
         m.sup_at = sup.to_string_lossy().into_owned();
         m.exec_dir = dir.to_string_lossy().into_owned();
 
         let mut sh = Command::new("sh");
         sh.arg("-c").arg(start_command(&m, "wsp-check-t"));
-        let t0 = Instant::now();
-        let out = run_bounded(sh, Duration::from_secs(20)).unwrap().expect("the start command must finish");
-        let took = t0.elapsed();
+        // The session ends only when the test releases it, after the call has
+        // returned: a call that waited the session out never returns (and is cut
+        // off by the generous bound), however fast or slow the host is.
+        let out = run_bounded(sh, Duration::from_secs(120)).unwrap().expect("returned on the handshake, not the session");
+        std::fs::write(&release, "").unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
 
-        assert!(took < Duration::from_secs(4), "returned on the handshake, not the session ({took:?})");
         assert_eq!(socket_of(&said).as_deref(), Some("/run/x.sock"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1855,11 +1863,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sup = dir.join("compound-sup");
         let seen = dir.join("seen");
+        let release = dir.join("release");
         wsp_testkit::script(
             &sup,
             &format!(
-                "#!/bin/sh\necho \"$CLAUDE_CODE_OAUTH_TOKEN $WSP_SEAT_ID $*\" > {}\necho 'sup 1'; echo 'pid 2'; echo 'socket /run/x.sock'; echo 'render /run/x.rsock'; sleep 6\n",
-                seen.display()
+                "#!/bin/sh\necho \"$CLAUDE_CODE_OAUTH_TOKEN $WSP_SEAT_ID $*\" > {}\necho 'sup 1'; echo 'pid 2'; echo 'socket /run/x.sock'; echo 'render /run/x.rsock'; i=0; while [ ! -e {} ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.1; done\n",
+                seen.display(),
+                release.display()
             ),
         );
         let mut m = Machine::new("mb2", "mb2");
@@ -1869,7 +1879,7 @@ mod tests {
         let run = |m: &Machine| {
             let mut sh = Command::new("sh");
             sh.arg("-c").arg(seat_command(m, "cpd-7", "/work", &env, "agent", &["x".into()]));
-            run_bounded(sh, Duration::from_secs(20)).unwrap().expect("returns")
+            run_bounded(sh, Duration::from_secs(120)).unwrap().expect("returned on the handshake, not the session")
         };
 
         // No token file: refused, and nothing was started.
@@ -1879,10 +1889,10 @@ mod tests {
         assert!(!seen.exists());
 
         std::fs::write(dir.join(TOKEN_FILE), "sekret\n").unwrap();
-        let t0 = Instant::now();
+        // The session ends only when released, after the call has returned.
         let out = run(&m);
+        std::fs::write(&release, "").unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(t0.elapsed() < Duration::from_secs(4), "returned on the handshake, not the session");
         assert!(!said.contains("sekret"), "the token is not in what comes back: {said}");
         let hs = parse_handshake(&said).expect("a handshake");
         assert_eq!(hs, Handshake { sup: Some(1), pid: Some(2), socket: "/run/x.sock".into(), render: Some("/run/x.rsock".into()) });
