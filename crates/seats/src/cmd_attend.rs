@@ -171,7 +171,7 @@ pub fn attend(store: &Store, args: &Args) -> i32 {
         }
     };
     let here = std::env::current_dir().unwrap_or_default();
-    let packet = match crate::packet::build(&t, &here) {
+    let packet = match crate::packet::build(&t, &here, crate::split::allowed_slot(store, "mv").as_deref()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("wsp: {e}");

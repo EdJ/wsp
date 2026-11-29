@@ -106,10 +106,25 @@ pub fn filed_anyway(parent: &str, child: &str) -> String {
 /// working a member. A seat working one row is refused `wsp leg add` on another
 /// (`legs::another_rows_seat`). wsp-303's barrier order told its seat to
 /// `wsp mv` 86 rows, and `wsp mv` is on the person's deny list, so every agent
-/// seat is refused it unless the person grants it to that seat (`wsp-615`). Each one became an ask and a done-when nobody could
-/// finish. A packet whose row names one lists it with what to do instead
+/// seat is refused it. Each one became an ask and a done-when nobody could
+/// finish. Since `wsp-615` the person may allow `mv` to one lead or custodian
+/// seat ahead of time ([`allowed_slot`]), and the line then sends the member
+/// there. A packet whose row names one lists it with what to do instead
 /// ([`seat_rule`]), and a done-when or overview that names one is warned about
 /// ([`named_in`]).
+/// Where the person's standing allowances are kept, under wsp's state: verb to
+/// the slot (`primary`, a project or a list) whose occupant may run it.
+pub const GRANTS_FILE: &str = "grants.json";
+
+/// The slot the person allowed `verb` to (`wsp grant`, `wsp-615`), if any. It
+/// names the slot and no pane, so whoever is rotated or respawned into it keeps
+/// the allowance.
+pub fn allowed_slot(store: &crate::store::Store, verb: &str) -> Option<String> {
+    let text = std::fs::read_to_string(store.state.join(GRANTS_FILE)).ok()?;
+    let all: serde_json::Value = serde_json::from_str(&text).ok()?;
+    all.get(verb)?.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     AddParent,
@@ -132,7 +147,7 @@ impl Refused {
     /// When it is refused, and what the seat working `id` does instead, as one
     /// line. The words are the refusals' own: [`steps`] for the sub-task,
     /// `legs::GIVEN_BY` for legs.
-    pub fn line(self, id: &str) -> String {
+    pub fn line(self, id: &str, mv_slot: Option<&str>) -> String {
         match self {
             Refused::AddParent => format!(
                 "`wsp add --parent {id}`: refused to the seat working {id} as a list member, because a sub-task is no member and nothing runs or verifies it. Instead: {}",
@@ -143,9 +158,20 @@ impl Refused {
                 crate::legs::GIVEN_BY,
                 crate::legs::ask_a_planner("that row")
             ),
-            Refused::Mv => format!(
-                "`wsp mv`: on the person's deny list, so every agent seat is refused it. Instead: `wsp ask {id} --person` with `--wait`, so this seat stays, for the person to allow it to this seat (`wsp grant {id} mv`, then answer) or to run it themselves. Once granted, run it as `wsp granted mv …`; until one or the other, what rests on it stays not held"
-            ),
+            Refused::Mv => match mv_slot {
+                Some(slot) => {
+                    let to = match crate::governors::is_primary(slot) {
+                        true => crate::governors::PRIMARY.to_string(),
+                        false => format!("governor:{slot}"),
+                    };
+                    format!(
+                        "`wsp mv`: on the person's deny list, so this seat is refused it, and the person has allowed it to `{to}`: do not ask the person. Instead: `wsp tell {to} -` with the exact `wsp granted mv …` line for that seat to run for {id}, and wait for its reply; what rests on it is not held until the move shows"
+                    )
+                }
+                None => format!(
+                    "`wsp mv`: on the person's deny list, so every agent seat is refused it. Instead: `wsp ask {id} --person` for the person to run it, or to allow it to a lead or custodian seat (`wsp grant mv <slot>`), and hold: what rests on it stays not held until it is done"
+                ),
+            },
         }
     }
 }
@@ -153,7 +179,7 @@ impl Refused {
 /// The packet section for the verbs in `named`, for the seat working `id`:
 /// each with what to do instead. `None` when the row names none, so a packet
 /// says nothing of verbs nobody asked for.
-pub fn seat_rule(id: &str, named: &[Refused]) -> Option<String> {
+pub fn seat_rule(id: &str, named: &[Refused], mv_slot: Option<&str>) -> Option<String> {
     if named.is_empty() {
         return None;
     }
@@ -161,18 +187,18 @@ pub fn seat_rule(id: &str, named: &[Refused]) -> Option<String> {
         "## Verbs this seat is refused\nThis row's words name verbs this seat is refused. Where they ask you to run one, do its instead, and where that leaves part of the work undone, mark that item not held in your exit and ask about it.",
     );
     for r in named {
-        out.push_str(&format!("\n- {}", r.line(id)));
+        out.push_str(&format!("\n- {}", r.line(id, mv_slot)));
     }
     Some(out)
 }
 
 /// What `wsp review` says, once, when the done-when of `id` needs a verb its
 /// seat is refused: one line naming every such verb, or `None`.
-pub fn warn_done_when(done_when: &str, id: &str) -> Option<String> {
+pub fn warn_done_when(done_when: &str, id: &str, mv_slot: Option<&str>) -> Option<String> {
     let named = named_in(done_when, Some(id));
     (!named.is_empty()).then(|| {
         let verbs: Vec<String> = named.iter().map(|r| format!("`{}`", r.verb())).collect();
-        let instead: Vec<String> = named.iter().map(|r| r.line(id)).collect();
+        let instead: Vec<String> = named.iter().map(|r| r.line(id, mv_slot)).collect();
         format!(
             "{id}'s done-when needs {}, which its seat is refused: an item that rests on it is not held until someone else runs it — {}",
             verbs.join(", "),
@@ -222,11 +248,11 @@ pub fn named_in(text: &str, own: Option<&str>) -> Vec<Refused> {
 
 /// What `wsp edit --overview` prints when the overview of `own` names a
 /// refused verb, one line per verb, or nothing.
-pub fn warn_order(text: &str, own: Option<&str>) -> Vec<String> {
+pub fn warn_order(text: &str, own: Option<&str>, mv_slot: Option<&str>) -> Vec<String> {
     let id = own.unwrap_or("<row>");
     named_in(text, own)
         .into_iter()
-        .map(|r| format!("this overview names `{}`, which the seat that reads it is refused — {}", r.verb(), r.line(id)))
+        .map(|r| format!("this overview names `{}`, which the seat that reads it is refused — {}", r.verb(), r.line(id, mv_slot)))
         .collect()
 }
 
@@ -423,17 +449,22 @@ mod tests {
     /// instead in the refusals' own words, and is absent when it named none.
     #[test]
     fn the_seat_rule_names_each_refused_verb_with_its_instead() {
-        let rule = seat_rule("m-1", &Refused::ALL).unwrap();
+        let rule = seat_rule("m-1", &Refused::ALL, None).unwrap();
         for r in Refused::ALL {
             assert!(rule.contains(&format!("`{}", r.verb())), "{r:?}: {rule}");
         }
         assert_eq!(rule.matches("Instead:").count(), 3, "{rule}");
         assert!(rule.contains(&steps("m-1")) && rule.contains(crate::legs::GIVEN_BY) && rule.contains("`wsp ask m-1 --person`"), "{rule}");
-        let one = seat_rule("m-1", &[Refused::Mv]).unwrap();
+        let one = seat_rule("m-1", &[Refused::Mv], None).unwrap();
         assert!(one.contains("`wsp mv`") && !one.contains("`wsp add --parent"), "{one}");
-        assert_eq!(seat_rule("m-1", &[]), None);
-        assert_eq!(warn_order("wsp mv x", Some("m-1")).len(), 1);
-        assert!(warn_order("nothing refused here", Some("m-1")).is_empty());
+        assert_eq!(seat_rule("m-1", &[], None), None);
+        // Allowed to a seat: the member is sent there and not to the person.
+        for (slot, to) in [("wsp", "`wsp tell governor:wsp -`"), ("primary", "`wsp tell primary -`")] {
+            let sent = seat_rule("m-1", &[Refused::Mv], Some(slot)).unwrap();
+            assert!(sent.contains(to) && sent.contains("wsp granted mv") && !sent.contains("--person"), "{sent}");
+        }
+        assert_eq!(warn_order("wsp mv x", Some("m-1"), None).len(), 1);
+        assert!(warn_order("nothing refused here", Some("m-1"), None).is_empty());
     }
 
     /// wsp-303's done-when rested on `wsp mv`. Naming two verbs over several
@@ -441,11 +472,11 @@ mod tests {
     #[test]
     fn a_done_when_needing_refused_verbs_is_one_warning() {
         let dw = "- only wsp-302 keeps parent wsp-155, after `wsp mv <id> --parent none`\n- the 86 rows are detached with wsp mv\n- sub-tasks filed with `wsp add --parent`";
-        let said = warn_done_when(dw, "wsp-303").unwrap();
+        let said = warn_done_when(dw, "wsp-303", None).unwrap();
         assert!(!said.contains('\n'), "{said}");
         assert_eq!(said.matches("`wsp mv`").count(), 2, "named once, and once in its instead: {said}");
         assert!(said.contains("`wsp add --parent`, `wsp mv`") && said.contains("`wsp ask wsp-303 --person`"), "{said}");
-        assert_eq!(warn_done_when("- `cargo test packet::` passes", "wsp-303"), None);
+        assert_eq!(warn_done_when("- `cargo test packet::` passes", "wsp-303", None), None);
     }
 
     #[test]

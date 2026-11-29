@@ -156,16 +156,27 @@ work, writes the step as `owed:` `- person: <step>` and drops the ask. The row
 goes to review, wsp logs the step and tells the governor it belongs to the
 list's closing person row, and the step is its own closing row.
 
-**A denied verb, allowed to one seat (wsp-615).** Where the step is `wsp mv`,
-which the person's deny list refuses every agent seat, the person may allow it
-to the seat on the row. The seat asks with `wsp ask <row> --person --wait`, so it
-stays seated; the person runs `wsp grant <row> mv` in a shell of their own and
-answers; the seat runs `wsp granted mv …`. The grant is to that one seat and ends
-when it no longer holds the row. The grant and each call are logged on the row.
-wsp refuses a grant from a seat or an agent's
-process, which guards against habit and not against a process that edits its
-environment; to have Claude Code refuse the call too, add `Bash(wsp grant:*)` to
-your deny list.
+**A denied verb, allowed to one seat (wsp-615).** `wsp mv` is on the person's
+deny list, so every agent seat is refused it. The person may allow it, once and
+ahead of time, to one lead or custodian seat: from a shell of their own,
+`wsp grant mv primary`, or `wsp grant mv <project|list>`. A member whose row
+needs a move then asks that seat, not the person
+(`wsp tell primary -` or `wsp tell governor:<scope> -`), and that seat runs
+`wsp granted mv …`. Nobody else acts, so the row does not wait for the person.
+With no allowance, the member asks the person as before.
+
+- The allowance names the slot, not a pane: a rotation or a respawn keeps it. It
+  stands until `wsp grant mv --end`, or until another slot is named, which
+  replaces it.
+- An empty slot runs nothing. Name a slot that is kept seated, such as the
+  primary or a project's custodian; a list's slot ends with its list.
+- A seat started before `wsp install` wrote the new primary and governor settings
+  does not have the allow rule yet.
+- Every other seat is refused, and each call is logged on the row moved.
+- wsp reads the seat from its own records. It refuses a grant from a seat or an
+  agent's process, which guards against habit and not against a process that edits
+  its environment or takes the slot with `wsp govern`. To have Claude Code refuse
+  the grant too, add `Bash(wsp grant:*)` to your deny list.
 
 ## A done-when that waits on another list's run (wsp-870)
 

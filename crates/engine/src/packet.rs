@@ -180,7 +180,7 @@ pub fn at_spawn(store: &Store, task: Option<&str>, member: bool, full: bool, no_
     if !short_start(Some(&t), member, full, no_packet, kind_short) {
         return None;
     }
-    match build(&t, &tree_root(store, &t)) {
+    match build(&t, &tree_root(store, &t), crate::split::allowed_slot(store, "mv").as_deref()) {
         Ok(text) => Some(text.len() as u64),
         Err(why) => {
             eprintln!("wsp: {} is not started short: {why}", t.id);
@@ -475,14 +475,14 @@ pub fn leg_finish(task: &str, last: bool) -> String {
 /// A leg's packet, printed: the file its order names, read as a `## Packet`
 /// section is (its `file:` lines inlined), with the leg's exit template — a
 /// member's for the last leg, which submits as one (`wsp-617`).
-pub fn build_leg(task: &str, leg: &str, path: &str, root: &Path, last: bool) -> Result<String, String> {
+pub fn build_leg(task: &str, leg: &str, path: &str, root: &Path, last: bool, mv_slot: Option<&str>) -> Result<String, String> {
     let at = if Path::new(path).is_absolute() { PathBuf::from(path) } else { root.join(path) };
     let text = std::fs::read_to_string(&at)
         .map_err(|e| format!("leg {leg}'s `packet: {path}` cannot be read from {}: {e}", util::contract(root)))?;
     let p = parse(&text);
     let kind = if last { crate::exit::Kind::Member } else { crate::exit::Kind::Leg };
     let exit = crate::closing::exit_template(kind, task, &[]);
-    let refused = crate::split::seat_rule(task, &crate::split::named_in(&p.text, Some(task)));
+    let refused = crate::split::seat_rule(task, &crate::split::named_in(&p.text, Some(task)), mv_slot);
     render(&format!("# Packet · {task} · leg {leg}\n"), &p, root, &format!("{task} leg {leg}"), refused.as_deref(), &exit)
 }
 
@@ -493,7 +493,7 @@ pub fn at_leg_spawn(task: &str, leg: &str, order: &str, root: &Path, last: bool,
         return None;
     }
     let path = leg_path(order)?;
-    match build_leg(task, leg, &path, root, last) {
+    match build_leg(task, leg, &path, root, last, None) {
         Ok(text) => Some(text.len() as u64),
         Err(why) => {
             eprintln!("wsp: {task} leg {leg} is not started short: {why}");
@@ -526,7 +526,7 @@ fn inside(path: &str) -> bool {
     !p.is_absolute() && p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-pub fn build(t: &Task, root: &Path) -> Result<String, String> {
+pub fn build(t: &Task, root: &Path, mv_slot: Option<&str>) -> Result<String, String> {
     let Some(mut p) = of(t) else { return Err(format!("{} has no ## {SECTION} section", t.id)) };
     if crate::merge_row::is(t) {
         p.text = format!("{}\n\n{}", p.text, crate::merge_row::RULE.replace("<row>", &t.id)).trim().to_string();
@@ -540,7 +540,7 @@ pub fn build(t: &Task, root: &Path) -> Result<String, String> {
     };
     let exit = crate::closing::exit_template(crate::exit::Kind::Member, &t.id, &crate::cmd_submit::packet_items(t));
     let words = format!("{}\n{}", t.section("Overview").unwrap_or_default(), p.text);
-    let refused = crate::split::seat_rule(&t.id, &crate::split::named_in(&words, Some(&t.id)));
+    let refused = crate::split::seat_rule(&t.id, &crate::split::named_in(&words, Some(&t.id)), mv_slot);
     render(&head, &p, root, &t.id, refused.as_deref(), &exit)
 }
 
@@ -748,7 +748,7 @@ pub fn packet(store: &Store, args: &Args) -> i32 {
             return print_row(store, &mut t, &root, args);
         };
         let last = crate::legs::lasts(&all).first() == Some(&leg);
-        return match build_leg(&t.id, &leg, &path, &root, last) {
+        return match build_leg(&t.id, &leg, &path, &root, last, crate::split::allowed_slot(store, "mv").as_deref()) {
             Ok(text) => {
                 print!("{text}");
                 0
@@ -785,7 +785,7 @@ fn print_row(store: &Store, t: &mut Task, root: &Path, args: &Args) -> i32 {
         }
         eprintln!("wsp: wrote ## {SECTION} on {} — edit it, or `packet: off` to decline", t.id);
     }
-    match build(t, root) {
+    match build(t, root, crate::split::allowed_slot(store, "mv").as_deref()) {
         Ok(text) => {
             print!("{text}");
             0
@@ -890,11 +890,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wsp-packet-test-scope-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
-        let with = build(&row("file: src/a.rs\nverify  cargo test a::"), &dir).unwrap();
+        let with = build(&row("file: src/a.rs\nverify  cargo test a::"), &dir, None).unwrap();
         assert!(with.contains(TEST_SCOPE), "{with}");
         // `wsp-871`: the one case a member runs the whole suite unasked.
         assert!(with.contains("moves or renames a variable, path or env name, run the whole suite before review"), "{with}");
-        let without = build(&row("file: src/a.rs\nSave prints ok."), &dir).unwrap();
+        let without = build(&row("file: src/a.rs\nSave prints ok."), &dir, None).unwrap();
         assert!(!without.contains(TEST_SCOPE), "{without}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -912,12 +912,12 @@ mod tests {
         let planning = |overview: &str| {
             let mut t = row("file: src/a.rs\nBreak the spec down.");
             crate::model::set_section_in(&mut t.body, "Overview", overview);
-            build(&t, &dir).unwrap()
+            build(&t, &dir, None).unwrap()
         };
         let cases = [
             (planning("2. Sub-tasks of this row (`wsp add --parent`), each small enough for one seat."), "`wsp add --parent t-1`", "Instead: commit, then `wsp leg add t-1"),
             (planning("3. Split each phase with `wsp leg add` per piece."), "`wsp leg add <other row>`", "Instead: `wsp ask` a planner"),
-            (build(&row("file: src/a.rs\n- `wsp mv <id> --parent none` for each of the 86."), &dir).unwrap(), "`wsp mv`:", "Instead: `wsp ask t-1 --person`"),
+            (build(&row("file: src/a.rs\n- `wsp mv <id> --parent none` for each of the 86."), &dir, None).unwrap(), "`wsp mv`:", "Instead: `wsp ask t-1 --person`"),
         ];
         for (text, verb, instead) in &cases {
             assert_eq!(text.matches("## Verbs this seat is refused").count(), 1, "{text}");
@@ -931,7 +931,7 @@ mod tests {
         // A leg's seat is its row's, and its packet is read the same way.
         let leg = dir.join("leg.md");
         std::fs::write(&leg, "Detach them with `wsp mv`.\n").unwrap();
-        let text = build_leg("t-1", "a", leg.to_str().unwrap(), &dir, false).unwrap();
+        let text = build_leg("t-1", "a", leg.to_str().unwrap(), &dir, false, None).unwrap();
         assert!(text.contains("## Verbs this seat is refused") && text.contains("`wsp ask t-1 --person`"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -942,12 +942,12 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
         for body in ["file: src/a.rs\nverify  cargo test a::", "file: src/a.rs\nSave prints ok."] {
-            let text = build(&row(body), &dir).unwrap();
+            let text = build(&row(body), &dir, None).unwrap();
             assert_eq!(text.matches(WAIT_RULE).count(), 1, "{text}");
         }
         assert!(WAIT_RULE.contains("never wait on `pgrep -f \"<string>\"`") && WAIT_RULE.contains("wait on a pid"));
         for body in ["file: src/a.rs\nverify  cargo test a::", "file: src/a.rs\nSave prints ok."] {
-            assert_eq!(build(&row(body), &dir).unwrap().matches(KILL_RULE).count(), 1);
+            assert_eq!(build(&row(body), &dir, None).unwrap().matches(KILL_RULE).count(), 1);
         }
         assert!(KILL_RULE.contains("kill by pid, never by a broad pattern"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -958,7 +958,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wsp-packet-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
-        let out = build(&row("file: src/a.rs\nSave prints ok.\ncheck: ./go"), &dir).unwrap();
+        let out = build(&row("file: src/a.rs\nSave prints ok.\ncheck: ./go"), &dir, None).unwrap();
         assert!(out.starts_with("# Packet · t-1 · Add a flag\n"), "{out}");
         assert!(out.contains("Save prints ok.\ncheck: ./go"));
         assert!(out.contains("## src/a.rs\n```\nfn a() {}\n```"));
@@ -979,7 +979,7 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
         let mut t = Task::new("a row", "wsp-9");
         t.body = "## Overview\nMake a.\n\n### Done when\n- a returns 1\n- the test covers it\n\n## Packet\nMake a return 1.\nfile: src/a.rs\n".into();
-        let out = build(&t, &dir).unwrap();
+        let out = build(&t, &dir, None).unwrap();
         let tmpl = crate::closing::exit_template(crate::exit::Kind::Member, "wsp-9", &["a returns 1".into(), "the test covers it".into()]);
         let (words, at, file) = (out.find("Make a return 1.").unwrap(), out.find(&tmpl).expect("the member template"), out.find("## src/a.rs").unwrap());
         assert!(words < at && at < file, "after the brief, before the files: {out}");
@@ -987,7 +987,7 @@ mod tests {
         assert!(out.contains("`wsp submit wsp-9 --dry-run` once"), "{out}");
 
         t.body = "## Overview\nMake a.\n\nDone when:\n- a returns 1\n\n## Packet\nMake a return 1.\n".into();
-        let bare = build(&t, &dir).unwrap();
+        let bare = build(&t, &dir, None).unwrap();
         assert!(bare.ends_with(&crate::closing::exit_template(crate::exit::Kind::Member, "wsp-9", &["a returns 1".into()])), "{bare}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -998,7 +998,7 @@ mod tests {
         let mut t = row("Add the flag.");
         t.set_status(crate::model::Status::Doing);
         t.body.push_str("\n## Log\n- 2026-11-08 sent back: the first gap\n- 2026-11-08 review: fixed it\n- 2026-11-09T07:48:00Z sent back: the verifier blocked at 53f9831: wire the second half\n- 2026-11-09 claimed by pane cpd-9\n");
-        let out = build(&t, &dir).unwrap();
+        let out = build(&t, &dir, None).unwrap();
         let (owed_at, brief_at) = (out.find("## What is owed now").expect(&out), out.find("Add the flag.").unwrap());
         assert!(owed_at < brief_at && out.starts_with("# Packet · t-1 · Add a flag\n"), "{out}");
         assert!(out.contains("not it"), "it says an earlier landed commit is not the work: {out}");
@@ -1010,16 +1010,16 @@ mod tests {
     #[test]
     fn a_row_not_sent_back_or_back_at_review_prints_as_it_always_did() {
         let dir = std::env::temp_dir();
-        let plain = build(&row("Add the flag."), &dir).unwrap();
+        let plain = build(&row("Add the flag."), &dir, None).unwrap();
         let exit = crate::closing::exit_template(crate::exit::Kind::Member, "t-1", &[]);
         assert_eq!(plain, format!("# Packet · t-1 · Add a flag\n\nAdd the flag.\n\n{WAIT_RULE}\n\n{KILL_RULE}\n\n{exit}"));
         let mut t = row("Add the flag.");
         t.body.push_str("\n## Log\n- 2026-11-08 sent back: the first gap\n");
         t.set_status(crate::model::Status::Review);
-        assert_eq!(build(&t, &dir).unwrap(), plain, "answered: at review");
+        assert_eq!(build(&t, &dir, None).unwrap(), plain, "answered: at review");
         t.set_status(crate::model::Status::Doing);
         t.body = t.body.replace("sent back: the first gap", "claimed by pane x");
-        assert_eq!(build(&t, &dir).unwrap(), plain, "doing, never sent back");
+        assert_eq!(build(&t, &dir, None).unwrap(), plain, "doing, never sent back");
     }
 
     #[test]
@@ -1040,9 +1040,9 @@ mod tests {
     #[test]
     fn a_file_that_is_missing_or_outside_the_tree_is_refused_by_name() {
         let dir = std::env::temp_dir();
-        assert!(build(&row("file: no/such.rs\nx"), &dir).unwrap_err().contains("no/such.rs"));
-        assert!(build(&row("file: ../etc/passwd\nx"), &dir).unwrap_err().contains("leaves the tree"));
-        assert!(build(&row("file: /etc/passwd\nx"), &dir).unwrap_err().contains("leaves the tree"));
+        assert!(build(&row("file: no/such.rs\nx"), &dir, None).unwrap_err().contains("no/such.rs"));
+        assert!(build(&row("file: ../etc/passwd\nx"), &dir, None).unwrap_err().contains("leaves the tree"));
+        assert!(build(&row("file: /etc/passwd\nx"), &dir, None).unwrap_err().contains("leaves the tree"));
     }
 
     #[test]
@@ -1050,7 +1050,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wsp-packet-big-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("big.rs"), "x".repeat(CAP)).unwrap();
-        let err = build(&row("file: big.rs\nx"), &dir).unwrap_err();
+        let err = build(&row("file: big.rs\nx"), &dir, None).unwrap_err();
         assert!(err.contains("cap is 16000") && err.contains("big.rs 16000"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1070,7 +1070,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
         std::fs::write(dir.join("change.md"), "Make a return 1.\nfile: src/a.rs\n").unwrap();
-        let mid = build_leg("t-1", "hint", "change.md", &dir, false).unwrap();
+        let mid = build_leg("t-1", "hint", "change.md", &dir, false, None).unwrap();
         assert!(mid.starts_with("# Packet · t-1 · leg hint\n"), "{mid}");
         assert!(mid.contains("Make a return 1.") && mid.contains("## src/a.rs\n```\nfn a() {}\n```"), "{mid}");
         // The leg's exit template, after its words and before its files (`wsp-617`).
@@ -1078,9 +1078,9 @@ mod tests {
         let (words, tmpl, file) = (mid.find("Make a return 1.").unwrap(), mid.find(&exit).expect("the leg template"), mid.find("## src/a.rs").unwrap());
         assert!(words < tmpl && tmpl < file, "{mid}");
         assert!(mid.contains("wsp submit t-1") && mid.contains("closes the leg") && !mid.contains("\ndone-when:\n"), "{mid}");
-        let last = build_leg("t-1", "hint", "change.md", &dir, true).unwrap();
+        let last = build_leg("t-1", "hint", "change.md", &dir, true, None).unwrap();
         assert!(last.contains(&crate::closing::exit_template(crate::exit::Kind::Member, "t-1", &[])), "the last leg submits as a member: {last}");
-        assert!(build_leg("t-1", "hint", "gone.md", &dir, false).unwrap_err().contains("gone.md"));
+        assert!(build_leg("t-1", "hint", "gone.md", &dir, false, None).unwrap_err().contains("gone.md"));
 
         let order = "packet: change.md\n\nthe hint";
         let size = at_leg_spawn("t-1", "hint", order, &dir, false, false, false, true);
@@ -1116,7 +1116,7 @@ mod tests {
     fn a_members_packet_and_its_order_name_one_closing_verb_and_one_exit() {
         let dir = tree("closing", &[("src/a.rs", "pub fn a() {}\n")]);
         let t = retro("Make the size show.", "file: src/a.rs");
-        let packet = build(&t, &dir).unwrap();
+        let packet = build(&t, &dir, None).unwrap();
         assert!(packet.contains("`wsp submit t-1` alone") && packet.contains("## Your exit"), "{packet}");
         assert!(!packet.contains("wsp review"), "{packet}");
         for verified in [true, false] {
@@ -1164,7 +1164,7 @@ mod tests {
         assert!(o.contains(SEARCH_RULE) && !o.contains(NARROW), "{o}");
         assert!(o.contains("search the tree") && o.contains("read only what that search finds") && o.contains("say in your exit"), "{o}");
         assert!(o.contains("`wsp packet t-1`") && o.contains("`wsp submit t-1`") && !o.contains('\n') && o.is_ascii(), "{o}");
-        let printed = build(&missed, &dir).unwrap();
+        let printed = build(&missed, &dir, None).unwrap();
         assert_eq!(printed.matches(SEARCH_RULE).count(), 1, "the print says it too: {printed}");
 
         for right in [
@@ -1176,7 +1176,7 @@ mod tests {
             assert!(!misses_subject(&right, &dir), "{}", right.body);
             let o = order_for(&right, &dir, Flow::of(true));
             assert_eq!(o, order("t-1", Flow::of(true)), "the narrow order: {}", right.body);
-            assert!(!build(&right, &dir).unwrap().contains(SEARCH_RULE));
+            assert!(!build(&right, &dir, None).unwrap().contains(SEARCH_RULE));
         }
 
         assert!(!misses_subject(&retro("Make the size show.", "Make the size show."), &dir), "nothing named, nothing missed");
@@ -1212,12 +1212,12 @@ mod tests {
         assert!(misses_subject(&missed, &dir));
         let o = order_for(&missed, &dir, Flow::of(true));
         assert!(o.contains(SEARCH_RULE) && !o.contains(NARROW), "{o}");
-        assert_eq!(build(&missed, &dir).unwrap().matches(SEARCH_RULE).count(), 1);
+        assert_eq!(build(&missed, &dir, None).unwrap().matches(SEARCH_RULE).count(), 1);
 
         let right = row("src/wallbuckets.rs (named), src/cycle.rs (identifier)");
         assert!(!misses_subject(&right, &dir));
         assert_eq!(order_for(&right, &dir, Flow::of(true)), order("t-1", Flow::of(true)));
-        assert!(!build(&right, &dir).unwrap().contains(SEARCH_RULE));
+        assert!(!build(&right, &dir, None).unwrap().contains(SEARCH_RULE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1260,17 +1260,17 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         assert!(misses_subject(&missed, &dir), "`running` and `finish` are in src/cycle.rs; wall_buckets is not");
         let o = order_for(&missed, &dir, Flow::of(true));
         assert!(o.contains(SEARCH_RULE) && !o.contains(NARROW), "{o}");
-        assert_eq!(build(&missed, &dir).unwrap().matches(SEARCH_RULE).count(), 1);
+        assert_eq!(build(&missed, &dir, None).unwrap().matches(SEARCH_RULE).count(), 1);
 
         let half = row("src/cycle.rs (identifier), src/wallbuckets.rs (named)");
         assert!(misses_subject(&half, &dir), "wall_buckets is held; legs_running_seconds is in none of them");
         assert!(order_for(&half, &dir, Flow::of(true)).contains(SEARCH_RULE));
-        assert_eq!(build(&half, &dir).unwrap().matches(SEARCH_RULE).count(), 1);
+        assert_eq!(build(&half, &dir, None).unwrap().matches(SEARCH_RULE).count(), 1);
 
         let right = row("src/cycle.rs (identifier), src/wallbuckets.rs (named), src/legs.rs (identifier)");
         assert!(!misses_subject(&right, &dir));
         assert_eq!(order_for(&right, &dir, Flow::of(true)), order("wsp-016", Flow::of(true)));
-        assert!(!build(&right, &dir).unwrap().contains(SEARCH_RULE));
+        assert!(!build(&right, &dir, None).unwrap().contains(SEARCH_RULE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1401,9 +1401,9 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
     fn a_merge_rows_packet_and_order_ask_its_decisions_first() {
         let mut t = row("Merge it.\nfile: src/a.rs");
         let dir = tree("merge", &[("src/a.rs", "pub fn a() {}\n")]);
-        assert!(!build(&t, &dir).unwrap().contains(crate::merge_row::RULE.lines().next().unwrap()));
+        assert!(!build(&t, &dir, None).unwrap().contains(crate::merge_row::RULE.lines().next().unwrap()));
         t.title = "Merge origin/master into the trunk".into();
-        let printed = build(&t, &dir).unwrap();
+        let printed = build(&t, &dir, None).unwrap();
         assert!(printed.contains("## A merge row: decisions first") && printed.contains("wsp ask t-1 --person"), "{printed}");
         let o = order_for(&t, &dir, Flow::of(true));
         assert!(o.contains(crate::merge_row::ORDER) && !o.contains(NARROW) && !o.contains('\n') && o.is_ascii(), "{o}");
@@ -1419,7 +1419,7 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         let written = t.section(SECTION).expect("written into the row, where a person can edit it");
         assert!(written.contains("file: src/a.rs") && written.contains("CONTEXT PACK  pj@abc"), "{written}");
         assert!(written.contains("verify  cargo test a::"), "the pack named no test, so the first file's tests are: {written}");
-        let printed = build(&t, &tree_root(&store, &t)).unwrap();
+        let printed = build(&t, &tree_root(&store, &t), None).unwrap();
         assert_eq!(bytes as usize, printed.len(), "the size recorded is the size the agent is handed");
         assert!(printed.contains("pub fn a() {}") && printed.len() <= CAP);
     }
@@ -1514,7 +1514,7 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         assert!(written.find("file: src/a.rs").unwrap() < written.find("file: src/b.rs").unwrap(), "the order's file leads: {written}");
         assert!(written.contains("found the size is computed in a.rs"), "the earlier leg's account: {written}");
         assert!(written.contains("Show the packet size") || written.contains("pj-001"), "the row: {written}");
-        let printed = build_leg("pj-001", "edit", &path, &repo, true).unwrap();
+        let printed = build_leg("pj-001", "edit", &path, &repo, true, None).unwrap();
         assert_eq!(at_leg_spawn("pj-001", "edit", &order, &repo, true, false, false, true), Some(printed.len() as u64));
         assert!(printed.contains("pub fn a() {}") && printed.contains("wsp submit pj-001"), "{printed}");
         let again = edit_order(&store);
@@ -1570,7 +1570,7 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         let bytes = spawn(&store, false, false).expect("an authored packet starts short");
         let t = store.find_task("pj-001").unwrap();
         assert_eq!(t.section(SECTION).unwrap().trim(), "Do it.\nfile: src/a.rs");
-        assert_eq!(bytes as usize, build(&t, &tree_root(&store, &t)).unwrap().len());
+        assert_eq!(bytes as usize, build(&t, &tree_root(&store, &t), None).unwrap().len());
     }
 
     #[test]
@@ -1590,7 +1590,7 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         let t = store.find_task("pj-001").unwrap();
         let written = t.section(SECTION).expect("written into the row");
         assert!(!written.contains("file:"), "{written}");
-        let printed = build(&t, &tree_root(&store, &t)).unwrap();
+        let printed = build(&t, &tree_root(&store, &t), None).unwrap();
         assert_eq!(bytes as usize, printed.len());
         assert!(printed.contains("Show the size in"), "the packet the agent is handed holds the overview: {printed}");
     }

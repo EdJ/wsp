@@ -2423,7 +2423,7 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
         if let Some(line) = crate::check::review_hint(store, &t) {
             eprintln!("  {}", p.yellow(&line));
         }
-        if let Some(line) = done_when_refused(&t) {
+        if let Some(line) = done_when_refused(&t, crate::split::allowed_slot(store, "mv").as_deref()) {
             eprintln!("  {}", p.yellow(&line));
         }
     }
@@ -2434,8 +2434,8 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
 /// refused (`wsp-312`): wsp-303's rested on `wsp mv`, and the seat could only
 /// ask and hold. A warning and never a refusal: the item may be the person's
 /// to finish, and the verifier reads the exit's `not held:` for it.
-fn done_when_refused(t: &Task) -> Option<String> {
-    crate::split::warn_done_when(&done_when_of(t), &t.id)
+fn done_when_refused(t: &Task, mv_slot: Option<&str>) -> Option<String> {
+    crate::split::warn_done_when(&done_when_of(t), &t.id, mv_slot)
 }
 
 /// The row's done-when: its `## Done when`, or the overview from the line that
@@ -3968,7 +3968,7 @@ pub fn edit_prose(store: &Store, args: &Args, item: Prose) -> i32 {
         crate::log::append_to_body(&mut body, "decisions edited by hand");
     }
 
-    let refused = overview_names_refused(item.what, &item.id, one, &body);
+    let refused = overview_names_refused(item.what, &item.id, one, &body, crate::split::allowed_slot(store, "mv").as_deref());
 
     let saved = match item.what {
         "project" => store.project(&item.id).map(|mut p| {
@@ -4036,12 +4036,12 @@ pub fn edit_prose(store: &Store, args: &Args, item: Prose) -> i32 {
 /// seat reads, so it is said while its author is here. Only when the edit could
 /// reach `## Overview`. A worklist's overview is read by no one row's seat, and
 /// a project's is no order.
-fn overview_names_refused(what: &str, id: &str, one: Option<&str>, body: &str) -> Vec<String> {
+fn overview_names_refused(what: &str, id: &str, one: Option<&str>, body: &str, mv_slot: Option<&str>) -> Vec<String> {
     if what == "project" || one.is_some_and(|sec| sec != "Overview") {
         return Vec::new();
     }
     let own = (what != "worklist").then_some(id);
-    crate::split::warn_order(&crate::model::section_of(body, "Overview").unwrap_or_default(), own)
+    crate::split::warn_order(&crate::model::section_of(body, "Overview").unwrap_or_default(), own, mv_slot)
 }
 
 fn launch_editor(path: &std::path::Path) -> i32 {
@@ -6205,7 +6205,7 @@ pub mod tests {
         let t = store.find_task("m-1").unwrap();
         assert_eq!(t.status(), Status::Doing);
         assert!(t.section("Log").unwrap_or_default().contains(&format!("sent back: {words}")));
-        let out = crate::packet::build(&t, &std::env::temp_dir()).unwrap();
+        let out = crate::packet::build(&t, &std::env::temp_dir(), None).unwrap();
         assert!(out.find(words).expect(&out) < out.find("Wire the first half.").unwrap(), "the next seat reads the words first: {out}");
     }
 
@@ -6759,14 +6759,14 @@ pub mod tests {
     fn a_done_when_that_needs_a_refused_verb_is_warned_about_once_at_review() {
         let mut t = Task::new("detach the spec rows", "wsp-303");
         t.body = "## Overview\nThe rows were filed with `wsp add --parent`.\n\n## Done when\n- `wsp mv <id> --parent none` ran for each of the 86\n- wsp mv left wsp-302 alone\n".into();
-        let said = done_when_refused(&t).expect("warned");
+        let said = done_when_refused(&t, None).expect("warned");
         assert!(!said.contains('\n') && said.contains("needs `wsp mv`,") && !said.contains("`wsp add --parent"), "{said}");
         // The same done-when inside the overview, as most rows write it.
         t.body = "## Overview\nThe rows were filed with `wsp add --parent`.\n\n### Done when\n- the 86 are detached with `wsp mv`\n".into();
-        let said = done_when_refused(&t).expect("warned");
+        let said = done_when_refused(&t, None).expect("warned");
         assert!(said.contains("needs `wsp mv`,") && !said.contains("`wsp add --parent"), "{said}");
         t.body = "## Overview\nUse `wsp mv` if you must.\n\n## Done when\n`cargo test packet::` passes.\n".into();
-        assert_eq!(done_when_refused(&t), None);
+        assert_eq!(done_when_refused(&t, None), None);
     }
 
     /// wsp-154's overview told its own seat to `wsp add --parent`, and wsp-303's
@@ -6777,15 +6777,15 @@ pub mod tests {
     #[test]
     fn an_overview_that_tells_its_seat_a_refused_verb_is_said_when_it_is_written() {
         let body = "## Overview\n2. Sub-tasks of this row (`wsp add --parent`).\n- `wsp mv <id> --parent none` for each of the 86.\n\n## Details\nx\n";
-        let said = overview_names_refused("task", "wsp-154", Some("Overview"), body);
+        let said = overview_names_refused("task", "wsp-154", Some("Overview"), body, None);
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("`wsp add --parent`") && said[0].contains("wsp leg add wsp-154"), "{}", said[0]);
         assert!(said[1].contains("`wsp mv`") && said[1].contains("`wsp ask wsp-154 --person`"), "{}", said[1]);
-        assert_eq!(overview_names_refused("task", "wsp-154", None, body).len(), 2, "the whole body reaches Overview");
-        assert!(overview_names_refused("task", "wsp-154", Some("Details"), body).is_empty());
-        assert!(overview_names_refused("project", "wsp", None, body).is_empty());
-        assert_eq!(overview_names_refused("worklist", "spec-breakdown", None, body).len(), 2);
-        assert!(overview_names_refused("task", "wsp-154", Some("Overview"), "## Overview\nMake a.\n").is_empty());
+        assert_eq!(overview_names_refused("task", "wsp-154", None, body, None).len(), 2, "the whole body reaches Overview");
+        assert!(overview_names_refused("task", "wsp-154", Some("Details"), body, None).is_empty());
+        assert!(overview_names_refused("project", "wsp", None, body, None).is_empty());
+        assert_eq!(overview_names_refused("worklist", "spec-breakdown", None, body, None).len(), 2);
+        assert!(overview_names_refused("task", "wsp-154", Some("Overview"), "## Overview\nMake a.\n", None).is_empty());
     }
 
     /// `compounding-220`: the packet generated for the second seat of a
@@ -6805,7 +6805,7 @@ pub mod tests {
         assert_eq!(reseated().len(), 1, "a second seat is started");
 
         let t = store.find_task("m-1").unwrap();
-        let out = crate::packet::build(&t, &std::env::temp_dir()).unwrap();
+        let out = crate::packet::build(&t, &std::env::temp_dir(), None).unwrap();
         let (owed, original) = (out.find("the second half is what is owed").expect(&out), out.find("Wire the first half.").unwrap());
         assert!(owed < original, "the reason comes first: {out}");
         assert!(crate::packet::at_spawn(&store, Some("m-1"), true, false, false, true).is_some_and(|n| n as usize == out.len()));
