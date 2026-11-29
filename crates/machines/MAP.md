@@ -6,11 +6,11 @@ else, and does no IO and reads no clock (`tests/layering.rs`). The hub's identit
 the old in-tree hub: they are the hub's, in its own repository. Step 2 brings the orders machine (wsp-118); seats,
 rows and lists come with steps 3 and 4. wsp-server composes `Orders` with its `Mirror` (wsp-121); wsp-engine's
 `agent_mandate` calls `mandate::decide` (wsp-654); the agent seat's door (wsp-649) calls `mandate::may_do` and
-`mandate::may_read` (wsp-647).
+`mandate::may_read` (wsp-647). wsp-server composes `Knowledge` beside them (wsp-662).
 
 ## Holds
 
-- `src/lib.rs` — the modules, and the re-exports `Orders`, `ATTEMPTS`
+- `src/lib.rs` — the modules, and the re-exports `Knowledge`, `Orders`, `ATTEMPTS`
 - `src/mandate.rs` — the agent mandate's own guards (wsp-654): `mandate::decide(held, workspace_of, cmd, by)` for
   `mandate.set` (only `person:<user>`, for their own; a `seen` that is not the held `rev` is `conflict { current }`;
   the next `rev` minted by `next_rev`) and `share.mark` (only that person, on a row or note of the private
@@ -28,6 +28,15 @@ rows and lists come with steps 3 and 4. wsp-server composes `Orders` with its `M
 - `tests/agent_rule.rs` — every command of the contract under the empty and a full mandate, allowed or refused with
   its exact `why` (exhaustive over `Command`, so a new verb does not compile there without its line), a verb with
   no line refused, `ask.withdraw` on its own message only, and every read case in a second table
+- `src/knowledge.rs` — `Knowledge` (wsp-662): who may set a scope's knowledge repo and who moves its head, the
+  table in its module docs. `knowledge.repo.set` from the scope's owner (a person for `private`; an active hub
+  admin for `shared:<name>`, standing for the group's lead, which multiplayer has not built, and for `org`), else
+  `illegal { knowledge_repo, "not_owner" }` (`NOT_OWNER`); `knowledge.moved` from `wsp:<instance>` alone, else
+  `illegal { knowledge_repo, "not_instance" }` (`NOT_INSTANCE`), and `not_found` with no repo; blank root or head
+  `invalid`; the same root or head again an empty decision. `evolve` folds both into `State::knowledge`; a new
+  root clears the head. `Knowledge::owns` and `Knowledge::owner` for a server's routing and reads
+- `tests/knowledge_guards.rs` — one case per row of that table: each legal command's one event and its fold, each
+  refusal exact and drafting nothing, each repeat drafting nothing
 - `src/orders.rs` — `Orders`, 3.1's machine: `Orders::owns(&Command)` (the seven `order.*` verbs, so a server
   routes them), `decide` with the table in its module docs, and `evolve`, which folds the `order.*` events and
   `lease.taken`/`lease.released` (`order.deliver`'s guard reads the lease). `ATTEMPTS` (3), the counted refusals

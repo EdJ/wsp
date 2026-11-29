@@ -12,8 +12,13 @@
 //! agent's rule, what `agent:<user>` may do and read under it (wsp-647): pure
 //! functions rather than a `Domain`, since the mandate lives on its person's
 //! wsp and in no `State`.
+//!
+//! [`knowledge::Knowledge`] decides who sets a scope's knowledge repo and who
+//! moves its head (wsp-662): the scope's owner, and the instance.
 
+pub mod knowledge;
 pub mod mandate;
 pub mod orders;
 
+pub use knowledge::Knowledge;
 pub use orders::{Orders, ATTEMPTS};
