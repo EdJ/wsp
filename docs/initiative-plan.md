@@ -76,6 +76,8 @@ goes through `wsp`; read `wsp help` for a verb you are not sure of.
   behind it is cheap to revert: `Default: go …` or `Default: stop …`, with the
   figure that decides it. The barrier's check takes it, and wsp tells the person
   (docs/worklists.md). Write none on a list's last gate: it is not taken there.
+- A step only the person can do is its own manual closing row, and a list whose
+  later work needs it is split there (wsp-091): see docs/worklists.md.
 - Make the lists with `wsp worklist new <slug> "title" --initiative <id>`,
   one list per repository where that helps, and fill them with
   `wsp worklist add <slug> <row>…` — one call is one group, run in order;

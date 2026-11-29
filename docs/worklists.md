@@ -140,6 +140,22 @@ a member that did not hold still holds the barrier. A `manual` group whose stop
 states a default, and is not the last, gets a check agent even where the stop
 names the person.
 
+## A step only the person can do (wsp-920)
+
+A run, a click, an install: a step, not a decision.
+
+**At planning.** A step only the person can do is its own row, in a `--agent
+manual` group closing the list, never part of a row a seat works. Where other
+work needs the step done first, cut the list there (wsp-091): the first list
+ends at the person's step, and the second waits on it (`wsp worklist after`) and
+is started once the step is done.
+
+**At a member's exit.** The step is owed, not asked: a `person:` ask is a
+decision and holds the row until it is answered. The member does the seat's own
+work, writes the step as `owed:` `- person: <step>` and drops the ask. The row
+goes to review, wsp logs the step and tells the governor it belongs to the
+list's closing person row, and the step is its own closing row.
+
 ## A done-when that waits on another list's run (wsp-870)
 
 An item such as "the next check of <row> ends with no exit 143" is shown by
