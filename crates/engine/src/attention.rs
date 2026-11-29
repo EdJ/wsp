@@ -647,7 +647,7 @@ pub fn needs_you(store: &Store) -> Vec<Value> {
     let mut out: Vec<(i64, String, Value)> = Vec::new();
     for (id, rec) in hub_box(store, HubBox::Received) {
         let f = HubFacts::of(&rec);
-        if agent_user(&rec).is_none() || !matches!(f.leg, Leg::Queued | Leg::Shown) {
+        if agent_user(&rec).is_none() || !matches!(f.leg, Leg::Queued | Leg::Shown) || crate::cmd_message::is_muted(&rec) {
             continue;
         }
         let at = rec.get("at").and_then(|a| a.as_i64()).unwrap_or(0);

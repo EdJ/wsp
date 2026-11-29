@@ -11,7 +11,7 @@ pub(crate) use wsp_trees::{at_stop, check_tree, cmd_checkout, cmd_verify, gc, gr
 pub(crate) use wsp_engine::{addon, address, affected, after, artefact, attempt, attention, auto_close, barrier, barrier_replay, barrier_run, build_output, by_merge, check, classify, closing, cmd_initiative, cmd_mandate, cmd_message, cmd_migrate, cmd_submit, cmd_task, cmd_whoami, cmd_worklist, cold, cycle, deliver, did, disk, door, duplicate, ending, exit, fold, follow_up, history, hold, hold_close, inner, leg_seat, leg_tree, legs, list_sweep, liveness, local_trust, mirror, orders, outputs, owed, packet, packet_gen, pickup, piece_close, piece_seat, pieces, record_workspace, refusals, repair, retro_yours, room, scope, scratch, size_check, split, stage, stand_down, starts, stepping, stuck, tell_log, untaken, verification, verifier_packet, waiting, waits, worklist};
 pub(crate) use wsp_seats::{agent_commands, cmd_agent, cmd_attend, cmd_brief, cmd_govern, cmd_install, cmd_machine, cmd_project, cmd_resume, cmd_role, cmd_sandbox, cmd_spawn, cmd_stamp, cmd_watch, kind_attention, kind_data, memory, wake};
 // The shared-work add-on, in its own crate (neither the engine nor the seats name it); re-exported at the old paths.
-pub(crate) use wsp_spoke::{cmd_allocate, cmd_hub, cmd_login, cmd_publish, hub_cache, hub_journal, hub_lease, hub_members, hub_switch, hub_sync, reconcile, spoke};
+pub(crate) use wsp_spoke::{cmd_allocate, cmd_hub, cmd_login, cmd_publish, cmd_safeguards, hub_cache, hub_journal, hub_lease, hub_members, hub_switch, hub_sync, reconcile, spoke};
 mod base;
 pub(crate) use wsp_base::{choices, input, risk, util};
 pub(crate) use wsp_store::{agent_kind, caption, checks, decisions, governors, lands, lapse, lease, log, message, model, resolve, sharing, store, tags, verbs};
@@ -577,6 +577,11 @@ fn main() {
         None => {}
     }
 
+    // `wsp block @name` and `wsp report <message> "why"` are the person's
+    // safeguards on the hub (wsp-996), not core's `block` and hook `report`.
+    if let Some(code) = cmd_safeguards::intercept(&store, &args) {
+        wsp_base::calls::exit(misheard(&args, code));
+    }
     // `review` and `block` typed in a piece's seat end or block the piece, never the row.
     if let Some(code) = cmd_piece::from_a_piece(&store, &args) {
         wsp_base::calls::exit(misheard(&args, code));

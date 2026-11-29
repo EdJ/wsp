@@ -488,10 +488,13 @@ pub fn hub(store: &Store, args: &Args) -> i32 {
         Some("status") if args.rest.len() == 1 => {}
         // This spoke's own switch.
         Some(word @ ("enable" | "disable")) if args.rest.len() == 1 => return crate::cmd_hub::switch(store, args, word),
-        // The admin verbs (wsp-163): state, stats, user, token, workspace, member, lease, events.
-        Some("state" | "stats" | "user" | "token" | "workspace" | "member" | "lease" | "events") => return crate::cmd_hub::run(store, args),
+        // The admin verbs (wsp-163): state, stats, user, token, workspace, member, lease, events; and the
+        // messaging safeguards (wsp-996): reports, purge-messages (and `user mute-messaging`).
+        Some("state" | "stats" | "user" | "token" | "workspace" | "member" | "lease" | "events" | "reports" | "purge-messages") => {
+            return crate::cmd_hub::run(store, args)
+        }
         _ => {
-            eprintln!("usage: wsp hub status [--json] | enable | disable | state | stats | user … | token … | workspace … | member … | lease ls | events (wsp help)");
+            eprintln!("usage: wsp hub status [--json] | enable | disable | state | stats | user … | token … | workspace … | member … | lease ls | events | reports | purge-messages <user> (wsp help)");
             return 2;
         }
     }

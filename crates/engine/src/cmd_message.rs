@@ -3103,7 +3103,8 @@ pub fn hub_sender(m: &crate::addon::Incoming) -> wsp_store_contract::Principal {
 /// its address now (the hub keeps it queued). A record [`note_listed`] kept
 /// is not told before: it is replaced by the told one.
 pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::Hand) -> Result<bool, String> {
-    if told_here(store, &m.id) {
+    // Told already, or kept muted (wsp-988): a muted message is never told.
+    if told_here(store, &m.id) || received(store, &m.id).is_some_and(|r| is_muted(&r)) {
         return Ok(false);
     }
     if for_the_person(m) {
@@ -3188,6 +3189,42 @@ pub fn queue_unanswered(store: &Store, now: i64, bound: i64, queue: &Queue) -> V
         }
     }
     moved
+}
+
+/// Keep a message from a sender this user muted (the hub marks it `muted`,
+/// wsp-988) in the inbox, telling no one: no seat is typed into, nothing is
+/// in the person's Needs you or the agent's `wsp pending`, and nothing asks
+/// for attention. It is recorded, `muted: true`, for `wsp ask <id>` and a
+/// report (`wsp report`) to read. A message held here already (told before the
+/// mute, or listed) is only marked. Whether a record was added.
+pub fn keep_muted(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<bool> {
+    store.locked(|| {
+        let mut all = inbox(store);
+        if let Some(record) = all.get_mut(&m.id) {
+            if record.get("muted").and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(false);
+            }
+            if let Some(o) = record.as_object_mut() {
+                o.insert("muted".into(), serde_json::json!(true));
+            }
+            write_box(store, HubBox::Received, all)?;
+            return Ok(false);
+        }
+        let mut record = serde_json::json!({
+            "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user,
+            "text": m.text, "re": m.re, "listed": true, "muted": true, "at": crate::util::epoch_secs(),
+        });
+        HubFacts::of_message(m).put(&mut record);
+        all.insert(m.id.clone(), record);
+        write_box(store, HubBox::Received, all)?;
+        crate::store::log_line(store, &format!("kept {} from {} muted: nobody told", m.id, m.from_user));
+        Ok(true)
+    })
+}
+
+/// Whether a received record is from a sender this user muted ([`keep_muted`]).
+pub fn is_muted(record: &serde_json::Value) -> bool {
+    record.get("muted").and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// Whether `m` is for this user's own person (`person:<user>`): what the hub
@@ -3777,7 +3814,7 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
     };
     let waiting: Vec<(String, serde_json::Value)> = by_at(hub_box(store, HubBox::Received))
         .into_iter()
-        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && wants.contains(&HubFacts::of(r).leg))
+        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && wants.contains(&HubFacts::of(r).leg) && !is_muted(r))
         .collect();
     // What is listed here is read: the person has been shown each one still
     // queued. The lines below print the record as it was read.

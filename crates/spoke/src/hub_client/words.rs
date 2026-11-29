@@ -90,7 +90,35 @@ pub fn failure(f: &Failure) -> String {
     if let Some(r) = &f.refusal {
         return refusal(r, &f.text);
     }
+    if f.code == Code::RateLimited {
+        return rate_limited(f);
+    }
     coded(f.code, &f.text)
+}
+
+/// A send refused past a per-sender limit (wsp-989), in a sentence that says
+/// when the sender may send again: the hub's own sentence where it gave one
+/// (it names the limit and the time), else the limit and the wait from its
+/// `rate_limited` fields. A hub's sentence that says no time has the wait
+/// added.
+pub fn rate_limited(f: &Failure) -> String {
+    let again = match &f.rate_limited {
+        Some(r) if r.retry_after > 0 => Some(format!("send again in {}s", r.retry_after)),
+        // The queue's share: no clock frees it; the receiver's take does.
+        Some(_) => Some("send again once the receiver has taken some of what you queued".to_string()),
+        None => None,
+    };
+    let limit = f.rate_limited.as_ref().map(|r| {
+        let name = serde_json::to_value(r.limit).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "unknown".into());
+        format!("max_{name} {}", r.max)
+    });
+    let text = f.text.trim();
+    match (text.is_empty(), again) {
+        (false, Some(a)) if !text.contains("again") => format!("rate_limited: {text}; {a}"),
+        (false, _) => format!("rate_limited: {text}"),
+        (true, Some(a)) => format!("rate_limited: past the hub's per-sender limit ({}): {a}", limit.unwrap_or_default()),
+        (true, None) => "rate_limited: past the hub's per-sender limit".to_string(),
+    }
 }
 
 /// A hello or login the hub refused, in a sentence.
@@ -152,5 +180,20 @@ mod tests {
         assert_eq!(failure(&f), "the hub does not run this verb: hub.lease.drop");
         assert_eq!(code(Code::TooOld), "too_old");
         assert_eq!(refused(&Refused { code: Code::Unauthorised, text: "the token names nobody".into() }), "the hub does not take this login: the token names nobody");
+    }
+
+    #[test]
+    fn a_rate_limited_send_says_when_a_send_may_pass_again() {
+        use wsp_hub_protocol::{Limit, RateLimited};
+        let limited = |text: &str, retry_after: u64, limit: Limit| Failure {
+            rate_limited: Some(RateLimited { retry_after, limit, max: 2 }),
+            ..Failure::new(Code::RateLimited, text)
+        };
+        let hub = "jesper to ed: 2 messages in the last hour (max_per_sender_hour 2): send again in 3590s, at 2026-11-29T12:00:00Z";
+        assert_eq!(failure(&limited(hub, 3590, Limit::PerSenderHour)), format!("rate_limited: {hub}"), "the hub's sentence, which says when");
+        assert_eq!(failure(&limited("jesper to ed: too many", 60, Limit::PerSenderDay)), "rate_limited: jesper to ed: too many; send again in 60s");
+        assert_eq!(failure(&limited("", 60, Limit::PerSenderHour)), "rate_limited: past the hub's per-sender limit (max_per_sender_hour 2): send again in 60s");
+        assert!(failure(&limited("", 0, Limit::QueueShare)).ends_with("send again once the receiver has taken some of what you queued"));
+        assert_eq!(code(Code::RateLimited), "rate_limited");
     }
 }

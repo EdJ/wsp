@@ -1,12 +1,13 @@
 //! `wsp-spoke`: the shared-work add-on, the hub's spoke side (`docs/components.md`). It logs in to a shared hub and
 //! syncs shared work, and plugs into core wsp through `wsp_engine::addon::SharedWork` (`spoke::Spoke`). Core
 //! never names this crate; the root installs it (`addon::install`) and registers its verbs (`cmd_login`,
-//! `cmd_hub`, `cmd_publish`, `cmd_allocate`).
+//! `cmd_hub`, `cmd_publish`, `cmd_allocate`, `cmd_safeguards`).
 
 pub mod cmd_allocate;
 pub mod cmd_hub;
 pub mod cmd_login;
 pub mod cmd_publish;
+pub mod cmd_safeguards;
 // After a `stale` (wsp-176): the merge, and the push and stale glue; called by the sync worker (wsp-464, wsp-469).
 #[allow(dead_code)]
 pub mod hub_cache;

@@ -44,6 +44,29 @@ impl Spoke {
             s.retain(|l| !l.starts_with(prefix));
         }
     }
+
+    /// This user's agent usage for the day on the hub (wsp-995's
+    /// `agent.usage`), counted per person across every machine of theirs:
+    /// `turns` and `spend_micros` added and the totals after the add answered,
+    /// with the hub's caps; `0, 0` only reads them (`agent.usage.read`), adding
+    /// nothing. What wsp-990's `SharedWork::agent_usage` answers on a spoke.
+    /// Refused with no login, and while the connection is switched off (the
+    /// caller counts locally then, so a hub that is away never lifts a cap).
+    pub fn hub_agent_usage(&self, store: &Store, turns: u64, spend_micros: u64) -> Result<wsp_hub_protocol::AgentUsage, String> {
+        if !logged_in() {
+            return Err(wsp_engine::addon::NOT_LOGGED_IN.into());
+        }
+        if hub_switch::off(store) {
+            return Err(off_said("the agent's usage is not counted on the hub"));
+        }
+        let home = home().ok_or("no HOME, so no hub login")?;
+        let mut c = hub_sync::dial(&home)?;
+        match (turns, spend_micros) {
+            (0, 0) => c.agent_usage_read(),
+            _ => c.agent_usage(turns, spend_micros),
+        }
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// The home the login is under (`$WSP_HUB_HOME`, else `$HOME`).

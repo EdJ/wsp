@@ -472,10 +472,69 @@ pub fn info_lines(info: Option<&wsp_hub_protocol::HubInfo>) -> Vec<String> {
             None => "login       none: an admin issues every token".into(),
         },
     ];
+    lines.extend(limits_line(q));
     for u in &i.usage {
         lines.push(format!("usage       {}: {} B of {}, {} ref(s) of {}", u.workspace.0.strip_prefix("shared:").unwrap_or(&u.workspace.0), u.bytes, q.max_workspace_bytes, u.refs, q.max_refs_per_workspace));
     }
     lines
+}
+
+/// The per-sender limits and the agent caps `hub.info` gives (wsp-989, wsp-995),
+/// as one line, each one the hub does not say left out; none at all where it
+/// says none of them (a hub older than them), so `wsp hub state` reads as it did.
+pub fn limits_line(q: &wsp_hub_protocol::HubQuotas) -> Option<String> {
+    let mut sender = Vec::new();
+    if let Some(n) = q.max_per_sender_hour {
+        sender.push(format!("{n} an hour"));
+    }
+    if let Some(n) = q.max_per_sender_day {
+        sender.push(format!("{n} a day"));
+    }
+    if let Some(n) = q.max_queue_share {
+        sender.push(format!("{n}% of a queue"));
+    }
+    let mut agent = Vec::new();
+    if let Some(n) = q.max_agent_turns_day {
+        agent.push(format!("{n} turns"));
+    }
+    if let Some(n) = q.max_agent_spend_day {
+        agent.push(format!("{n} spend_micros"));
+    }
+    let mut parts = Vec::new();
+    if !sender.is_empty() {
+        parts.push(format!("messages from one person to another: {}", sender.join(", ")));
+    }
+    if !agent.is_empty() {
+        parts.push(format!("a person's agent a day: {}", agent.join(", ")));
+    }
+    (!parts.is_empty()).then(|| format!("limits      {}", parts.join("; ")))
+}
+
+/// `hub.reports` as lines, oldest first: each report's id and time, who
+/// reported which message, from whom (the hub's stamp) to which address, why,
+/// and the message's words.
+pub fn reports_lines(reports: &[wsp_hub_protocol::Report]) -> Vec<String> {
+    if reports.is_empty() {
+        return vec!["no reports".into()];
+    }
+    reports
+        .iter()
+        .map(|r| {
+            let m = &r.message;
+            let from = m.by.clone().unwrap_or_else(|| Principal::Person(m.from_user.clone()));
+            format!(
+                "{}  {}  {} reported {} from {} to {}: {} · {}",
+                r.id,
+                iso(r.at),
+                r.reporter.0,
+                m.id,
+                wsp_engine::sender::line(&from),
+                m.to,
+                wsp_engine::cmd_message::quoted(&r.why),
+                wsp_engine::cmd_message::quoted(m.text.trim_end()),
+            )
+        })
+        .collect()
 }
 
 /// `hub.stats` as a short table: when the hub started, its connections
@@ -526,6 +585,48 @@ mod tests {
             workspace: ws.map_or(WorkspaceId::Private, |w| WorkspaceId::Shared(SharedName(w.into()))),
             payload,
         }
+    }
+
+    /// `hub.info` as a hub older than the per-sender limits answers it: no
+    /// `max_per_sender_*`, `max_queue_share` or agent caps.
+    fn older_info() -> Value {
+        json!({
+            "version": "0.1.0", "protocol": 1, "server": "wsp-hub", "event_days": 90, "lease_secs": 604800, "sweep_secs": 60,
+            "max_connections": 512, "max_connections_per_peer": 64,
+            "quotas": {
+                "max_object_bytes": 8388608, "max_objects_per_put": 65536, "max_workspace_bytes": 2147483648u64, "max_message_bytes": 65536,
+                "max_queue": 1000, "max_login_tokens": 5, "max_refs_per_workspace": 10000, "max_id_advance": 10000
+            },
+            "usage": [{ "workspace": "shared:mp", "bytes": 10, "refs": 2 }]
+        })
+    }
+
+    /// wsp-996's done-when: `wsp hub state`'s lines for a hub that reports no
+    /// limits are what they were, word for word; one that reports them adds
+    /// one line, `limits`, before the usage.
+    #[test]
+    fn hub_state_says_the_limits_only_where_the_hub_reports_them() {
+        let older: wsp_hub_protocol::HubInfo = serde_json::from_value(older_info()).unwrap();
+        assert_eq!(
+            info_lines(Some(&older)),
+            vec![
+                "build       0.1.0 (protocol 1)".to_string(),
+                "kept        events 90 day(s); a lease runs 604800s; swept every 60s".into(),
+                "connections 512 at most, 64 per peer".into(),
+                "quotas      object 8388608 B, 65536 objects a put, workspace 2147483648 B, 10000 refs a workspace, message 65536 B, queue 1000, 5 login tokens a person, ids 10000 ahead".into(),
+                "login       none: an admin issues every token".into(),
+                "usage       mp: 10 B of 2147483648, 2 ref(s) of 10000".into(),
+            ]
+        );
+        assert_eq!(info_json(Some(&older))["quotas"], older_info()["quotas"], "--json: the quotas as the hub gave them");
+        let mut newer = older.clone();
+        newer.quotas.max_per_sender_hour = Some(20);
+        newer.quotas.max_queue_share = Some(10);
+        newer.quotas.max_agent_turns_day = Some(200);
+        let lines = info_lines(Some(&newer));
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[5], "limits      messages from one person to another: 20 an hour, 10% of a queue; a person's agent a day: 200 turns");
+        assert!(lines[6].starts_with("usage       mp"));
     }
 
     #[test]

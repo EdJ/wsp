@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value;
 use wsp_hub_protocol::{
-    Answer, At, Blob, Call, HubMessage, IdsAlloc, LeaseHold, LeaseTake, Move, MsgLeg, MsgList, MsgSend, NoArgs, ObjectId, Outcome,
-    RefMove, Refs, RowId, Subject, SyncCall, Token, WorkspaceId,
+    AgentTurn, AgentUsage, Answer, At, Blob, Call, HubMessage, IdsAlloc, LeaseHold, LeaseTake, Move, MsgBlocks, MsgLeg, MsgList, MsgPeer,
+    MsgReport, MsgSend, NoArgs, ObjectId, Outcome, RefMove, Refs, Report, RowId, Subject, SyncCall, Token, UserName, WorkspaceId,
 };
 
 use super::{refused, Client, Error};
@@ -355,6 +355,71 @@ impl Client {
         match self.sync_call(SyncCall::MsgList(list))? {
             Answer::Messages(m) => Ok(m),
             other => Err(Error::Unexpected(format!("msg.list was answered {other:?}"))),
+        }
+    }
+
+    /// `msg.block { user, on }` (wsp-995): this connection's user blocks
+    /// `user` (`on`), or stops. A blocked user's send to this user is refused
+    /// `not_found`, as a send with no shared workspace is. Answers whom this
+    /// user has blocked and muted, as it now stands; a `user` the hub does not
+    /// know is `not_found`, and a hub older than the verb answers `unsupported`.
+    pub fn msg_block(&mut self, user: &str, on: bool) -> Result<MsgBlocks, Error> {
+        match self.sync_call(SyncCall::MsgBlock(MsgPeer { user: UserName(user.to_string()), on }))? {
+            Answer::Blocks(b) => Ok(b),
+            other => Err(Error::Unexpected(format!("msg.block was answered {other:?}"))),
+        }
+    }
+
+    /// `msg.mute { user, on }` (wsp-995): this connection's user mutes `user`
+    /// (`on`), or stops. A muted user's message is delivered marked `muted`,
+    /// which the receiving wsp records without notifying. Answered as
+    /// [`Client::msg_block`] is.
+    pub fn msg_mute(&mut self, user: &str, on: bool) -> Result<MsgBlocks, Error> {
+        match self.sync_call(SyncCall::MsgMute(MsgPeer { user: UserName(user.to_string()), on }))? {
+            Answer::Blocks(b) => Ok(b),
+            other => Err(Error::Unexpected(format!("msg.mute was answered {other:?}"))),
+        }
+    }
+
+    /// `msg.blocks {}` (wsp-995): whom this connection's user has blocked and
+    /// muted, each in name order.
+    pub fn msg_blocks(&mut self) -> Result<MsgBlocks, Error> {
+        match self.sync_call(SyncCall::MsgBlocks(NoArgs {}))? {
+            Answer::Blocks(b) => Ok(b),
+            other => Err(Error::Unexpected(format!("msg.blocks was answered {other:?}"))),
+        }
+    }
+
+    /// `msg.report { id, why }` (wsp-995): report the message `id`, which this
+    /// connection's user received, saying `why`. The hub keeps it and its
+    /// envelope past the sender's withdraw, for its admins (`hub.reports`).
+    /// Answers the report as kept; a second report of one message answers the
+    /// first. A message this user did not receive is `not_found`.
+    pub fn msg_report(&mut self, id: &str, why: &str) -> Result<Report, Error> {
+        match self.sync_call(SyncCall::MsgReport(MsgReport { id: id.to_string(), why: why.to_string() }))? {
+            Answer::Reported(r) => Ok(r),
+            other => Err(Error::Unexpected(format!("msg.report was answered {other:?}"))),
+        }
+    }
+
+    /// `agent.usage { turns, spend_micros }` (wsp-995): add this user's
+    /// agent's turns and their spend to the day's count on the hub, always
+    /// counted against the connection's own user, from any of its machines.
+    /// Answers the day's totals after the add and the hub's caps. Not
+    /// idempotent: a retry after a lost reply may count a turn twice.
+    pub fn agent_usage(&mut self, turns: u64, spend_micros: u64) -> Result<AgentUsage, Error> {
+        match self.sync_call(SyncCall::AgentUsage(AgentTurn { turns, spend_micros }))? {
+            Answer::Usage(u) => Ok(u),
+            other => Err(Error::Unexpected(format!("agent.usage was answered {other:?}"))),
+        }
+    }
+
+    /// `agent.usage.read {}` (wsp-995): this user's agent usage for the day
+    /// and the hub's caps, adding nothing.
+    pub fn agent_usage_read(&mut self) -> Result<AgentUsage, Error> {
+        match self.sync_call(SyncCall::AgentUsageRead(NoArgs {}))? {
+            Answer::Usage(u) => Ok(u),
+            other => Err(Error::Unexpected(format!("agent.usage.read was answered {other:?}"))),
         }
     }
 

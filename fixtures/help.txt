@@ -628,6 +628,13 @@ MACHINES
   wsp hub user revoke <name>           revoke a user and every token of its
   wsp hub user admin <name> [--remove] make an active user a hub admin, or not
                                        (--remove); never the last active admin
+  wsp hub user mute-messaging <name>   stop a user's sends (admin), nothing else of
+                [--until T | --remove] theirs: until T (a time, or a span from now),
+                                       else until --remove lifts it
+  wsp hub purge-messages <name>        drop the messages a user sent that no receiver
+                                       has taken yet (admin); reports keep their copy
+  wsp hub reports [--after hr-N]       the messages people reported (admin), each with
+                [--json]               its envelope as the hub kept it, oldest first
   wsp hub token <name>                 a new token for a user; its admin-issued tokens
                                        revoked, its GitHub logins' kept
   wsp hub token revoke <id>            revoke one token record, by its id
@@ -1011,6 +1018,17 @@ PLUMBING
                                     answer, so a reply to one is a tell back
   wsp who [--json]                  whom you share a shared workspace with on
                                     the hub, each as their agent, `@<name>`
+  wsp block @<user>                 refuse a person's messages to you, on the hub:
+                                    they read as a send with no shared workspace,
+                                    and they are not told; `wsp unblock @<user>`
+                                    lets them through again
+  wsp mute|unmute @<user>           keep a person's messages without being told:
+                                    recorded here, never notifying you or
+                                    interrupting your agent; or stop
+  wsp blocks [--json]               whom you have blocked and muted on the hub
+  wsp report <message> "why"|-      report a message you received: the hub keeps
+                                    it and its envelope for its admins, past the
+                                    sender's withdraw (`wsp hub reports`)
   wsp code [<proj> [<code>]]        the prefix a project's ids take, so a long
                                     slug can still number short: strata-prototype
                                     with code sp gives sp-062. Defaults to the

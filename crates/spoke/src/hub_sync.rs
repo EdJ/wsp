@@ -307,6 +307,12 @@ pub fn list_boxes(store: &Store, client: &mut Client) -> Result<Vec<(MsgBox, Vec
     for (b, here) in [(MsgBox::Sent, HubBox::Sent), (MsgBox::Received, HubBox::Received)] {
         let all = client.msg_list(MsgList { mailbox: b, leg: None, after: None })?;
         for m in &all {
+            // From a sender this user muted (wsp-988): kept marked, telling no one, then listed as any other.
+            if here == HubBox::Received && m.muted {
+                if let Err(e) = wsp_engine::cmd_message::keep_muted(store, &incoming(m)) {
+                    wsp_engine::store::log_line(store, &format!("hub-sync: {} is not kept here: {e}", m.id));
+                }
+            }
             if let Err(e) = wsp_engine::cmd_message::note_listed(store, here, &incoming(m)) {
                 wsp_engine::store::log_line(store, &format!("hub-sync: {} is not kept here: {e}", m.id));
             }
@@ -893,12 +899,21 @@ impl Worker {
     /// here through `hand` ([`wsp_engine::cmd_message::receive`]) and then
     /// acknowledged; how many were told. One whose seat is not here now is
     /// left queued, said once, and tried again next turn; one told before (an
-    /// ack that was lost) is acknowledged and not told again.
+    /// ack that was lost) is acknowledged and not told again. One from a sender
+    /// this user muted (the hub marks it `muted`, wsp-988) is recorded and
+    /// acknowledged, and told to no one ([`wsp_engine::cmd_message::keep_muted`]).
     pub fn take_messages(&mut self, store: &Store, hand: &Hand) -> Result<usize, String> {
         let mail = self.client()?.msg_take().map_err(|e| e.to_string())?;
         let mut done = Vec::new();
         let mut told = 0;
         for m in &mail {
+            if m.muted {
+                match wsp_engine::cmd_message::keep_muted(store, &incoming(m)) {
+                    Ok(_) => done.push(m.id.clone()),
+                    Err(e) => self.say_once(store, format!("hub-sync: {} from {} (muted) is not kept yet: {e}", m.id, m.from_user)),
+                }
+                continue;
+            }
             match wsp_engine::cmd_message::receive(store, &incoming(m), hand) {
                 Ok(fresh) => {
                     told += usize::from(fresh);

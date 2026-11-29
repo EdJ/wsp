@@ -1303,7 +1303,10 @@ pub fn read_attention(store: &Store) -> Vec<Entity> {
     use crate::cmd_message::{hub_box, HubBox};
     let mut out = asks(&store.messages(), &store.flags());
     ask_facts(store, &mut out);
-    out.extend(hub_asks(&hub_box(store, HubBox::Received), &hub_box(store, HubBox::Sent)));
+    // A muted sender's message (wsp-988) asks for nobody's attention.
+    let mut received = hub_box(store, HubBox::Received);
+    received.retain(|_, r| !crate::cmd_message::is_muted(r));
+    out.extend(hub_asks(&received, &hub_box(store, HubBox::Sent)));
     out
 }
 

@@ -35,6 +35,7 @@ pub const READ_ONLY: &[&str] = &[
     "state",    // the contract `State` the files make (wsp-308)
     "whoami",   // who the hub says this process is (wsp-165)
     "pending",  // the hub messages waiting on the caller, from the records here (wsp-877)
+    "blocks",   // whom the caller blocked and muted, as the hub says (wsp-996)
 ];
 
 /// Verbs that write, or that write for some of their forms.
@@ -46,7 +47,7 @@ pub const ACTIONS: &[&str] = &[
     "attempts", "leg", "install", "daemon", "brief", "commit-help", "machine", "migrate", "code", "retro", "packet", "sandbox",
     "mandate", "cold", "after", "scratch", "artefact", "done", "stuck", "verifications", "panel", "init", "grant", "granted",
     "project", "product", "initiative", "resume", "govern", "view", "kanban", "checkout", "land", "verify", "report", "throttle", "submit", "login", "logout", "publish",
-    "reply", "who",
+    "reply", "who", "unblock", "mute", "unmute",
 ];
 
 /// Verbs that write except for the listed sub-verbs.
