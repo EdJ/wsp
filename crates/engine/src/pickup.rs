@@ -131,6 +131,74 @@ pub fn tick_on(store: &Store, machine: Option<Machine>) -> Option<String> {
     None
 }
 
+/// What asking for a list to start now came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Started {
+    /// `go --if-planned` started it; the run seats its first group.
+    Yes,
+    /// It may not start yet, and this is what it waits on.
+    Held(String),
+    /// `go` turned it away, with its code (the reason is on stderr).
+    Refused(i32),
+    /// It is not a planned list (any more).
+    NotPlanned,
+}
+
+/// Start these lists now, by the path the daemon's tick takes (`go
+/// --if-planned`), for a verb that has just made them startable: `by` names the
+/// verb in the list's log. A list that cannot start says what it waits on and
+/// stays planned, for the tick to start when it can. The machine is read again
+/// for each, since a start spends room the next must see.
+pub fn start_these(store: &Store, ids: &[String], by: &str) -> Vec<(String, Started)> {
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(w) = store.worklist(id).filter(still_planned) else {
+            out.push((id.clone(), Started::NotPlanned));
+            continue;
+        };
+        let machine = Machine::now(store);
+        let listed = worklist::listing(store, store.worklists());
+        let rows = waits::read_on(store, &listed, Some(machine));
+        note_waits(store, &rows);
+        let Some(row) = rows.iter().find(|r| r.id == w.id) else {
+            out.push((id.clone(), Started::NotPlanned));
+            continue;
+        };
+        if let Some(wait) = &row.wait {
+            out.push((id.clone(), Started::Held(waits::line(&Some(wait.clone())))));
+            continue;
+        }
+        let seen = seen_of(store, &w.id);
+        let why = why_started(&w, row, &machine, &seen).replacen(STARTED_BY, &format!("started by wsp on {by}, a planned list that may start: "), 1);
+        let caption = caption_for(&seen);
+        out.push((
+            id.clone(),
+            match crate::cmd_worklist::start_planned(store, &w.id, &why, &caption) {
+                0 => {
+                    told(store, &w.id, &why);
+                    Started::Yes
+                }
+                NOT_PLANNED => Started::NotPlanned,
+                code => {
+                    refuse(store, &w.id, code);
+                    Started::Refused(code)
+                }
+            },
+        ));
+    }
+    out
+}
+
+/// The line a verb prints for one of [`start_these`]'s answers.
+pub fn started_line(id: &str, s: &Started) -> String {
+    match s {
+        Started::Yes => format!("  {id} started"),
+        Started::Held(w) => format!("  {id} stays planned — {w}; the run starts it when it may"),
+        Started::Refused(c) => format!("  {id} stays planned — `wsp worklist go` refused it (code {c}); see above"),
+        Started::NotPlanned => format!("  {id} is not planned — nothing started"),
+    }
+}
+
 // ---- what a planned list was held by -----------------------------------
 
 /// What a planned list was last seen waiting on.
@@ -520,6 +588,33 @@ mod tests {
     }
 
     #[test]
+    fn approve_and_align_pass_start_the_right_list_with_no_worklist_go() {
+        let (_env, store) = setup("verbs");
+        let mut prod = crate::model::Project::new("compound");
+        prod.kind = "product".into();
+        store.save_project(&prod).unwrap();
+        let init = |rest: &[&str], flags: &[(&str, &str)]| crate::cmd_initiative::initiative(&store, &Args::synth("initiative", rest, flags));
+        assert_eq!(init(&["add", "Plan"], &[("product", "compound")]), 0);
+        for (slug, m) in [("n1", "g-1"), ("n2", "g-2")] {
+            member(&store, m);
+            assert_eq!(wl(&store, &["new", slug, slug]), 0);
+            assert_eq!(wl(&store, &["add", slug, m]), 0);
+        }
+        assert_eq!(init(&["increment", "add", "init-1", "One"], &[("list", "n1")]), 0);
+        assert_eq!(init(&["increment", "add", "init-1", "Two"], &[("list", "n2")]), 0);
+        assert_eq!(init(&["set", "init-1", "state=planned"], &[]), 0);
+        assert_eq!(init(&["approve", "init-1", "go"], &[]), 0);
+        assert_eq!(word(&store, "n1"), "executing", "approve starts the first increment's list");
+        assert_eq!(word(&store, "n2"), "planned", "the second waits on the align");
+        let mut n1 = store.worklist("n1").unwrap();
+        n1.status_raw = "done".into();
+        store.save_worklist(&n1).unwrap();
+        assert_eq!(init(&["align", "pass", "init-1", "I1", "good"], &[]), 0);
+        assert_eq!(word(&store, "n2"), "executing", "the pass starts the next increment's list");
+        assert!(store.worklist("n2").unwrap().render().contains("initiative align pass"));
+    }
+
+    #[test]
     fn a_list_of_the_next_increment_is_not_picked_while_the_one_before_stands_at_its_align() {
         let (_env, store) = setup("align");
         let mut prod = crate::model::Project::new("compound");
@@ -544,7 +639,7 @@ mod tests {
         assert_eq!(crate::waits::line(&wait), "waiting on align I1 of init-1");
 
         assert_eq!(init(&["align", "pass", "init-1", "I1", "good"], &[]), 0);
-        assert_eq!(tick_on(&store, room(8)).as_deref(), Some("n2"), "the pass starts it");
+        assert_eq!(word(&store, "n2"), "executing", "the pass starts it, not the tick");
     }
 
     #[test]

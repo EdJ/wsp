@@ -8,7 +8,7 @@
 //! plan is `## Increments` (`wsp-731`), its order kept by the worklists'
 //! `after` relation, and read back as one graph by `plan show`.
 
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use crate::base::args::Args;
@@ -1382,10 +1382,17 @@ fn approve(store: &Store, args: &Args) -> i32 {
     }
     store.log_event("initiative-approved", json!({ "id": i.id, "lists": marked }));
     store.git_commit(&format!("wsp: approve {} — {}", i.id, util::truncate(verdict, 60)));
+    // The first increment's lists start now, by the path the daemon's pickup
+    // takes; one that cannot says what it waits on and stays planned.
+    let first: Vec<String> = i.increments().iter().find(|r| !r.lists.is_empty()).map(|r| r.lists.clone()).unwrap_or_else(|| lists.clone());
+    let began = crate::pickup::start_these(store, &first, &format!("`initiative approve {}`", i.id));
     if args.json() {
-        println!("{}", json!({ "initiative": i.id, "state": i.state, "planned": marked }));
+        println!("{}", json!({ "initiative": i.id, "state": i.state, "planned": marked, "started": started_json(&began) }));
     } else {
         println!("◆ {}  approved for build — {} list(s) planned", i.id, marked.len());
+        for (l, s) in &began {
+            println!("{}", crate::pickup::started_line(l, s));
+        }
     }
     0
 }
@@ -2138,14 +2145,23 @@ fn align(store: &Store, args: &Args) -> i32 {
     store.log_event("initiative-align", json!({ "id": i.id, "increment": id, "what": verb, "fix_row": filed }));
     store.git_commit(&format!("wsp: {} {id} align {} — {}", i.id, if verb == "pass" { "passed" } else { "sent back" }, util::truncate(&text, 60)));
     let next = incs[pos + 1..].iter().find(|r| !r.lists.is_empty());
+    // A pass starts the next increment's lists now, by the path the daemon's
+    // pickup takes; a list that cannot says what it waits on.
+    let began = match (verb == "pass", next) {
+        (true, Some(n)) => crate::pickup::start_these(store, &n.lists, &format!("`initiative align pass {} {id}`", i.id)),
+        _ => Vec::new(),
+    };
     if args.json() {
         let a = align_json(store, &i, &incs[pos]);
-        println!("{}", json!({ "initiative": i.id, "increment": id, "state": a["state"], "align": a, "fix_row": filed, "next": next.map(|n| json!({ "id": n.id, "lists": n.lists })) }));
+        println!("{}", json!({ "initiative": i.id, "increment": id, "state": a["state"], "align": a, "fix_row": filed, "next": next.map(|n| json!({ "id": n.id, "lists": n.lists })), "started": started_json(&began) }));
     } else if verb == "pass" {
         println!("◆ {}  {id} passed its align{}", i.id, match next {
-            Some(n) => format!(" — {} starts: {}", n.id, n.lists.join(", ")),
+            Some(n) => format!(" — {}: {}", n.id, n.lists.join(", ")),
             None => String::new(),
         });
+        for (l, s) in &began {
+            println!("{}", crate::pickup::started_line(l, s));
+        }
         if let Some(row) = &filed {
             println!("  fix filed as {row}");
         }
@@ -2153,6 +2169,19 @@ fn align(store: &Store, args: &Args) -> i32 {
         println!("◇ {}  {id} sent back — change asked; {} stays held until {id} passes", i.id, next.map(|n| n.id.as_str()).unwrap_or("what follows"));
     }
     0
+}
+
+fn started_json(began: &[(String, crate::pickup::Started)]) -> Value {
+    Value::Array(
+        began
+            .iter()
+            .map(|(l, s)| match s {
+                crate::pickup::Started::Yes => json!({ "list": l, "started": true }),
+                crate::pickup::Started::Held(w) => json!({ "list": l, "started": false, "waits": w }),
+                other => json!({ "list": l, "started": false, "why": format!("{other:?}") }),
+            })
+            .collect(),
+    )
 }
 
 /// File `note` as a row in the first group of the first list of the increment
