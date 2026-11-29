@@ -523,11 +523,10 @@ mod tests {
         assert_eq!(lists(&report(&store, util::epoch_of(NOW))), [("later".to_string(), 9.0)]);
     }
 
-    /// `wsp-1039`: one seat releases a row and claims a second, and banks one
-    /// line that names no transcript. The session is the later row's.
-    #[test]
-    fn a_session_two_rows_shared_is_placed_on_the_later_claim() {
-        let env = util::isolated("spend-two-rows");
+    /// The report where one seat releases a row and claims a second, and banks
+    /// one line, ended after both, naming what `transcript` gives.
+    fn two_rows_on_one_seat(name: &str, transcript: impl FnOnce(&Path) -> String) -> Value {
+        let env = util::isolated(name);
         let store = Store::at(env.home(), env.state());
         store.ensure_dirs().unwrap();
         for (id, project, hour) in [("t-1", "first", 1), ("t-2", "second", 2)] {
@@ -536,11 +535,30 @@ mod tests {
             t.body = format!("## Log\n- 2026-11-10T0{hour}:00:00Z claimed by pane cpd-7\n- 2026-11-10T0{hour}:30:00Z released after 30m · ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out\n");
             store.save_task(&t).unwrap();
         }
-        let line = json!({ "seat": "cpd-7", "ended": "2026-11-10T03:00:00Z", "session_id": "", "transcript": "", "cost": 2_000_000 });
+        let line = json!({ "seat": "cpd-7", "ended": "2026-11-10T03:00:00Z", "session_id": "", "transcript": transcript(&env.state()), "cost": 2_000_000 });
         std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
-        let r = report(&store, util::epoch_of(NOW));
+        report(&store, util::epoch_of(NOW))
+    }
+
+    /// `wsp-1039`: the line names no transcript, so the session is the later
+    /// row's.
+    #[test]
+    fn a_session_two_rows_shared_is_placed_on_the_later_claim() {
+        let r = two_rows_on_one_seat("spend-two-rows", |_| String::new());
         assert_eq!(r["unplaced"]["sessions"], 0, "{r}");
         assert_eq!(r["projects"], json!([{ "id": "second", "cost": 2.0, "output": 0, "sessions": 1 }]));
+    }
+
+    /// A transcript says the session began before either claim: it is neither
+    /// row's, and the shared placing leaves it so.
+    #[test]
+    fn a_session_begun_before_both_claims_stays_unplaced() {
+        let r = two_rows_on_one_seat("spend-two-rows-begun-before", |dir| {
+            let path = dir.join("begun-before.jsonl");
+            std::fs::write(&path, "{\"timestamp\":\"2026-11-10T00:30:00Z\"}\n").unwrap();
+            path.display().to_string()
+        });
+        assert_eq!(r["unplaced"]["sessions"], 1, "{r}");
     }
 
     #[test]
