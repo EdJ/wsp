@@ -157,11 +157,12 @@ pub struct World {
     pub complete: BTreeSet<String>,
     /// (list, scope) of every executing list.
     pub executing: Vec<(String, Option<String>)>,
-    /// The executing lists that are waiting on a person (their next group is
-    /// manual, or a question only the person can close is open) with no seat of
-    /// their own working. They are in `executing` and **do not hold `alone`**
-    /// (`wsp-435`): a seat of theirs starting takes them out of here again.
-    pub waiting_on_ed: BTreeSet<String>,
+    /// The executing lists stood still with no seat of their own working:
+    /// waiting on a person (their next group is manual, or a question only the
+    /// person can close is open, `wsp-435`), held by a barrier, or parked
+    /// (`wsp-964`). They are in `executing` and **do not hold `alone`**: a seat
+    /// of theirs starting (`go`, `resume`) takes them out of here again.
+    pub idle: BTreeSet<String>,
 }
 
 /// The queue order: priority, then when planned, then slug.
@@ -206,7 +207,7 @@ fn first_wait(e: &Entry, world: &World, free: Option<usize>) -> Option<Wait> {
         if let Some((other, _)) = world
             .executing
             .iter()
-            .find(|(id, scope)| *id != e.id && scope.is_some() && *scope == e.scope && !world.waiting_on_ed.contains(id)) {
+            .find(|(id, scope)| *id != e.id && scope.is_some() && *scope == e.scope && !world.idle.contains(id)) {
             return Some(Wait::Alone(other.clone()));
         }
     }
@@ -301,7 +302,7 @@ impl Machine {
 
     /// [`Machine::now`], with the working agents counted by `working`, which
     /// is asked only where there is a cap: [`read_on`] counts them once for
-    /// this and for [`idle_on_ed`] (wsp-767), where each had read every
+    /// this and for [`idle_lists`] (wsp-767), where each had read every
     /// record and asked every seat's backend on its own.
     fn counted(store: &Store, working: &dyn Fn() -> Vec<crate::room::Counted>) -> Machine {
         let cap = store.seat_cap();
@@ -358,7 +359,7 @@ pub fn read_on(store: &Store, listed: &[Listed], machine: Option<Machine>) -> Ve
             _ => {}
         }
     }
-    world.waiting_on_ed = idle_on_ed(store, listed, &working);
+    world.idle = idle_lists(store, listed, &working);
     let need: std::collections::BTreeMap<String, (usize, usize, bool)> =
         entries.iter().map(|e| (e.id.clone(), (e.need, e.width, e.together))).collect();
     queue(entries, &world)
@@ -370,14 +371,15 @@ pub fn read_on(store: &Store, listed: &[Listed], machine: Option<Machine>) -> Ve
         .collect()
 }
 
-/// The executing lists that wait on a person and have no seat of their own
-/// working (`wsp-435`). Reads the seats only when there is such a list.
-fn idle_on_ed(store: &Store, listed: &[Listed], working: &dyn Fn() -> Vec<crate::room::Counted>) -> BTreeSet<String> {
+/// The executing lists stood still — waiting on a person (`wsp-435`), held or
+/// parked (`wsp-964`) — with no seat of their own working. Reads the seats
+/// only when there is such a list.
+fn idle_lists(store: &Store, listed: &[Listed], working: &dyn Fn() -> Vec<crate::room::Counted>) -> BTreeSet<String> {
     let waiting: Vec<&Listed> = listed
         .iter()
         .filter(|l| {
             let p = l.phase(store);
-            p.status == ListStatus::Executing && p.flags.waiting_on_ed && !p.flags.parked
+            p.status == ListStatus::Executing && (p.flags.waiting_on_ed || p.flags.held || p.flags.parked)
         })
         .collect();
     if waiting.is_empty() {
@@ -540,10 +542,50 @@ mod tests {
         let mut w = world();
         w.executing.push(("c".into(), Some("proj".into())));
         assert_eq!(only(e.clone(), &w).unwrap().text(), "alone: c executing");
-        w.waiting_on_ed.insert("c".into());
+        w.idle.insert("c".into());
         assert_eq!(only(e.clone(), &w), None, "c waits on a person with no seat working");
         w.executing.push(("d".into(), Some("proj".into())));
         assert_eq!(only(e, &w).unwrap().text(), "alone: d executing", "another still holds it");
+    }
+
+    /// A held list, and a parked one, with no seat of its own working does not
+    /// hold `alone` (`wsp-964`): s2-state-core-2, held for a fortnight with
+    /// nobody working, had stood every planned list of its project still. A
+    /// seat of its working (`go`, `resume`) has it hold the queue again.
+    #[test]
+    fn a_held_or_parked_list_with_no_seat_working_does_not_hold_alone() {
+        use crate::model::WorklistStatus;
+        let env = util::isolated("waits-idle-held-parked");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let mut e = entry("b");
+        e.alone = true;
+        for (status, word) in [(WorklistStatus::Held, "held"), (WorklistStatus::Parked, "parked")] {
+            let mut c = Worklist::new("c", "c");
+            let mut g = crate::model::Group::default();
+            g.members = vec!["m-1".into()];
+            c.set_groups(&[g]);
+            c.set_status(status);
+            store.save_worklist(&c).unwrap();
+            let listed = worklist::listing(&store, vec![store.worklist("c").unwrap()]);
+            let p = listed[0].phase(&store);
+            assert_eq!(p.status, ListStatus::Executing, "{word}");
+            assert_eq!((p.flags.held, p.flags.parked), (word == "held", word == "parked"));
+            let mut w = world();
+            w.executing.push(("c".into(), Some("proj".into())));
+
+            w.idle = idle_lists(&store, &listed, &Vec::new);
+            assert_eq!(only(e.clone(), &w), None, "{word} c with no seat working leaves the queue free");
+
+            let seat = || vec![crate::room::Counted::whole("m-1")];
+            w.idle = idle_lists(&store, &listed, &seat);
+            assert_eq!(only(e.clone(), &w).unwrap().text(), "alone: c executing", "a seat of {word} c works: it holds again");
+        }
+        let mut c = store.worklist("c").unwrap();
+        c.set_status(WorklistStatus::Running);
+        store.save_worklist(&c).unwrap();
+        let listed = worklist::listing(&store, vec![store.worklist("c").unwrap()]);
+        assert!(idle_lists(&store, &listed, &Vec::new).is_empty(), "a running list holds alone as before, seat or none");
     }
 
     #[test]
