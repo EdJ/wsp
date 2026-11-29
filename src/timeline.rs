@@ -1691,13 +1691,20 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         }
     }
     let list = group.as_ref().map(|(l, _, _)| l.clone());
+    // A rename rewrites the event log and the records, not `cycle.log`: its
+    // lines are read with each retired id as the one the row answers to now
+    // (`wsp-919`), for this row and for the rows a cap line names. The log is
+    // left as written. A retired id a task is filed under again is that task's
+    // ([`Store::ids_had`]).
+    let retired: std::collections::BTreeMap<String, String> = store.renamed_ids().into_iter().filter(|(old, _)| store.task(old).is_none()).collect();
     if let Ok(text) = std::fs::read_to_string(store.state_file("cycle.log")) {
         for line in text.lines() {
             if line.len() < 21 || line.as_bytes()[19] != b'Z' || !line.is_char_boundary(20) {
                 continue;
             }
             let (ts, rest) = line.split_at(20);
-            let rest = rest.trim_start();
+            let rest = crate::store::substitute_tokens(rest.trim_start(), &retired).0;
+            let rest = rest.as_str();
             let stopped = |l: &str| rest.starts_with(STOPPED_CHECK) && rest.contains(&format!("{l}-check-"));
             if names(rest, id) || list.as_deref().is_some_and(|l| stopped(l) || (names(rest, l) && (rest.contains("barrier") || rest.contains("Barrier") || rest.contains("--check")))) {
                 i.cycle.push((util::epoch_of(ts), rest.to_string()));
