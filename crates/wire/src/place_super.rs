@@ -2560,6 +2560,13 @@ mod tests {
     /// `None` when there is no `node` here (the extension is TypeScript run as
     /// plain ESM with its types stripped, which a current node does itself).
     fn run_extension(script: &str) -> Option<(Vec<String>, Vec<String>)> {
+        run_extension_acking(script, 0)
+    }
+
+    /// As [`run_extension`], and it waits for `acks` prompts to have reached the
+    /// fake `compound-sup`: the extension's children outlive its node, so what
+    /// they were told is read once they have said it, not after a fixed wait.
+    fn run_extension_acking(script: &str, acks: usize) -> Option<(Vec<String>, Vec<String>)> {
         if Command::new("node").arg("--version").output().is_err() {
             return None;
         }
@@ -2594,6 +2601,11 @@ mod tests {
             .env("PATH", format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("WSP_SEAT_ID", "t:1")
             .env_remove("PI_SESSION_ID")
+            .env_remove("WSP_SEAT_KIND")
+            .env_remove("WSP_SEAT_EPOCH")
+            .env_remove("WSP_HOST")
+            .env_remove("WSP_MANAGER_ADDR")
+            .env_remove("WSP_MANAGER_DIR")
             .env("WSP_PI_THROTTLE_MS", "20")
             .env("WSP_PI_HEARTBEAT_MS", "60")
             .env("WSP_STATE", dir.join("state"))
@@ -2601,14 +2613,23 @@ mod tests {
             .expect("node runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let hooks = fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect();
-        let mut told: Vec<(std::time::SystemTime, String)> = fs::read_dir(dir.join("sup"))
-            .unwrap()
-            .flatten()
-            .filter_map(|e| {
-                let v: Value = serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok()?;
-                Some((e.metadata().ok()?.modified().ok()?, v["prompt"].as_str()?.to_string()))
-            })
-            .collect();
+        let read_told = || -> Vec<(std::time::SystemTime, String)> {
+            fs::read_dir(dir.join("sup"))
+                .unwrap()
+                .flatten()
+                .filter_map(|e| {
+                    let v: Value = serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok()?;
+                    Some((e.metadata().ok()?.modified().ok()?, v["prompt"].as_str()?.to_string()))
+                })
+                .collect()
+        };
+        let mut told = read_told();
+        // The extension kills a child after 5s, so no ack lands later than that.
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while told.len() < acks && std::time::Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            told = read_told();
+        }
         told.sort();
         let sup = told.into_iter().map(|(_, p)| p).collect();
         let _ = fs::remove_dir_all(&dir);
@@ -2639,30 +2660,33 @@ mod tests {
     fn the_pi_extension_does_not_carry_a_stale_input_into_the_next_prompt() {
         // A handled input (no turn started), then a prompt that came another
         // way: the ack names the second's text, not the first's.
-        let Some((_, acked)) = run_extension(
+        let Some((_, acked)) = run_extension_acking(
             "fire('input', { text: 'handled elsewhere', source: 'interactive' });\n\
              fire('agent_start'); fire('agent_settled');\n\
              fire('before_agent_start', { messageType: 'user', prompt: 'second' });",
+            1,
         ) else {
             return;
         };
         assert_eq!(acked, vec!["second"], "agent_start dropped the stale input");
 
         // Typed while busy: acknowledged at once, and not held for the next.
-        let (_, mut acked) = run_extension(
+        let (_, mut acked) = run_extension_acking(
             "idle.v = false; fire('agent_start');\n\
              fire('input', { text: 'queued', streamingBehavior: 'steer' });\n\
              await sleep(100);\n\
              fire('before_agent_start', { messageType: 'user', prompt: 'later' });",
+            2,
         )
         .unwrap();
         acked.sort(); // separate processes: the order they land in is not the test
         assert_eq!(acked, vec!["later", "queued"], "{acked:?}");
 
         // The ordinary prompt: what was typed, not the expansion.
-        let (_, acked) = run_extension(
+        let (_, acked) = run_extension_acking(
             "fire('input', { text: 'typed', source: 'interactive' });\n\
              fire('before_agent_start', { messageType: 'user', prompt: 'expanded' });",
+            1,
         )
         .unwrap();
         assert_eq!(acked, vec!["typed"]);
