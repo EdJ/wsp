@@ -187,6 +187,7 @@ for anything no verb announces (`crates/engine/src/cycle.rs`, `crates/engine/src
 | `followup --next` | puts the rows in a new group straight after this one, on its line, with a stop built from their done-whens; then passes as `go` does | — |
 | `followup --blocking` | adds the rows to the group being run, spawns and verifies them, ends the check once its turn is over, and opens a fresh check when they land | the recheck ends with `go`, `hold` or `followup` |
 | `hold` | records the hold on the group's check, starts nothing more, tells the governor; the tick ends the check once it is idle | — |
+| a list stays held: `--until` over an hour away, or no `--until` and an hour gone | ends the list's own seat, and seats a successor when the hold is passed or its `--until` comes | — |
 | an agent died, a start never claimed, a landing was made with git | repairs it on the tick, writes `cycle.log`, tells the governor | — |
 | the run's seat reads empty for two ticks, or no seat in its chain has ever been filled | seats a governor | — |
 

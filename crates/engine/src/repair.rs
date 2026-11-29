@@ -544,6 +544,12 @@ fn seat_scopes_owing(store: &Store, owed: Vec<(String, usize)>) -> Vec<(String, 
         (out, paused)
     });
     let (mut out, paused) = (lists_half.0.clone(), &lists_half.1);
+    // A held list is in neither half, so one whose seat was ended for the hold
+    // is added here once the hold expires (`wsp-618`). Outside the remembered
+    // half: the clock moves it, not the store.
+    for scope in crate::stand_down::expired_holds(store, util::epoch_secs()) {
+        add(scope, "its hold has expired".to_string(), &mut out);
+    }
     let governors = store.governors();
     // **`scopes_owed`, which is `wsp-178`'s question** — held is not owed:
     // `wsp-166` withholds a governor's non-decisions from its seat, and a scope
@@ -991,7 +997,9 @@ fn seat_vacant(store: &Store, seats: &dyn Seats, scope: &str, trigger: &str) {
     // back to it. Waiting two ticks on it left remote-agents unseated for three
     // hours between two groups, with the only repair a person's `advance`.
     let gone = word == "gone";
-    if gone && !never_filled {
+    // Not a seat wsp ended itself for a hold: that one did not die.
+    let away = governors.get(&scope).is_some_and(|r| r.get(crate::stand_down::AWAY).is_some());
+    if gone && !never_filled && !away {
         if let Some(seat) = crate::governors::seat_held(&scope, &governors) {
             note_gone(store, seats, &seat.pane, &format!("the {scope} governor"));
         }
@@ -2974,6 +2982,34 @@ pub mod tests {
         a_pass(&store, &Fake::new(&[("cpd-1", Some(State::Gone))]));
         assert_eq!(reseated(), vec!["run".to_string()]);
         assert!(stamped().iter().any(|l| l.contains("the seat reads gone and this list is running — seating a successor")));
+    }
+
+    /// A seat wsp ended for a hold (`wsp-618`) is filled once the hold
+    /// expires, though the list is still held, and is not reported as one that
+    /// died.
+    #[test]
+    fn a_seat_ended_for_a_hold_is_reseated_when_the_hold_expires_and_not_before() {
+        let (_env, store) = in_flight("seat-held-expired");
+        seated(&store, "run", "w1", "cpd-1", "", "");
+        crate::governors::vacate(&store, "run");
+        store.edit_governor("run", |r| {
+            r.as_object_mut().map(|o| o.insert(crate::stand_down::AWAY.into(), serde_json::json!(util::now_iso()))).is_some()
+        });
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Held);
+        w.held_until = Some(util::iso_at(util::epoch_secs() + 86_400));
+        store.save_worklist(&w).unwrap();
+        let gone = Fake::new(&[("cpd-1", Some(State::Gone))]);
+        a_pass(&store, &gone);
+        assert!(reseated().is_empty(), "nobody while the hold stands");
+
+        w.held_until = Some(util::iso_at(util::epoch_secs() - 60));
+        store.save_worklist(&w).unwrap();
+        a_pass(&store, &gone);
+        assert_eq!(reseated(), vec!["run".to_string()]);
+        let log = stamped();
+        assert!(log.iter().any(|l| l.contains("its hold has expired — seating a successor")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("how it ended")), "{log:?}");
     }
 
     /// A seat that records what it is sent and pressed (`wsp-420`).
