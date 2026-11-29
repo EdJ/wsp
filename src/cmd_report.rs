@@ -377,7 +377,8 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     // late (a manual group's, by a person). The list's wall is that stretch:
     // `wall_seconds` here and in the buckets is one figure, the list's start
     // (the first spawn, where none is recorded) to the last pass;
-    // `last_verdict_wall_seconds` is the stretch to the last verdict.
+    // `last_verdict_wall_seconds` is `wall`: from the first member's start, read
+    // no earlier than its window's open, to the last verdict.
     // A window with no buckets is still in the wall, as seconds in no bucket.
     let reach = {
         let spans = walls.iter().flatten().map(|g| (g.open, g.close)).chain(unbuilt.iter().filter_map(|(_, open, pass)| window_seconds(*open, *pass).and(open.zip(*pass))));
@@ -962,7 +963,7 @@ pub fn effort_html(v: &Value) -> String {
         &["figure", "value"],
         &[
             vec!["wall (list start to last pass)".into(), hms(n(t, "wall_seconds") as i64)],
-            vec!["of it, list start to last verdict".into(), hms(n(t, "last_verdict_wall_seconds") as i64)],
+            vec!["of it, first spawn (not before list start) to last verdict".into(), hms(n(t, "last_verdict_wall_seconds") as i64)],
             vec!["model time".into(), hms(n(t, "model_seconds") as i64)],
             vec!["tool time".into(), format!("{} ({})", hms(n(t, "tool_seconds_total") as i64), if tool_kinds.is_empty() { "none read".into() } else { tool_kinds.join(", ") })],
             vec!["idle (wall under neither model nor tool, per row)".into(), hms(n(t, "idle_seconds") as i64)],
@@ -2334,6 +2335,7 @@ mod tests {
         assert!(b["named"].as_array().unwrap().iter().any(|x| x["group"] == 2 && x["seconds"] == 2220 && x["what"].as_str().unwrap().contains("manual group")), "{b}");
         let html = effort_html(&v);
         assert!(html.contains("list start to last pass") && html.contains("42m"), "the report prints the one wall");
+        assert!(html.contains("of it, first spawn (not before list start) to last verdict"), "the verdict stretch is measured from a spawn, not the list's start");
     }
 
     #[test]
