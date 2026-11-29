@@ -1007,6 +1007,48 @@ fn the_machines_link_the_contract_alone_and_do_no_io() {
     assert!(found.is_empty(), "wsp-machines does no IO and reads no clock (docs/state-core.md section 6):\n{}", found.join("\n"));
 }
 
+/// `wsp-knowledge`, the knowledge formats (wsp-660, docs/knowledge-layers.md), is pure as
+/// `wsp-machines` is: it links `wsp-base` and nothing else of the workspace, directly or through it,
+/// its own tests included, and never the contract (a scope is the contract's workspace read as
+/// text). Its only other dependency is `serde_json`, and its source names no IO of the standard
+/// library and reads no clock: a document, a routing card and the lint take text the caller read.
+#[test]
+fn the_knowledge_formats_link_the_base_alone_and_do_no_io() {
+    const MAY: &[&str] = &["wsp-base"];
+    let dir = root().join("crates/knowledge");
+    let bad = beyond(&reached_from(&dir, "wsp-knowledge"), MAY);
+    assert!(bad.is_empty(), "wsp-knowledge must link only {MAY:?} of the workspace (docs/knowledge-layers.md):\n{bad}");
+
+    let named = deps_named(&fs::read_to_string(dir.join("Cargo.toml")).unwrap());
+    let extra: Vec<&String> =
+        named.iter().filter(|d| !["serde_json", "wsp-base", "wsp-knowledge"].contains(&d.as_str())).collect();
+    assert!(extra.is_empty(), "wsp-knowledge depends on serde_json and wsp-base alone, not {extra:?}");
+
+    const IO: &[&str] = &[
+        "std::fs", "std::net", "std::process", "std::io", "std::os", "std::env", "std::thread", "std::time",
+        "SystemTime", "Instant", "File::", "TcpStream", "TcpListener", "UnixStream",
+    ];
+    let mut found = vec![];
+    let mut files = 0;
+    let mut stack = vec![dir.join("src")];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            files += 1;
+            let code = strip(&fs::read_to_string(&p).unwrap());
+            for io in IO.iter().filter(|io| code.contains(*io)) {
+                found.push(format!("{}: {io}", p.strip_prefix(root()).unwrap().display()));
+            }
+        }
+    }
+    assert!(files >= 5, "crates/knowledge/src holds lib.rs, doc.rs, layer1.rs, lint.rs and scope.rs at least");
+    assert!(found.is_empty(), "wsp-knowledge does no IO and reads no clock (docs/knowledge-layers.md):\n{}", found.join("\n"));
+}
+
 /// `wsp-server`, the state core's server, goes through `Store` only (`docs/state-core.md`
 /// section 6; wsp-073): its normal dependencies are `wsp-api`, `wsp-store-contract` and, since
 /// step 2 (wsp-121), `wsp-machines` (the pure machines it composes beside the mirror), and with

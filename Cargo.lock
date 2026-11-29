@@ -935,6 +935,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wsp-knowledge"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wsp-base",
+]
+
+[[package]]
 name = "wsp-machines"
 version = "0.1.0"
 dependencies = [
