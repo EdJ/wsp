@@ -669,7 +669,10 @@ WORKLISTS
                                     --workspace shared:<name> files it shared, as `wsp add`
   wsp worklist add <slug> <task>…   one call, one group; its members run at
                                     the same time. --group N joins a group
-                                    that exists instead of making one;
+                                    that exists instead of making one; the
+                                    group being run it joins only with
+                                    --start-now, and otherwise the rows are a
+                                    new group after it;
                                     --agent "kind [model] [effort]" says who
                                     runs a new group, and it is otherwise the
                                     group before's, or claude. Joining one,
@@ -688,7 +691,9 @@ WORKLISTS
                                     both and logs why in both
   wsp worklist rm <slug> <task>… [-n]
                                     take members out; a group left empty goes,
-                                    and -n says which before anything moves
+                                    and -n says which before anything moves.
+                                    The group being run gives up only a member
+                                    nobody has started, and not its last
   wsp worklist mv <slug> <task> --group N   between groups, or --after N for a
                                     new one between two that exist
   wsp worklist group <slug> N [--parallel N|none] [--agent "kind [model] [effort]"|manual] [--stop "…"|-] [--drop] [--why "…"|-]
@@ -778,7 +783,9 @@ WORKLISTS
   wsp worklist followup <slug> <task>… --blocking|--next --from FILE
                                     the barrier check's verdict with up to four
                                     rows attached: --blocking holds, and they
-                                    join the group; --next passes, and they are
+                                    join the group, started at once with
+                                    --start-now, else at the next `go` of the
+                                    held list; --next passes, and they are
                                     the next group. One round, and only the
                                     check's own seat may run it. A row an open
                                     one, or one landed since the check's tree
