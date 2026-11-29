@@ -5,7 +5,8 @@ contract's types: section 6's crate. Depends on `wsp-store-contract` and `serde_
 else, and does no IO and reads no clock (`tests/layering.rs`). The hub's identity machine and its tokens left with
 the old in-tree hub: they are the hub's, in its own repository. Step 2 brings the orders machine (wsp-118); seats,
 rows and lists come with steps 3 and 4. wsp-server composes `Orders` with its `Mirror` (wsp-121); wsp-engine's
-`agent_mandate` calls `mandate::decide` (wsp-654).
+`agent_mandate` calls `mandate::decide` (wsp-654); the agent seat's door (wsp-649) calls `mandate::may_do` and
+`mandate::may_read` (wsp-647).
 
 ## Holds
 
@@ -15,8 +16,18 @@ rows and lists come with steps 3 and 4. wsp-server composes `Orders` with its `M
   the next `rev` minted by `next_rev`) and `share.mark` (only that person, on a row or note of the private
   workspace; a shared record `invalid` with why, an absent one `not_found`), and `mandate::owns`. Pure functions,
   not a `Domain`: the mandate lives on its person's wsp, in no `State`, so the held mandate and the workspace
-  lookup are handed in (wsp-engine's `agent_mandate` keeps them). wsp-647 adds the agent's rule here
+  lookup are handed in (wsp-engine's `agent_mandate` keeps them). Beside them the agent's rule (wsp-647), what
+  `agent:<user>` may do and read: `may_do(agent, mandate, sender_of, cmd)` by the verb's line in `LINES` (`line`):
+  `ask.raise`, `ask.answer`, `ask.queue` allowed, `ask.withdraw` on a message the agent sent, named refusals for
+  `seat.spawn`, `row.claim|review|land|add|edit`, `list.*`, `hub.*`, `mandate.set`, `share.mark`, and every verb
+  with no line refused (deny by default); `may_read(agent, mandate, record)` over a `Record` (a shared workspace's,
+  readable to a member; a message or note, readable when the agent's or marked; the mandate; a topic, when turned
+  on; any other private record, when marked). Both refuse with `OutsideMandate { why }`, which converts into
+  `Refusal::OutsideMandate`; another person's agent is refused everything
 - `tests/mandate.rs` — what each verb drafts, and every refusal in one table, each exact and drafting nothing
+- `tests/agent_rule.rs` — every command of the contract under the empty and a full mandate, allowed or refused with
+  its exact `why` (exhaustive over `Command`, so a new verb does not compile there without its line), a verb with
+  no line refused, `ask.withdraw` on its own message only, and every read case in a second table
 - `src/orders.rs` — `Orders`, 3.1's machine: `Orders::owns(&Command)` (the seven `order.*` verbs, so a server
   routes them), `decide` with the table in its module docs, and `evolve`, which folds the `order.*` events and
   `lease.taken`/`lease.released` (`order.deliver`'s guard reads the lease). `ATTEMPTS` (3), the counted refusals
