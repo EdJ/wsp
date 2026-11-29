@@ -187,11 +187,11 @@ pub fn exit_template(kind: crate::exit::Kind, row: &str, done: &[String]) -> Str
             format!(
                 "summary: <under 100 chars: what is true now>\n\n<the account: what you did and left>\n\n\
                  done-when:\n{}\n{}asks:\n- governor: <a decision for the governor>\n\
-                 - person: <a decision only the person can make>\n- note: <it asks nothing>\n\nowed: nothing\n",
+                 - person: <a decision, not a step>\n- note: <it asks nothing>\n\nowed: nothing\n",
                 done_lines("a test name, file:line"),
                 checks("checks", "")
             ),
-            "Finish or flip each `held:`; keep the asks you have; `owed:` and `- <item>` lines if any is left.",
+            "Finish or flip `held:`; keep your asks. Left: `owed:`, `- <item>`; a step only the person can do: `- person: <step>`, no ask.",
         ),
         K::Leg => (
             format!(
@@ -1686,6 +1686,7 @@ mod tests {
             assert!(t.contains("$WSP_EXIT") && t.trim_end().ends_with(&format!("`wsp submit {row}` alone.")) || kind == K::Leg, "{t}");
             assert!(t.contains(&format!("`wsp submit {row} --dry-run` once")), "{t}");
         }
+        assert!(exit_template(K::Member, row, &[]).contains("a step only the person can do: `- person: <step>`, no ask."), "a person's step is owed");
         assert!(!exit_template(K::Leg, row, &[]).contains("\ndone-when:\n"), "a leg's done-when is its order's");
         assert!(!exit_template(K::Check, row, &[]).contains("\ndone-when:\n"));
     }

@@ -259,6 +259,7 @@ mod tests {
             review: 4,
             closed_by_the_run: 1,
             retro: vec!["w cleared".into()],
+            messages: vec![json!({"id": "h-1", "leg": "queued"})],
             closed: vec![flag::Closed { item, closed: json!({"how": "answered", "by": "person", "answer": {"text": "yes"}}) }],
         };
         let back_f: flag::Flags = again!(fl);

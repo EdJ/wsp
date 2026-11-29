@@ -2,11 +2,15 @@
 //!
 //! ```text
 //! wsp hub state                         the admin's snapshot: the hub, people, workspaces, leases
+//! wsp hub stats                         how the hub itself is doing: connections, requests, refusals, disk
 //! wsp hub user add <name> [--admin]     add a user, issue its token, print it once
 //!          [--no-token]                  … or issue none (they log in with GitHub)
 //! wsp hub user ls                       the hub's people, their token records and workspaces
 //! wsp hub user revoke <name>            revoke the user and every token of its
 //! wsp hub user admin <name> [--remove]  make an active user a hub admin, or not
+//! wsp hub user mute-messaging <name>    stop a user's sends, until --until or --remove
+//! wsp hub purge-messages <name>         drop the messages a user sent no one has taken
+//! wsp hub reports [--after hr-N]        the messages people reported, with their envelopes
 //! wsp hub token <name>                  issue a new token, revoking the old admin-issued ones
 //! wsp hub token revoke <id>             revoke one token record
 //! wsp hub workspace add <name>          a shared workspace
@@ -92,7 +96,7 @@ impl std::fmt::Display for Said {
 }
 
 impl Said {
-    fn new(code: &str, message: impl Into<String>) -> Said {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Said {
         Said { code: code.into(), message: message.into(), fields: Map::new() }
     }
 
@@ -123,7 +127,7 @@ fn silent(s: Silent) -> Said {
     Said::new(&code, s.to_string())
 }
 
-fn dial() -> Result<Client, Said> {
+pub(crate) fn dial() -> Result<Client, Said> {
     let url = hub_client::hub_url().map_err(silent)?;
     let credential = Credential::for_hub().map_err(silent)?;
     let ca = hub_client::hub_ca().map_err(silent)?;
@@ -138,7 +142,7 @@ fn dial() -> Result<Client, Said> {
 /// A failed call in words: a refusal for want of being an admin says
 /// `forbidden`; any other refusal is the hub's, said as a sentence, its
 /// fields kept for `--json`.
-fn say(e: Error) -> Said {
+pub(crate) fn say(e: Error) -> Said {
     match e {
         Error::Refused(r @ Refusal::Forbidden { .. }, _) => {
             let Refusal::Forbidden { by } = &r else { unreachable!() };
@@ -265,6 +269,54 @@ fn user_admin(client: &mut Client, name: &str, admin: bool) -> Result<Done, Said
     done.fields.insert("admin".into(), json!(admin));
     done.fields.insert("changed".into(), json!(!wrote.is_empty()));
     Ok(done)
+}
+
+/// `hub.user.messaging {user, suspended, until?}` (wsp-991): stop `name`'s
+/// sends, until `until` where it is said, else until an admin restarts them;
+/// with `suspended` false, restart them. Nothing else of theirs is touched:
+/// their rows, leases and reads are as they were, and so are the messages they
+/// queued already (`wsp hub purge-messages` drops those). Setting what is
+/// changes nothing, and says so. Cutting a person off entirely is `wsp hub user
+/// revoke`.
+fn user_messaging(client: &mut Client, name: &str, suspended: bool, until: Option<wsp_store_contract::At>) -> Result<Done, Said> {
+    let wrote = send(client, Command::HubUserMessaging { user: UserName(name.to_string()), suspended, until })?;
+    let line = match (suspended, until, wrote.is_empty()) {
+        (true, Some(at), false) => format!("{name}'s messaging is suspended until {}: their sends are refused; their rows and leases are untouched", hub_admin::iso(at)),
+        (true, None, false) => format!("{name}'s messaging is suspended until an admin lifts it (`--remove`): their sends are refused; their rows and leases are untouched"),
+        (true, _, true) => format!("{name}'s messaging was suspended so already"),
+        (false, _, false) => format!("{name}'s messaging is restarted: their sends pass again"),
+        (false, _, true) => format!("{name}'s messaging was not suspended"),
+    };
+    let mut done = Done { lines: vec![line], ..Done::default() };
+    done.fields.insert("user".into(), json!(name));
+    done.fields.insert("suspended".into(), json!(suspended));
+    done.fields.insert("until".into(), until.map_or(Value::Null, |at| json!(hub_admin::iso(at))));
+    done.fields.insert("changed".into(), json!(!wrote.is_empty()));
+    Ok(done)
+}
+
+/// `hub.messages.purge {user}` (wsp-991): drop the messages `name` sent that no
+/// receiver has taken yet, from every receiver's queue. A report's copy of one
+/// is kept; what a receiver took already is theirs.
+fn purge_messages(client: &mut Client, name: &str) -> Result<Done, Said> {
+    let wrote = send(client, Command::HubMessagesPurge { user: UserName(name.to_string()) })?;
+    let line = match wrote.is_empty() {
+        false => format!("{name}'s messages no receiver had taken are dropped; what was taken, and every report's copy, is kept"),
+        true => format!("{name} has no message waiting to be taken: nothing dropped"),
+    };
+    let mut done = Done { lines: vec![line], ..Done::default() };
+    done.fields.insert("user".into(), json!(name));
+    done.fields.insert("purged".into(), json!(!wrote.is_empty()));
+    Ok(done)
+}
+
+/// `hub.reports {after?}` (wsp-991): the messages people reported, each with
+/// its envelope as the hub kept it, oldest first. `--json` is the hub's answer
+/// as it spells it, `{"reports": […]}`.
+fn reports(client: &mut Client, after: Option<&str>) -> Result<Done, Said> {
+    let reports = client.hub_reports(after).map_err(say)?;
+    let doc = json!({ "reports": reports });
+    Ok(read(hub_admin::reports_lines(&reports), doc))
 }
 
 /// An admin's release of the lease on `row` (`lease.release {row, token,
@@ -465,6 +517,16 @@ fn hub_state(client: &mut Client, url: &str) -> Result<Done, Said> {
     Ok(read(lines, json!({ "hub": hub, "users": users, "workspaces": workspaces, "leases": leases, "not_shown": not_shown })))
 }
 
+/// `hub.stats`: how the hub itself is doing. `--json` is the hub's answer
+/// whole, as it spells it; the text a short table ([`hub_admin::stats_lines`]).
+/// A hub older than `hub.stats` answers `unsupported`, said as any admin
+/// verb's refusal is (`{"error":{"code":"unsupported",…}}`).
+fn hub_stats(client: &mut Client) -> Result<Done, Said> {
+    let stats = client.hub_stats().map_err(say)?;
+    let doc = serde_json::to_value(&stats).map_err(|e| Said::new("unexpected", format!("the hub's stats did not write as JSON: {e}")))?;
+    Ok(read(hub_admin::stats_lines(&stats), doc))
+}
+
 /// What `wsp hub events` asks: after which id, how many the hub reads at
 /// most, and which of them to keep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -527,7 +589,7 @@ fn read(lines: Vec<String>, doc: Value) -> Done {
     Done { lines, fields, read: true, ..Done::default() }
 }
 
-const USAGE: &str = "usage: wsp hub state | user add <name> [--admin] [--no-token] | user ls | user revoke <name> | user admin <name> [--remove] | token <name> | token revoke <id> | workspace add <name> | workspace ls | member add|rm <workspace> <user> | lease ls | lease release <row> [--workspace W] | events [--from N] [--limit N] [--kind K] [--workspace W] [--person U] [--row R] [--since T]";
+const USAGE: &str = "usage: wsp hub state | stats | user add <name> [--admin] [--no-token] | user ls | user revoke <name> | user admin <name> [--remove] | user mute-messaging <name> [--until T | --remove] | purge-messages <name> | reports [--after hr-N] | token <name> | token revoke <id> | workspace add <name> | workspace ls | member add|rm <workspace> <user> | lease ls | lease release <row> [--workspace W] | events [--from N] [--limit N] [--kind K] [--workspace W] [--person U] [--row R] [--since T]";
 
 /// The flags a verb reads beside its words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -539,6 +601,10 @@ pub struct Opts {
     pub remove: bool,
     /// `lease release <row> --workspace W`.
     pub workspace: Option<String>,
+    /// `user mute-messaging <name> --until T`: when the suspension ends, on the hub's clock.
+    pub until: Option<wsp_store_contract::At>,
+    /// `reports --after hr-N`.
+    pub after: Option<String>,
     pub events: EventsAsk,
     /// The hub's URL, as the login names it, for `state`.
     pub url: String,
@@ -548,10 +614,14 @@ pub struct Opts {
 pub fn run_words(client: &mut Client, words: &[&str], opts: &Opts) -> Result<Done, Said> {
     match words {
         ["state"] => hub_state(client, &opts.url),
+        ["stats"] => hub_stats(client),
         ["user", "add", name] => user_add(client, name, opts.admin, opts.no_token),
         ["user", "ls"] => user_ls(client),
         ["user", "revoke", name] => user_revoke(client, name),
         ["user", "admin", name] => user_admin(client, name, !opts.remove),
+        ["user", "mute-messaging", name] => user_messaging(client, name, !opts.remove, opts.until),
+        ["purge-messages", name] => purge_messages(client, name),
+        ["reports"] => reports(client, opts.after.as_deref()),
         ["token", "revoke", id] => token_revoke(client, id),
         ["token", name] => token_reissue(client, name),
         ["workspace", "add", name] => workspace_add(client, name),
@@ -571,8 +641,8 @@ pub fn run_words(client: &mut Client, words: &[&str], opts: &Opts) -> Result<Don
 /// before it offers them, instead of finding a missing one by its usage line
 /// (exit 2). Every one is [`known`] with its operands.
 pub const ADMIN_VERBS: &[&str] = &[
-    "state", "events", "user add", "user ls", "user revoke", "user admin", "token", "token revoke", "workspace add", "workspace ls", "member add", "member rm",
-    "lease ls", "lease release",
+    "state", "stats", "events", "user add", "user ls", "user revoke", "user admin", "token", "token revoke", "workspace add", "workspace ls", "member add", "member rm",
+    "lease ls", "lease release", "user mute-messaging", "purge-messages", "reports",
 ];
 
 /// A name a write would make that starts with `-`: wsp reads such a word as a
@@ -593,6 +663,8 @@ fn flag_like(words: &[&str]) -> Option<String> {
 fn value_flags(words: &[&str]) -> &'static [&'static str] {
     match words {
         ["lease", "release", _] => &["workspace"],
+        ["user", "mute-messaging", _] => &["until"],
+        ["reports"] => &["after"],
         ["events"] => &["from", "limit", "kind", "workspace", "person", "row", "since"],
         _ => &[],
     }
@@ -603,10 +675,28 @@ fn known(words: &[&str]) -> bool {
     match words {
         // `wsp hub token revoke` with no id is a slip, not a new token for a user named `revoke`.
         ["token", "revoke"] => false,
-        ["state"] | ["user", "add", _] | ["user", "ls"] | ["user", "revoke", _] | ["user", "admin", _] | ["token", _] | ["token", "revoke", _] => true,
+        ["state"] | ["stats"] | ["user", "add", _] | ["user", "ls"] | ["user", "revoke", _] | ["user", "admin", _] | ["token", _] | ["token", "revoke", _] => true,
         ["workspace", "add", _] | ["workspace", "ls"] | ["member", "add" | "rm", _, _] | ["lease", "ls"] | ["lease", "release", _] | ["events"] => true,
+        ["user", "mute-messaging", _] | ["purge-messages", _] | ["reports"] => true,
         _ => false,
     }
+}
+
+/// `--until`'s time on the hub's clock: a date or time as `--since` reads one,
+/// or a span from `now_secs` on (`12h`: twelve hours from now). `None` for
+/// anything else, or a time not in the future (the hub refuses one `invalid`).
+pub fn until_of(s: &str, now_secs: i64) -> Option<wsp_store_contract::At> {
+    let s = s.trim();
+    let dated = s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-';
+    let ms = match dated {
+        true => hub_admin::parse_since(s, now_secs)?,
+        // A span read as `--since` reads it lies before now; the same span after now is the time asked for.
+        false => {
+            let before = hub_admin::parse_since(s, now_secs)? as i64 / 1000;
+            (now_secs + (now_secs - before)) as u64 * 1000
+        }
+    };
+    (ms > now_secs as u64 * 1000).then_some(wsp_store_contract::At(ms))
 }
 
 /// `wsp hub events`' flags, read and checked before anything is dialled.
@@ -681,6 +771,25 @@ pub fn run(_store: &Store, args: &Args) -> i32 {
     let mut opts = Opts { admin: adding && args.has("admin"), no_token: adding && args.has("no-token"), ..Opts::default() };
     if words.starts_with(&["user", "admin"]) {
         opts.remove = args.has("remove");
+    }
+    if words.starts_with(&["user", "mute-messaging"]) {
+        opts.remove = args.has("remove");
+        if let Some(t) = args.get("until") {
+            if opts.remove {
+                eprintln!("wsp: hub user mute-messaging: --until and --remove do not go together: --remove lifts the suspension now");
+                return 2;
+            }
+            match until_of(&t, util::epoch_secs()) {
+                Some(at) => opts.until = Some(at),
+                None => {
+                    eprintln!("wsp: hub user mute-messaging: --until takes a time (2026-12-01, 2026-12-01T09:00:00Z) or a span from now (90m, 12h, 7d), not `{t}`");
+                    return 2;
+                }
+            }
+        }
+    }
+    if words == ["reports"] {
+        opts.after = args.get("after");
     }
     if words.starts_with(&["lease", "release"]) {
         opts.workspace = args.get("workspace");
@@ -781,13 +890,19 @@ pub fn preview_text(p: &crate::hub_switch::Preview, logged_in: bool, json: bool)
 /// What `wsp hub disable` (and `wsp logout`, which disables first) prints.
 pub fn disabled_text(d: &crate::hub_switch::Disabled, json: bool) -> String {
     if json {
-        return json!({
+        let mut v = json!({
             "enabled": false, "was_off": d.was_off, "parked": d.parked, "unreachable": d.unreachable,
             "unsent": d.unsent, "released": d.released, "not_released": d.not_released,
             "ending": d.ending.iter().map(|(r, s)| json!({ "row": r, "seat": s })).collect::<Vec<_>>(),
             "not_ended": d.not_ended.iter().map(|(r, s, why)| json!({ "row": r, "seat": s, "why": why })).collect::<Vec<_>>(),
-        })
-        .to_string();
+        });
+        // Only where an agent seat was recorded, so a wsp with none says what it did.
+        match &d.agent_seat {
+            Some(Ok(seat)) => v["agent_seat"] = json!({ "seat": seat, "ending": true }),
+            Some(Err(why)) => v["agent_seat"] = json!({ "ending": false, "why": why }),
+            None => {}
+        }
+        return v.to_string();
     }
     let mut out = vec![if d.was_off { "the hub connection was off already; what was left is done again".to_string() } else { "hub connection disabled: no shared work is taken here".to_string() }];
     if !d.parked.is_empty() {
@@ -798,6 +913,11 @@ pub fn disabled_text(d: &crate::hub_switch::Disabled, json: bool) -> String {
     }
     for (row, seat, why) in &d.not_ended {
         out.push(format!("{row}: its agent on {seat} could not be set to end ({why}); end it with `wsp despawn --pane {seat} --keep-tree`"));
+    }
+    match &d.agent_seat {
+        Some(Ok(seat)) => out.push(format!("your agent's seat {seat} ends when its turn is over; it is seated again once the connection is back")),
+        Some(Err(why)) => out.push(format!("your agent's seat could not be set to end ({why}); the daemon tries again")),
+        None => {}
     }
     match &d.unreachable {
         None => out.push(format!("journal flushed; {} lease(s) given back", d.released.len())),
@@ -844,6 +964,9 @@ fn enabled_text(e: &crate::hub_switch::Enabled, json: bool) -> String {
 /// (the one verb `hub`, whose `status` is the login's).
 pub const HELP: &str = r##"  wsp hub state [--json]               the admin's snapshot: the hub's name, who asks,
                                        where its trail starts; people, workspaces, leases
+  wsp hub stats [--json]               how the hub itself is doing (admin): connections,
+                                       uptime, requests and refusals of the last hour,
+                                       its database and disk, its last sweep
   wsp hub user add <name> [--admin]    a hub user and its token, printed once (admin, logged in);
                 [--no-token]           with --no-token none: they log in with GitHub
   wsp hub user ls [--json]             the hub's people: role, state, token records
@@ -851,6 +974,13 @@ pub const HELP: &str = r##"  wsp hub state [--json]               the admin's sn
   wsp hub user revoke <name>           revoke a user and every token of its
   wsp hub user admin <name> [--remove] make an active user a hub admin, or not
                                        (--remove); never the last active admin
+  wsp hub user mute-messaging <name>   stop a user's sends (admin), nothing else of
+                [--until T | --remove] theirs: until T (a time, or a span from now),
+                                       else until --remove lifts it
+  wsp hub purge-messages <name>        drop the messages a user sent that no receiver
+                                       has taken yet (admin); reports keep their copy
+  wsp hub reports [--after hr-N]       the messages people reported (admin), each with
+                [--json]               its envelope as the hub kept it, oldest first
   wsp hub token <name>                 a new token for a user; its admin-issued tokens
                                        revoked, its GitHub logins' kept
   wsp hub token revoke <id>            revoke one token record, by its id
@@ -1114,6 +1244,56 @@ mod tests {
         assert!(none.as_object().unwrap().values().all(Value::is_null) && none.as_object().unwrap().contains_key("event_days"), "{none}");
     }
 
+    /// `wsp hub stats` (`hub.stats`): an admin gets the hub's figures, its
+    /// answer whole as the `--json` document; anyone else is `forbidden`, in
+    /// the words every admin verb's refusal is.
+    #[test]
+    fn an_admin_gets_the_hubs_figures_and_anyone_else_is_forbidden() {
+        let Some(hub) = Hub::start("stats") else { return };
+        let mut root = hub.dial(&hub.root).unwrap();
+        let bo = token_of(&w(&mut root, &["user", "add", "bo"]).unwrap());
+        let mut as_bo = hub.dial(&bo).unwrap();
+        let why = w(&mut as_bo, &["stats"]).unwrap_err();
+        assert_eq!((why.code.as_str(), why.message.as_str()), ("forbidden", "forbidden: person:bo is not an admin of this hub"));
+        assert_eq!(why.json()["error"]["by"], json!("person:bo"));
+
+        let done = w(&mut root, &["stats"]).unwrap();
+        let v = doc(&done);
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&v), ["connections", "database", "now", "refusals", "requests", "started_at", "sweep"], "{v}");
+        assert_eq!(keys(&v["connections"]), ["max", "max_per_peer", "peers", "total"]);
+        assert_eq!(keys(&v["requests"]), ["last_hour", "per_minute"]);
+        assert_eq!(keys(&v["refusals"]), ["by_code", "last_hour"]);
+        assert_eq!(keys(&v["database"]), ["bytes", "disk_bytes", "disk_free_bytes"]);
+        assert_eq!(v["requests"]["per_minute"].as_array().unwrap().len(), 30);
+        assert!(v["now"].as_str().unwrap().ends_with('Z') && v["started_at"].as_str().unwrap().ends_with('Z'), "{v}");
+        let peers = v["connections"]["peers"].as_array().unwrap();
+        assert!(peers.iter().any(|p| p["principal"] == "bo" && p["count"] == 1), "bo's open connection: {v}");
+        assert!(peers.iter().any(|p| p["principal"] == "root"), "{v}");
+        assert!(peers.iter().all(|p| p["machine"].is_string()), "the spoke's hello names its machine: {v}");
+        assert!(v["refusals"]["by_code"].as_array().unwrap().iter().any(|c| c["code"] == "forbidden"), "bo's refusal is counted: {v}");
+        assert!(v["database"]["bytes"].as_u64().unwrap() > 0);
+        let text = done.lines.join("\n");
+        assert!(text.starts_with("hub         up since ") && text.contains("\nrequests    ") && text.contains("\nrefusals    ") && text.contains("forbidden "), "{text}");
+    }
+
+    /// A hub older than `hub.stats` (a `wsp-hub` built before it,
+    /// `WSP_HUB_OLDER_BIN`) answers it `unsupported`: said as every admin
+    /// verb says a verb the hub does not run, with a code an app tells from a
+    /// refusal, never as a failure of wsp's own.
+    #[test]
+    fn a_hub_older_than_stats_says_it_does_not_know_it() {
+        let Some(older) = TestHub::start_older(Setup::default()) else { return };
+        let mut root = older.try_client(older.admin_token(), Duration::from_secs(5)).unwrap();
+        let why = w(&mut root, &["stats"]).unwrap_err();
+        assert_eq!(why.code, "unsupported", "{why:?}");
+        assert!(why.message.starts_with("the hub does not run this verb"), "{}", why.message);
+        assert_eq!(why.json()["error"]["code"], json!("unsupported"));
+        assert!(why.json()["error"]["text"].as_str().is_some_and(|t| t.contains("hub.stats")), "{}", why.json());
+        // The same hub answers the admin verbs it has.
+        assert!(w(&mut root, &["user", "ls"]).is_ok());
+    }
+
     /// `wsp hub user admin <name> [--remove]` (`hub.user.admin`): set, repeat,
     /// clear, and every refusal in words; the last admin's tells the person to
     /// make another first. `whoami` says the flag now, on a connection that
@@ -1299,9 +1479,9 @@ mod tests {
     #[test]
     fn the_words_are_checked_before_anything_is_dialled() {
         assert!(known(&["user", "add", "ed"]) && known(&["member", "rm", "core", "ed"]) && known(&["token", "ed"]));
-        assert!(known(&["state"]) && known(&["events"]) && known(&["lease", "ls"]) && known(&["workspace", "ls"]) && known(&["token", "revoke", "t-ed-1"]));
+        assert!(known(&["state"]) && known(&["stats"]) && known(&["events"]) && known(&["lease", "ls"]) && known(&["workspace", "ls"]) && known(&["token", "revoke", "t-ed-1"]));
         assert!(!known(&["user"]) && !known(&["member", "set", "a", "b"]) && !known(&[]) && !known(&["user", "add"]));
-        assert!(!known(&["token", "revoke"]) && !known(&["workspace", "ls", "x"]) && !known(&["events", "x"]));
+        assert!(!known(&["token", "revoke"]) && !known(&["workspace", "ls", "x"]) && !known(&["events", "x"]) && !known(&["stats", "x"]));
     }
 
     /// `admin_verbs` names only verbs this wsp runs: each, with an operand where it takes one, is `known`.
@@ -1311,7 +1491,7 @@ mod tests {
             let mut w: Vec<&str> = v.split(' ').collect();
             match v {
                 "member add" | "member rm" => w.extend(["team", "ed"]),
-                "user add" | "user revoke" | "user admin" | "token" | "token revoke" | "workspace add" | "lease release" => w.push("x1"),
+                "user add" | "user revoke" | "user admin" | "token" | "token revoke" | "workspace add" | "lease release" | "user mute-messaging" | "purge-messages" => w.push("x1"),
                 _ => {}
             }
             w
@@ -1319,9 +1499,21 @@ mod tests {
         for v in ADMIN_VERBS {
             assert!(known(&operands(v)), "{v}");
         }
-        for words in [&["state"][..], &["events"], &["user", "ls"], &["lease", "ls"], &["workspace", "ls"]] {
+        for words in [&["state"][..], &["stats"], &["events"], &["user", "ls"], &["lease", "ls"], &["workspace", "ls"], &["reports"]] {
             assert!(ADMIN_VERBS.contains(&words.join(" ").as_str()), "{words:?}");
         }
+    }
+
+    /// `--until`: a time, or a span from now; never one not in the future.
+    #[test]
+    fn until_is_a_time_or_a_span_from_now() {
+        let now = 1_764_400_000;
+        assert_eq!(until_of("2h", now), Some(wsp_store_contract::At((now as u64 + 7200) * 1000)));
+        assert_eq!(until_of("90m", now), Some(wsp_store_contract::At((now as u64 + 5400) * 1000)));
+        assert_eq!(until_of("2030-01-01", now), Some(wsp_store_contract::At(util::epoch_of("2030-01-01") as u64 * 1000)));
+        assert_eq!(until_of("2020-01-01", now), None, "in the past");
+        assert_eq!(until_of("0s", now), None, "now is not after now");
+        assert_eq!(until_of("yesterday", now), None);
     }
 
     /// A name wsp would make that it could only name back after `--`: refused before anything is dialled.

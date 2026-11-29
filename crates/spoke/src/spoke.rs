@@ -44,6 +44,43 @@ impl Spoke {
             s.retain(|l| !l.starts_with(prefix));
         }
     }
+
+    /// This user's agent usage for the day on the hub (wsp-995's
+    /// `agent.usage`), counted per person across every machine of theirs:
+    /// `turns` and `spend_micros` added and the totals after the add answered,
+    /// with the hub's caps; `0, 0` only reads them (`agent.usage.read`), adding
+    /// nothing. What wsp-990's `SharedWork::agent_usage` answers on a spoke.
+    /// Refused with no login, and while the connection is switched off (the
+    /// caller counts locally then, so a hub that is away never lifts a cap).
+    pub fn hub_agent_usage(&self, store: &Store, turns: u64, spend_micros: u64) -> Result<wsp_hub_protocol::AgentUsage, String> {
+        if !logged_in() {
+            return Err(wsp_engine::addon::NOT_LOGGED_IN.into());
+        }
+        if hub_switch::off(store) {
+            return Err(off_said("the agent's usage is not counted on the hub"));
+        }
+        let home = home().ok_or("no HOME, so no hub login")?;
+        let mut c = hub_sync::dial(&home)?;
+        match (turns, spend_micros) {
+            (0, 0) => c.agent_usage_read(),
+            _ => c.agent_usage(turns, spend_micros),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// The hub's `usage` as core's [`wsp_engine::addon::AgentUsage`]: `since` from
+/// the hub's epoch milliseconds to epoch seconds, and its caps
+/// (`max_agent_turns_day`, `max_agent_spend_day`) as `max_turns` and
+/// `max_spend`, `None` where the hub does not say one.
+pub fn addon_usage(u: wsp_hub_protocol::AgentUsage) -> wsp_engine::addon::AgentUsage {
+    wsp_engine::addon::AgentUsage {
+        since: (u.since.0 / 1000) as i64,
+        turns: u.turns,
+        spend_micros: u.spend_micros,
+        max_turns: u.max_agent_turns_day,
+        max_spend: u.max_agent_spend_day,
+    }
 }
 
 /// The home the login is under (`$WSP_HUB_HOME`, else `$HOME`).
@@ -364,6 +401,53 @@ impl SharedWork for Spoke {
         hub_sync::dial(&home).and_then(|mut c| c.msg_send(hub_sync::msg_send(msg)).map_err(|e| e.to_string()))
     }
 
+    /// `msg.leg`, and the message as it now stands kept on the record here
+    /// ([`wsp_engine::cmd_message::note_leg`]). While the connection is off it
+    /// is refused with the switch's sentence: a leg move is not journaled
+    /// (phase 1), so it was not sent.
+    fn leg(&self, store: &Store, id: &str, leg: wsp_store_contract::Leg, text: Option<&str>) -> Result<wsp_engine::addon::Incoming, String> {
+        if !logged_in() {
+            return Err(wsp_engine::addon::NOT_LOGGED_IN.into());
+        }
+        if hub_switch::off(store) {
+            return Err(off_said(&format!("the leg of {id} is not moved, and nothing was sent")));
+        }
+        let home = home().ok_or("no HOME, so no hub login")?;
+        // The agent seat's move is the agent's; anyone else's is the person's (wsp-877).
+        let as_agent = wsp_engine::cmd_message::speaks_as_agent_here(store);
+        let ask = wsp_hub_protocol::MsgLeg { id: id.to_string(), leg, as_agent, text: text.map(str::to_string) };
+        let m = hub_sync::dial(&home).and_then(|mut c| c.msg_leg(ask).map_err(|e| e.to_string()))?;
+        let now = hub_sync::incoming(&m);
+        if let Err(e) = wsp_engine::cmd_message::note_leg(store, &now) {
+            log_line(store, &format!("hub: {id} moved to {leg:?} on the hub, and the record of it here was not written: {e}"));
+        }
+        Ok(now)
+    }
+
+    /// `msg.list` of both boxes, each kept on the record here
+    /// ([`hub_sync::list_boxes`]): sent first, then received. Refused while the
+    /// connection is off, as every dial is.
+    fn messages(&self, store: &Store) -> Result<Vec<wsp_engine::addon::Incoming>, String> {
+        if !logged_in() {
+            return Err(wsp_engine::addon::NOT_LOGGED_IN.into());
+        }
+        if hub_switch::off(store) {
+            return Err(off_said("this user's messages on the hub are not listed"));
+        }
+        let home = home().ok_or("no HOME, so no hub login")?;
+        let mut c = hub_sync::dial(&home)?;
+        let boxes = hub_sync::list_boxes(store, &mut c).map_err(|e| e.to_string())?;
+        Ok(boxes.iter().flat_map(|(_, all)| all.iter().map(hub_sync::incoming)).collect())
+    }
+
+    /// The day's agent usage counted per person on the hub (wsp-990's caps,
+    /// wsp-995's `agent.usage`): [`Spoke::hub_agent_usage`], in core's terms
+    /// ([`addon_usage`]). Its refusal (no login, switched off, unanswered,
+    /// refused) is the `Err`, on which core counts on this machine instead.
+    fn agent_usage(&self, store: &Store, turns: u64, spend_micros: u64) -> Result<wsp_engine::addon::AgentUsage, String> {
+        self.hub_agent_usage(store, turns, spend_micros).map(addon_usage)
+    }
+
     fn health(
         &self,
         store: &Store,
@@ -633,5 +717,99 @@ mod tests {
         assert_eq!(spoke.refusal(&store, "m-2", "land"), None, "another row is not");
         std::fs::remove_file(store.state.join("hub").join("side.json")).unwrap();
         assert_eq!(spoke.refusal(&store, "m-1", "land"), None);
+    }
+
+    /// wsp-985: with the hub connection switched off, a leg move is refused in
+    /// the switch's words and nothing is sent (it is not journaled), and the
+    /// list is refused the same; with no login both say so.
+    #[test]
+    fn a_leg_move_and_the_list_are_refused_while_the_connection_is_off() {
+        let (env, store) = crate::testkit::isolated_store("spoke-leg-off");
+        let spoke = Spoke::new();
+        let home = env.home().join("hub-home");
+        let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
+        std::env::set_var(crate::hub_client::HUB_HOME_ENV, &home);
+        let not_in = spoke.leg(&store, "h-1", wsp_store_contract::Leg::Queued, Some("later"));
+        // A login whose hub nobody answers: the switch refuses before any dial.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let file = home.join(crate::hub_client::HUBS_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, json_login(&format!("tcp://{gone}"))).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        hub_switch::Switch::edit(&store, |s| s.off = true).unwrap();
+        let moved = spoke.leg(&store, "h-1", wsp_store_contract::Leg::Queued, Some("later"));
+        let listed = spoke.messages(&store);
+        match was {
+            Some(h) => std::env::set_var(crate::hub_client::HUB_HOME_ENV, h),
+            None => std::env::remove_var(crate::hub_client::HUB_HOME_ENV),
+        }
+        assert_eq!(not_in.unwrap_err(), wsp_engine::addon::NOT_LOGGED_IN);
+        let why = moved.unwrap_err();
+        assert!(why.starts_with("the leg of h-1 is not moved, and nothing was sent") && why.contains("`wsp hub enable`"), "{why}");
+        assert!(listed.unwrap_err().contains("the hub connection is disabled here"));
+    }
+
+    /// wsp-996 (d1, d2): the hub's `usage` reaches core as the caps' guard
+    /// reads it: `since` in seconds, the hub's caps as `max_turns` and
+    /// `max_spend`, none where the hub says none.
+    #[test]
+    fn agent_usage_maps_the_hubs_day_and_caps_into_cores() {
+        let hub = wsp_hub_protocol::AgentUsage {
+            since: wsp_store_contract::At(1_764_374_400_000),
+            turns: 7,
+            spend_micros: 1_250_000,
+            max_agent_turns_day: Some(200),
+            max_agent_spend_day: Some(5_000_000),
+        };
+        let core = wsp_engine::addon::AgentUsage { since: 1_764_374_400, turns: 7, spend_micros: 1_250_000, max_turns: Some(200), max_spend: Some(5_000_000) };
+        assert_eq!(addon_usage(hub.clone()), core);
+        let silent = wsp_hub_protocol::AgentUsage { max_agent_turns_day: None, max_agent_spend_day: None, ..hub };
+        assert_eq!(addon_usage(silent), wsp_engine::addon::AgentUsage { max_turns: None, max_spend: None, ..core });
+    }
+
+    /// With no login the override refuses, so core counts on this machine.
+    #[test]
+    fn agent_usage_with_no_login_is_refused_for_core_to_count_here() {
+        let (env, store) = crate::testkit::isolated_store("spoke-usage-none");
+        let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
+        std::env::set_var(crate::hub_client::HUB_HOME_ENV, env.home().join("hub-home"));
+        let got = Spoke::new().agent_usage(&store, 1, 10);
+        match was {
+            Some(h) => std::env::set_var(crate::hub_client::HUB_HOME_ENV, h),
+            None => std::env::remove_var(crate::hub_client::HUB_HOME_ENV),
+        }
+        assert_eq!(got.unwrap_err(), wsp_engine::addon::NOT_LOGGED_IN);
+    }
+
+    /// Against a real hub: two adds count for the person and a `0, 0` reads
+    /// without adding, the hub's caps coming back as core's (the default
+    /// quotas: 200 turns, 5000000 spend_micros a day).
+    #[test]
+    fn agent_usage_counts_on_the_hub_and_a_zero_reads() {
+        let (env, store) = crate::testkit::isolated_store("spoke-usage-hub");
+        let Some(hub) = crate::testhub::TestHub::start(crate::testhub::Setup::default()) else { return };
+        let tokens = hub.seed(&["mp"], &[("ed", &["mp"])]);
+        let home = env.home().join("hub-home");
+        hub.login(&home, "ed", &tokens["ed"]);
+        let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
+        std::env::set_var(crate::hub_client::HUB_HOME_ENV, &home);
+        let spoke = Spoke::new();
+        let first = spoke.agent_usage(&store, 1, 400);
+        let second = spoke.agent_usage(&store, 2, 600);
+        let read = spoke.agent_usage(&store, 0, 0);
+        match was {
+            Some(h) => std::env::set_var(crate::hub_client::HUB_HOME_ENV, h),
+            None => std::env::remove_var(crate::hub_client::HUB_HOME_ENV),
+        }
+        assert_eq!((first.unwrap().turns, second.as_ref().unwrap().turns), (1, 3));
+        let read = read.unwrap();
+        assert_eq!((read.turns, read.spend_micros, read.max_turns, read.max_spend), (3, 1000, Some(200), Some(5_000_000)), "{read:?}");
+        assert_eq!(read.since % 86_400, 0, "the hub's UTC day, in seconds: {read:?}");
+        assert!(!store.state.join(wsp_engine::addon::LOCAL_USAGE_FILE).exists(), "nothing counted on this machine");
+        drop(hub);
+    }
+
+    fn json_login(url: &str) -> String {
+        serde_json::json!({ "url": url, "token": "t", "user": "jesper", "at": "2026-11-23T00:00:00Z" }).to_string()
     }
 }

@@ -1,6 +1,10 @@
 //! Spoke mode's sync worker as processes (wsp-464): a `wsp daemon` in a `--fake`
 //! sandbox whose home holds a login, and a real hub run as an external program
-//! (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`). Between them a tap
+//! (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`; `wsp check` runs a
+//! step with every `WSP_*` variable unset, so the row's check line names the
+//! hub itself, `WSP_HUB_BIN=<a wsp-hub with msg.leg> WSP_HUB_REQUIRED=1 cargo
+//! test --test hub_sync`, and case 3 needs a hub at wsp-hub 9da870b or later,
+//! which takes `agent:` addresses). Between them a tap
 //! that records every line both ways in the clear, so a frame is read as the
 //! wire carried it, and that lets the hub be stopped and started again behind
 //! one address.
@@ -10,6 +14,12 @@
 //!    hub's store names it, and no frame carries its id.
 //! 2. With the hub stopped, the worker says so in one line, keeps running, and
 //!    syncs when the hub is back.
+//! 3. Two spokes, jesper's and ed's, on one hub (wsp-985): a tell to
+//!    `agent:ed` raised while ed's spoke is down is in ed's record once it is
+//!    up, stamped `person:jesper` at leg `delivered`; a send with `as_agent`
+//!    is stamped `agent:jesper`; a leg moved on ed's side is in jesper's
+//!    record of what he sent within one turn, and, where jesper's spoke was
+//!    down meanwhile, after its next turn.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -312,4 +322,157 @@ fn with_the_hub_stopped_the_worker_says_so_once_keeps_running_and_syncs_when_it_
     let said = rig.said();
     assert_eq!(said.iter().filter(|l| l.contains("unreachable")).count(), 1, "still one line for it: {said:?}");
     assert_eq!(said.iter().filter(|l| l.contains("answers again")).count(), 1, "one line for its return: {said:?}");
+}
+
+// ──────────────────────────── two spokes, one hub (wsp-985) ────────────────────────────
+
+/// One user's spoke: a fake sandbox whose hub home is logged in to `hub` as
+/// `user`, and its daemon when it is up.
+struct Side {
+    dir: PathBuf,
+    name: String,
+    outer: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
+    home: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Side {
+    fn up(hub: &TestHub, tag: &str, user: &str, token: &str) -> Side {
+        let dir = std::env::temp_dir().join(format!("hs{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let outer: BTreeMap<String, String> = [
+            ("WSP_HOME".to_string(), dir.join("store").display().to_string()),
+            ("WSP_STATE".to_string(), dir.join("state").display().to_string()),
+        ]
+        .into();
+        bare(&outer, &home).arg("init").output().unwrap();
+        let name = format!("hubsync{tag}");
+        let out = bare(&outer, &home).args(["sandbox", "--fake", "--json", "--name", &name]).env("WSP_SANDBOX_TETHER", std::process::id().to_string()).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("sandbox json: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+        let env: BTreeMap<String, String> = v["env"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+        hub.login(Path::new(&env["WSP_HUB_HOME"]), user, token);
+        let side = Side { dir, name, outer, env, home, daemon: None };
+        side.ok(&["init"]);
+        side
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = bare(&self.env, &self.home).args(args).output().unwrap();
+        assert!(o.status.success(), "wsp {}: {}{}", args.join(" "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn state(&self) -> PathBuf {
+        PathBuf::from(&self.env["WSP_STATE"])
+    }
+
+    /// The turns the running daemon's worker has taken: none until its own
+    /// `sync.json` (by its pid) is written.
+    fn turns(&self) -> u64 {
+        let v = std::fs::read_to_string(self.state().join("hub/sync.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let mine = self.daemon.as_ref().map(|d| u64::from(d.id()));
+        match v {
+            Some(v) if v["pid"].as_u64() == mine => v["turns"].as_u64().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The record this spoke keeps of message `id` in its box `file` (`inbox.json`, `sent.json`).
+    fn record(&self, file: &str, id: &str) -> Value {
+        std::fs::read_to_string(self.state().join("hub").join(file))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| v[id].clone())
+            .unwrap_or(Value::Null)
+    }
+
+    fn start(&mut self) {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let out = std::fs::File::create(self.dir.join("daemon.out")).unwrap();
+        let err = out.try_clone().unwrap();
+        let mut c = bare(&self.env, &self.home);
+        c.arg("daemon").env("WSP_API_PORT", port.to_string()).env("WSP_HUB_SYNC_MS", TURN_MS).stdout(out).stderr(err);
+        self.daemon = Some(c.spawn().unwrap());
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut d) = self.daemon.take() {
+            let _ = d.kill();
+            let _ = d.wait();
+        }
+    }
+
+    fn wait(&self, what: &str, within: Duration, done: impl Fn(&Side) -> bool) {
+        let end = Instant::now() + within;
+        while !done(self) {
+            let log = std::fs::read_to_string(self.state().join("cycle.log")).unwrap_or_default();
+            let said: Vec<&str> = log.lines().filter(|l| l.contains("hub-sync:")).collect();
+            assert!(Instant::now() < end, "{what} not within {within:?}; said {said:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = bare(&self.outer, &self.home).args(["sandbox", "rm", &self.name]).output();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn the_spoke_carries_its_users_messages_both_boxes_listed_on_reconnect_and_legs_followed() {
+    use wsp_spoke::testhub::protocol::{Leg, MsgLeg};
+    let Some(hub) = TestHub::start(Setup::default()) else { return };
+    let tokens = hub.seed_members(&["mp"], &["jesper", "ed"]);
+    let mut jesper = Side::up(&hub, "j", "jesper", &tokens["jesper"]);
+    let mut ed = Side::up(&hub, "e", "ed", &tokens["ed"]);
+
+    // Ed's spoke is down; jesper tells ed's agent from his shell.
+    let out = jesper.ok(&["tell", "agent:ed", "lunch on friday?", "--json"]);
+    let told: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("tell --json: {e}: {out}"));
+    let id = told["id"].as_str().unwrap_or_else(|| panic!("the hub's id: {told}")).to_string();
+    assert_eq!(told["user"], "ed", "{told}");
+    assert_eq!(jesper.record("sent.json", &id)["leg"], "delivered", "jesper keeps what he sent");
+
+    // A send that speaks as the agent: what the spoke's msg.send carries.
+    let mut as_agent = wsp_engine::addon::Outgoing::tell("agent:ed".into(), "person:jesper".into(), None, "from my agent".into(), None);
+    as_agent.as_agent = true;
+    let (agent_id, _) = hub.client(&tokens["jesper"]).msg_send(wsp_spoke::hub_sync::msg_send(as_agent)).unwrap();
+
+    // Ed's spoke comes up: its first turn lists both boxes into its record.
+    ed.start();
+    ed.wait("ed's record of jesper's tell", Duration::from_secs(60), |e| !e.record("inbox.json", &id).is_null());
+    let rec = ed.record("inbox.json", &id);
+    assert_eq!((rec["by"].as_str(), rec["leg"].as_str()), (Some("person:jesper"), Some("delivered")), "{rec}");
+    assert_eq!((rec["text"].as_str(), rec["from_user"].as_str(), rec["to"].as_str()), (Some("lunch on friday?"), Some("jesper"), Some("agent:ed")), "{rec}");
+    ed.wait("ed's record of the agent's send", Duration::from_secs(30), |e| !e.record("inbox.json", &agent_id).is_null());
+    assert_eq!(ed.record("inbox.json", &agent_id)["by"], "agent:jesper", "a send with as_agent is stamped agent:jesper");
+
+    // Jesper's spoke is up; ed's side queues the message for ed: within one turn of jesper's it is in his record.
+    jesper.start();
+    jesper.wait("jesper's first turn", Duration::from_secs(60), |j| j.turns() >= 1);
+    let ed_hub = || hub.client(&tokens["ed"]);
+    ed_hub().msg_leg(MsgLeg { id: id.clone(), leg: Leg::Queued, as_agent: true, text: Some("needs ed".into()) }).unwrap();
+    let from = jesper.turns();
+    jesper.wait("the queued leg in jesper's record", Duration::from_secs(30), |j| j.record("sent.json", &id)["leg"] == "queued");
+    let took = jesper.turns().saturating_sub(from);
+    assert!(took <= 1, "the leg took {took} turns to reach jesper's record");
+    jesper.wait("the agent's line on why", Duration::from_secs(30), |j| j.record("sent.json", &id)["why"] == "needs ed");
+
+    // Jesper's spoke goes down; ed is shown it meanwhile; jesper's next turn has it.
+    jesper.stop();
+    ed_hub().msg_leg(MsgLeg { id: id.clone(), leg: Leg::Shown, as_agent: false, text: None }).unwrap();
+    assert_eq!(jesper.record("sent.json", &id)["leg"], "queued", "nothing moves while jesper's spoke is down");
+    jesper.start();
+    jesper.wait("jesper's next turn", Duration::from_secs(60), |j| j.turns() >= 1);
+    jesper.wait("the shown leg after jesper's next turn", Duration::from_secs(5), |j| j.record("sent.json", &id)["leg"] == "shown");
+    // And ed's side follows its own move too: ed's record reads shown.
+    ed.wait("ed's record at shown", Duration::from_secs(30), |e| e.record("inbox.json", &id)["leg"] == "shown");
+    drop(hub);
 }

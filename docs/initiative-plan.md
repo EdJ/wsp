@@ -72,10 +72,16 @@ goes through `wsp`; read `wsp help` for a verb you are not sure of.
   the 1-minute load passes half the core count, it re-runs the trial when the
   host is quieter or says the figure is loaded. The project's handbook may ask
   for more (run alone).
+- No stop or hold waits out a span of time (a day on the installed trunk, a week
+  of incidents). The measure row reports on the window there is, as interim, and
+  a follow-up row in no list, parked until it is due, takes the full span
+  (docs/worklists.md).
 - A stop that waits for the person's decision states its default where the work
   behind it is cheap to revert: `Default: go …` or `Default: stop …`, with the
   figure that decides it. The barrier's check takes it, and wsp tells the person
   (docs/worklists.md). Write none on a list's last gate: it is not taken there.
+- A step only the person can do is its own manual closing row, and a list whose
+  later work needs it is split there (wsp-091): see docs/worklists.md.
 - Make the lists with `wsp worklist new <slug> "title" --initiative <id>`,
   one list per repository where that helps, and fill them with
   `wsp worklist add <slug> <row>…` — one call is one group, run in order;

@@ -24,8 +24,10 @@
 //!
 //! The barrier is passed by wsp when nothing needs judgment: every member's
 //! newest verdict holds, every check was run and passed, and the stop has no
-//! prose, **and the group is not the list's last** (Ed, 2026-11-05: a list never
-//! ends on an automatic pass). The verdict says why, and the entry on the group
+//! prose. **The list's last group** asks two things more (the person,
+//! 2026-11-27, `wsp-1011`): no two of its members touched one file, and every
+//! member's commits are ancestors of the trunk. A member whose change cannot be
+//! read off the trunk leaves both unanswered, so the agent is asked. The verdict says why, and the entry on the group
 //! says `by:wsp`. The pass is on unless a project says `auto-pass: off` under
 //! `## Barrier` in its body (`wsp-396`). Any
 //! other barrier gets its agent as before, with the **packet** — members,
@@ -238,11 +240,23 @@ pub struct Decision {
     pub needs: Vec<String>,
 }
 
+/// What the list's last group is passed on beyond any other's (`wsp-1011`).
+#[derive(Default)]
+pub struct OnTrunk {
+    /// Each file two of the group's members changed, and who.
+    pub shared: Vec<(String, Vec<String>)>,
+    /// Members whose change could not be read off the trunk.
+    pub unread: Vec<String>,
+    /// Members with a commit off the trunk, and which.
+    pub off: Vec<(String, String)>,
+}
+
 /// What a barrier's agent-free pass is read from.
 pub struct Facts<'a> {
     pub enabled: bool,
-    /// The group is the last of its list, which always gets its check agent.
-    pub last: bool,
+    /// What was read of the trunk for the list's last group; `None` for any
+    /// other group, which is asked neither.
+    pub last: Option<OnTrunk>,
     pub stop: &'a str,
     /// Each member and whether its newest verdict holds with every item it
     /// checked held.
@@ -255,8 +269,17 @@ pub struct Facts<'a> {
 
 pub fn decide(f: &Facts) -> Decision {
     let mut needs = Vec::new();
-    if f.last {
-        needs.push("the list's last group always gets its check agent".to_string());
+    if let Some(last) = &f.last {
+        if !last.shared.is_empty() {
+            let files: Vec<String> = last.shared.iter().map(|(file, who)| format!("{file} ({})", who.join(", "))).collect();
+            needs.push(format!("members of the list's last group share a file: {}", files.join("; ")));
+        }
+        if !last.unread.is_empty() {
+            needs.push(format!("the list's last group: what {} changed could not be read off the trunk", last.unread.join(", ")));
+        }
+        for (member, why) in &last.off {
+            needs.push(format!("{member} is not all on the trunk: {why}"));
+        }
     }
     if !f.stop.trim().is_empty() {
         needs.push("the stop condition has prose to read".to_string());
@@ -418,7 +441,7 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     let mut waited = std::time::Duration::ZERO;
     // What the group touched decides how much of the suite the barrier runs
     // (`wsp-431`): observed from the landed commits, never declared.
-    let landed = crate::worklist::touched(store, &g.members).landed;
+    let crate::worklist::Touched { landed, overlap } = crate::worklist::touched(store, &g.members);
     let mut changed: Vec<String> = landed.iter().flat_map(|l| l.files.iter().cloned()).collect();
     changed.sort();
     changed.dedup();
@@ -499,7 +522,8 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     let on = enabled(store, &plan);
     let decision = decide(&Facts {
         enabled: on,
-        last: at == groups.len(),
+        last: (at == groups.len())
+            .then(|| OnTrunk { shared: overlap.shared, unread: overlap.unread, off: crate::worklist::off_trunk(store, &g.members) }),
         stop: &g.stop,
         members,
         ran: count,
@@ -510,7 +534,8 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     let reads: Vec<String> = plan.units.iter().map(|u| u.sha.clone()).collect();
     let results = results_text(&plan, &ranged, &blames, &decision);
     let secs = started.elapsed().saturating_sub(waited).as_secs();
-    let note = scope_note(store, &project, &mut net, list, at, &applied, &targets, &scope, secs, failed.is_empty(), reused, !could_not_any(&ranged) && !nothing_narrowed(&scope, &applied));
+    let suite = effective.iter().flatten().any(whole_suite);
+    let note = scope_note(store, &project, &mut net, list, at, &applied, &targets, &scope, secs, failed.is_empty(), reused, !could_not_any(&ranged) && !nothing_narrowed(&scope, &applied), suite);
     note.write(store, list, at);
     let results = format!("Scope: {}\n{results}", note.line());
     let file = packet_file(store, list, at);
@@ -671,6 +696,12 @@ fn could_not_any(ranged: &[Ranged]) -> bool {
     ranged.iter().any(|r| matches!(r, Ranged::Could(_)))
 }
 
+/// Whether a step runs a whole suite: the project's `at barrier` step, or a
+/// member's or stop's command that is a stack's suite with no filter.
+fn whole_suite(i: &Item) -> bool {
+    i.kind == Kind::Suite || scope::full_suite_command(&i.step.command) || scope::react_suite_command(&i.step.command).is_some()
+}
+
 /// The scope a barrier ran under: a narrow scope that removed no whole-suite
 /// step from any unit narrowed nothing, so it reads as no scope (`wsp-439`).
 fn applied_scope(applied: scope::Scope, any_narrowed: bool) -> scope::Scope {
@@ -695,6 +726,11 @@ fn nothing_narrowed(decided: &scope::Scope, applied: &scope::Scope) -> bool {
 /// them, because the graph missed something they let through. A full run that
 /// reused nothing is a figure for what a full run costs, kept to price what the
 /// scoped ones saved.
+///
+/// A run that was not scoped and held no whole-suite step (`suite` false: the
+/// project declares no `at barrier` step and no member an unfiltered suite) ran
+/// the members' steps only. It is no full run: its note says so, and it leaves
+/// the count and the price of a full run as they were (`wsp-860`).
 #[allow(clippy::too_many_arguments)]
 fn scope_note(
     store: &Store,
@@ -709,6 +745,7 @@ fn scope_note(
     green: bool,
     reused: usize,
     ran_all: bool,
+    suite: bool,
 ) -> scope::Note {
     let label = format!("{list}/{at}");
     let mut note = scope::Note {
@@ -725,8 +762,9 @@ fn scope_note(
         seconds: secs,
         full_seconds: net.full_secs,
         net_red: Vec::new(),
+        suite,
     };
-    if ran_all && !project.is_empty() {
+    if ran_all && !project.is_empty() && (note.scoped || suite) {
         if note.scoped {
             if !net.since_full.contains(&label) {
                 net.since_full.push(label);
@@ -797,6 +835,10 @@ fn pass(store: &Store, list: &str, at: usize, g: &Group, plan: &Plan, count: usi
         if g.stop_checks.is_empty() { String::new() } else { format!(", only {} stop check(s), which passed", g.stop_checks.len()) },
         util::contract(packet),
     );
+    let sentence = match store.worklist(list).is_some_and(|w| at == w.groups().len()) {
+        true => format!("{sentence} The list's last group: no two members touched one file, and every member's commits are on the trunk."),
+        false => sentence,
+    };
     let changed = checks_changed_in(&store.tasks(), g);
     let sentence = match changed.is_empty() {
         true => sentence,
@@ -1058,7 +1100,7 @@ mod tests {
     fn facts<'a>(stop: &'a str) -> Facts<'a> {
         Facts {
             enabled: true,
-            last: false,
+            last: None,
             stop,
             members: vec![("a-1".into(), true), ("a-2".into(), true)],
             ran: 3,
@@ -1104,15 +1146,86 @@ mod tests {
     }
 
     #[test]
-    fn a_lists_last_group_is_never_passed_by_wsp_and_an_intermediate_one_still_is() {
+    fn a_lists_last_group_asks_an_agent_only_for_a_shared_file_or_what_is_not_on_the_trunk() {
         let mut last = facts("");
-        last.last = true;
+        last.last = Some(OnTrunk::default());
         let d = decide(&last);
-        assert!(!d.pass && !d.would_pass, "everything else would pass");
-        assert!(d.needs.iter().any(|n| n.contains("last group always gets its check agent")));
+        assert!(d.pass && d.needs.is_empty(), "{:?}", d.needs);
 
-        let mid = decide(&facts(""));
-        assert!(mid.pass && mid.would_pass && mid.needs.is_empty());
+        let both = vec!["a-1".to_string(), "a-2".to_string()];
+        last.last = Some(OnTrunk { shared: vec![("src/x.rs".into(), both)], ..Default::default() });
+        let d = decide(&last);
+        assert!(!d.would_pass && d.needs[0].contains("share a file: src/x.rs (a-1, a-2)"), "{:?}", d.needs);
+
+        last.last = Some(OnTrunk { unread: vec!["a-2".into()], ..Default::default() });
+        let d = decide(&last);
+        assert!(!d.would_pass && d.needs[0].contains("a-2 changed could not be read"), "{:?}", d.needs);
+
+        last.last = Some(OnTrunk { off: vec![("a-1".into(), "1 commit(s) not on master".into())], ..Default::default() });
+        let d = decide(&last);
+        assert!(!d.would_pass && d.needs[0].contains("a-1 is not all on the trunk"), "{:?}", d.needs);
+    }
+
+    /// Commit `file` on `member`'s branch and fast-forward the trunk onto it,
+    /// which is the reflog entry a land leaves.
+    fn land_a_file(env: &util::Isolated, member: &str, file: &str) {
+        let repo = env.path("repo");
+        let trunk = crate::cmd_checkout::trunk_branch(&repo).unwrap();
+        git_run(&repo, &["checkout", "--quiet", "-b", member]);
+        std::fs::write(repo.join(file), format!("{member}\n")).unwrap();
+        git_run(&repo, &["add", "."]);
+        git_run(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", member]);
+        git_run(&repo, &["checkout", "--quiet", &trunk]);
+        git_run(&repo, &["merge", "--ff-only", "--quiet", member]);
+    }
+
+    /// Runs the barrier of the world's only group, its list's last, over two
+    /// members that hold and landed `files`; the verdicts `go` was given, and
+    /// the packet.
+    fn run_the_last_group(name: &str, files: [&str; 2]) -> (Vec<String>, String) {
+        let (env, store) = world(name, "exit 0\n", "");
+        for (member, file) in ["pj-001", "pj-002"].into_iter().zip(files) {
+            land_a_file(&env, member, file);
+            crate::verification::record(&store, member, crate::verification::State::Holds, "holds", None, None).unwrap();
+        }
+        let w = store.worklist("run").unwrap();
+        assert!(barrier::open_within(&store, &w, 1, Some("abc".into()), None, barrier::Mechanical::Yes, &|_: &str| false, &|| true).is_some());
+        GO.set(Some(Vec::new()));
+        assert_eq!(run(&store, "run", 1), 0);
+        (GO.take().unwrap(), packet_for(&store, "run", 1, None).expect("written"))
+    }
+
+    #[test]
+    fn a_lists_last_barrier_with_no_shared_file_is_passed_by_wsp() {
+        let (asked, packet) = run_the_last_group("last-apart", ["one.txt", "two.txt"]);
+        assert_eq!(asked.len(), 1, "{packet}");
+        assert!(asked[0].contains("no two members touched one file"), "{}", asked[0]);
+    }
+
+    #[test]
+    fn a_lists_last_barrier_with_a_shared_file_gets_its_agent() {
+        let (asked, packet) = run_the_last_group("last-shared", ["one.txt", "one.txt"]);
+        // The second land overwrites the first's line, so both diffs name it.
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(packet.contains("share a file: one.txt (pj-001, pj-002)"), "{packet}");
+    }
+
+    #[test]
+    fn a_land_the_trunk_no_longer_holds_and_a_branch_still_ahead_are_off_the_trunk() {
+        let (env, store) = world("off-trunk", "exit 0\n", "");
+        let repo = env.path("repo");
+        let members = ["pj-001".to_string(), "pj-002".to_string()];
+        land_a_file(&env, "pj-001", "one.txt");
+        land_a_file(&env, "pj-002", "two.txt");
+        assert!(crate::worklist::off_trunk(&store, &members).is_empty());
+
+        git_run(&repo, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        let off = crate::worklist::off_trunk(&store, &members);
+        assert!(off.len() == 1 && off[0].0 == "pj-002" && off[0].1.contains("1 commit(s) not on"), "{off:?}");
+
+        git_run(&repo, &["branch", "--quiet", "-D", "pj-002"]);
+        let off = crate::worklist::off_trunk(&store, &members);
+        assert!(off.len() == 1 && off[0].0 == "pj-002" && off[0].1.contains("no longer holds"), "{off:?}");
     }
 
     #[test]
@@ -1283,6 +1396,58 @@ mod tests {
         assert!(head.contains("pj-001") && head.contains("no verdict"), "{head}");
     }
 
+    /// The packet's `Scope:` line and the cycle line's ` · scope:` tail of the
+    /// one run of group 1 (the list's last).
+    fn scope_words(store: &Store) -> (String, String) {
+        let w = store.worklist("run").unwrap();
+        assert!(barrier::open_within(store, &w, 1, Some("abc".into()), None, barrier::Mechanical::Yes, &|_: &str| false, &|| true).is_some());
+        let _ = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        assert_eq!(run(store, "run", 1), 0);
+        let said = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        let line = said.iter().find(|l| l.contains("barrier run —")).unwrap_or_else(|| panic!("{said:?}"));
+        let tail = line.split(" · scope: ").nth(1).unwrap_or_else(|| panic!("{line}")).to_string();
+        (packet_for(store, "run", 1, None).expect("written"), tail)
+    }
+
+    /// `wsp-860`, the person's d1 (2026-11-27): a project like wsp declares no
+    /// `at barrier` suite, and its last group's members only filtered steps.
+    /// Its barrier runs those and nothing whole, so neither the packet nor the
+    /// cycle line says "full", and the safety net is not told a full run went by.
+    #[test]
+    fn a_last_barrier_with_no_whole_suite_step_says_the_members_steps_and_not_full() {
+        let (_env, store) = world("members-only", "exit 0\n", "");
+        let mut p = store.project("pj").unwrap();
+        p.body = "## Checks\n- build on src/**: true\n".into();
+        store.save_project(&p).unwrap();
+        let mut t = store.find_task("pj-002").unwrap();
+        t.body = "## Checks\n- theirs: sh gate.sh\n".into();
+        store.save_task(&t).unwrap();
+        let net_before = scope::Net { full_secs: Some(400), since_full: vec!["run/0".into()] };
+        net_before.write(&store, "pj");
+        let w = store.worklist("run").unwrap();
+        assert!(!plan(&store, &w, 1).units[0].items.iter().any(whole_suite), "no step in the run is a whole suite");
+        let (packet, tail) = scope_words(&store);
+        let scope_line = packet.lines().find(|l| l.starts_with("Scope: ")).unwrap_or_else(|| panic!("{packet}"));
+        assert_eq!(scope_line, "Scope: members' steps only, no whole-suite step in the run", "{packet}");
+        assert!(!packet.to_lowercase().contains("full"), "{packet}");
+        assert_eq!(tail, "members' steps only, no whole-suite step in the run");
+        assert!(packet.contains("✓ mine") && packet.contains("✓ theirs"), "{packet}");
+        assert_eq!(scope::Net::read(&store, "pj"), net_before, "no full run went by, so the net is as it was");
+        assert!(!scope::Note::read(&store, "run", 1).unwrap().suite);
+    }
+
+    /// `wsp-860`: a project that declares an `at barrier` suite still runs it at
+    /// its last barrier, and the words say full.
+    #[test]
+    fn a_last_barrier_with_an_at_barrier_suite_still_reads_full_with_that_step_in_the_run() {
+        let (_env, store) = world("suite-full", "exit 0\n", "");
+        let (packet, tail) = scope_words(&store);
+        assert!(packet.contains("Scope: full — the list's last group is never narrowed"), "{packet}");
+        assert!(packet.contains("✓ full"), "the suite step ran: {packet}");
+        assert!(tail.starts_with("full — "), "{tail}");
+        assert!(scope::Note::read(&store, "run", 1).unwrap().suite);
+    }
+
     fn ran_of(r: Ranged) -> Vec<Ran> {
         match r {
             Ranged::Ran(ran) => ran,
@@ -1397,7 +1562,7 @@ mod tests {
         let narrow = scope::Scope::Narrow { widened: vec![] };
         let full = scope::Scope::Full("safety net".into());
         let note = |net: &mut scope::Net, at: usize, applied: &scope::Scope, secs: u64, green: bool| {
-            scope_note(&store, "pj", net, "run", at, applied, &["crate:a".to_string()], &narrow, secs, green, 0, true)
+            scope_note(&store, "pj", net, "run", at, applied, &["crate:a".to_string()], &narrow, secs, green, 0, true, true)
         };
         let full_first = note(&mut net, 1, &full, 400, true);
         assert!(!full_first.scoped && net.full_secs == Some(400) && net.since_full.is_empty());
@@ -1425,7 +1590,7 @@ mod tests {
         let full = scope::Scope::Full("last".into());
         assert!(!nothing_narrowed(&full, &applied_scope(full.clone(), false)), "a full scope is a full run");
         let mut net = scope::Net { full_secs: Some(400), since_full: vec!["run/1".into()] };
-        let note = scope_note(&store, "pj", &mut net, "run", 2, &applied, &[], &narrow, 5, true, 0, !nothing_narrowed(&narrow, &applied));
+        let note = scope_note(&store, "pj", &mut net, "run", 2, &applied, &[], &narrow, 5, true, 0, !nothing_narrowed(&narrow, &applied), true);
         assert!(!note.scoped && note.saved() == 0, "{note:?}");
         assert_eq!(net.since_full, vec!["run/1"], "neither counted as scoped nor taken for a full run");
         assert_eq!(net.full_secs, Some(400));

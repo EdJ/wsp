@@ -7,6 +7,8 @@
 //! unblocks. Two readings that belong to no ask ride on the machine named
 //! `local`: the count of rows the run closed unseen and the retro lines.
 //! A project's chain on a review row is `project_chain` ([`key::CHAIN`]).
+//! A hub message its agent handed to the person is no message of this store's:
+//! its ask carries the whole entry `yours` lists under [`key::HANDED`].
 
 use serde_json::{json, Value};
 use wsp_store_contract::{Ask, AskKind, State};
@@ -29,6 +31,9 @@ pub mod key {
     pub const CHAIN: &str = "project_chain";
     /// What it unblocks, absent for nothing.
     pub const UNBLOCKS: &str = "unblocks";
+    /// On a hub message its agent handed to the person (wsp-880): its entry in
+    /// `yours --json`'s `messages`, as JSON text.
+    pub const HANDED: &str = "needs_you_entry";
     /// Machine fact: rows the run closed that nobody has looked at, a count.
     pub const UNSEEN: &str = "yours_unseen";
     /// Machine fact: the retro lines, a JSON array of strings.
@@ -96,6 +101,15 @@ fn in_project(a: &Ask, project: Option<&str>) -> bool {
     }
 }
 
+/// The hub messages handed to the person, oldest first
+/// (`attention::needs_you`'s order).
+fn handed(state: &State) -> Vec<Value> {
+    let mut out: Vec<Value> =
+        state.asks.values().filter_map(|a| serde_json::from_str(a.fields.get(key::HANDED)?).ok()).collect();
+    out.sort_by(|a, b| at(a).cmp(&at(b)).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
+    out
+}
+
 /// `wsp yours --json`; `project` is the id the CLI resolved, if one was asked.
 pub fn yours(state: &State, now: i64, project: Option<&str>) -> Value {
     let items: Vec<Value> = raised(state, |a| is(a, key::PERSON) && is(a, key::WANTS) && in_project(a, project))
@@ -135,6 +149,11 @@ pub fn yours(state: &State, now: i64, project: Option<&str>) -> Value {
             v
         })
         .collect();
+    // A hub message is no project's, so listed only with none asked for.
+    let messages = match project {
+        None => handed(state),
+        Some(_) => Vec::new(),
+    };
     json!({
         "project": project,
         "items": items,
@@ -142,6 +161,7 @@ pub fn yours(state: &State, now: i64, project: Option<&str>) -> Value {
         "closed_by_the_run": unseen,
         "retro": retro,
         "closed": closed,
+        "messages": messages,
     })
 }
 

@@ -711,9 +711,21 @@ fn a_planted_hub_line_or_thread_is_seen() {
     assert!(hub_lines("cycle.log", "a\nb\n").is_empty());
     // A thread called so is one `thread_names` would hand to the same check.
     if cfg!(target_os = "linux") {
-        let t = std::thread::Builder::new().name("hub-link".into()).spawn(|| std::thread::sleep(Duration::from_millis(500))).unwrap();
+        // A new thread names itself once it runs, so it says when it does, and
+        // then stays until the names are read.
+        let (running, is_running) = std::sync::mpsc::channel();
+        let (read, is_read) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::Builder::new()
+            .name("hub-link".into())
+            .spawn(move || {
+                running.send(()).unwrap();
+                let _ = is_read.recv();
+            })
+            .unwrap();
+        is_running.recv().unwrap();
         let names = thread_names(std::process::id());
         assert!(names.iter().any(|n| names_hub(n)), "a thread named hub-link was not read: {names:?}");
+        drop(read);
         t.join().unwrap();
     }
 }

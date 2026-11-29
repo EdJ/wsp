@@ -278,6 +278,32 @@ impl Client {
         }
     }
 
+    /// The `hub.stats` verb (an admin's): how the hub itself is doing, its
+    /// connections, uptime, requests and refusals of the last hour, database
+    /// size and last sweep. A hub older than it answers `unsupported`.
+    pub fn hub_stats(&mut self) -> Result<wsp_hub_protocol::HubStats, Error> {
+        let reply = self.send_call(Call::Verb(Verb::HubStats(NoArgs {})), None)?;
+        match reply.outcome {
+            Outcome::Ok(Answer::Stats(stats)) => Ok(stats),
+            Outcome::Ok(other) => Err(Error::Unexpected(format!("hub.stats was answered {other:?}"))),
+            Outcome::Err(f) => Err(refused(f)),
+        }
+    }
+
+    /// The `hub.reports { after? }` verb (an admin's; wsp-995): the reports the
+    /// hub keeps (`msg.report`), oldest first, after the report `after` where
+    /// it is said. Anyone else is `forbidden`; a hub older than it answers
+    /// `unsupported`.
+    pub fn hub_reports(&mut self, after: Option<&str>) -> Result<Vec<wsp_hub_protocol::Report>, Error> {
+        let ask = wsp_hub_protocol::HubReports { after: after.map(str::to_string) };
+        let reply = self.send_call(Call::Verb(Verb::HubReports(ask)), None)?;
+        match reply.outcome {
+            Outcome::Ok(Answer::Reports(reports)) => Ok(reports),
+            Outcome::Ok(other) => Err(Error::Unexpected(format!("hub.reports was answered {other:?}"))),
+            Outcome::Err(f) => Err(refused(f)),
+        }
+    }
+
     /// Apply the identity command `cmd`: send it under a key minted for this
     /// call, and after a lost reply or a lost connection, send it again under
     /// the same key, so that a command the hub did apply is not applied twice

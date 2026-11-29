@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use wsp_store_contract::{Principal, SeatId, Token};
+use wsp_store_contract::{AskKind, Deliver, Leg, Principal, SeatId, Token};
 
 use crate::model::{WorkspaceId, Worklist};
 use crate::store::Store;
@@ -148,7 +148,9 @@ pub const FIELD_HELD_UNTIL: &str = wsp_view::common::key::HELD_UNTIL;
 
 /// A message leaving this machine for another user's: the address it is for
 /// (`to`), who sends it (`from`, an address or `wsp`), the sending seat's pane
-/// when a seat sends it, the words, and the id of the message it replies to.
+/// when a seat sends it, the words, and the id of the message it replies to;
+/// whether it speaks as this user's agent, what it is (`kind`) and how the
+/// recipient's agent hands it to its person (`deliver`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
     pub to: String,
@@ -156,12 +158,32 @@ pub struct Outgoing {
     pub seat: Option<String>,
     pub text: String,
     pub re: Option<String>,
+    /// Speak as this user's agent (the hub stamps `agent:<user>`). Set only
+    /// where the sending pane is the recorded agent seat
+    /// (`cmd_whoami::speaks_as`, read by `cmd_message::off_machine`), never
+    /// from an argument.
+    pub as_agent: bool,
+    pub kind: AskKind,
+    pub deliver: Deliver,
 }
 
-/// A message another user's machine sent here, as the add-on hands it to
-/// `cmd_message::receive`: its id (the add-on's, which a reply names), the
-/// address it is for, the user it was routed to (this machine's), the sending
-/// user, the sender's address and seat, the words, and what it replies to.
+impl Outgoing {
+    /// A tell from the connection's own principal, handed over when the
+    /// person is next active: what every message was before `as_agent`,
+    /// `kind` and `deliver`.
+    pub fn tell(to: String, from: String, seat: Option<String>, text: String, re: Option<String>) -> Outgoing {
+        Outgoing { to, from, seat, text, re, as_agent: false, kind: AskKind::Tell, deliver: Deliver::WhenActive }
+    }
+}
+
+/// A message the hub carries, as the add-on hands it to core: its id (the
+/// hub's, which a reply names), the address it is for, the user it was routed
+/// to, the sending user, the sender's address and seat, the words, and what it
+/// replies to; the principal the hub stamped on it (`by`), what it is, how it
+/// is handed to its person, where it is on its two legs, who answered it and
+/// the agent's line on why it queued it. What `cmd_message::receive` takes
+/// (one sent here), and what [`SharedWork::leg`] and
+/// [`SharedWork::messages`] answer (one sent here or from here).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incoming {
     pub id: String,
@@ -172,7 +194,18 @@ pub struct Incoming {
     pub seat: Option<String>,
     pub text: String,
     pub re: Option<String>,
+    /// The principal the hub stamped from the sending connection: none from a
+    /// hub older than it.
+    pub by: Option<Principal>,
+    pub kind: AskKind,
+    pub deliver: Deliver,
+    pub leg: Leg,
+    pub answered_by: Option<Principal>,
+    pub why: Option<String>,
 }
+
+/// What [`SharedWork::leg`] and [`SharedWork::messages`] answer standalone.
+pub const NOT_LOGGED_IN: &str = "not logged in to a hub";
 
 /// How a message from another machine is handed to a seat here: to `seat`, the
 /// dressed text, from a principal, under an idempotency key; the order's id,
@@ -201,6 +234,60 @@ pub struct Lent {
 pub struct Removal {
     pub warning: String,
     pub done: String,
+}
+
+/// One person's agent usage for the day, and the caps on it (wsp-990): what
+/// [`SharedWork::agent_usage`] answers. The day is UTC; `since` is its
+/// midnight, epoch seconds. Spend is in millionths of a US dollar, as a
+/// seat's `cost_micros` counts it. A cap is `None` where the shared side
+/// does not say one, and the agent's own default stands
+/// (`cmd_message::DEFAULT_MAX_TURNS_DAY`, `cmd_message::DEFAULT_MAX_SPEND_DAY`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentUsage {
+    pub since: i64,
+    pub turns: u64,
+    pub spend_micros: u64,
+    pub max_turns: Option<u64>,
+    pub max_spend: Option<u64>,
+}
+
+/// The file the standalone count is kept in, under the state dir.
+pub const LOCAL_USAGE_FILE: &str = "agent-usage.json";
+
+/// The standalone [`SharedWork::agent_usage`]: this machine's own count for
+/// the day, kept in [`LOCAL_USAGE_FILE`], `turns` and `spend_micros` added
+/// to it (both 0 reads it and writes nothing). A new day starts at 0. It
+/// says no caps. Also what a caller falls back to where the shared side does
+/// not answer, so a hub that is down never lifts the caps.
+pub fn local_usage(store: &Store, turns: u64, spend_micros: u64) -> AgentUsage {
+    local_usage_at(store, crate::util::epoch_secs(), turns, spend_micros)
+}
+
+/// [`local_usage`] at `now`, epoch seconds.
+pub fn local_usage_at(store: &Store, now: i64, turns: u64, spend_micros: u64) -> AgentUsage {
+    let since = now - now.rem_euclid(86_400);
+    let path = store.state.join(LOCAL_USAGE_FILE);
+    let read = || {
+        let v: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        match v.get("since").and_then(Value::as_i64) == Some(since) {
+            true => AgentUsage { since, turns: n("turns"), spend_micros: n("spend_micros"), max_turns: None, max_spend: None },
+            false => AgentUsage { since, ..AgentUsage::default() },
+        }
+    };
+    if turns == 0 && spend_micros == 0 {
+        return read();
+    }
+    store.locked(|| {
+        let mut u = read();
+        u.turns += turns;
+        u.spend_micros += spend_micros;
+        let _ = std::fs::create_dir_all(&store.state);
+        let v = serde_json::json!({ "since": u.since, "turns": u.turns, "spend_micros": u.spend_micros });
+        let tmp = store.state.join(format!(".{LOCAL_USAGE_FILE}.{}.tmp", std::process::id()));
+        let _ = std::fs::write(&tmp, v.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
+        u
+    })
 }
 
 /// What the shared side says of who this process is.
@@ -380,6 +467,29 @@ pub trait SharedWork: Send + Sync {
         Err("this wsp has no hub to carry a message off this machine".into())
     }
 
+    /// Move the hub's message `id` to `leg`, with the agent's line on why (to
+    /// `queued`) or the answer (to `answered`): the message as it now stands,
+    /// or why not. Refused standalone ([`NOT_LOGGED_IN`]); nothing is read.
+    fn leg(&self, _store: &Store, _id: &str, _leg: Leg, _text: Option<&str>) -> Result<Incoming, String> {
+        Err(NOT_LOGGED_IN.into())
+    }
+
+    /// This user's messages on the hub, sent and received, each at the leg it
+    /// is at. Refused standalone ([`NOT_LOGGED_IN`]); nothing is read.
+    fn messages(&self, _store: &Store) -> Result<Vec<Incoming>, String> {
+        Err(NOT_LOGGED_IN.into())
+    }
+
+    /// Add `turns` agent turns and their `spend_micros` to the day's count of
+    /// this user's agent, across all of the user's machines, and answer the
+    /// day's totals after the add with the caps on them (wsp-990): `0, 0`
+    /// reads it. The keep-alive reports each turn of the agent seat through
+    /// it, and the agent's reply guard reads it back. Standalone it counts on
+    /// this machine ([`local_usage`]) and says no caps.
+    fn agent_usage(&self, store: &Store, turns: u64, spend_micros: u64) -> Result<AgentUsage, String> {
+        Ok(local_usage(store, turns, spend_micros))
+    }
+
     /// What `wsp doctor` says of the shared side. `alive` says whether a seat
     /// is alive, as the doctor's census read it; `now` is epoch seconds.
     fn health(
@@ -495,7 +605,9 @@ mod tests {
         assert_eq!(s.before_claim(&store, "t-1"), Ok(None));
         assert!(!s.leased(&serde_json::json!({ "hub_token": 3 })));
         assert!(matches!(s.lease_member(&store, "t-1"), Member::Free));
-        assert!(s.send(&store, Outgoing { to: "primary:ed".into(), from: "wsp".into(), seat: None, text: "hi".into(), re: None }).is_err());
+        assert!(s.send(&store, Outgoing::tell("primary:ed".into(), "wsp".into(), None, "hi".into(), None)).is_err());
+        assert_eq!(s.leg(&store, "h-1", Leg::Queued, Some("later")), Err(NOT_LOGGED_IN.to_string()));
+        assert_eq!(s.messages(&store), Err(NOT_LOGGED_IN.to_string()));
         assert!(s.may_file_shared(&store).is_err());
         assert_eq!(s.user(), None);
         assert_eq!(s.whoami(), WhoAmI::NotLoggedIn);

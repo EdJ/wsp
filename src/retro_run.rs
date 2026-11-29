@@ -33,7 +33,7 @@ pub fn html(_store: &Store, w: &Worklist, s: &Value) -> String {
     // Where a person parked the whole list, the wall without the park beside the
     // full one: a retro attributes the working wall, not a night off (`compounding-464`).
     if let Some(cut) = s["cut_at"].as_str().filter(|_| s["still_running"] == true) {
-        b.push_str(&format!("<p>Still running, cut at {}: the wall is partial, from the first spawn to the cut, not to a last pass.</p>", esc(cut)));
+        b.push_str(&format!("<p>Still running, cut at {}: the wall is partial, from the list's start (the first spawn where none is recorded) to the cut, not to a last pass.</p>", esc(cut)));
     }
     if let Some(wall) = s["wall"].as_i64().filter(|_| s["parked"].as_i64().unwrap_or(0) > 0) {
         let parked = s["parked"].as_i64().unwrap_or(0);
@@ -116,9 +116,9 @@ fn seat_row(store: &Store, w: &Worklist, effort: &Value) -> Result<Task, String>
 }
 
 /// Start a retro seat over `w`: a row carrying the packet, a record on the
-/// list so a clear has one, the evidence file, and the row placed on the retros
-/// list — which the run starts; nothing is spawned here (`wsp-558`). `by_hand` skips
-/// the guards (and the one-per-clear record) but not the evidence.
+/// list so a clear has one, the evidence file, and the row placed on a retros
+/// list of its own — which the run starts; nothing is spawned here (`wsp-558`).
+/// `by_hand` skips the guards (and the one-per-clear record) but not the evidence.
 pub fn start(store: &Store, w: &Worklist, by_hand: bool) -> Result<String, String> {
     // One reading for the guards, the packet, the record and the list's own
     // `effort.json`. A hand may have cleared the list with no last
@@ -671,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_places_the_retro_on_the_open_retros_list_or_files_one_and_spawns_nothing() {
+    fn a_clear_files_one_retros_list_per_retro_and_spawns_nothing() {
         let (_env, store) = crate::testkit::isolated_store("retro-placed");
         for id in ["p", "q"] {
             let mut w = Worklist::new(id, "A list");
@@ -679,26 +679,19 @@ mod tests {
             store.save_worklist(&w).unwrap();
         }
         let first = start(&store, &store.worklist("p").unwrap(), true).unwrap();
-        let r = store.worklist("retro-1").expect("no retros list open: retro-1 is filed");
+        let r = store.worklist("retro-1").expect("retro-1 is filed");
         assert!(r.is_planned() && r.alone == Some(false));
         let g = &r.groups()[0];
         assert_eq!((g.members.clone(), g.cap, g.agent.as_str()), (vec![first.clone()], Some(2), "claude sonnet high"));
         assert!(g.stop.contains("verifier holding") && g.stop.contains("no fix"), "{}", g.stop);
         assert!(store.worklist("p").unwrap().retro.is_some());
+        // the next retro does not join it, though nothing has started it
         let second = start(&store, &store.worklist("q").unwrap(), true).unwrap();
-        assert!(store.worklist("retro-2").is_none(), "the open retros list takes the next retro");
-        assert_eq!(store.worklist("retro-1").unwrap().groups()[0].members, vec![first.clone(), second]);
-        // a retros list whose retro group has passed its barrier is not reused
-        let mut r = store.worklist("retro-1").unwrap();
-        let mut gs = r.groups();
-        gs[0].verdict = "passed".into();
-        r.set_groups(&gs);
-        store.save_worklist(&r).unwrap();
-        let mut w = Worklist::new("s", "A list");
-        w.body = "## Groups\n\n1. a-1\n".into();
-        store.save_worklist(&w).unwrap();
-        let third = start(&store, &w, true).unwrap();
-        assert_eq!(store.worklist("retro-2").unwrap().groups()[0].members, vec![third]);
+        assert_eq!(store.worklist("retro-1").unwrap().groups()[0].members, vec![first]);
+        assert_eq!(store.worklist("retro-2").unwrap().groups()[0].members, vec![second]);
+        // and a defect goes on neither of them
+        crate::retro_series::file_defect(&store, "d", "e", "f", "d", None).unwrap();
+        assert_eq!(store.worklist("retro-3").unwrap().title, "Timing retro defects 3");
     }
 
     fn snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
@@ -931,7 +924,7 @@ mod tests {
         let why = wrong_seat(&store, &store.worklist("b").unwrap(), &state("b"), Some("pane-a")).unwrap();
         assert!(why.contains("you are the retro of a") && why.contains("this is b's"), "{why}");
         assert!(b_before == (snapshot(&dir("b")), store.task(&rows[1]).unwrap().status_raw), "b is unchanged");
-        assert!(store.worklist("retro-2").is_none(), "nothing was filed");
+        assert!(store.worklist("retro-3").is_none(), "nothing was filed: a and b took retro-1 and retro-2");
 
         // its own list: file, note, done; and a sent-back retro records done again
         assert_eq!(file(&store, &args(&["file", "a"], &flags)), 0);

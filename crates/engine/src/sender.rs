@@ -8,15 +8,35 @@
 //!
 //! [`lookalike`] is the rule `wsp hub user add` refuses a name by, the same on the hub (wsp-997): **two names are
 //! lookalikes when they are the same after case folding, with punctuation stripped, under Unicode's confusable
-//! skeleton.** The skeleton here is the part of UTS #39's `confusables.txt` that reaches a user name: the Cyrillic
-//! and Greek letters drawn like Latin ones (Greek `ι` is `i`, as UTS #39 has it; `ԁ` is `d`; `Ё` and `Ї` are `E` and
-//! `I`, their dots a mark), the fullwidth forms, `0`/`O`, `1`/`l`/`I`/`|`, `rn`/`m`, `cl`/`d`, `vv`/`w`; marks,
-//! format characters and every other non-alphanumeric character are stripped as punctuation. A precomposed Latin
-//! letter with a mark (`é`) is kept as it is, as UTS #39 keeps it: the table has no Unicode decomposition.
+//! skeleton.** The skeleton is UTS #39's, from the `unicode-security` crate at exactly **0.1.3** (Unicode 18.0.0
+//! data; its NFD from `unicode-normalization` at exactly **0.1.26**), pinned with `=` so that both sides run the same
+//! table (wsp-1016). A name's key ([`key`]) is, in order:
 //!
-//! The hub's check (wsp-997) carries the same rule, and the test list `tests::SHARED` word for word, so that the
-//! barrier can check both sides give the same answer for each name.
+//! 1. case fold (every character lower cased, `char::to_lowercase`);
+//! 2. NFD (canonical decomposition), so `é` is `e` and a mark;
+//! 3. strip every character that is not alphanumeric (`char::is_alphanumeric`): marks, format characters such as a
+//!    zero-width space, and punctuation;
+//! 4. `unicode_security::skeleton`;
+//! 5. case fold again (the skeleton draws some letters as capitals: `0` is `O`).
+//!
+//! Two names are lookalikes when their keys are equal. Where UTS #39's skeleton gives a different answer from the hand
+//! table it replaced (wsp-992), `tests::SHARED` carries the skeleton's answer:
+//!
+//! - `εd` (Greek `ε`) is no longer `ed`: UTS #39 draws `ε` as `ꞓ` (U+A793), not `e`.
+//! - `vvilliarn` is no longer `william`, and `clan` no longer `dan`: the skeleton maps one character to its prototype,
+//!   never a sequence of two, so `vv` is not `w` and `cl` is not `d`. `rn` and `m` still meet (`wi11iarn` is
+//!   `william`), as `m`'s prototype is `rn`.
+//! - `wi|liam` is no longer `william`: `|` is stripped as punctuation in step 3, before the skeleton could draw it as
+//!   `l`, so the name is `wiliam`.
+//! - `Ian` is no longer `lan`: the fold comes first, so `I` is `i` before the skeleton could draw it as `l`.
+//!
+//! Greek `Ι`/`ι`, Cyrillic `Е`/`е`/`Ё`/`ԁ`/`І`, the fullwidth forms, `1`/`l` and `0`/`o` give the hand table's answer.
+//!
+//! The hub's check (wsp-997) carries the same rule, the same pinned versions, and the test list `tests::SHARED` word
+//! for word, so that the barrier can check both sides give the same answer for each name.
 
+use unicode_normalization::UnicodeNormalization;
+use unicode_security::skeleton;
 use wsp_store_contract::{MachineName, Principal, SeatId, UserName};
 
 /// The sender as a person reads it: a friendly name, then the stable id in brackets, both from `stamped` alone.
@@ -66,56 +86,19 @@ fn proper(s: &str) -> String {
     }
 }
 
-/// The first of `existing` that `name` is a lookalike of (case folded, punctuation stripped, the confusable skeleton
-/// the same), other than `name` itself: a name the hub has already is the hub's own refusal.
+/// The first of `existing` that `name` is a lookalike of (the same [`key`]), other than `name` itself: a name the
+/// hub has already is the hub's own refusal.
 pub fn lookalike<'a>(name: &str, existing: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let mine = keys(name);
-    existing.into_iter().find(|other| *other != name && keys(other).iter().any(|k| mine.contains(k)))
+    let mine = key(name);
+    existing.into_iter().find(|other| *other != name && key(other) == mine)
 }
 
-/// What a name is compared by: the skeleton of the folded name, and of the folded skeleton, so `I` meets both `i`
-/// (by case) and `l` (by shape).
-pub fn keys(name: &str) -> [String; 2] {
-    let fold = |s: &str| -> String { s.chars().flat_map(char::to_lowercase).filter(|c| c.is_alphanumeric()).collect() };
-    let skel = |s: &str| -> String { s.chars().map(prototype).collect() };
-    [skel(&fold(name)), skel(&fold(&skel(name)))]
-}
-
-/// The ASCII a character is drawn like, or the character itself.
-fn prototype(c: char) -> String {
-    let p: &str = match c {
-        // Fullwidth ASCII.
-        '\u{ff01}'..='\u{ff5e}' => return prototype(char::from_u32(c as u32 - 0xfee0).unwrap_or(c)),
-        '0' | 'Ο' | 'О' | 'ο' | 'о' | 'ᴏ' => "o",
-        'O' => "o",
-        // A capital `Ι` (Greek) or `І` (Cyrillic) is drawn as `I`, so it is `l` here and folds to `i` (`ι`, `і`),
-        // as the Latin `I` does: it meets both, by [`keys`].
-        '1' | 'I' | 'l' | '|' | 'ǀ' | 'Ι' | 'І' | 'Ӏ' | 'ӏ' | 'ℓ' => "l",
-        'm' | 'M' | 'М' | 'Μ' => "rn",
-        'd' | 'ԁ' => "cl",
-        'w' | 'W' | 'ԝ' | 'Ԝ' | 'ѡ' => "vv",
-        'А' | 'Α' | 'а' | 'α' => "a",
-        'В' | 'Β' | 'Ь' | 'ь' => "b",
-        'С' | 'с' | 'ϲ' | 'Ϲ' => "c",
-        'Е' | 'Ε' | 'е' | 'ε' | 'Ё' | 'ё' => "e",
-        'Ɡ' | 'ɡ' => "g",
-        'Н' | 'Η' | 'һ' | 'Һ' => "h",
-        'і' | 'ı' | 'ι' | 'Ї' | 'ї' => "i",
-        'Ј' | 'ј' | 'Ϳ' | 'ϳ' => "j",
-        'К' | 'Κ' | 'κ' => "k",
-        'Ν' => "n",
-        'Р' | 'Ρ' | 'р' | 'ρ' => "p",
-        'Ԛ' | 'ԛ' => "q",
-        'Ѕ' | 'ѕ' => "s",
-        'Т' | 'Τ' => "t",
-        'υ' => "u",
-        'ν' | 'ѵ' | 'Ѵ' => "v",
-        'Х' | 'Χ' | 'х' | 'χ' => "x",
-        'У' | 'Υ' | 'Ү' | 'у' | 'ү' | 'γ' => "y",
-        'Ζ' => "z",
-        _ => return c.to_lowercase().collect(),
-    };
-    p.to_string()
+/// What a name is compared by: case folded, NFD, every non-alphanumeric character (marks included) stripped, then
+/// `unicode_security::skeleton`, then case folded again.
+pub fn key(name: &str) -> String {
+    let folded: String = name.chars().flat_map(char::to_lowercase).collect();
+    let stripped: String = folded.nfd().filter(|c| c.is_alphanumeric()).collect();
+    skeleton(&stripped).flat_map(char::to_lowercase).collect()
 }
 
 #[cfg(test)]
@@ -167,8 +150,9 @@ mod tests {
         ("\u{435}d", Some("ed")),         // Cyrillic е
         ("\u{401}d", Some("ed")),         // Cyrillic Ё
         ("e\u{501}", Some("ed")),         // Cyrillic ԁ
-        ("\u{3b5}d", Some("ed")),         // Greek ε
+        ("\u{3b5}d", None),               // Greek ε: UTS #39 draws it ꞓ
         ("e\u{301}d", Some("ed")),        // a combining mark
+        ("\u{e9}d", Some("ed")),          // precomposed é, by NFD
         ("e\u{200b}d", Some("ed")),       // a zero-width space
         ("\u{ff45}\u{ff44}", Some("ed")), // fullwidth
         ("j\u{435}sper", Some("jesper")),
@@ -177,12 +161,13 @@ mod tests {
         ("w\u{399}lliam", Some("william")), // Greek capital Ι
         ("w\u{3b9}lliam", Some("william")), // Greek small ι
         ("w\u{406}lliam", Some("william")), // Cyrillic І
-        ("vvilliarn", Some("william")),
-        ("wi|liam", Some("william")),
+        ("vvilliarn", None), // `vv` is two characters, not `w`
+        ("wi11iarn", Some("william")), // `m` is `rn`
+        ("wi|liam", None), // `|` is stripped before the skeleton
         ("Ann_", Some("ann")),
         ("\u{3b9}ris", Some("iris")), // Greek small ι
         ("\u{399}ris", Some("iris")), // Greek capital Ι
-        ("clan", Some("dan")),
+        ("clan", None), // `cl` is two characters, not `d`
         ("\u{501}an", Some("dan")), // Cyrillic ԁ
         ("jesp3r", None),
         ("anne", None),
@@ -193,7 +178,7 @@ mod tests {
     #[test]
     fn the_shared_list_gets_the_same_answer_here() {
         for (name, refused) in SHARED {
-            assert_eq!(lookalike(name, SHARED_HAVE), *refused, "{name:?} ({})", escape(name));
+            assert_eq!(lookalike(name, SHARED_HAVE), *refused, "{name:?} ({}, key {})", escape(name), escape(&key(name)));
         }
     }
 
@@ -207,7 +192,8 @@ mod tests {
         assert_eq!(lookalike("j\u{435}sper", have), Some("jesper"));
         assert_eq!(lookalike("wi11iam", have), Some("william"));
         assert_eq!(lookalike("WILLIAM", have), Some("william"));
-        assert_eq!(lookalike("vvilliarn", have), Some("william"));
+        assert_eq!(lookalike("wi11iarn", have), Some("william"));
+        assert_eq!(lookalike("vvilliarn", have), None);
         assert_eq!(lookalike("Ann_", have), Some("ann"));
         assert_eq!(lookalike("anne", have), None);
         assert_eq!(lookalike("bo", have), None);
@@ -216,9 +202,10 @@ mod tests {
     }
 
     #[test]
-    fn capital_i_meets_both_i_and_l() {
+    fn capital_i_meets_i_and_zero_meets_o() {
         assert_eq!(lookalike("Iris", ["iris"]), Some("iris"));
-        assert_eq!(lookalike("Ian", ["lan"]), Some("lan"));
+        // The fold comes before the skeleton, so `I` is `i`, not `l`.
+        assert_eq!(lookalike("Ian", ["lan"]), None);
         assert_eq!(lookalike("0laf", ["olaf"]), Some("olaf"));
     }
 }

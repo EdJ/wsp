@@ -35,7 +35,9 @@
 //! ask that asks nothing is filed as a note and said so), the summary and the
 //! account (V6) and what is owed (V7). Each refusal names its line, its
 //! section and the text to write; nothing moves until there are none, and
-//! `--dry-run` stops there with what it would do.
+//! `--dry-run` stops there with what it would do, or with the review core's
+//! refusal of the `## Checks` the exit would write
+//! ([`crate::cmd_task::checks_refusal`]).
 //!
 //! # The full suite is the project's to allow (D4)
 //!
@@ -209,6 +211,12 @@ pub fn submit_from(store: &Store, args: &Args, kind: Option<&str>, me: Option<St
         }
     }
     if args.has("dry-run") {
+        if let Some(lines) = core_checks_refusal(&t, exit) {
+            for line in lines {
+                eprintln!("{line}");
+            }
+            return 2;
+        }
         for line in plan_lines(&t, &checked, exit) {
             println!("{line}");
         }
@@ -347,11 +355,34 @@ pub fn dry_run(store: &Store, kind: closing::Kind, key: &str, text: &str) -> Res
         closing::Kind::Member => {
             let Some(t) = store.find_task(key) else { return Err(vec![format!("wsp: no row {key}")]) };
             let c = validate(store, &t, text, None);
-            if c.refusals.is_empty() { Ok(()) } else { Err(refusal_lines(&c)) }
+            if !c.refusals.is_empty() {
+                return Err(refusal_lines(&c));
+            }
+            c.exit.as_ref().and_then(|e| core_checks_refusal(&t, e)).map_or(Ok(()), Err)
         }
         closing::Kind::Verifier => verifier_rules(text).map(|_| ()).map_err(|rs| printed(&rs)),
         closing::Kind::Check => check_rules_of(text).map(|_| ()).map_err(|rs| printed(&rs)),
     }
+}
+
+/// An exit's `checks:` as the row's `## Checks` holds them.
+fn checks_section(e: &Exit) -> String {
+    let lines: String = e.checks.iter().map(|l| format!("- {} ({}): {}\n", l.label, member_limit(&l.time), l.command)).collect();
+    lines.trim_end().to_string()
+}
+
+/// The review core's refusal of the `## Checks` that `e` would leave on `t`,
+/// met by a dry run, which writes nothing (`wsp-957`). A blocking exit never
+/// reaches that core.
+fn core_checks_refusal(t: &Task, e: &Exit) -> Option<Vec<String>> {
+    if matches!(e.outcome(), Outcome::Blocked(_)) {
+        return None;
+    }
+    let mut t = t.clone();
+    if !e.checks.is_empty() {
+        crate::model::set_section_in(&mut t.body, crate::check::SECTION, &checks_section(e));
+    }
+    crate::cmd_task::checks_refusal(&t)
 }
 
 /// V0–V7 over `text` for row `t`, keeping every refusal.
@@ -742,6 +773,9 @@ fn log_on(store: &Store, id: &str, lines: &[String]) {
 fn raise(store: &Store, t: &Task, ask: &Ask) -> Result<String, String> {
     let (me, _) = crate::cmd_message::whoami(store);
     // Nobody sits still behind it: the seat is ended, and the answer reopens the row.
+    // The empty pane is the mark ([`crate::lapse::the_rows`]): the seat and the
+    // claim ending leave the question open, and only the row finishing closes it
+    // (`wsp-917`).
     let mut q = Message::question(me, message::Kind::Note, &ask.text, Waiting::new("", &t.id)).about(About::Task(t.id.clone()));
     let routed = crate::waiting::route(store, &q);
     match (ask.to, &routed) {
@@ -826,6 +860,11 @@ fn end_at_stop(store: &Store, seat: &str) -> i32 {
 /// `blocked:` line, which is the exit's first ask only — and so is one given
 /// after an earlier answer already reopened the row. A person's is a decision
 /// already, from the close. The `decided:` line keeps a repeat from counting.
+///
+/// **A late answer moves nothing and is still heard (`wsp-1010`).** On a row
+/// already reopened it is a `sent back:` line of its own, typed to the seat now
+/// on the row and, with none yet, in the packet the next one reads. On a row
+/// blocked again since the ask, it is a decision and the newer block stands.
 pub fn answered(store: &Store, q: &Message, answer: &str) {
     let Some(w) = q.waiting.as_ref().filter(|w| w.pane.is_empty() && !w.task.is_empty()) else { return };
     let secs = (util::epoch_secs() - util::epoch_of(&q.at)).max(0);
@@ -843,19 +882,35 @@ pub fn answered(store: &Store, q: &Message, answer: &str) {
         if !ours || counted {
             return None;
         }
-        t.log(&format!("{done}{}m after it was asked", secs / 60));
+        let earlier = crate::cycle::asked_before_newest_block(&t, &q.id);
         let kept = (!q.for_person).then(|| crate::decisions::decide_task(&mut t, &format!("answering its block ({}): {reason}", fold(&q.text)), &[]));
+        let mark = match &kept {
+            Some(d) if earlier => format!(", {} {d}", crate::cycle::EARLIER_BLOCK),
+            _ => String::new(),
+        };
+        t.log(&format!("{done}{}m after it was asked{mark}", secs / 60));
+        // Reopened already: what a seat reads as owed, and is typed.
+        let late = matches!(t.status(), Status::Doing | Status::Todo)
+            .then(|| format!("a later answer, to its ask ({}): {reason}", util::truncate(&fold(&q.text), 80)));
+        if let Some(late) = &late {
+            t.log(&format!("{} {late}", crate::cycle::SENT_BACK));
+        }
         t.touch();
         store.save_task(&t).ok()?;
-        Some((t, kept))
+        Some((t, kept, earlier, late))
     });
-    let Some((t, kept)) = took else { return };
+    let Some((t, kept, earlier, late)) = took else { return };
     store.log_event("decision-waited", serde_json::json!({ "id": t.id, "question": q.id, "asked": q.at, "secs": secs }));
     if let Some(d) = kept {
         println!("  {}", Paint::new().dim(&format!("kept as decision {d} on {}: every later seat reads it", t.id)));
     }
-    if t.status() != Status::Blocked {
+    if t.status() != Status::Blocked || earlier {
         store.git_commit(&format!("wsp: {} — {} is answered", t.id, q.id));
+        if let Some(late) = late {
+            crate::cmd_task::deliver_reason(store, &t.id, &late);
+        } else if t.status() == Status::Blocked {
+            println!("  {}", Paint::new().dim(&format!("{} has blocked again since that ask: it stays blocked on the newer one", t.id)));
+        }
         return;
     }
     // The answer is a decision on the row by now, so the reopen keeps no second.
@@ -895,11 +950,11 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     // gates on, so it is written first and put back if the submit is refused.
     let mut before: Option<String> = None;
     if !e.checks.is_empty() {
-        let lines: String = e.checks.iter().map(|l| format!("- {} ({}): {}\n", l.label, member_limit(&l.time), l.command)).collect();
+        let lines = checks_section(e);
         let ok = store.locked(|| {
             let Some(mut t) = store.find_task(&id) else { return false };
             before = Some(t.section(crate::check::SECTION).unwrap_or_default());
-            crate::model::set_section_in(&mut t.body, crate::check::SECTION, lines.trim_end());
+            crate::model::set_section_in(&mut t.body, crate::check::SECTION, &lines);
             store.save_task(&t).is_ok()
         });
         if !ok {
@@ -922,9 +977,13 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     match &outcome {
         Outcome::Blocked(asks) => {
             let mut raised = Vec::new();
+            let mut ids = Vec::new();
             for a in asks {
                 match raise(store, t, a) {
-                    Ok(q) => raised.push(format!("asked ({}): {} · {q}", a.to.word(), fold(&a.text))),
+                    Ok(q) => {
+                        raised.push(format!("asked ({}): {} · {q}", a.to.word(), fold(&a.text)));
+                        ids.push(q);
+                    }
                     Err(why) => {
                         eprintln!("wsp: {id}: could not raise the ask: {why}");
                         put_back();
@@ -933,8 +992,8 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
                 }
             }
             let first = asks.first().map(|a| fold(&a.text)).unwrap_or_default();
-            let ok = store.locked(|| {
-                let Some(mut t) = store.find_task(&id) else { return false };
+            let wrote = store.locked(|| {
+                let mut t = store.find_task(&id)?;
                 t.set_status(Status::Blocked);
                 t.log(&format!("blocked: {first}"));
                 for r in &raised {
@@ -942,15 +1001,16 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
                 }
                 t.log(&format!("submit: the exit, whole: {}", fold(text)));
                 t.touch();
-                store.save_task(&t).is_ok()
+                store.save_task(&t).ok()?;
+                Some(t)
             });
-            if !ok {
+            let Some(wrote) = wrote else {
                 eprintln!("wsp: {id}: write failed");
                 put_back();
                 return 1;
-            }
-            store.git_commit(&format!("wsp: blocked {id} — {}", t.title));
-            crate::cycle::poke_task(store, &id, "blocked");
+            };
+            // The event every block leaves, as `wsp block`'s (`wsp-918`).
+            crate::cmd_task::task_written(store, &wrote, "blocked", &crate::cmd_message::Caller::here(store), &ids);
         }
         _ => {
             let flags: Vec<(&str, String)> = args.get("anyway").map(|w| vec![("anyway", w)]).unwrap_or_default();
@@ -1899,6 +1959,38 @@ mod tests {
         assert!(log.contains("note: the next row can start"), "{log}");
     }
 
+    /// `wsp-957`: the check lines the review core refuses once they are written
+    /// are refused by `--dry-run` too, in its words, and nothing moves. The
+    /// malformed one is a label inside backticks: `sh -n` reads it as the exit
+    /// writes it, and `## Checks` strips the backticks.
+    #[test]
+    fn a_dry_run_refuses_the_check_lines_the_submit_would_refuse() {
+        let (env, store, _tree) = member("submit-dry-checks", ARTEFACTS);
+        for (line, said) in [
+            ("- own (1m): ./wsp check wsp-101\n", "call its own check"),
+            ("- later (1m): `later words: run it`\n", "cannot start under `sh`"),
+        ] {
+            let text = exit_with(line, "- note: fine\n");
+            let t = store.task("wsp-101").unwrap();
+            assert!(validate(&store, &t, &text, None).refusals.is_empty(), "only the review core refuses {line}");
+            let dry = dry_run(&store, closing::Kind::Member, "wsp-101", &text).unwrap_err();
+            assert!(dry[0].starts_with("wsp: wsp-101 not moved to review — its ## Checks") && dry[0].contains(said), "{dry:#?}");
+            assert_eq!(run(&env, &store, &text, &["--dry-run"]), 2);
+            let after = store.task("wsp-101").unwrap();
+            assert_eq!((after.status(), after.body), (Status::Doing, t.body.clone()), "a dry run moves nothing");
+            // The submit refuses the same section with the same lines.
+            assert_eq!(run(&env, &store, &text, &[]), 2);
+            let mut written = store.task("wsp-101").unwrap();
+            let e = Exit::parse(Kind::Member, &text).unwrap();
+            crate::model::set_section_in(&mut written.body, crate::check::SECTION, &checks_section(&e));
+            assert_eq!(crate::cmd_task::checks_refusal(&written), Some(dry));
+        }
+        let good = exit_with("- unit (1m): true\n", "- note: fine\n");
+        assert_eq!(dry_run(&store, closing::Kind::Member, "wsp-101", &good), Ok(()));
+        assert_eq!(run(&env, &store, &good, &["--dry-run"]), 0);
+        assert_eq!(store.task("wsp-101").unwrap().status(), Status::Doing);
+    }
+
     /// `wsp-412`: seat A's claim expires and is released; seat B takes the row.
     /// A's submit is refused in the words the packet gives and the row is as it
     /// was; B's is accepted. A seat that never held it is not told it expired.
@@ -1956,6 +2048,25 @@ mod tests {
         assert_eq!(crate::message::raised_to_the_person(&store).len(), 1);
     }
 
+    /// `wsp-918`: the exit's road to blocked leaves the `task-blocked` event
+    /// `wsp block` leaves, once, naming its ask — from a member and from a leg.
+    #[test]
+    fn a_blocking_exit_writes_one_task_blocked_event_naming_its_ask() {
+        for (kind, seat) in [("member", "cpd-925"), ("leg", "cpd-926")] {
+            let (env, store, _tree) = member(&format!("submit-blocked-event-{kind}"), ARTEFACTS);
+            if kind == "leg" {
+                legged(&store, seat);
+            }
+            let text = "summary: half done\n\nThe UI half needs a call.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n- person: Either keep the old panel or drop it?\n\nowed:\n- the UI half\n";
+            assert_eq!(submit_in(&env, &store, text, kind, seat), 0, "{}", log(&store));
+            let events = std::fs::read_to_string(env.state().join("events.jsonl")).unwrap();
+            let blocked: Vec<serde_json::Value> = events.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["kind"] == "task-blocked").collect();
+            assert_eq!(blocked.len(), 1, "{kind}: {events}");
+            let asks: Vec<String> = crate::message::raised_to_the_person(&store).into_iter().map(|m| m.id).collect();
+            assert_eq!((&blocked[0]["data"]["id"], &blocked[0]["data"]["asks"]), (&serde_json::json!("wsp-101"), &serde_json::json!(asks)), "{kind}");
+        }
+    }
+
     /// D3 (`wsp-615`): the answer to a `not held` exit's decision ask reopens
     /// the row with the answer as its `sent back:` reason, and the wait from the
     /// ask to the decision is written on it. An answer to any other question
@@ -2003,7 +2114,172 @@ mod tests {
         answered(&store, &panel, "yes, drop it");
         let d: Vec<String> = crate::model::decisions_of(&store.task("wsp-101").unwrap().body).into_iter().map(|d| d.text).collect();
         assert_eq!(d, ["answering its block (Drop the old panel?): yes, drop it", "answering its block (Accept the in-tree runs?): accept them"]);
-        assert_eq!(log(&store).matches("sent back:").count(), 1, "reopened once");
+        assert_eq!(log(&store).matches("sent back:").count(), 2, "the reopen, and the later answer once");
+        let owed = crate::packet::owed(&store.task("wsp-101").unwrap()).expect("no seat yet, so the packet carries it");
+        assert!(owed.contains("a later answer, to its ask (Accept the in-tree runs?): accept them"), "{owed}");
+    }
+
+    /// An exit that blocks on `asks`, and the questions it raised, as a
+    /// governor's to answer.
+    fn blocked_on(env: &crate::util::Isolated, store: &Store, asks: &[&str]) -> Vec<crate::message::Message> {
+        let lines: String = asks.iter().map(|a| format!("- governor: {a}\n")).collect();
+        let text = format!("summary: half done\n\nCalls are owed.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n{lines}\nowed:\n- the UI half\n");
+        assert_eq!(run(env, store, &text, &[]), 0, "{}", log(store));
+        asks.iter()
+            .map(|words| {
+                let mut q = store.messages().into_values().find(|q| q.text.contains(words)).expect("the ask");
+                q.for_person = false;
+                q
+            })
+            .collect()
+    }
+
+    /// `wsp-1010`: the answer after the one that reopened the row is typed to
+    /// the seat now on it.
+    #[test]
+    fn a_later_answer_is_told_to_the_seat_now_on_the_row() {
+        let (env, store, _tree) = member("submit-later-answer", ARTEFACTS);
+        let q = blocked_on(&env, &store, &["Accept the in-tree runs?", "Drop the old panel?"]);
+        answered(&store, &q[1], "yes, drop it");
+        store.set_binding("seat-next", serde_json::json!({ "task_id": "wsp-101" }));
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        answered(&store, &q[0], "accept them");
+        answered(&store, &q[0], "accept them");
+        let told = crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(told.len(), 1, "once: {told:?}");
+        assert!(told[0].0 == "wsp-101" && told[0].1.contains("accept them"), "{told:?}");
+    }
+
+    /// `wsp-1040`: a first reason the pane refused is typed with the later
+    /// answer, ahead of it, and then nothing is owed.
+    #[test]
+    fn a_later_answer_that_types_carries_the_reason_that_did_not_reach_the_pane() {
+        let (env, store, _tree) = member("submit-later-owed", ARTEFACTS);
+        let q = blocked_on(&env, &store, &["Drop the old panel?", "Accept the in-tree runs?", "Keep the flag?"]);
+        store.set_binding("seat-next", serde_json::json!({ "task_id": "wsp-101" }));
+        let told = || crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).map(|(_, l)| l).collect::<Vec<_>>());
+        let owed = || crate::repair::undelivered_reason(&store.find_task("wsp-101").unwrap());
+        told();
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(true));
+        answered(&store, &q[0], "yes, drop it");
+        answered(&store, &q[1], "accept them");
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(false));
+        let both = owed().expect("both are owed");
+        assert!(both.find("yes, drop it").unwrap() < both.find("accept them").expect("the second too"), "{both}");
+
+        answered(&store, &q[2], "keep it");
+        let lines = told();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let at = |words: &str| lines[0].find(words).unwrap_or_else(|| panic!("{words}: {lines:?}"));
+        assert!(at("yes, drop it") < at("accept them") && at("accept them") < at("keep it"), "{lines:?}");
+        assert!(owed().is_none(), "{}", log(&store));
+    }
+
+    /// `wsp-1010`: an ask of an earlier exit, answered after the row blocked
+    /// again, is a decision; the newer block stands, for this call and for the
+    /// run, which reopens on a decision made since a block.
+    #[test]
+    fn an_answer_to_an_earlier_exits_ask_leaves_the_newer_block_standing() {
+        let (env, store, _tree) = member("submit-earlier-ask", ARTEFACTS);
+        let old = blocked_on(&env, &store, &["Accept the in-tree runs?", "Drop the old panel?", "Keep the flag?"]);
+        answered(&store, &old[0], "accept them");
+        let row = || store.task("wsp-101").unwrap();
+        // The first exit, long before the second: stamps are whole seconds.
+        let mut t = row();
+        let at = crate::model::decisions_of(&t.body)[0].at.clone();
+        t.body = t.body.replace(&at, "2026-11-20T00:00:00Z");
+        store.save_task(&t).unwrap();
+        let new = blocked_on(&env, &store, &["Which layer owns it?"]);
+
+        answered(&store, &old[1], "yes, drop it");
+        assert_eq!(row().status_raw, "blocked", "the newer block stands");
+        assert!(crate::model::decisions_of(&row().body).iter().any(|d| d.text.ends_with("yes, drop it")), "{}", log(&store));
+        assert!(crate::cycle::answer_since_block(&row()).is_none(), "the run does not reopen it: {}", log(&store));
+
+        // A person's is a decision from the close, before `answered` is called.
+        let mut person = old[2].clone();
+        person.for_person = true;
+        let mut t = row();
+        crate::decisions::decide_task(&mut t, &format!("answering {}: keep it", person.id), &[]);
+        store.save_task(&t).unwrap();
+        assert!(crate::cycle::answer_since_block(&row()).is_none(), "nor in between: {}", log(&store));
+        answered(&store, &person, "keep it");
+        assert_eq!(row().status_raw, "blocked");
+        assert!(crate::cycle::answer_since_block(&row()).is_none());
+        assert_eq!(log(&store).matches("sent back:").count(), 1, "only the first reopen");
+
+        answered(&store, &new[0], "the engine");
+        assert_ne!(row().status_raw, "blocked", "the newest ask's answer reopens it");
+    }
+
+    /// `wsp-917`: a `not held` exit's ask is the row's, not the seat's. Raised
+    /// from a leg's seat and from a member's, each outlives the seat and the
+    /// claim that raised it — still open, still the person's — and answering
+    /// it reopens the row. A governor's ask stays open the same way. The row
+    /// finishing still closes it.
+    #[test]
+    fn a_not_held_exits_ask_outlives_its_seat_and_claim_and_the_row_finishing_closes_it() {
+        let (env, store, _tree) = member("submit-ask-outlives", ARTEFACTS);
+        let blocking = |to: &str, words: &str| {
+            format!("summary: half done\n\nThe UI half needs a call.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n- {to}: {words}?\n\nowed:\n- the UI half\n")
+        };
+        let blocked = |status: &str| {
+            let mut t = store.task("wsp-101").unwrap();
+            t.status_raw = status.into();
+            store.save_task(&t).unwrap();
+        };
+        // Submit from `seat` as `kind`, then end the seat and the claim: the ask is open.
+        let exit_then_end = |kind: &str, seat: &str, to: &str, words: &str| -> crate::message::Message {
+            if kind == "leg" {
+                legged(&store, seat);
+            }
+            store.set_binding(seat, serde_json::json!({ "task_id": "wsp-101" }));
+            store.set_claim("wsp-101", serde_json::json!({ "workspace_id": seat }));
+            std::env::set_var(crate::base::seat::SEAT_ENV, seat);
+            let code = submit_in(&env, &store, &blocking(to, words), kind, seat);
+            std::env::remove_var(crate::base::seat::SEAT_ENV);
+            assert_eq!(code, 0, "{}", log(&store));
+            assert_eq!(store.task("wsp-101").unwrap().status_raw, "blocked");
+            let q = store.messages().into_values().find(|m| m.text.contains(words)).expect("the exit's ask");
+            assert_eq!(q.from, crate::message::Party::pane(seat, ""), "raised from the seat that exited");
+            store.clear_binding(seat);
+            store.clear_claim("wsp-101");
+            crate::ending::forget_exit(&store, seat);
+            let q = store.message(&q.id).unwrap();
+            assert!(q.is_open(), "{kind} {to}: the seat and the claim ending leave it open: {:?}", q.closed_json());
+            q
+        };
+
+        for (kind, seat) in [("leg", "cpd-917"), ("member", "cpd-918")] {
+            let words = format!("Keep the old panel, asked from the {kind}");
+            let q = exit_then_end(kind, seat, "person", &words);
+            let mine: Vec<String> = crate::message::raised_to_the_person(&store).into_iter().map(|m| m.id).collect();
+            assert!(mine.contains(&q.id), "{kind}: still the person's: {mine:?}");
+            answered(&store, &q, "keep it");
+            let t = store.task("wsp-101").unwrap();
+            assert_ne!(t.status_raw, "blocked", "{kind}: the answer reopens the row");
+            assert!(t.section("Log").unwrap().contains("sent back: keep it"), "{kind}: {}", log(&store));
+            blocked("doing");
+        }
+
+        // A governor ask, with a seat that governs the run.
+        store.set_governor("run", serde_json::json!({ "pane": "gp", "host": crate::util::hostname() }));
+        let q = exit_then_end("member", "cpd-919", "governor", "Accept the in-tree runs");
+        assert_eq!(q.for_seat.as_deref(), Some("run"), "routed to the run's governor");
+        answered(&store, &q, "accept them");
+        assert_ne!(store.task("wsp-101").unwrap().status_raw, "blocked", "the governor's answer reopens the row");
+        blocked("doing");
+
+        // The row finishing still closes it: review, done, parked.
+        for to in ["review", "done", "parked"] {
+            let words = format!("Which layer owns it, before {to}");
+            let q = exit_then_end("member", "cpd-920", "person", &words);
+            blocked(to);
+            let q = store.message(&q.id).unwrap();
+            assert!(!q.is_open(), "the row going to {to} closes it");
+            assert_eq!(q.closed_json().unwrap()["reason"], format!("row went to {to}"));
+            blocked("doing");
+        }
     }
 
     #[test]

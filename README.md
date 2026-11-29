@@ -187,6 +187,7 @@ for anything no verb announces (`crates/engine/src/cycle.rs`, `crates/engine/src
 | `followup --next` | puts the rows in a new group straight after this one, on its line, with a stop built from their done-whens; then passes as `go` does | — |
 | `followup --blocking` | adds the rows to the group being run, spawns and verifies them, ends the check once its turn is over, and opens a fresh check when they land | the recheck ends with `go`, `hold` or `followup` |
 | `hold` | records the hold on the group's check, starts nothing more, tells the governor; the tick ends the check once it is idle | — |
+| a list stays held: `--until` over an hour away, or no `--until` and an hour gone | ends the list's own seat, and seats a successor when the hold is passed or its `--until` comes | — |
 | an agent died, a start never claimed, a landing was made with git | repairs it on the tick, writes `cycle.log`, tells the governor | — |
 | the run's seat reads empty for two ticks, or no seat in its chain has ever been filled | seats a governor | — |
 
@@ -1745,6 +1746,8 @@ wsp verified wsp-148 --blocks --from verdict.md   # back to doing, verdict owed,
 
 - `wsp land` refuses and names the open PR, or the branch to open one from. A `holds` verdict lands nothing, and the idle-seat repair leaves the row alone.
 - The notice says the row is `waiting for the PR to merge` and orders no land.
+- The member's order says to push its branch and open its PR before it submits, and to push again after a send-back.
+- Once every member of a run's group holds, you get one ask (`wsp yours`) listing each by-merge row and its PR URL, or saying it has none. No second is raised while it is open, and wsp closes it once those rows are merged.
 - A verifier reads the head of the row's PR (found by `gh`, else the remote branch of the same name, else the ready commit), compared against the remote's trunk. The branch is not rebased on the local trunk. A new push to the PR opens no new pass until the row is ready again.
 - The daemon fetches the remote's trunk and records the landing once the ready commit's work is there: merged, rebased or squashed, from any branch. The local trunk is fast-forwarded when that is clean, and otherwise left, with the reason in the message. A squash is matched by patch, so one whose content was changed while merging is not recognised.
 
@@ -4889,7 +4892,8 @@ output names. The entry on the group says `suite:running`, then `green` or `red`
 
 wsp **passes the barrier itself** only when nothing needs judgment: every
 member's verdict holds, at least one check was declared and all passed, and the
-stop has no prose and the group is not the last of its list. The entry reads `passes … by:wsp`. Any other barrier starts its
+stop has no prose; the list's last group also needs no file two of its members
+touched and every member's commits on the trunk. The entry reads `passes … by:wsp`. Any other barrier starts its
 agent as before, handed a **packet** — members, verdicts, the stop's items and
 what wsp ran and whose fault each failure reads as — and told not to run it
 again. **The automatic pass is on by default**; a project turns it off with

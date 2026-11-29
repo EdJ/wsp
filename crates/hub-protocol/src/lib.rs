@@ -21,11 +21,13 @@
 //! **The verbs** ([`Call`]):
 //!
 //! - the reads a hub answers ([`Verb`], [`READ_VERBS`]): `state`, `events`,
-//!   `subscribe` and `whoami`;
+//!   `subscribe` and `whoami`, and an admin's `hub.info` and `hub.reports`;
 //! - the identity commands ([`IdentityCommand`], [`COMMAND_VERBS`]): users,
-//!   tokens, shared workspaces and members;
+//!   tokens, shared workspaces and members, and an admin's messaging
+//!   safeguards;
 //! - the sync verbs ([`SyncCall`], [`SYNC_VERBS`]): objects by hash, refs moved
-//!   by compare-and-swap, row ids, leases and messages.
+//!   by compare-and-swap, row ids, leases and messages, with a person's
+//!   safeguards (block, mute, report) and their agent's daily usage.
 //!
 //! A verb in none of these decodes as [`Call::Unknown`], which keeps the
 //! request's `id` so it can be answered. The state core's other read verbs
@@ -42,14 +44,16 @@ pub mod conn;
 mod identity;
 mod info;
 pub mod principal;
+mod stats;
 pub mod sync;
 
 pub use conn::{ConnError, Connection, MAX_LINE};
 pub use identity::{IdentityCommand, COMMAND_VERBS};
 pub use info::{HubInfo, HubLogin, HubQuotas, WorkspaceUsage};
+pub use stats::{CodeCount, HubStats, MinuteCount, PeerConnections, StatsConnections, StatsDatabase, StatsRefusals, StatsRequests, StatsSweep};
 pub use sync::{
-    Blob, HubMessage, IdsAlloc, LeaseHold, LeaseRelease, LeaseTake, Move, MsgBox, MsgLeg, MsgList, MsgSend, RefMove, RefRetire, SyncCall,
-    FENCE_TOKEN, MAX_IDS, MAX_PAST, SYNC_VERBS,
+    AgentTurn, AgentUsage, Blob, HubMessage, IdsAlloc, LeaseHold, LeaseRelease, LeaseTake, Move, MsgBlocks, MsgBox, MsgLeg, MsgList, MsgPeer,
+    MsgReport, MsgSend, RefMove, RefRetire, Report, SyncCall, FENCE_TOKEN, MAX_IDS, MAX_PAST, SYNC_VERBS,
 };
 
 /// The contract's types the frames carry whole.
@@ -75,7 +79,7 @@ pub const MAX_EVENTS: u32 = 1000;
 pub const MAX_EVENTS_BYTES: usize = MAX_LINE / 2;
 
 /// The read verbs a hub answers, as [`Verb`] names them on the wire.
-pub const READ_VERBS: &[&str] = &["state", "events", "subscribe", "whoami", "hub.info"];
+pub const READ_VERBS: &[&str] = &["state", "events", "subscribe", "whoami", "hub.info", "hub.reports", "hub.stats"];
 
 // ---------------------------------------------------------------- identities
 
@@ -313,6 +317,41 @@ pub enum Verb {
     /// a hub older than it answers `unsupported`.
     #[serde(rename = "hub.info")]
     HubInfo(#[serde(default)] NoArgs),
+    /// `hub.reports { after? }`: the reports the hub keeps (`msg.report`),
+    /// oldest first. Answered [`Answer::Reports`]. An admin's (anyone else is
+    /// `forbidden`); added after `hub.info`, so a hub older than it answers
+    /// `unsupported`.
+    #[serde(rename = "hub.reports")]
+    HubReports(#[serde(default)] HubReports),
+    /// How the hub itself is doing: its connections, uptime, requests and
+    /// refusals of the last hour, database size and last sweep, counted in
+    /// memory since it started. Answered [`Answer::Stats`]. An admin's
+    /// (anyone else is `forbidden`); added after `hub.info`, so a hub older
+    /// than it answers `unsupported`.
+    #[serde(rename = "hub.stats")]
+    HubStats(#[serde(default)] NoArgs),
+}
+
+/// `hub.reports`' `args`: read from `{ after? }`, `null` or no `args` at
+/// all, as a verb without arguments is ([`NoArgs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HubReports {
+    /// Only those after this one, by the hub's id, so the list can be read on
+    /// from where it was last read; absent, from the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for HubReports {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Args {
+            #[serde(default)]
+            after: Option<String>,
+        }
+        // Through `Option`, so that `args` left out or `null` reads as none rather than failing.
+        Ok(Option::<Args>::deserialize(d)?.map(|a| HubReports { after: a.after }).unwrap_or_default())
+    }
 }
 
 /// The `args` of a verb that takes none: written `{}`, and read from `{}`,
@@ -448,10 +487,23 @@ pub enum Answer {
     /// `msg.leg`: the message as it now stands, at its new leg. Only
     /// `msg.leg` answers it, which an older client never sends.
     Message(HubMessage),
+    /// `msg.blocks`, `msg.block` and `msg.mute`: whom the caller's user has
+    /// blocked and muted, as it now stands.
+    Blocks(MsgBlocks),
+    /// `msg.report`: the report as the hub keeps it.
+    Reported(Report),
+    /// `hub.reports`: the reports the hub keeps, oldest first.
+    Reports(Vec<Report>),
+    /// `agent.usage` and `agent.usage.read`: the user's agent usage for the
+    /// day and the hub's caps.
+    Usage(AgentUsage),
+    /// `hub.stats`: how the hub itself is doing. Only `hub.stats` answers
+    /// it, which an older client never sends.
+    Stats(HubStats),
 }
 
-/// What `err` carries: `{ code, text }`, and the contract's refusal whole
-/// when there is one.
+/// What `err` carries: `{ code, text }`, the contract's refusal whole when
+/// there is one, and with [`Code::RateLimited`] which limit it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub code: Code,
@@ -459,6 +511,48 @@ pub struct Failure {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    /// With [`Code::RateLimited`]: the limit and when a send may pass.
+    /// Absent otherwise, and from a hub older than it (an additive field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limited: Option<RateLimited>,
+}
+
+impl Failure {
+    /// A failure with no contract refusal: what most of the protocol's own
+    /// codes carry.
+    pub fn new(code: Code, text: impl Into<String>) -> Failure {
+        Failure { code, text: text.into(), refusal: None, rate_limited: None }
+    }
+}
+
+/// `rate_limited { retry_after, limit, max }`: a send refused past a
+/// per-sender limit ([`HubQuotas`]). The send wrote nothing, and another
+/// sender to the same receiver is not held by it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimited {
+    /// Seconds from the refusal until a send to the same receiver may pass
+    /// this limit again.
+    pub retry_after: u64,
+    /// Which limit it was.
+    pub limit: Limit,
+    /// The limit's figure: messages, or for `queue_share` a percentage of
+    /// `max_queue`.
+    pub max: u64,
+}
+
+/// A per-sender limit, as [`HubQuotas`] names it without its `max_`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Limit {
+    /// `max_per_sender_hour`.
+    PerSenderHour,
+    /// `max_per_sender_day`.
+    PerSenderDay,
+    /// `max_queue_share`.
+    QueueShare,
+    /// A limit this build does not know, from a newer hub.
+    #[serde(other)]
+    Unknown,
 }
 
 /// An error's code. The first eight are the contract's [`Refusal`] codes,
@@ -492,6 +586,10 @@ pub enum Code {
     Fenced,
     /// The reply would be a line longer than [`MAX_LINE`].
     TooLarge,
+    /// A send past a per-sender limit; the failure's `rate_limited` says
+    /// which and when a send may pass ([`RateLimited`]). Added after the
+    /// rest: an older peer reads it as [`Code::Unknown`].
+    RateLimited,
     /// A code this build does not know, from a newer peer.
     #[serde(other)]
     Unknown,

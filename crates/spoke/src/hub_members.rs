@@ -24,8 +24,13 @@
 //!   filing goes ahead, provisional, and the hub refuses it at the first sync,
 //!   as before. A membership granted while offline is not known here either
 //!   until a turn reaches the hub.
+//!
+//! **Who the user shares a workspace with** (wsp-877): the same state names
+//! every member, so the file keeps the other users of each workspace too
+//! ([`Members::with`]), and `wsp who` ([`who`]) reads them from there, each as
+//! that person's agent, the address `@<name>` reaches.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -36,11 +41,13 @@ use wsp_store_contract::UserName;
 use crate::hub_client::{Client, Item};
 
 /// `$WSP_STATE/hub/members.json`: the shared workspaces the hub last said
-/// `user` is a member of, and when (epoch seconds).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `user` is a member of, the other members of each (`with`, by workspace;
+/// empty in a file written before wsp-877), and when (epoch seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Members {
     pub user: String,
     pub workspaces: BTreeSet<String>,
+    pub with: BTreeMap<String, BTreeSet<String>>,
     pub at: i64,
 }
 
@@ -54,6 +61,17 @@ impl Members {
         Some(Members {
             user: v["user"].as_str()?.to_string(),
             workspaces: v["workspaces"].as_array()?.iter().filter_map(|w| w.as_str().map(str::to_string)).collect(),
+            with: v["with"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(w, users)| {
+                            let users = users.as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                            (w.clone(), users)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             at: v["at"].as_i64().unwrap_or(0),
         })
     }
@@ -63,7 +81,7 @@ impl Members {
         let dir = path.parent().expect("under hub/");
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".members.json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, json!({ "user": self.user, "workspaces": self.workspaces, "at": self.at }).to_string())?;
+        std::fs::write(&tmp, json!({ "user": self.user, "workspaces": self.workspaces, "with": self.with, "at": self.at }).to_string())?;
         std::fs::rename(&tmp, &path)
     }
 }
@@ -80,13 +98,13 @@ pub fn of_hub(client: &mut Client) -> Result<Members, String> {
         _ => return Err(feed.why_silent().map(|w| w.to_string()).unwrap_or_else(|| "the hub's stream did not open with its state".into())),
     };
     let me = UserName(user.clone());
-    let workspaces = state
-        .members
+    let mine: Vec<_> = state.members.iter().filter(|(w, users)| users.contains(&me) && state.workspaces.contains_key(*w)).collect();
+    let workspaces = mine.iter().map(|(w, _)| format!("shared:{}", w.0)).collect();
+    let with = mine
         .iter()
-        .filter(|(w, users)| users.contains(&me) && state.workspaces.contains_key(*w))
-        .map(|(w, _)| format!("shared:{}", w.0))
+        .map(|(w, users)| (format!("shared:{}", w.0), users.iter().filter(|u| **u != me).map(|u| u.0.clone()).collect()))
         .collect();
-    Ok(Members { user, workspaces, at: wsp_engine::util::epoch_secs() })
+    Ok(Members { user, workspaces, with, at: wsp_engine::util::epoch_secs() })
 }
 
 /// How long the stream's opening state is waited for (the worker's dial wait).
@@ -126,12 +144,105 @@ pub fn check(store: &Store, ws: &WorkspaceId, user: &str, ask: impl FnOnce() -> 
     Err(format!("{user} is not a member of {name} on the hub{when}; an admin adds one with `wsp hub member add {bare} {user}`"))
 }
 
+// ── `wsp who` (wsp-877) ─────────────────────────────────────────────────────
+
+/// The users `m.user` shares a shared workspace with, each with the
+/// workspaces they share, by name.
+pub fn others(m: &Members) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (w, users) in m.with.iter().filter(|(w, _)| m.workspaces.contains(*w)) {
+        for u in users.iter().filter(|u| **u != m.user) {
+            out.entry(u.clone()).or_default().insert(w.clone());
+        }
+    }
+    out
+}
+
+/// `wsp who [--json]`: the users the caller shares a shared workspace with,
+/// each as that person's agent (the sender line, wsp-992) and the address
+/// that reaches it. Read from what the worker keeps (`members.json`); where
+/// nothing is kept for this login (no turn has reached the hub yet), the hub
+/// is asked once, as a filing asks it, and its answer kept.
+pub fn who(store: &Store, args: &wsp_engine::base::args::Args) -> i32 {
+    let Some(user) = wsp_engine::address::logged_in_user() else {
+        eprintln!("wsp: not logged in to a hub, so nobody shares a workspace with you — `wsp login` first");
+        return 1;
+    };
+    let kept = Members::read(store).filter(|m| m.user == user && !(m.with.is_empty() && !m.workspaces.is_empty()));
+    let m = match kept {
+        Some(m) => m,
+        None => {
+            let asked = match crate::hub_switch::off(store) {
+                true => None,
+                false => crate::hub_client::hub_home().and_then(|h| crate::cmd_publish::dial(&h).ok()).and_then(|mut c| refresh(store, &mut c)),
+            };
+            match asked.filter(|m| m.user == user) {
+                Some(m) => m,
+                None => {
+                    eprintln!("wsp: nothing is known here yet of whom {user} shares a workspace with, and the hub did not say — `wsp hub status`");
+                    return 1;
+                }
+            }
+        }
+    };
+    let people = others(&m);
+    let line = |u: &str| wsp_engine::sender::line(&wsp_store_contract::Principal::Agent(UserName(u.to_string())));
+    if args.json() {
+        let rows: Vec<Value> = people
+            .iter()
+            .map(|(u, ws)| json!({ "user": u, "agent": format!("agent:{u}"), "name": line(u), "address": format!("@{u}"), "workspaces": ws }))
+            .collect();
+        println!("{}", json!({ "user": user, "at": wsp_engine::util::iso_at(m.at), "people": rows }));
+        return 0;
+    }
+    if people.is_empty() {
+        println!("{user} shares no shared workspace with anyone (as the hub said, {})", wsp_engine::util::iso_at(m.at));
+        return 0;
+    }
+    for (u, ws) in &people {
+        let ws: Vec<&str> = ws.iter().map(|w| w.strip_prefix("shared:").unwrap_or(w)).collect();
+        println!("{}  @{u} · shares {}", line(u), ws.join(", "));
+    }
+    println!("{}", wsp_engine::util::Paint::new().dim(&format!("as the hub said, {} · `wsp tell @<name>` reaches one", wsp_engine::util::iso_at(m.at))));
+    0
+}
+
+/// `who`, registered by the spoke as `login` and `hub` are.
+pub const VERBS: &[wsp_engine::verbs::Verb] = &[wsp_engine::verbs::Verb {
+    names: &["who"],
+    run: who,
+    help: &[wsp_engine::verbs::Help {
+        section: wsp_engine::verbs::Section::Plumbing,
+        order: 362,
+        text: r##"  wsp who [--json]                  whom you share a shared workspace with on
+                                    the hub, each as their agent, `@<name>`"##,
+    }],
+}];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn who_names_the_other_members_of_the_users_workspaces_once_each() {
+        let m = Members {
+            user: "jesper".into(),
+            workspaces: ["shared:mp".to_string(), "shared:core".to_string()].into(),
+            with: [
+                ("shared:mp".to_string(), ["ed".to_string(), "ann".to_string()].into()),
+                ("shared:core".to_string(), ["ed".to_string()].into()),
+                ("shared:gone".to_string(), ["zed".to_string()].into()),
+            ]
+            .into(),
+            at: 1,
+        };
+        let o = others(&m);
+        assert_eq!(o.keys().cloned().collect::<Vec<_>>(), vec!["ann", "ed"]);
+        assert_eq!(o["ed"].len(), 2);
+    }
+
     fn kept(store: &Store, user: &str, ws: &[&str]) {
-        Members { user: user.into(), workspaces: ws.iter().map(|w| w.to_string()).collect(), at: 1_800_000_000 }.write(store).unwrap();
+        Members { user: user.into(), workspaces: ws.iter().map(|w| w.to_string()).collect(), at: 1_800_000_000, ..Members::default() }.write(store).unwrap();
     }
 
     #[test]

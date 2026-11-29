@@ -1403,7 +1403,7 @@ pub(super) fn event_loop(
                 // keyboard.
                 //
                 // It can be checked this often because of what it costs: a
-                // `stat` per file in `Store::attention_files` — two of them —
+                // `stat` per file in `Store::attention_files` — four of them —
                 // against the `readdir` of two directories and the two socket
                 // round-trips a refetch makes. At five ticks a second across
                 // twenty-two panels that is a couple of hundred stats a second

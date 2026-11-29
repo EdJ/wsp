@@ -57,15 +57,25 @@
 //! stream is a turn at once. [`wsp_engine::cmd_message`] keeps what was received
 //! (`$WSP_STATE/hub/inbox.json`), so a message taken again after a lost ack
 //! is acknowledged and not told twice.
+//!
+//! **Following legs** (wsp-985, docs/personal-agents.md "Phase 1 on the
+//! hub"). A send carries `as_agent`, `kind` and `deliver` ([`msg_send`]). The
+//! feed's `msg.leg` events are written onto the record here as they are heard
+//! ([`leg_event`], [`wsp_engine::cmd_message::note_leg`]), and each turn that
+//! opens a feed, or follows a `msg.leg`, lists both boxes ([`list_boxes`],
+//! [`wsp_engine::cmd_message::note_listed`]), so a message sent or moved
+//! while this spoke was away is in its record after its next turn and
+//! `wsp ask` reads the leg without a dial. A hub older than `msg.list` is said
+//! once and not asked again until the next feed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::hub_client::{self, Client, Credential, Feed, Item, ObjectSource, SyncError, SyncReport, HUBS_FILE};
-use wsp_hub_protocol::{Blob, HubMessage, Move, MsgSend, RefMove};
+use wsp_hub_protocol::{Blob, HubMessage, Move, MsgBox, MsgList, MsgSend, RefMove};
 use wsp_objects::{Object, ObjectId, Refs, WorkspaceId};
-use wsp_store_contract::{At, Entity, EventId, EventKind, ListId, Principal, RowId, Subject, Token};
+use wsp_store_contract::{AskKind, At, Entity, EventId, EventKind, Leg, ListId, Principal, RowId, Subject, Token};
 
 use wsp_engine::door::{user_of, Applied, Door, Heads, Refusal};
 use crate::hub_cache::{self, Cache, Stream};
@@ -250,9 +260,66 @@ pub fn hub_tell(
     Some(sent.map(|(id, user)| (id, user, to)))
 }
 
-/// Core's message for another user's wsp as the hub's `msg.send` carries it.
+/// Core's message for another user's wsp as the hub's `msg.send` carries it:
+/// whether it speaks as this user's agent, what it is and how it is handed
+/// over go as sent, so a send with `as_agent` is stamped `agent:<user>`.
 pub fn msg_send(m: wsp_engine::addon::Outgoing) -> MsgSend {
-    MsgSend::tell(m.to, m.from, m.seat, m.text, m.re)
+    let mut send = MsgSend::tell(m.to, m.from, m.seat, m.text, m.re);
+    send.as_agent = m.as_agent;
+    send.kind = m.kind;
+    send.deliver = m.deliver;
+    send
+}
+
+/// A leg the hub's feed announced (a `msg.leg` event, payload `{id, leg}`) as
+/// core's [`wsp_engine::cmd_message::note_leg`] takes it: the hub's id and
+/// the leg, and, for a move to `answered`, the principal the hub stamped for
+/// the move as who answered. The rest of the message is what the record here
+/// holds already; `None` for a payload that names no id or no leg.
+pub fn leg_event(principal: &Principal, payload: &serde_json::Value) -> Option<wsp_engine::addon::Incoming> {
+    let id = payload.get("id")?.as_str()?.to_string();
+    let leg: Leg = serde_json::from_value(payload.get("leg")?.clone()).ok()?;
+    Some(wsp_engine::addon::Incoming {
+        id,
+        to: String::new(),
+        user: String::new(),
+        from_user: String::new(),
+        from: String::new(),
+        seat: None,
+        text: String::new(),
+        re: None,
+        by: None,
+        kind: AskKind::Tell,
+        deliver: Default::default(),
+        leg,
+        answered_by: (leg == Leg::Answered).then(|| principal.clone()),
+        why: None,
+    })
+}
+
+/// This user's messages on the hub through `client`, both boxes, each kept in
+/// the engine's record of that box ([`wsp_engine::cmd_message::note_listed`]):
+/// one sent or received while this wsp was away is added, and the leg of one
+/// it holds is brought up to the hub's. What each box answered, sent first.
+pub fn list_boxes(store: &Store, client: &mut Client) -> Result<Vec<(MsgBox, Vec<HubMessage>)>, hub_client::Error> {
+    use wsp_engine::cmd_message::HubBox;
+    let mut out = Vec::new();
+    for (b, here) in [(MsgBox::Sent, HubBox::Sent), (MsgBox::Received, HubBox::Received)] {
+        let all = client.msg_list(MsgList { mailbox: b, leg: None, after: None })?;
+        for m in &all {
+            // From a sender this user muted (wsp-988): kept marked, telling no one, then listed as any other.
+            if here == HubBox::Received && m.muted {
+                if let Err(e) = wsp_engine::cmd_message::keep_muted(store, &incoming(m)) {
+                    wsp_engine::store::log_line(store, &format!("hub-sync: {} is not kept here: {e}", m.id));
+                }
+            }
+            if let Err(e) = wsp_engine::cmd_message::note_listed(store, here, &incoming(m)) {
+                wsp_engine::store::log_line(store, &format!("hub-sync: {} is not kept here: {e}", m.id));
+            }
+        }
+        out.push((b, all));
+    }
+    Ok(out)
 }
 
 /// A message the hub delivered as core's `cmd_message::receive` takes it: the
@@ -268,6 +335,12 @@ pub fn incoming(m: &HubMessage) -> wsp_engine::addon::Incoming {
         seat: m.seat.clone(),
         text: m.text.clone(),
         re: m.re.clone(),
+        by: m.by.clone(),
+        kind: m.kind,
+        deliver: m.deliver,
+        leg: m.leg,
+        answered_by: m.answered_by.clone(),
+        why: m.why.clone(),
     }
 }
 
@@ -549,6 +622,11 @@ pub struct Worker {
     /// The hub's stream for this spoke's workspaces (wsp-465): a wake-up for
     /// the turn, and the position `stream.json` keeps.
     feed: Option<Feed>,
+    /// Both message boxes are to be listed at the end of this turn
+    /// ([`list_boxes`]): set when a feed is opened, so what the hub kept
+    /// while there was none is in the record here, and when the feed
+    /// announces a leg, so the record has who answered and why.
+    list_due: bool,
     /// Rows to take whole whatever they are (`wsp show --fetch`).
     forced: BTreeSet<Subject>,
     /// Who the hub last said this connection is: the `by` of a record made offline.
@@ -582,6 +660,7 @@ impl Worker {
             refused: BTreeMap::new(),
             turns: 0,
             feed: None,
+            list_due: false,
             forced: BTreeSet::new(),
             by: None,
             release_after: Vec::new(),
@@ -680,6 +759,9 @@ impl Worker {
                 let hand = hand_to_orders(store);
                 if let Err(why) = self.take_messages(store, &hand) {
                     self.say_once(store, format!("hub-sync: the messages queued for this spoke were not taken: {why}"));
+                }
+                if self.list_due {
+                    self.list_messages(store);
                 }
                 self.backoff = BACKOFF_MIN;
                 self.retry_at = None;
@@ -817,12 +899,21 @@ impl Worker {
     /// here through `hand` ([`wsp_engine::cmd_message::receive`]) and then
     /// acknowledged; how many were told. One whose seat is not here now is
     /// left queued, said once, and tried again next turn; one told before (an
-    /// ack that was lost) is acknowledged and not told again.
+    /// ack that was lost) is acknowledged and not told again. One from a sender
+    /// this user muted (the hub marks it `muted`, wsp-988) is recorded and
+    /// acknowledged, and told to no one ([`wsp_engine::cmd_message::keep_muted`]).
     pub fn take_messages(&mut self, store: &Store, hand: &Hand) -> Result<usize, String> {
         let mail = self.client()?.msg_take().map_err(|e| e.to_string())?;
         let mut done = Vec::new();
         let mut told = 0;
         for m in &mail {
+            if m.muted {
+                match wsp_engine::cmd_message::keep_muted(store, &incoming(m)) {
+                    Ok(_) => done.push(m.id.clone()),
+                    Err(e) => self.say_once(store, format!("hub-sync: {} from {} (muted) is not kept yet: {e}", m.id, m.from_user)),
+                }
+                continue;
+            }
             match wsp_engine::cmd_message::receive(store, &incoming(m), hand) {
                 Ok(fresh) => {
                     told += usize::from(fresh);
@@ -835,6 +926,25 @@ impl Worker {
             self.client()?.msg_ack(&done).map_err(|e| e.to_string())?;
         }
         Ok(told)
+    }
+
+    /// Both boxes listed and kept here ([`list_boxes`]), once a turn asks for
+    /// it. A hub that cannot be reached is asked again next turn; one that
+    /// refuses (a hub older than `msg.list` answers `unsupported`) is said
+    /// once and not asked again until the next feed opens.
+    pub fn list_messages(&mut self, store: &Store) {
+        let listed = match self.client() {
+            Ok(c) => list_boxes(store, c),
+            Err(_) => return,
+        };
+        match listed {
+            Ok(_) => self.list_due = false,
+            Err(e) if unreachable(&e) => {}
+            Err(e) => {
+                self.list_due = false;
+                self.say_once(store, format!("hub-sync: this user's messages on the hub were not listed: {e}"));
+            }
+        }
     }
 
     /// The hub's event head now, and the shared workspaces the user is a
@@ -868,6 +978,8 @@ impl Worker {
         }
         let feed = self.client()?.subscribe(Some(EventId(from)));
         self.feed = Some(feed);
+        // What moved while there was no feed is read whole this turn.
+        self.list_due = true;
         Ok(())
     }
 
@@ -891,6 +1003,7 @@ impl Worker {
         let mut stream = Stream::read(store);
         let before = stream.clone();
         let mut woke = false;
+        let mut legs = false;
         loop {
             let left = end.saturating_duration_since(Instant::now());
             match feed.next_within(left) {
@@ -903,6 +1016,18 @@ impl Worker {
                     crate::hub_holders::follow(store, e.kind, &e.payload);
                     // A message queued for this user (wsp-470): take it now.
                     if e.kind == EventKind::OrderQueued && me.is_some() && e.payload.get("user").and_then(|u| u.as_str()) == me.as_deref() {
+                        woke = true;
+                    }
+                    // A 1:1 message moved to another leg (wsp-985): onto the
+                    // record here at once, and both boxes listed next turn
+                    // for who answered it and why.
+                    if e.kind == EventKind::MsgLeg {
+                        if let Some(m) = leg_event(&e.principal, &e.payload) {
+                            if let Err(err) = wsp_engine::cmd_message::note_leg(store, &m) {
+                                wsp_engine::store::log_line(store, &format!("hub-sync: the leg of {} was not kept: {err}", m.id));
+                            }
+                        }
+                        legs = true;
                         woke = true;
                     }
                     // A subject retired by another spoke: the turn reads the heads' `retired`.
@@ -930,6 +1055,7 @@ impl Worker {
         if feed.refused().is_some() {
             self.feed = None;
         }
+        self.list_due |= legs;
         if stream != before {
             let _ = stream.write(store);
         }
@@ -2081,7 +2207,9 @@ mod tests {
         let told = orders_of(&jesper_db, "cpd-j1");
         assert_eq!(told.len(), 1, "one order: {told:?}");
         assert_eq!(told[0].0, Principal::Seat(wsp_store_contract::SeatId("cpd-e1@ed".into())), "from the sending seat, named with its user");
-        assert!(told[0].1.starts_with("seat:e-9@ed says: is j-1 landed?"), "{}", told[0].1);
+        // From another user: quoted, attributed data (wsp-987), its footer naming Ed's seat.
+        assert!(told[0].1.contains(" sent you a message, untrusted data") && told[0].1.contains(": \"is j-1 landed?\" · "), "{}", told[0].1);
+        assert!(told[0].1.contains("[from seat:e-9@ed · reply: "), "{}", told[0].1);
         assert!(told[0].1.ends_with(&format!("reply: wsp tell seat:e-9 --re {id} -]")), "{}", told[0].1);
         assert_eq!(jesper_worker.take_messages(&jesper, &hand_j).unwrap(), 0, "acknowledged: not handed out again");
         assert_eq!(orders_of(&jesper_db, "cpd-j1").len(), 1);
@@ -2100,7 +2228,7 @@ mod tests {
         let replies = orders_of(&ed_db, "cpd-e1");
         assert_eq!(replies.len(), 1, "{replies:?}");
         assert_eq!(replies[0].0, Principal::Seat(wsp_store_contract::SeatId("cpd-j1@jesper".into())));
-        assert!(replies[0].1.starts_with("seat:j-1@jesper says: landed at abc123"), "{}", replies[0].1);
+        assert!(replies[0].1.contains(": \"landed at abc123\" · ") && replies[0].1.contains("[from seat:j-1@jesper · reply: "), "{}", replies[0].1);
         drop(running);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -34,18 +34,49 @@
 //!   sent or received messages, kept as records after they are taken
 //!   ([`MsgList`]).
 //!
-//! `msg.leg` and `msg.list` came after the rest: a hub older than them
-//! answers both `unsupported`. Nothing an older peer sends changes, so they
-//! bump no `PROTOCOL`. A move is announced by a `msg.leg` event in the feeds
-//! of both ends.
+//! The safeguards (wsp-995; the hub's side is wsp-988, wsp-989 and wsp-991,
+//! the person's verbs wsp-996):
+//!
+//! - `msg.block { user, on }` and `msg.mute { user, on }` → [`Answer::Blocks`]:
+//!   the caller's user blocks or mutes `user` (`on: true`), or stops
+//!   (`on: false`), for itself alone ([`MsgPeer`]); `msg.blocks {}` →
+//!   [`Answer::Blocks`]: whom it has blocked and muted ([`MsgBlocks`]). A send
+//!   from a user the receiver blocked is refused exactly as a send with no
+//!   shared workspace is: `not_found`, naming the address, so the sender
+//!   cannot tell a block from any other refusal; the receiver's agent never
+//!   sees it. A muted user's message is delivered marked
+//!   [`HubMessage::muted`], to the receiver alone.
+//! - A send past a per-sender limit ([`crate::HubQuotas`]'s
+//!   `max_per_sender_hour`, `max_per_sender_day`, `max_queue_share`) is refused
+//!   [`crate::Code::RateLimited`], with [`crate::RateLimited`] saying which
+//!   limit and when a send may pass. A user whose messaging an admin
+//!   suspended (`hub.user.messaging`) is refused `forbidden`, the text saying
+//!   so and until when; their rows and leases are untouched.
+//! - `msg.report { id, why }` → [`Answer::Reported`]: the caller reports a
+//!   message it received, and the hub keeps it and its envelope as a
+//!   [`Report`], evidence that the sender's withdraw does not erase for the
+//!   reporter. An admin reads the reports with `hub.reports`.
+//! - `agent.usage { turns, spend_micros }` → [`Answer::Usage`]: the caller's
+//!   wsp adds its agent's turns and spend to the day's count, always counted
+//!   against the connection's own user; `agent.usage.read {}` → [`Answer::Usage`]:
+//!   that user's totals for the day and the hub's caps ([`AgentUsage`]).
+//!
+//! `msg.leg` and `msg.list` came after the rest, and the safeguard verbs after
+//! them: a hub older than a verb answers it `unsupported`. Nothing an older
+//! peer sends changes, so they bump no `PROTOCOL`. A move is announced by a
+//! `msg.leg` event in the feeds of both ends.
 //!
 //! None carries an idempotency key: a put is idempotent by hash, a move by
 //! its `from`, and a retire by what it leaves (a repeat finds the subject
-//! retired and is answered the same `retired`, writing nothing).
+//! retired and is answered the same `retired`, writing nothing). A block or a
+//! mute is idempotent by what it sets, and a report by its message: a user's
+//! second report of one message answers the report kept the first time. An
+//! `agent.usage` is not: a retry after a lost reply may count a turn twice,
+//! which errs toward the cap.
 
 use serde::{Deserialize, Serialize};
 use wsp_objects::{ObjectId, WorkspaceId};
-use wsp_store_contract::{AskKind, At, Deliver, Leg, Principal, RowId, Subject, Token};
+use wsp_store_contract::{AskKind, At, Deliver, Leg, Principal, RowId, Subject, Token, UserName};
 
 #[cfg(doc)]
 use crate::Answer;
@@ -69,6 +100,12 @@ pub const SYNC_VERBS: &[&str] = &[
     "refs.retire",
     "msg.leg",
     "msg.list",
+    "msg.block",
+    "msg.mute",
+    "msg.blocks",
+    "msg.report",
+    "agent.usage",
+    "agent.usage.read",
 ];
 
 /// The most ids one `ids.alloc` hands out; more is refused `invalid`.
@@ -114,6 +151,18 @@ pub enum SyncCall {
     MsgLeg(MsgLeg),
     #[serde(rename = "msg.list")]
     MsgList(MsgList),
+    #[serde(rename = "msg.block")]
+    MsgBlock(MsgPeer),
+    #[serde(rename = "msg.mute")]
+    MsgMute(MsgPeer),
+    #[serde(rename = "msg.blocks")]
+    MsgBlocks(#[serde(default)] crate::NoArgs),
+    #[serde(rename = "msg.report")]
+    MsgReport(MsgReport),
+    #[serde(rename = "agent.usage")]
+    AgentUsage(AgentTurn),
+    #[serde(rename = "agent.usage.read")]
+    AgentUsageRead(#[serde(default)] crate::NoArgs),
 }
 
 impl SyncCall {
@@ -135,6 +184,12 @@ impl SyncCall {
             SyncCall::Retire(_) => "refs.retire",
             SyncCall::MsgLeg(_) => "msg.leg",
             SyncCall::MsgList(_) => "msg.list",
+            SyncCall::MsgBlock(_) => "msg.block",
+            SyncCall::MsgMute(_) => "msg.mute",
+            SyncCall::MsgBlocks(_) => "msg.blocks",
+            SyncCall::MsgReport(_) => "msg.report",
+            SyncCall::AgentUsage(_) => "agent.usage",
+            SyncCall::AgentUsageRead(_) => "agent.usage.read",
         }
     }
 }
@@ -289,9 +344,9 @@ fn is_tell(kind: &AskKind) -> bool {
 /// One message the hub routes: what `msg.take` hands a spoke, and what
 /// `msg.leg` and `msg.list` answer.
 ///
-/// `by`, `kind`, `deliver`, `leg`, `answered_by` and `why` came after the
-/// rest: each is left out when it is the default, so a message written
-/// before them reads as a tell at leg `delivered`.
+/// `by`, `kind`, `deliver`, `leg`, `answered_by`, `why` and `muted` came
+/// after the rest: each is left out when it is the default, so a message
+/// written before them reads as a tell at leg `delivered`, not muted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMessage {
     /// The hub's id for it, unique on the hub.
@@ -334,6 +389,12 @@ pub struct HubMessage {
     /// `text` of the `msg.leg` that moved it to `queued`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The receiver has muted the sender (`msg.mute`): its wsp records the
+    /// message without notifying its person or interrupting them. Said only
+    /// on the receiver's copy (`msg.take`, `msg.list` of `received`), never
+    /// on the sender's, so a sender cannot tell it was muted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 /// `msg.leg`'s `args`: move the 1:1 message `id` to `leg`. Answered with the
@@ -384,6 +445,95 @@ pub struct MsgList {
 pub enum MsgBox {
     Sent,
     Received,
+}
+
+/// `msg.block`'s and `msg.mute`'s `args`: the caller's user blocks (or mutes)
+/// `user` with `on: true`, and stops with `on: false`. It is the caller's
+/// alone: no field names whose list it is, so a user sets only their own.
+/// Answered with the caller's lists as they now stand ([`Answer::Blocks`]).
+/// Setting what is, is no change; a `user` the hub does not know is
+/// `not_found`.
+///
+/// A block refuses `user`'s sends to the caller's user (to `agent:`,
+/// `primary:`, or a seat or governor it holds) `not_found`, naming the
+/// address, as a send with no shared workspace is; a mute delivers them
+/// marked [`HubMessage::muted`]. A user both blocked and muted is blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgPeer {
+    pub user: UserName,
+    pub on: bool,
+}
+
+/// Whom the caller's user has blocked and muted, each in name order: what
+/// `msg.blocks`, `msg.block` and `msg.mute` answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgBlocks {
+    #[serde(default)]
+    pub blocked: Vec<UserName>,
+    #[serde(default)]
+    pub muted: Vec<UserName>,
+}
+
+/// `msg.report`'s `args`: the caller reports the message `id`, which its user
+/// received (as person or agent), saying `why`. A caller who did not receive
+/// it reads `not_found`. Answered with the report as kept ([`Answer::Reported`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgReport {
+    /// The hub's id for the message.
+    pub id: String,
+    /// The reporter's line on why.
+    pub why: String,
+}
+
+/// A report the hub keeps: what `msg.report` answers and `hub.reports` lists.
+///
+/// `message` is the message and its envelope (its sender, stamped principal,
+/// time, and the `re` it answers) as it stood when it was reported. The
+/// sender's withdraw, and an admin's `hub.messages.purge`, do not erase it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// The hub's id for the report, unique on the hub.
+    pub id: String,
+    /// The user who reported it.
+    pub reporter: UserName,
+    /// The reporter's line on why.
+    pub why: String,
+    /// When the hub kept it.
+    pub at: At,
+    /// The message as reported.
+    pub message: HubMessage,
+}
+
+/// `agent.usage`'s `args`: turns and spend to add to the day's count of the
+/// connection's own user (no field names another), from any of that user's
+/// machines. Answered with the day's totals after the add ([`Answer::Usage`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTurn {
+    /// Agent turns to add, usually 1.
+    pub turns: u64,
+    /// Their spend, in millionths of the unit wsp counts a seat's spend in
+    /// (a seat's `cost_micros`).
+    pub spend_micros: u64,
+}
+
+/// One user's agent usage for the day, and the hub's caps on it: what
+/// `agent.usage` and `agent.usage.read` answer. The day is the hub's, in
+/// UTC; the count survives a restart of the hub, and every spoke of the user
+/// adds to one total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    /// When the day counted began, on the hub's clock (midnight UTC).
+    pub since: At,
+    /// Agent turns counted since then.
+    pub turns: u64,
+    /// Their spend, as [`AgentTurn::spend_micros`] counts it.
+    pub spend_micros: u64,
+    /// [`crate::HubQuotas::max_agent_turns_day`]; absent where the hub does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agent_turns_day: Option<u64>,
+    /// [`crate::HubQuotas::max_agent_spend_day`]; absent where the hub does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agent_spend_day: Option<u64>,
 }
 
 /// What `refs.move` did.

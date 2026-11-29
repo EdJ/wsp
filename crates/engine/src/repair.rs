@@ -427,6 +427,11 @@ pub fn tick(store: &Store, seats: &dyn Seats, pass: &mut Pass) {
     for (scope, trigger) in seat_scopes(store) {
         seat_vacant(store, seats, &scope, &trigger);
     }
+    // And the person's own agent seat, while it is owed (wsp-878).
+    wsp_base::calls::phase("agent-seat");
+    agent_seat_tick(store, seats);
+    queue_unanswered_asks(store, crate::util::epoch_secs());
+    report_agent_usage(store);
     // **Last, so the room it reads is the room this pass left**: every ending
     // above has freed its place, and a start taken before them would be
     // judged against seats that have already stopped. A list it starts is a
@@ -541,6 +546,12 @@ fn seat_scopes_owing(store: &Store, owed: Vec<(String, usize)>) -> Vec<(String, 
         (out, paused)
     });
     let (mut out, paused) = (lists_half.0.clone(), &lists_half.1);
+    // A held list is in neither half, so one whose seat was ended for the hold
+    // is added here once the hold expires (`wsp-618`). Outside the remembered
+    // half: the clock moves it, not the store.
+    for scope in crate::stand_down::expired_holds(store, util::epoch_secs()) {
+        add(scope, "its hold has expired".to_string(), &mut out);
+    }
     let governors = store.governors();
     // **`scopes_owed`, which is `wsp-178`'s question** — held is not owed:
     // `wsp-166` withholds a governor's non-decisions from its seat, and a scope
@@ -988,7 +999,9 @@ fn seat_vacant(store: &Store, seats: &dyn Seats, scope: &str, trigger: &str) {
     // back to it. Waiting two ticks on it left remote-agents unseated for three
     // hours between two groups, with the only repair a person's `advance`.
     let gone = word == "gone";
-    if gone && !never_filled {
+    // Not a seat wsp ended itself for a hold: that one did not die.
+    let away = governors.get(&scope).is_some_and(|r| r.get(crate::stand_down::AWAY).is_some());
+    if gone && !never_filled && !away {
         if let Some(seat) = crate::governors::seat_held(&scope, &governors) {
             note_gone(store, seats, &seat.pane, &format!("the {scope} governor"));
         }
@@ -1122,6 +1135,193 @@ fn how_it_reads(store: &Store, seats: &dyn Seats, scope: &str) -> Option<&'stati
         }
         Occupancy::Unreadable => None,
     }
+}
+
+// ---- the person's agent seat (wsp-878) -------------------------------------
+
+/// Whether this wsp owes its person's agent a seat: the agent is enabled here,
+/// the wsp is logged in to a hub, and the hub connection is on
+/// (docs/personal-agents.md, "Phase 1 on the hub").
+pub fn agent_seat_owed(store: &Store) -> bool {
+    wsp_store::agent_seat::setting(store).enabled
+        && crate::address::logged_in_user().is_some()
+        && crate::addon::get().active(store)
+}
+
+/// The keep-alive of the agent seat: the governors' reseat ([`seat_vacant`])
+/// for a second kind of standing seat, which holds no row and no claim.
+///
+/// - **Owed, and the recorded pane reads gone** (or `Empty` for
+///   [`EMPTY_TICKS`] passes): the record is cleared and a start is launched in
+///   the same pass, so an ended seat is reseated within a tick.
+/// - **Owed, and nothing recorded**: a start is claimed on the record
+///   ([`wsp_store::agent_seat::claim`]) and `wsp agent seat --key <key>` is
+///   launched through this machine's manager. The key is the duplicate guard:
+///   a pass while that process runs finds the claim, a replay of the process
+///   finds its key already begun, and the pane is written before the agent
+///   starts. A launch that fails keeps the claim, says why in `cycle.log`, and
+///   is tried again once the claim goes stale.
+/// - **Not owed, and a pane recorded**: its ending is arranged for its next
+///   idle ([`end_agent_seat`]), as `wsp hub disable` ends shared rows' seats.
+/// - **A pane nobody can read** is left alone, as a governor's is.
+fn agent_seat_tick(store: &Store, seats: &dyn Seats) {
+    use wsp_store::agent_seat;
+    let owed = agent_seat_owed(store);
+    if let Some(rec) = agent_seat::read(store) {
+        let word = match seats.state(&rec.pane) {
+            None if !seats.absent(&rec.pane) => return,
+            None | Some(State::Gone) => "gone",
+            Some(State::Empty) => "empty",
+            Some(_) => {
+                agent_seat::forget_empty(store);
+                if !owed {
+                    end_agent_seat(store, seats, "no longer owed");
+                }
+                return;
+            }
+        };
+        if word == "empty" && owed && agent_seat::count_empty(store) < EMPTY_TICKS {
+            return;
+        }
+        // A pane with a shell and no agent is closed, not left as a stray.
+        if word == "empty" {
+            let _ = seats.end_when_idle(store, &rec.pane);
+        }
+        agent_seat::clear(store);
+        stamp(store, &format!("the agent seat {} reads {word}: its record is cleared", rec.pane));
+    } else if !owed {
+        // A start that failed and nothing owes again: nothing is left to back off.
+        if agent_seat::start(store).is_some_and(|s| s.failed.is_some()) {
+            agent_seat::clear(store);
+        }
+        return;
+    }
+    if !owed {
+        return;
+    }
+    let Some(key) = agent_seat::claim(store) else { return };
+    let user = crate::address::logged_in_user().unwrap_or_default();
+    stamp(store, &format!("agent:{user} is owed a seat — starting one ({key})"));
+    if crate::base::under_test() {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::cycle::tests::AGENT_STARTS.with(|s| s.borrow_mut().push(key.clone()));
+    }
+    if let Err(why) = crate::cycle::try_launch(store, &["agent", "seat", "--key", &key]) {
+        let why = format!("`wsp agent seat` could not be started: {why}");
+        agent_seat::start_failed(store, &key, &why);
+        stamp(store, &format!("agent:{user}: the seat's start failed — {why}"));
+    }
+}
+
+/// The keep-alive's second half (wsp-879): while the agent is owed, an ask
+/// that has sat at `delivered` in its inbox for this wsp's bound
+/// ([`wsp_store::agent_seat::Setting::ask_bound`]) is queued for the person,
+/// through the hub as the person's login ([`crate::addon::SharedWork::leg`]).
+/// Never a `deliver: agent_only` message
+/// ([`crate::cmd_message::queue_unanswered`]). The ids moved.
+pub fn queue_unanswered_asks(store: &Store, now: i64) -> Vec<String> {
+    if !agent_seat_owed(store) {
+        return Vec::new();
+    }
+    let bound = wsp_store::agent_seat::setting(store).ask_bound();
+    let addon = crate::addon::get();
+    let queue = |id: &str, why: &str| addon.leg(store, id, wsp_store_contract::Leg::Queued, Some(why));
+    crate::cmd_message::queue_unanswered(store, now, bound, &queue)
+}
+
+/// What the agent seat's usage was last reported at, under the state dir: the
+/// pane, its start's epoch, and the turns and cost its `burn.json` said then.
+pub const USAGE_REPORTED_FILE: &str = "agent-usage-reported.json";
+
+/// The turns and spend a seat's tally `burn` (`burn.json`, folded) holds past
+/// what was reported (`last`, a [`USAGE_REPORTED_FILE`] record) for `pane`:
+/// the delta to report, and the record to keep once it is. `turns` counts
+/// every turn the seat began; `cost` is its current start's, so a new epoch
+/// counts from 0. A different pane counts from what was there when it was
+/// first seen, so turns another seat took are not the agent's.
+pub fn usage_delta(pane: &str, burn: &serde_json::Value, last: &serde_json::Value) -> ((u64, u64), serde_json::Value) {
+    let n = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let (turns, cost, epoch) = (n(burn, "turns"), n(burn, "cost"), n(burn, "epoch"));
+    let same_pane = last.get("pane").and_then(serde_json::Value::as_str) == Some(pane);
+    let now = serde_json::json!({ "pane": pane, "epoch": epoch, "turns": turns, "cost": cost });
+    if !same_pane {
+        // A seat first seen: what it holds now is from before it was the agent's
+        // or before this was counted, and only what follows is reported.
+        return ((0, 0), now);
+    }
+    let d_turns = turns.saturating_sub(n(last, "turns"));
+    let d_cost = match n(last, "epoch") == epoch {
+        true => cost.saturating_sub(n(last, "cost")),
+        false => cost,
+    };
+    ((d_turns, d_cost), now)
+}
+
+/// The keep-alive's third half (wsp-990): the agent seat's turns and spend
+/// since the last pass, reported through
+/// [`crate::addon::SharedWork::agent_usage`] to the day's count of its person,
+/// which the agent's reply guard reads back
+/// ([`crate::cmd_message::agent_guard`]). A report the shared side refuses is
+/// counted on this machine instead ([`crate::addon::local_usage`]), which the
+/// guard falls back to when the shared side does not answer. The delta, where
+/// the tally moved.
+pub fn report_agent_usage(store: &Store) -> Option<(u64, u64)> {
+    let rec = wsp_store::agent_seat::read(store)?;
+    let burn = crate::fold::burn_of(store, &rec.pane);
+    let path = store.state.join(USAGE_REPORTED_FILE);
+    let last: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let ((turns, spend), now) = usage_delta(&rec.pane, &burn, &last);
+    if now == last {
+        return None;
+    }
+    if turns > 0 || spend > 0 {
+        match crate::addon::get().agent_usage(store, turns, spend) {
+            Ok(u) => {
+                let (max_turns, max_spend) = crate::cmd_message::agent_caps(&u);
+                stamp(store, &format!(
+                    "agent usage reported: +{turns} turns, +{} · today {}/{max_turns} turns, {}/{}",
+                    crate::cmd_message::dollars(spend),
+                    u.turns,
+                    crate::cmd_message::dollars(u.spend_micros),
+                    crate::cmd_message::dollars(max_spend)
+                ));
+            }
+            Err(why) => {
+                // Counted here too, so the guard's fallback still sees it.
+                crate::addon::local_usage(store, turns, spend);
+                stamp(store, &format!("agent usage not reported (+{turns} turns): {why} — counted on this machine"));
+            }
+        }
+    }
+    let _ = crate::store::write_atomic(&path, &now.to_string());
+    Some((turns, spend))
+}
+
+/// End the agent seat at its next idle, and clear its record once that is
+/// arranged: `wsp agent disable`, `wsp hub disable` and `wsp logout` call it
+/// with why, and the keep-alive does for a seat no longer owed. The despawn it
+/// arranges owns the pane from then on, so the pane stops speaking as the
+/// agent at once. `None` when no seat is recorded; `Err` keeps the record, so
+/// the next pass tries again.
+pub fn end_agent_seat(store: &Store, seats: &dyn Seats, why: &str) -> Option<Result<String, String>> {
+    end_agent_seat_with(store, &|pane| seats.end_when_idle(store, pane), why)
+}
+
+/// [`end_agent_seat`] with the ending's own act, for a caller that ends seats
+/// its own way (`wsp hub disable`'s, which a test replaces).
+pub fn end_agent_seat_with(store: &Store, end: &dyn Fn(&str) -> Result<(), String>, why: &str) -> Option<Result<String, String>> {
+    let rec = wsp_store::agent_seat::read(store)?;
+    Some(match end(&rec.pane) {
+        Ok(()) => {
+            wsp_store::agent_seat::clear(store);
+            stamp(store, &format!("the agent seat {} ends at its next idle: {why}", rec.pane));
+            Ok(rec.pane)
+        }
+        Err(e) => {
+            stamp(store, &format!("the agent seat {}'s ending could not be arranged ({why}): {e}", rec.pane));
+            Err(e)
+        }
+    })
 }
 
 // ---- a member whose agent is not working on it ----------------------------
@@ -1730,7 +1930,8 @@ pub fn run_said(t: &Task) -> crate::waiting::Said {
             said.undelivered = None;
         } else if l.contains(TELL_PENDING) {
             said.undelivered = stamp_of(l);
-        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) {
+        } else if l.contains(TELL_UNSAYABLE) || (l.contains(TELL_DELIVERED) && delivered_through(l).is_none()) {
+            // A delivery that stops short of the newest leaves its mark standing.
             said.undelivered = None;
         }
     }
@@ -1954,6 +2155,14 @@ pub(crate) fn landed_since_sent_back(t: &Task) -> Option<String> {
 
 pub const TELL_PENDING: &str = "wsp: the sent-back reason did not reach its pane — typed when the seat reads idle";
 const TELL_DELIVERED: &str = "wsp: the sent-back reason reached its pane";
+/// After [`TELL_DELIVERED`]: it reaches this far down the `## Log`'s send-backs,
+/// counted from the top, and those below are still owed (`wsp-1048`).
+const TELL_THROUGH: &str = " up to send-back ";
+
+/// How far down the send-backs a delivered line reaches, where not all of them.
+fn delivered_through(l: &str) -> Option<usize> {
+    l.split_once(TELL_DELIVERED)?.1.strip_prefix(TELL_THROUGH)?.trim().parse().ok()
+}
 
 /// The row's line for a send-back `wsp tell` refused as terminal output: the
 /// governor has it, and nothing is pending.
@@ -1967,22 +2176,231 @@ pub fn note_tell_pending(store: &Store, id: &str) {
     });
 }
 
-/// What the newest send-back said, when no delivery has been recorded since.
+/// What the send-backs still owed to the pane said, oldest first, when no
+/// delivery has been recorded since.
 pub fn undelivered_reason(t: &Task) -> Option<String> {
-    let log = t.section("Log")?;
-    let mut owed = None;
-    let mut pending = false;
+    let (mut owed, newest, pending) = send_backs_owed(t);
+    if pending {
+        owed.extend(newest);
+    }
+    (!owed.is_empty()).then(|| in_order(&owed))
+}
+
+/// The reasons that did not reach the pane before the newest send-back was
+/// written (`wsp-1040`): what its delivery types ahead of it.
+pub(crate) fn undelivered_before_newest(t: &Task) -> Vec<String> {
+    send_backs_owed(t).0
+}
+
+/// What is owed that a leg's order does not already say: all of
+/// [`undelivered_reason`], less the newest where `carried`.
+pub(crate) fn undelivered_beside(t: &Task, carried: bool) -> Option<String> {
+    let (mut owed, newest, pending) = send_backs_owed(t);
+    if pending && !carried {
+        owed.extend(newest);
+    }
+    (!owed.is_empty()).then(|| in_order(&owed))
+}
+
+/// [`undelivered_reason`] with how many send-backs down the `## Log` it
+/// reaches, for [`note_tell_delivered`]: a newest not marked undelivered is not
+/// in it (`wsp-1049`).
+fn undelivered_through(t: &Task) -> Option<(String, usize)> {
+    let reason = undelivered_reason(t)?;
+    let (_, _, pending) = send_backs_owed(t);
+    Some((reason, send_backs(t) - usize::from(!pending)))
+}
+
+/// Several reasons as the one sentence a pane is typed, so they arrive together
+/// and in order, or not at all.
+pub(crate) fn in_order(reasons: &[String]) -> String {
+    reasons.join("; then: ")
+}
+
+/// The row's `## Log` read for delivery: the superseded reasons still owed, the
+/// newest `sent back:` one, and whether that one is marked undelivered. A
+/// review ends the round, and nothing from before it is owed.
+fn send_backs_owed(t: &Task) -> (Vec<String>, Option<String>, bool) {
+    // Each owed reason with its place among the send-backs, for [`TELL_THROUGH`].
+    let (mut owed, mut newest, mut pending) = (Vec::new(), None, false);
+    let mut nth = 0;
+    let log = t.section("Log").unwrap_or_default();
     for l in log.lines() {
-        if let Some(rest) = l.split(crate::cycle::SENT_BACK).nth(1).filter(|_| l.contains(crate::cycle::SENT_BACK)) {
-            owed = Some(rest.trim().to_string());
+        let said = l.trim().strip_prefix("- ").and_then(|r| r.split_once(' ')).map_or("", |(_, said)| said);
+        if let Some(rest) = l.split(crate::cycle::SENT_BACK).nth(1) {
+            if pending {
+                owed.extend(newest.take().map(|r| (nth, r)));
+            }
+            nth += 1;
+            newest = Some(rest.trim().to_string());
             pending = false;
         } else if l.contains(TELL_PENDING) {
             pending = true;
-        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) {
-            pending = false;
+        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) || said.starts_with("review:") || said == "→ review" {
+            let through = delivered_through(l).unwrap_or(nth);
+            owed.retain(|(n, _)| *n > through);
+            pending &= nth > through;
         }
     }
-    owed.filter(|_| pending)
+    (owed.into_iter().map(|(_, r)| r).collect(), newest, pending)
+}
+
+/// How many send-backs the row's `## Log` holds.
+pub(crate) fn send_backs(t: &Task) -> usize {
+    t.section("Log").unwrap_or_default().lines().filter(|l| l.contains(crate::cycle::SENT_BACK)).count()
+}
+
+/// The row as its `## Log` stood before the send-back after the `n`th.
+pub(crate) fn as_of_send_back(t: &Task, n: usize) -> Task {
+    let log = t.section("Log").unwrap_or_default();
+    let mut seen = 0;
+    let kept: Vec<&str> = log
+        .lines()
+        .take_while(|l| {
+            seen += usize::from(l.contains(crate::cycle::SENT_BACK));
+            seen <= n
+        })
+        .collect();
+    let mut cut = t.clone();
+    crate::model::set_section_in(&mut cut.body, "Log", &kept.join("\n"));
+    cut
+}
+
+/// Records that what was owed to the member's pane has been typed to it: all of
+/// it, or only as far as the `through`th send-back where the row has one that
+/// what was typed does not carry (`wsp-1048`).
+pub(crate) fn note_tell_delivered(store: &Store, id: &str, through: Option<usize>) {
+    store.locked(|| {
+        let Some(mut t) = store.find_task(id) else { return };
+        let line = match through.filter(|n| *n < send_backs(&t)) {
+            Some(n) => format!("{TELL_DELIVERED}{TELL_THROUGH}{n}"),
+            None => TELL_DELIVERED.to_string(),
+        };
+        let _ = crate::log::note(store, &mut t, &line);
+    });
+}
+
+/// A send-back `wsp tell` holds in `seat`'s spool: the sentence, and how far
+/// down the row's send-backs it reaches. Kept as a number because the row's
+/// `## Log` is not worded as the sentence typed (`wsp-1056`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSendBack {
+    pub row: String,
+    pub said: String,
+    pub through: usize,
+}
+
+/// The watch record [`HeldSendBack`]s are kept in, one per seat.
+const HELD_SEND_BACK: &str = "held-sendback:";
+
+/// Records that `seat` holds `said`, which carries `row`'s send-backs as far as
+/// the `through`th. Written before the spool's copy, so whatever types that
+/// finds it. The same sentence held again keeps the furthest reach.
+pub fn note_held_send_back(store: &Store, seat: &str, row: &str, said: &str, through: usize) {
+    let said = said.trim_end();
+    store.update_watch(&format!("{HELD_SEND_BACK}{seat}"), |rec| {
+        let mut held = held_send_backs_of(rec);
+        match held.iter_mut().find(|h| h.row == row && h.said == said) {
+            Some(h) => h.through = h.through.max(through),
+            None => held.push(HeldSendBack { row: row.into(), said: said.into(), through }),
+        }
+        keep_held_send_backs(rec, &held);
+    });
+}
+
+/// The send-backs `seat` holds, oldest first.
+pub fn held_send_backs(store: &Store, seat: &str) -> Vec<HeldSendBack> {
+    store.watch(&format!("{HELD_SEND_BACK}{seat}")).map(|rec| held_send_backs_of(&rec)).unwrap_or_default()
+}
+
+fn held_send_backs_of(rec: &serde_json::Value) -> Vec<HeldSendBack> {
+    let read = |h: &serde_json::Value| {
+        Some(HeldSendBack {
+            row: h["row"].as_str()?.to_string(),
+            said: h["said"].as_str()?.to_string(),
+            through: usize::try_from(h["through"].as_u64()?).ok()?,
+        })
+    };
+    rec["held"].as_array().map(|a| a.iter().filter_map(read).collect()).unwrap_or_default()
+}
+
+fn keep_held_send_backs(rec: &mut serde_json::Value, held: &[HeldSendBack]) {
+    let held: Vec<_> = held.iter().map(|h| serde_json::json!({ "row": h.row, "said": h.said, "through": h.through })).collect();
+    *rec = serde_json::json!({ "held": held });
+}
+
+/// `seat` has been typed `said`, from its spool or past it: where that is a
+/// send-back it held, delivered as far down the row's send-backs as it reaches.
+pub fn held_send_back_typed(store: &Store, seat: &str, said: &str) {
+    let said = said.trim_end();
+    if !held_send_backs(store, seat).iter().any(|h| h.said == said) {
+        return;
+    }
+    store.locked(|| {
+        let key = format!("{HELD_SEND_BACK}{seat}");
+        let (typed, left) = store.update_watch(&key, |rec| {
+            let (typed, kept): (Vec<_>, Vec<_>) = held_send_backs_of(rec).into_iter().partition(|h| h.said == said);
+            keep_held_send_backs(rec, &kept);
+            (typed, kept.len())
+        });
+        if left == 0 {
+            store.clear_watch(&key);
+        }
+        for h in typed {
+            note_tell_delivered(store, &h.row, Some(h.through));
+        }
+    });
+}
+
+/// `seat` ended with these unread: they stay owed on their rows, and nothing
+/// is left to type them from here. Returns what there was.
+pub fn forget_held_send_backs(store: &Store, seat: &str) -> Vec<HeldSendBack> {
+    let held = held_send_backs(store, seat);
+    if !held.is_empty() {
+        store.clear_watch(&format!("{HELD_SEND_BACK}{seat}"));
+    }
+    held
+}
+
+/// Marks `row` owed for a send-back [`crate::cmd_task::deliver_reason`] was
+/// told is held, unless the log already has it delivered, the spool having
+/// typed it since: one lock with [`held_send_back_typed`], so the mark is never
+/// written after the delivery.
+pub(crate) fn note_tell_held(store: &Store, row: &str, through: usize) {
+    store.locked(|| {
+        let Some(t) = store.find_task(row) else { return };
+        let mut nth = 0;
+        let typed = t.section("Log").unwrap_or_default().lines().any(|l| {
+            nth += usize::from(l.contains(crate::cycle::SENT_BACK));
+            l.contains(TELL_DELIVERED) && nth >= through && delivered_through(l).unwrap_or(nth) >= through
+        });
+        if !typed {
+            note_tell_pending(store, row);
+        }
+    });
+}
+
+/// Held by `wsp spawn` from before it puts a new seat on a row until that
+/// seat's first order is recorded (`wsp-1043`): the order carries what is owed,
+/// so neither the idle retry nor [`crate::cmd_task::deliver_reason`]
+/// (`wsp-1044`) types the row's seat anything meanwhile. A lock on a file, so a
+/// spawn that dies lets go of it.
+pub fn hold_for_first_order(store: &Store, id: &str) -> Option<std::fs::File> {
+    let path = first_order_lock(store, id);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+/// Whether a spawn holds [`hold_for_first_order`] on this row.
+pub fn first_order_pending(store: &Store, id: &str) -> bool {
+    std::fs::File::open(first_order_lock(store, id))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+fn first_order_lock(store: &Store, id: &str) -> std::path::PathBuf {
+    store.state.join("first-order").join(format!("{id}.lock"))
 }
 
 /// Every row at `doing` whose send-back did not reach its pane, typed to the
@@ -1990,11 +2408,16 @@ pub fn undelivered_reason(t: &Task) -> Option<String> {
 fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
     let mut asks = None;
     for t in store.tasks_shared().iter().filter(|t| t.status() == Status::Doing) {
-        let Some(reason) = undelivered_reason(t) else { continue };
-        let Some(seat) = store.panes_for_task(&t.id).into_iter().next() else { continue };
-        if seats.state(&seat) != Some(State::Idle) {
+        if undelivered_reason(t).is_none() {
             continue;
         }
+        let Some(seat) = store.panes_for_task(&t.id).into_iter().next() else { continue };
+        if first_order_pending(store, &t.id) || seats.state(&seat) != Some(State::Idle) {
+            continue;
+        }
+        // Read after that look: a first order may have been recorded since
+        // this pass read the rows.
+        let Some((reason, through)) = store.find_task(&t.id).as_ref().and_then(undelivered_through) else { continue };
         let asks = asks.get_or_insert_with(|| crate::waiting::Asks::read(store));
         if crate::waiting::reading(Some(State::Idle), asks, &seats.shells(&[&seat]), &seat, &t.id).is_some() {
             continue;
@@ -2002,7 +2425,14 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         // `--anyway`, because this pass has read the seat idle with nobody
         // waiting on it — the look `wsp tell` asks for before it types at a seat
         // that cannot vouch for itself (`wsp-658`).
-        let told = crate::cmd_task::deliver_insisting(store, &t.id, &format!("wsp sent {} back: {reason}", t.id));
+        // What the seat's spool holds says more than the log's wording of it
+        // (a verdict whole), so that is typed first, as it is held.
+        let held = held_send_backs(store, &seat).into_iter().find(|h| h.row == t.id);
+        let (line, through) = match &held {
+            Some(h) => (h.said.clone(), h.through),
+            None => (format!("wsp sent {} back: {reason}", t.id), through),
+        };
+        let told = crate::cmd_task::deliver_insisting(store, &t.id, &line, through);
         // **A pending delivery is asked again, not counted as a refusal**
         // (`wsp-469`): the backend's "still pending after 30s, asked again next
         // tick under the same id" is a seat busy past the wait, not a seat that
@@ -2021,11 +2451,21 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         if told == crate::cmd_task::Told::Unsayable {
             continue;
         }
+        // The seat went since this pass read it: the send-back stays owed to
+        // the next one (`wsp-1053`), and there is nothing to end.
+        if told == crate::cmd_task::Told::NoPane {
+            continue;
+        }
+        // In the seat's spool, and owed until typed (`wsp-1056`).
+        if told == crate::cmd_task::Told::Held {
+            continue;
+        }
         if told == crate::cmd_task::Told::Yes {
-            store.locked(|| {
-                let Some(mut t) = store.find_task(&t.id) else { return };
-                let _ = crate::log::note(store, &mut t, TELL_DELIVERED);
-            });
+            match held {
+                // Recorded already where `wsp tell` dropped the spool's copy.
+                Some(h) => held_send_back_typed(store, &seat, &h.said),
+                None => note_tell_delivered(store, &t.id, Some(through)),
+            }
             stamp(store, &format!("{}: the send-back that did not reach {seat} was typed to it, now it reads idle", t.id));
         } else {
             // **An idle seat that has now refused the send-back twice is not
@@ -2362,15 +2802,53 @@ fn unparked_but_claimed(store: &Store, id: &str, claims: &std::collections::BTre
 
 /// The other list whose run started `id` and whose claim stands on it at
 /// `doing` (`wsp-946`: `wsp worklist add --also` keeps a row in two lists).
-/// A claim made by hand since that start is not the other list's. At `review`
+/// A claim made by hand since that start is not the other list's; one by the
+/// seat that start put there is, with no new start line (`wsp-959`). At `review`
 /// the run reads the row as its own member and says what it is owed.
 fn claimed_elsewhere(store: &Store, id: &str, list: &str, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> Option<String> {
     let t = store.find_task(id).filter(|t| t.status() == Status::Doing && claims.contains_key(&t.id))?;
     let log = t.section("Log").unwrap_or_default();
     let owned = crate::cycle::OWNED;
-    let last = log.lines().map(|l| undated(l.trim())).filter(|l| l.starts_with(owned) || fresh_start(l)).last()?;
-    let by = last.strip_prefix(owned)?.split_whitespace().next()?;
-    (by != list).then(|| by.to_string())
+    // The pane of the newest claim, the one the standing start put there, and
+    // the list that start was for.
+    let (mut seat, mut started, mut by) = (None, None, None);
+    for line in log.lines().map(|l| undated(l.trim())) {
+        if let Some(rest) = line.strip_prefix(owned) {
+            (started, by) = (seat, rest.split_whitespace().next());
+        } else if fresh_start(line) {
+            seat = line.strip_prefix(CLAIMED).and_then(|r| r.split([' ', ',']).next());
+            if seat.is_none() || seat != started {
+                (started, by) = (None, None);
+            }
+        }
+    }
+    by.filter(|by| *by != list).map(str::to_string)
+}
+
+/// A member that has left group `at` ends its wait there, answered or not:
+/// added back, it is said again (`wsp-959`). Written only while the wait is the
+/// newest thing [`said_once_per_reason`] would read, so once per departure.
+/// A start or a claim since is a new wait already, and nothing is written over
+/// it: the run and the room read a start in flight off the log's last line.
+fn forget_parked(store: &Store, list: &str, at: usize, pos: &Position) {
+    use crate::message::Party;
+    let place = format!("{PARKED_WAIT} {list} group {at}:");
+    let gone = format!("{place} no longer in the group");
+    for m in store.messages().into_values().filter(|m| m.from == Party::wsp()) {
+        let Some(row) = m.about.task() else { continue };
+        if m.title() != parked_headline(row, list) || pos.members.iter().any(|s| s.id == row) {
+            continue;
+        }
+        // Read and written under one lock, so no start lands between the two.
+        store.locked(|| {
+            let Some(mut t) = store.find_task(row) else { return };
+            let log = t.section("Log").unwrap_or_default();
+            let newest = log.lines().map(|l| undated(l.trim())).filter(|l| l.starts_with(&place) || a_new_wait(l)).last();
+            if newest.is_some_and(|l| l.starts_with(&place) && l != gone) {
+                let _ = crate::log::note(store, &mut t, &gone);
+            }
+        });
+    }
 }
 
 /// Close the open items about this run's waiting members that `over` names.
@@ -2403,7 +2881,8 @@ fn lapse_parked(store: &Store, list: &str, why: &str, over: impl Fn(&str) -> boo
 ///
 /// Once per reason and group, in `cycle.log` and to the person alike; a changed
 /// reason replaces the item, and a member the run no longer waits on this way
-/// has its item closed. The item is a question for the person, so it is in `wsp yours` and
+/// has its item closed; one that left the group and came back is a new wait
+/// ([`forget_parked`]). The item is a question for the person, so it is in `wsp yours` and
 /// holds the group's barrier while it is open.
 fn parked_members(store: &Store, w: &Worklist, at: usize, pos: &Position) {
     use crate::message::{self, About, Kind, Message, Party, Waiting};
@@ -2415,6 +2894,7 @@ fn parked_members(store: &Store, w: &Worklist, at: usize, pos: &Position) {
     lapse_parked(store, &w.id, "the run no longer waits on it this way", |row| {
         !pos.members.iter().any(|s| s.id == row && waits(s))
     });
+    forget_parked(store, &w.id, at, pos);
     let tasks = store.tasks_shared();
     let only_waiting = pos.members.iter().all(|s| waits(s) || (s.finished() && crate::cycle::verified(&tasks, &s.id)));
     let mut repos = None;
@@ -2529,7 +3009,7 @@ fn waiting_for_merge(store: &Store, w: &Worklist, s: &worklist::Standing, by: &c
     if !said_once_per_reason(store, id, &format!("{WHY_NOT} {id} is at "), &said) {
         return;
     }
-    let owed = if held { String::new() } else { format!(" {}", Flow::Verified.owes(id)) };
+    let owed = if held { String::new() } else { format!(" {}", Flow::ByMerge.owes(id)) };
     crate::cycle::tell_logged(store, w, &format!(
         "{id} in the {} run is at {word}, {WAITING} — it lands by merge ({}), so neither wsp nor its seat lands it: \
          the reviewer merges its PR, and the row lands when its commits reach the remote's trunk.{owed}",
@@ -2868,6 +3348,34 @@ pub mod tests {
         a_pass(&store, &Fake::new(&[("cpd-1", Some(State::Gone))]));
         assert_eq!(reseated(), vec!["run".to_string()]);
         assert!(stamped().iter().any(|l| l.contains("the seat reads gone and this list is running — seating a successor")));
+    }
+
+    /// A seat wsp ended for a hold (`wsp-618`) is filled once the hold
+    /// expires, though the list is still held, and is not reported as one that
+    /// died.
+    #[test]
+    fn a_seat_ended_for_a_hold_is_reseated_when_the_hold_expires_and_not_before() {
+        let (_env, store) = in_flight("seat-held-expired");
+        seated(&store, "run", "w1", "cpd-1", "", "");
+        crate::governors::vacate(&store, "run");
+        store.edit_governor("run", |r| {
+            r.as_object_mut().map(|o| o.insert(crate::stand_down::AWAY.into(), serde_json::json!(util::now_iso()))).is_some()
+        });
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Held);
+        w.held_until = Some(util::iso_at(util::epoch_secs() + 86_400));
+        store.save_worklist(&w).unwrap();
+        let gone = Fake::new(&[("cpd-1", Some(State::Gone))]);
+        a_pass(&store, &gone);
+        assert!(reseated().is_empty(), "nobody while the hold stands");
+
+        w.held_until = Some(util::iso_at(util::epoch_secs() - 60));
+        store.save_worklist(&w).unwrap();
+        a_pass(&store, &gone);
+        assert_eq!(reseated(), vec!["run".to_string()]);
+        let log = stamped();
+        assert!(log.iter().any(|l| l.contains("its hold has expired — seating a successor")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("how it ended")), "{log:?}");
     }
 
     /// A seat that records what it is sent and pressed (`wsp-420`).
@@ -5173,6 +5681,48 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert!(governed().is_empty(), "and the notice is not said again");
     }
 
+    /// `wsp-1022`: the same row with no hold in is told what a by-merge member
+    /// owes, the governor and the member alike, and neither is told that a
+    /// verifier lands it.
+    #[test]
+    fn a_by_merge_row_with_no_hold_is_told_its_prs_merge_lands_it() {
+        let (env, store) = scratch("bymergeunheld");
+        landed_member(&env, &store, true);
+        let mut p = store.project("p").unwrap();
+        p.lands = crate::lands::BY_MERGE.into();
+        store.save_project(&p).unwrap();
+        assert!(!crate::cycle::verified(&store.tasks(), "m-1"), "no hold is in");
+        claim(&store, "m-1", "cpd-1");
+        let _ = (governed(), member_told(), stamped());
+
+        tick(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]), &mut Pass::new());
+        let gov = governed();
+        assert_eq!(
+            gov,
+            vec!["m-1 in the run run is at review, waiting for the PR to merge — it lands by merge (the project p), so neither \
+                  wsp nor its seat lands it: the reviewer merges its PR, and the row lands when its commits reach the remote's \
+                  trunk. It lands when its PR is merged: its member pushes its branch, opens the PR and ends with \
+                  `wsp submit m-1`."
+                .to_string()],
+            "the governor's, golden"
+        );
+        let told = member_told();
+        assert_eq!(
+            told,
+            vec![(
+                "m-1".to_string(),
+                "wsp: m-1 is at review, waiting for the PR to merge — it lands by merge (the project p), so never `wsp land` \
+                 it or land by hand. Push your branch and open its PR if there is none; the row lands when the PR merges. It \
+                 lands when its PR is merged: its member pushes its branch, opens the PR and ends with `wsp submit m-1`."
+                    .to_string()
+            )],
+            "the member's, golden"
+        );
+        for said in [&gov[0], &told[0].1] {
+            assert!(!said.contains("verifier"), "{said}");
+        }
+    }
+
     /// `wsp-328`, seen on `compounding-040`: the member moved itself to review
     /// without landing, and its seat sat idle holding the claim until the
     /// primary seat ran `wsp land` for it.
@@ -5267,6 +5817,462 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
 
         tick(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]), &mut Pass::new());
         assert!(member_told().iter().all(|(_, t)| !t.contains("sent m-1 back")), "delivered once, not every tick");
+    }
+
+    /// `wsp-1041`: a row sent back twice while no seat held it. The seat that
+    /// then starts is told both, the earlier one first.
+    #[test]
+    fn the_first_order_carries_every_send_back_no_seat_was_typed() {
+        let (_env, store) = scratch("firstorderowed");
+        member(&store, "m-1", Status::Review);
+        for reason in ["the first thing owed", "the second thing owed"] {
+            let args = crate::base::args::Args::synth("reopen", &["m-1", reason], &[("no-seat", "true")]);
+            assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        }
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        let first = said.find("the first thing owed").unwrap_or_else(|| panic!("{said}"));
+        assert!(first < said.find("the second thing owed").unwrap(), "{said}");
+
+        // The seat takes that order, and its first idle tick types nothing.
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        let _ = member_told();
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty());
+        assert!(undelivered_reason(&store.find_task("m-1").unwrap()).is_none());
+    }
+
+    /// `wsp-1043`: between a new seat's claim and the record of its first
+    /// order, the idle retry types it nothing, and the order carries each once.
+    #[test]
+    fn an_idle_retry_leaves_a_seat_alone_until_its_first_order_is_recorded() {
+        let (_env, store) = scratch("startingseat");
+        member(&store, "m-1", Status::Review);
+        let args = crate::base::args::Args::synth("reopen", &["m-1", "the thing owed"], &[("no-seat", "true")]);
+        assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        let _ = member_told();
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+
+        // The spawn: held from before the claim, the order composed after it.
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        claim(&store, "m-1", "cpd-1");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        assert_eq!(said.matches("the thing owed").count(), 1, "{said}");
+
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+
+        // A spawn that ends with its order not taken: the retry types it.
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        note_tell_pending(&store, "m-1");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        assert_eq!(member_told().len(), 1);
+    }
+
+    /// `wsp-1044`: a reason written while a reseated seat's first order is not
+    /// yet recorded is not typed to its pane. The order composed after it carries
+    /// it once; one composed before it leaves it to the idle retry.
+    #[test]
+    fn a_send_back_written_while_a_seat_is_starting_is_left_to_its_first_order() {
+        let (_env, store) = scratch("startingreopen");
+        member(&store, "m-1", Status::Review);
+        let reopen = |reason: &str| {
+            let args = crate::base::args::Args::synth("reopen", &["m-1", reason], &[("no-seat", "true")]);
+            assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        };
+        let order = || crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        reopen("the first thing owed");
+        let _ = member_told();
+
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        claim(&store, "m-1", "cpd-1");
+        reopen("the second thing owed");
+        assert!(member_told().is_empty());
+        let said = order();
+        assert_eq!(said.matches("the first thing owed").count(), 1, "{said}");
+        assert_eq!(said.matches("the second thing owed").count(), 1, "{said}");
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+
+        // Written after the order was composed: typed once the spawn is over.
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        let said = order();
+        reopen("the third thing owed");
+        assert!(member_told().is_empty());
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].1.matches("the third thing owed").count(), 1, "{told:?}");
+    }
+
+    /// `wsp-1048`: a send-back written after a starting seat's order is composed
+    /// leaves what that order carried delivered, and only it is typed.
+    #[test]
+    fn an_order_older_than_the_newest_send_back_delivers_what_it_carried() {
+        let (_env, store) = scratch("staleorder");
+        member(&store, "m-1", Status::Review);
+        let reopen = |reason: &str| {
+            let args = crate::base::args::Args::synth("reopen", &["m-1", reason], &[("no-seat", "true")]);
+            assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        };
+        reopen("the first thing owed");
+        let _ = member_told();
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        claim(&store, "m-1", "cpd-1");
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        reopen("the second thing owed");
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
+        assert!(owed.contains("the second thing owed") && !owed.contains("the first thing owed"), "{owed}");
+
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        retry_undelivered_tells(&store, &idle);
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("the second thing owed") && !told[0].1.contains("the first thing owed"), "{told:?}");
+        assert_eq!(undelivered_reason(&store.find_task("m-1").unwrap()), None, "both delivered");
+    }
+
+    /// `wsp-1048`: the same where the later send-back is a verdict, whose head
+    /// the order composed before it does not have.
+    #[test]
+    fn a_verdict_written_after_an_order_is_composed_leaves_only_itself_owed() {
+        let (_env, store) = scratch("staleverdict");
+        member(&store, "m-1", Status::Doing);
+        let blocked = |text: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+            store.save_task(&t).unwrap();
+            note_tell_pending(&store, "m-1");
+        };
+        blocked("the first thing owed");
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        blocked("the second thing owed");
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
+        assert!(owed.contains("the second thing owed") && !owed.contains("the first thing owed"), "{owed}");
+    }
+
+    /// `wsp-1048`: the leg's order has the same reach.
+    #[test]
+    fn a_legs_order_older_than_the_newest_send_back_delivers_what_it_carried() {
+        let (_env, store) = legs_row("staleleg");
+        blocked_with(&store, "the first thing owed");
+        blocked_with(&store, "the second thing owed");
+        let said = crate::cycle::leg_sent_back_order(&store.find_task("m-1").unwrap(), "rework").expect("owed");
+        blocked_with(&store, "the third thing owed");
+        crate::cycle::leg_sent_back_order_taken(&store, "m-1", "rework", &said);
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
+        assert!(owed.contains("the third thing owed") && !owed.contains("the second thing owed"), "{owed}");
+    }
+
+    /// `wsp-1041`: a newer send-back that goes to no pane, here to a rework leg,
+    /// is owed after the older one the pane refused, not overtaken by it.
+    #[test]
+    fn a_send_back_a_rework_leg_carries_is_typed_after_the_older_one_still_owed() {
+        let (_env, store) = scratch("reworkowed");
+        member(&store, "m-1", Status::Doing);
+        let send_back = |text: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+            store.save_task(&t).unwrap();
+            crate::verification::deliver_unless_reworked(&store, "m-1", text);
+        };
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(true));
+        send_back("the first thing owed");
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(false));
+        let mut t = store.find_task("m-1").unwrap();
+        let old = [crate::legs::Leg { state: crate::legs::State::Done, ..crate::legs::Leg::pending("build", "x") }];
+        crate::legs::write(&mut t, &old);
+        store.save_task(&t).unwrap();
+        let _ = member_told();
+        send_back("the second thing owed");
+        assert!(crate::legs::rework_open(&crate::legs::legs(&store.find_task("m-1").unwrap())));
+        assert!(member_told().is_empty(), "the leg carries it");
+
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.find("the first thing owed").unwrap() < told[0].1.find("the second thing owed").unwrap(), "{told:?}");
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty(), "once");
+    }
+
+    /// `m-1` as legs with its one leg done, and the send-back as a verdict
+    /// makes it: the move, then the delivery.
+    fn legs_row(tag: &str) -> (util::Isolated, Store) {
+        let (env, store) = scratch(tag);
+        member(&store, "m-1", Status::Doing);
+        let mut t = store.find_task("m-1").unwrap();
+        let old = [crate::legs::Leg { state: crate::legs::State::Done, ..crate::legs::Leg::pending("build", "x") }];
+        crate::legs::write(&mut t, &old);
+        store.save_task(&t).unwrap();
+        (env, store)
+    }
+
+    fn blocked_with(store: &Store, text: &str) {
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+        store.save_task(&t).unwrap();
+        crate::verification::deliver_unless_reworked(store, "m-1", text);
+    }
+
+    /// `wsp-1042`: a second verdict while the first one's rework leg is open is
+    /// in no leg's order, so it is typed to the leg's seat, after what that seat
+    /// refused, and once.
+    #[test]
+    fn a_second_verdict_while_a_rework_leg_is_open_is_typed_to_its_seat_once() {
+        let (_env, store) = legs_row("secondverdict");
+        let _ = member_told();
+        blocked_with(&store, "the first thing owed");
+        assert!(crate::legs::rework_open(&crate::legs::legs(&store.find_task("m-1").unwrap())));
+        assert!(member_told().is_empty(), "the leg carries it");
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+
+        blocked_with(&store, "the second thing owed");
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("the second thing owed") && !told[0].1.contains("the first thing owed"), "{told:?}");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty(), "and the idle retry types nothing");
+
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(true));
+        blocked_with(&store, "the third thing owed");
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(false));
+        blocked_with(&store, "the fourth thing owed");
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.find("the third thing owed").unwrap() < told[0].1.find("the fourth thing owed").unwrap(), "{told:?}");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+    }
+
+    /// `wsp-1042`: with no seat on the open rework leg, the second verdict is
+    /// owed to the order the leg's seat starts with, which does not repeat the
+    /// first; once that is taken the idle retry types nothing.
+    #[test]
+    fn a_second_verdict_with_no_seat_is_carried_by_the_rework_legs_order() {
+        let (_env, store) = legs_row("secondnoseat");
+        blocked_with(&store, "the first thing owed");
+        let order = || crate::cycle::leg_sent_back_order(&store.find_task("m-1").unwrap(), "rework");
+        assert_eq!(order(), None, "the leg's own order has the first verdict");
+        blocked_with(&store, "the second thing owed");
+        let said = order().expect("owed to the next order");
+        assert!(said.contains("the second thing owed") && !said.contains("the first thing owed"), "{said}");
+
+        crate::cycle::leg_sent_back_order_taken(&store, "m-1", "rework", &said);
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        let _ = member_told();
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty());
+        assert_eq!(order(), None, "once");
+    }
+
+    /// `wsp-1049`: a send-back written while the idle retry types the older
+    /// ones is not in what it typed, so the retry's mark stops short of it.
+    /// So too one written before the retry read the row and marked undelivered
+    /// only after.
+    #[test]
+    fn a_send_back_written_while_the_idle_retry_types_the_older_one_stays_owed() {
+        /// Idle, and the second send-back's delivery fails at the look the
+        /// retry takes between reading what is owed and typing it.
+        struct FailsMidRetry<'a> {
+            store: &'a Store,
+            written: bool,
+        }
+        fn second(store: &Store) {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(store, &mut t, "sent back: the second thing owed").unwrap();
+        }
+        impl Seats for FailsMidRetry<'_> {
+            fn state(&self, _seat: &str) -> Option<State> {
+                Some(State::Idle)
+            }
+            fn shells(&self, _seats: &[&str]) -> crate::waiting::Shells {
+                if !self.written {
+                    second(self.store);
+                }
+                note_tell_pending(self.store, "m-1");
+                Default::default()
+            }
+        }
+        for written in [false, true] {
+            let (_env, store) = in_flight(if written { "midretrywritten" } else { "midretry" });
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut t, "sent back: the first thing owed").unwrap();
+            note_tell_pending(&store, "m-1");
+            if written {
+                second(&store);
+            }
+            let _ = member_told();
+
+            retry_undelivered_tells(&store, &FailsMidRetry { store: &store, written });
+            let told = member_told();
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].1.contains("the first thing owed") && !told[0].1.contains("second thing"), "{told:?}");
+            let owed = undelivered_reason(&store.find_task("m-1").unwrap());
+            assert_eq!(owed.as_deref(), Some("the second thing owed"), "written before the read: {written}");
+        }
+    }
+
+    /// `wsp-1053`: a seat gone between the retry's read and its tell was typed
+    /// nothing, so the send-back stays owed and the next seat gets it.
+    #[test]
+    fn a_seat_gone_between_the_idle_retrys_read_and_its_tell_is_still_owed_the_send_back() {
+        /// Idle, and gone at the look the retry takes before it types.
+        struct Leaves<'a>(&'a Store);
+        impl Seats for Leaves<'_> {
+            fn state(&self, _seat: &str) -> Option<State> {
+                Some(State::Idle)
+            }
+            fn shells(&self, _seats: &[&str]) -> crate::waiting::Shells {
+                self.0.clear_binding("cpd-1");
+                Default::default()
+            }
+        }
+        let (_env, store) = in_flight("gonemidretry");
+        let mut t = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut t, "sent back: the thing owed").unwrap();
+        note_tell_pending(&store, "m-1");
+        let _ = (member_told(), ended());
+
+        retry_undelivered_tells(&store, &Leaves(&store));
+        assert!(member_told().is_empty());
+        assert!(ended().is_empty());
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap());
+        assert_eq!(owed.as_deref(), Some("the thing owed"));
+
+        store.set_binding("cpd-2", serde_json::json!({ "task_id": "m-1" }));
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-2", Some(State::Idle))]));
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1.contains("the thing owed"), "{told:?}");
+    }
+
+    /// `wsp-1056`: a send-back `wsp tell` only holds in a seat's spool is not
+    /// delivered, so it is still owed when that seat ends, and the next one is
+    /// typed it.
+    #[test]
+    fn a_send_back_held_in_a_seats_spool_is_owed_when_the_seat_ends() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("heldthengone");
+        let mut t = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut t, "sent back: the first thing").unwrap();
+        note_tell_pending(&store, "m-1");
+        crate::log::note(&store, &mut store.find_task("m-1").unwrap(), "sent back: the second thing").unwrap();
+        let _ = (member_told(), ended());
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+
+        TELL_HELD.with(|r| r.set(true));
+        crate::cmd_task::deliver_reason(&store, "m-1", "the second thing");
+        TELL_HELD.with(|r| r.set(false));
+        assert_eq!(owed().as_deref(), Some("the first thing; then: the second thing"));
+
+        store.clear_binding("cpd-1");
+        store.set_binding("cpd-2", serde_json::json!({ "task_id": "m-1" }));
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-2", Some(State::Idle))]));
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1.contains("the first thing; then: the second thing"), "{told:?}");
+        assert!(ended().is_empty());
+        assert_eq!(owed(), None);
+    }
+
+    /// `wsp-1056`: a send-back wsp writes itself has a `## Log` line worded
+    /// otherwise than the sentence typed (a verdict, a block answered by a
+    /// decision). Held, then typed from the spool, nothing is owed, and the
+    /// idle retry types nothing.
+    #[test]
+    fn a_held_verdict_or_answer_once_typed_is_not_typed_again() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("heldverdict");
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        let typed_from_the_spool = || {
+            let held = held_send_backs(&store, "cpd-1");
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert!(owed().is_some());
+            let _ = (member_told(), ended());
+            held_send_back_typed(&store, "cpd-1", &held[0].said);
+            assert_eq!(owed(), None);
+            retry_undelivered_tells(&store, &idle);
+            assert!(member_told().is_empty() && ended().is_empty());
+        };
+
+        let verdict = "Checked at abc1234: the diff.\n\nWhat does not hold: it is typed twice.";
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", Some("abc1234"), verdict, None);
+        store.save_task(&t).unwrap();
+        TELL_HELD.with(|r| r.set(true));
+        crate::verification::deliver_unless_reworked(&store, "m-1", verdict);
+        TELL_HELD.with(|r| r.set(false));
+        typed_from_the_spool();
+
+        let mut t = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut t, "sent back: answered by d2 to its block (which one?): the second").unwrap();
+        TELL_HELD.with(|r| r.set(true));
+        crate::cmd_task::deliver_reason(&store, "m-1", "answered by d2: the second (`wsp show m-1` has it whole)");
+        TELL_HELD.with(|r| r.set(false));
+        typed_from_the_spool();
+    }
+
+    /// `wsp-1056`: the idle retry that finds the send-back still in the seat's
+    /// spool types that, a verdict whole, not the log's line about it, once.
+    #[test]
+    fn the_idle_retry_types_a_held_send_back_as_the_spool_has_it() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("retryheld");
+        let verdict = "Checked at abc1234: the diff.\n\nWhat does not hold: the tail.";
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", Some("abc1234"), verdict, None);
+        store.save_task(&t).unwrap();
+        TELL_HELD.with(|r| r.set(true));
+        crate::verification::deliver_unless_reworked(&store, "m-1", verdict);
+        TELL_HELD.with(|r| r.set(false));
+        let _ = (member_told(), ended());
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+
+        retry_undelivered_tells(&store, &idle);
+        retry_undelivered_tells(&store, &idle);
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1 == format!("wsp sent m-1 back: {verdict}"), "{told:?}");
+        assert_eq!(undelivered_reason(&store.find_task("m-1").unwrap()), None);
+        assert!(held_send_backs(&store, "cpd-1").is_empty() && ended().is_empty());
+    }
+
+    /// `wsp-1056`: the spool typing a held send-back is what delivers it, as far
+    /// as the sentence carries: one sent since stays owed.
+    #[test]
+    fn a_held_send_back_once_typed_is_owed_no_longer_and_a_later_one_still_is() {
+        let (_env, store) = in_flight("heldtyped");
+        let back = |reason: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut t, &format!("sent back: {reason}")).unwrap();
+            note_tell_pending(&store, "m-1");
+        };
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+        back("the check is red");
+        note_held_send_back(&store, "cpd-1", "m-1", "wsp sent m-1 back: the check is red", 1);
+        back("red");
+        held_send_back_typed(&store, "cpd-1", "wsp sent m-1 back: the check is red");
+        assert_eq!(owed().as_deref(), Some("red"));
+        // Typed before `deliver_reason` came to mark it: not marked after.
+        crate::repair::note_tell_delivered(&store, "m-1", None);
+        note_tell_held(&store, "m-1", 2);
+        assert_eq!(owed(), None);
     }
 
     /// `wsp-658`, fixed in `wsp-659`: compounding-695 and -671 sat idle at an
@@ -5668,6 +6674,109 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert!(items(&store).is_empty(), "{:?}", items(&store));
     }
 
+    /// `wsp-959`: the seat `other` started on the third member claims it again,
+    /// which writes a claim line and no start line. Silent before this row.
+    #[test]
+    fn a_member_reclaimed_by_the_seat_another_list_started_is_still_said_until_cut() {
+        let (_env, store) = scratch("claimedagain");
+        for id in ["m-1", "m-2"] {
+            member(&store, id, Status::Review);
+            crate::verification::record(&store, id, crate::verification::State::Holds, "it holds", None, None).unwrap();
+        }
+        let mut t = Task::new("m-3", "m-3");
+        t.set_status(Status::Doing);
+        t.log(&format!("{} other group 1", crate::cycle::STARTED_BY));
+        t.log("claimed by pane cpd-1 · spawned at sonnet/high");
+        t.log(&format!("{} other group 1", crate::cycle::OWNED));
+        t.log("claimed by pane cpd-1");
+        store.save_task(&t).unwrap();
+        list(&store, &["m-1", "m-2", "m-3"], "claude");
+        claim(&store, "m-3", "cpd-1");
+        let seats = Fake::new(&[("cpd-1", Some(State::Working))]);
+        stamped();
+
+        for _ in 0..3 {
+            tick(&store, &seats, &mut Pass::new());
+        }
+        let said: Vec<String> = stamped().into_iter().filter(|l| l.contains("waits on m-3")).collect();
+        assert!(said.len() == 1 && said[0].contains("the other run") && said[0].contains("wsp worklist cut run m-3"), "{said:?}");
+        assert_eq!(items(&store).len(), 1);
+
+        let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "other has it")]);
+        assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+        tick(&store, &seats, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+
+        // Another seat's claim is a hand claim, not the other list's.
+        let mut t = store.find_task("m-3").unwrap();
+        t.log("claimed by pane cpd-2, taken up from cpd-1");
+        store.save_task(&t).unwrap();
+        assert_eq!(claimed_elsewhere(&store, "m-3", "run", &store.claims()), None);
+    }
+
+    /// `wsp-959`: a parked member cut out of the group and added back to it
+    /// holds it again. Silent before this row: the row's log still carried the
+    /// sentence for this group. The groups are written back as the run's own
+    /// prerequisite pull writes them; `add` and `mv` refuse the group being run.
+    #[test]
+    fn a_parked_member_removed_and_added_back_is_said_again() {
+        let (_env, store) = scratch("parkedback");
+        held_by_a_parked_member(&store, &[]);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert_eq!(said_of_the_parked().len(), 1);
+        let before = store.worklist("run").unwrap().groups();
+
+        let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "not this group")]);
+        assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+        stamped();
+
+        let mut w = store.worklist("run").unwrap();
+        w.set_groups(&before);
+        store.save_worklist(&w).unwrap();
+        for _ in 0..3 {
+            tick(&store, &Fake::empty(), &mut Pass::new());
+        }
+        let said = said_of_the_parked();
+        assert!(said.len() == 1 && said[0].starts_with("run group 1:") && said[0].contains("wsp unpark m-3"), "{said:?}");
+        assert_eq!(items(&store).len(), 1);
+
+        let args = crate::base::args::Args::synth("unpark", &["m-3"], &[]);
+        assert_eq!(crate::cmd_task::unpark(&store, &args), 0);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+    }
+
+    /// `wsp-959`: a row that has left the group may be started by another list.
+    /// That start stays the last line of its log, which is what the run and the
+    /// room read as a start in flight, whether the tick that sees the row gone
+    /// comes before the start or after it.
+    #[test]
+    fn a_row_that_left_the_group_keeps_another_lists_start_as_its_last_line() {
+        for ticked_first in [true, false] {
+            let (_env, store) = scratch(&format!("leftstarted{ticked_first}"));
+            held_by_a_parked_member(&store, &[]);
+            tick(&store, &Fake::empty(), &mut Pass::new());
+            let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "other has it")]);
+            assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+            if ticked_first {
+                tick(&store, &Fake::empty(), &mut Pass::new());
+            }
+
+            let mut t = store.find_task("m-3").unwrap();
+            t.set_status(Status::Doing);
+            t.log(&format!("{} other group 1", crate::cycle::STARTED_BY));
+            store.save_task(&t).unwrap();
+            for _ in 0..2 {
+                tick(&store, &Fake::empty(), &mut Pass::new());
+            }
+            let log = store.find_task("m-3").unwrap().section("Log").unwrap();
+            assert!(log.lines().last().unwrap().contains(crate::cycle::STARTED_BY), "{ticked_first}: {log}");
+            assert_eq!(log.matches("no longer in the group").count(), usize::from(ticked_first), "{log}");
+        }
+    }
+
     /// **A verifier that blocked is named as the block, not as a missing
     /// verdict (`wsp-180`).** The reconciler went on logging *no verifier has
     /// recorded a verdict* every minute over a verifier that had recorded one —
@@ -6005,5 +7114,132 @@ mod fd_tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Other tests run beside this one, so allow their few; a leak is 60+.
         assert!(after < before + 40, "fds {before} -> {after}");
+    }
+
+}
+
+// ---- the agent seat's keep-alive (wsp-878) --------------------------------
+
+#[cfg(test)]
+mod agent_seat_keepalive {
+    use crate::cycle::Seats;
+    use crate::place::State;
+    use crate::repair::agent_seat_tick;
+    use crate::repair::tests::stamped;
+    use crate::store::Store;
+
+    /// A login, with the hub connection on or off.
+    struct Hub(bool);
+
+    impl crate::addon::SharedWork for Hub {
+        fn user(&self) -> Option<String> {
+            Some("jesper".into())
+        }
+        fn active(&self, _: &Store) -> bool {
+            self.0
+        }
+    }
+
+    /// Seats whose state the test sets, which records the endings it is asked for.
+    #[derive(Default)]
+    struct AgentPanes {
+        states: std::cell::RefCell<std::collections::BTreeMap<String, State>>,
+        gone: std::cell::RefCell<Vec<String>>,
+        ended: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Seats for AgentPanes {
+        fn state(&self, seat: &str) -> Option<State> {
+            self.states.borrow().get(seat).copied()
+        }
+        fn absent(&self, seat: &str) -> bool {
+            self.gone.borrow().iter().any(|s| s == seat)
+        }
+        fn end_when_idle(&self, _: &Store, seat: &str) -> Result<(), String> {
+            self.ended.borrow_mut().push(seat.to_string());
+            Ok(())
+        }
+    }
+
+    fn agent_starts() -> Vec<String> {
+        crate::cycle::tests::AGENT_STARTS.with(|s| s.borrow_mut().drain(..).collect())
+    }
+
+    /// What `wsp agent seat --key` does when it gets its pane up: begins on
+    /// the key, records the pane, and seats it.
+    fn started(store: &Store, key: &str, pane: &str, panes: &AgentPanes) {
+        assert!(wsp_store::agent_seat::begin(store, key));
+        assert!(wsp_store::agent_seat::opened(store, key, pane));
+        wsp_store::agent_seat::seat(store, pane);
+        panes.states.borrow_mut().insert(pane.to_string(), State::Idle);
+    }
+
+    #[test]
+    fn an_enabled_agent_is_owed_one_seat_reseated_when_it_ends_and_ended_when_not_owed() {
+        let store = crate::testkit::store("agent-keepalive");
+        let panes = AgentPanes::default();
+        agent_starts();
+        stamped();
+
+        // Disabled, or no login: nothing owed, nothing started.
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty());
+        wsp_store::agent_seat::update_setting(&store, |s| s.enabled = true).unwrap();
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "no login: not owed");
+
+        let hub = crate::addon::scoped(std::sync::Arc::new(Hub(true)));
+        agent_seat_tick(&store, &panes);
+        let first = agent_starts();
+        assert_eq!(first.len(), 1, "one start");
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "a pass while the start runs starts nothing twice");
+        started(&store, &first[0], "cpd-1", &panes);
+        assert!(!wsp_store::agent_seat::begin(&store, &first[0]), "a replayed start begins nothing");
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "a live seat is left alone");
+
+        // The seat ends: the record is cleared and one start goes out in the same pass.
+        panes.states.borrow_mut().remove("cpd-1");
+        panes.gone.borrow_mut().push("cpd-1".into());
+        agent_seat_tick(&store, &panes);
+        let second = agent_starts();
+        assert_eq!(second.len(), 1, "reseated within a tick");
+        assert!(stamped().iter().any(|l| l.contains("the agent seat cpd-1 reads gone")));
+        started(&store, &second[0], "cpd-2", &panes);
+
+        // A pane nobody can read is left alone.
+        panes.states.borrow_mut().remove("cpd-2");
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty());
+        assert_eq!(wsp_store::agent_seat::read(&store).map(|s| s.pane).as_deref(), Some("cpd-2"));
+        panes.states.borrow_mut().insert("cpd-2".into(), State::Working);
+
+        // The hub connection goes off: the seat is ended at its next idle, the record cleared.
+        drop(hub);
+        let _off = crate::addon::scoped(std::sync::Arc::new(Hub(false)));
+        agent_seat_tick(&store, &panes);
+        assert_eq!(*panes.ended.borrow(), vec!["cpd-2".to_string()]);
+        assert_eq!(wsp_store::agent_seat::read(&store), None);
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty() && panes.ended.borrow().len() == 1, "ended once, nothing started");
+    }
+
+    #[test]
+    fn an_agent_seat_reading_empty_waits_its_ticks_and_its_shell_is_closed() {
+        let store = crate::testkit::store("agent-keepalive-empty");
+        let panes = AgentPanes::default();
+        let _hub = crate::addon::scoped(std::sync::Arc::new(Hub(true)));
+        wsp_store::agent_seat::update_setting(&store, |s| s.enabled = true).unwrap();
+        agent_starts();
+        agent_seat_tick(&store, &panes);
+        let key = agent_starts().remove(0);
+        started(&store, &key, "cpd-5", &panes);
+        panes.states.borrow_mut().insert("cpd-5".into(), State::Empty);
+        agent_seat_tick(&store, &panes);
+        assert!(agent_starts().is_empty(), "one empty reading is between agents");
+        agent_seat_tick(&store, &panes);
+        assert_eq!(agent_starts().len(), 1, "the second is an end");
+        assert_eq!(*panes.ended.borrow(), vec!["cpd-5".to_string()], "and the empty pane is closed");
     }
 }

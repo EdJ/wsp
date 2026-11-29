@@ -188,6 +188,15 @@ fn burn(store: &Store, seat: &str, f: impl FnOnce(&mut serde_json::Map<String, V
     write(&path, &Value::Object(m));
 }
 
+/// The seat's `burn.json` as folded: its `turns` (every turn begun) and the
+/// `cost` and `epoch` of its current start, among the rest. `Null` where none
+/// was folded. What the agent seat's keep-alive reports its usage from
+/// (wsp-990).
+pub fn burn_of(store: &Store, seat: &str) -> Value {
+    let dir = Compound::at(store.state.join(crate::place_compound::SEATS)).dir_of(&Seat::new(seat)).ok();
+    dir.map(|d| read(&d.join(crate::host::BURN_FILE))).unwrap_or(Value::Null)
+}
+
 /// `turns.json` with the seat's newest turn start, at `began_ms` (epoch ms) if
 /// that is newer than the one held; `None` makes the seat's entry and no more.
 /// The entry's other keys (its turn's `order`) stand.

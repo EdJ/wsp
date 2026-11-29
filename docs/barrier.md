@@ -78,8 +78,13 @@ wsp passes the barrier, through `wsp worklist go`, when **nothing needs judgment
 - every member's newest verdict holds, and every item it `checked:` was held;
 - at least one check was declared, every one ran, and every one passed;
 - the group's stop has **no prose**;
-- the group is **not the last of its list**: a list never ends on an automatic
-  pass, and the last group always gets its check agent (Ed, 2026-11-05).
+- **the list's last group** asks two things more (the person, 2026-11-27,
+  `wsp-1011`): no two members of that group touched one file (their diffs against
+  the trunk share no path), and every member's commits are ancestors of the
+  trunk, both a branch still there and each land the trunk's reflog records. A
+  member whose change cannot be read off the trunk gets the agent. Earlier
+  groups' files do not count. Before this the last group always got its check
+  agent (Ed, 2026-11-05).
 
 The verdict names what ran and where the results are; the group's entry reads
 `passes … suite:green by:wsp`, and `cycle.log` has a line saying why. Anything
@@ -102,10 +107,20 @@ Run on Ed's store on 2026-11-01: **44 lists, 239 barriers with a check recorded,
 198 that passed, 29 that held** (a hold, or a hold pending follow-ups) and **32
 that passed with follow-ups**.
 
-A barrier already on record cannot be re-run, since only `wsp` declares checks at
-all (`build`, `module`, and `full at barrier`; compound declares none), so the
+A barrier already on record cannot be re-run, since only `wsp` declared checks at
+all then (`build`, `module`, and `full at barrier`; compound declares none), so the
 replay asks what the record does hold: the stop's prose, and the reason each hold
 gave.
+
+**wsp now declares no `at barrier` suite**, and its last barrier runs no whole
+suite (the person's d1, 2026-11-27, `wsp-860`: not on this shared machine). A
+barrier runs the members' own recorded steps, filtered to what each changed, and
+the stop's checks. Where a run holds no whole-suite step its packet reads
+`Scope: members' steps only, no whole-suite step in the run` and its `cycle.log`
+line ends ` · scope: members' steps only, …`: never "full". Such a run is no full
+run for the safety net either: it leaves the count of scoped barriers, and the
+seconds a full run took, as they were. A project that declares an `at barrier`
+suite runs it there, and its words keep `full — <why>`.
 
 | the 29 holds | |
 |---|---|
@@ -143,7 +158,8 @@ gave.
 **Decision.** The replay found no hold the rule would have let through, so the
 automatic pass is allowed. It first shipped off. On 2026-11-05 Ed approved it on
 one condition, the list's last group always gets its check agent, and asked for
-it on by default (`wsp-396`). To keep a project's barriers on an agent:
+it on by default (`wsp-396`). On 2026-11-27 the condition was narrowed to
+overlap between that group's members (`wsp-1011`, above). To keep a project's barriers on an agent:
 
 ```text
 ## Barrier

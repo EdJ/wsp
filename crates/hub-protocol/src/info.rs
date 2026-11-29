@@ -39,6 +39,10 @@ pub struct HubInfo {
 }
 
 /// The quotas, as the config's `quotas` names them.
+///
+/// The per-sender limits and the agent caps (wsp-995) came after the first
+/// eight: each is absent from a hub older than it, which reads as the hub
+/// does not say (never as no limit), and left out when it is not said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubQuotas {
     pub max_object_bytes: u64,
@@ -50,6 +54,23 @@ pub struct HubQuotas {
     pub max_login_tokens: u64,
     pub max_refs_per_workspace: u64,
     pub max_id_advance: u64,
+    /// The most messages one user may send to one other user in an hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_sender_hour: Option<u64>,
+    /// The most messages one user may send to one other user in a day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_sender_day: Option<u64>,
+    /// The most of a receiver's queue one sender's messages may fill, as a
+    /// percentage of `max_queue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_share: Option<u64>,
+    /// The most agent turns one user's wsp may count in a day (`agent.usage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agent_turns_day: Option<u64>,
+    /// The most agent spend one user's wsp may count in a day, as
+    /// `agent.usage`'s `spend_micros` counts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agent_spend_day: Option<u64>,
 }
 
 /// The login a hub runs.

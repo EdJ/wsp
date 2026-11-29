@@ -69,7 +69,9 @@
 //! - **A leg's start is retaken like a member's**, a minute after it was
 //!   opened with no seat ([`WEDGED_AFTER`]). A leg whose seat *died* mid-run is
 //!   not repaired here: the row stalls with a leg `running`, which `wsp wip` and
-//!   `wsp leg show` show, and a person or `wsp leg skip` decides.
+//!   `wsp leg show` show, and a person or `wsp leg skip` decides. One whose pane
+//!   id a new seat took is given back to `pending` by that opening and started
+//!   again ([`retire_endings`], `wsp-960`).
 //! - **A verdict names a leg by its name as a whole word** (`crate::legs::rework`).
 //!   Prose that happens to use a leg's name names it, and the cost is one wrong
 //!   tier on a rework, which is the default unless that leg had a `why:`.
@@ -1403,6 +1405,11 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
         return started;
     }
 
+    // By merge, the person is asked once for the whole group (`wsp-1013`).
+    if all && !barrier_only {
+        crate::by_merge::ask_to_merge(store, &w, at, &pos);
+    }
+
     // 2a. And one that is reviewed and *not* landed gets nothing, which the
     // log has to say: tokenhub-003 went to review with its commit still on
     // its branch, this started nothing and wrote nothing, and its governor
@@ -2303,8 +2310,33 @@ pub fn blocked_since(t: &Task) -> Option<i64> {
 /// because the row carries a decision made since the block (`wsp-635`).
 pub const ANSWERED_BY: &str = "answered by decision";
 
+/// What ends the `decided:` line of an answer to an ask of an earlier block,
+/// before the id of the decision it was kept as.
+pub const EARLIER_BLOCK: &str = "to an earlier block, kept as";
+
+/// Whether the ask `qid` was raised by a block that is not the row's newest:
+/// a `blocked:` line stands below its `asked (` one (`wsp-1010`).
+pub fn asked_before_newest_block(t: &Task, qid: &str) -> bool {
+    let log = t.section("Log").unwrap_or_default();
+    let said: Vec<&str> = log.lines().filter_map(|l| Some(l.trim().strip_prefix("- ")?.split_once(' ')?.1)).collect();
+    let mine = format!(" · {qid}");
+    let asked = said.iter().rposition(|l| l.starts_with("asked (") && l.ends_with(&mine));
+    let blocked = said.iter().rposition(|l| l.starts_with("blocked:"));
+    matches!((asked, blocked), (Some(a), Some(b)) if b > a)
+}
+
+/// Whether `d` answers an ask of an earlier block, so not the one the row
+/// stands on. A person's names its question, and is on the row from the close,
+/// before anything is written beside it; a seat's is marked [`EARLIER_BLOCK`].
+fn answers_an_earlier_block(t: &Task, d: &crate::model::Decision) -> bool {
+    let named = d.text.strip_prefix("answering ").and_then(|r| r.split_once(": "));
+    let marked = format!("{EARLIER_BLOCK} {}", d.id);
+    named.is_some_and(|(q, _)| asked_before_newest_block(t, q)) || t.section("Log").is_some_and(|l| l.lines().any(|x| x.ends_with(&marked)))
+}
+
 /// The decision that answers a blocked member's question: the newest on its
-/// row recorded at or after its newest `blocked:` line.
+/// row recorded at or after its newest `blocked:` line, and not the late answer
+/// to an ask of an earlier one.
 ///
 /// **A decision is an answer** (`wsp-635`). On 2026-11-14 compounding-547 asked
 /// a question, blocked, and its seat ended; the list's custodian answered with
@@ -2319,7 +2351,7 @@ pub fn answer_since_block(t: &Task) -> Option<crate::model::Decision> {
     crate::model::decisions_of(&t.body)
         .into_iter()
         .rev()
-        .find(|d| !d.id.is_empty() && d.at.len() == 20 && util::epoch_of(&d.at) >= since)
+        .find(|d| !d.id.is_empty() && d.at.len() == 20 && util::epoch_of(&d.at) >= since && !answers_an_earlier_block(t, d))
 }
 
 /// A blocked member of the running group whose row has a decision made since
@@ -3304,36 +3336,74 @@ pub fn end_due(ending: &crate::verification::Ending, seats: &dyn Seats, seat: &s
 /// (`wsp-935`: cpd-388, -390 and -393 each took a live barrier check with
 /// them). Every path that opens a seat calls this **before** the new seat is
 /// written on an entry of its own.
+///
+/// **A leg or piece still `running` under the id is given back** (`wsp-960`):
+/// its agent is gone, since the id is somebody else's now, and left `running`
+/// with the id on it nothing reseated it, so the row waited until somebody ran
+/// `wsp leg reset` or `wsp piece reset`. It goes back to `pending` with no seat,
+/// as that reset leaves it, and the next step starts it. The new seat's binding
+/// is not touched.
 pub fn retire_endings(store: &Store, seat: &str) {
     use crate::verification::Ending;
     let owed = |pane: &Option<String>, ending: &Ending| pane.as_deref() == Some(seat) && *ending != Ending::Ended;
-    let dropped = store.locked(|| {
+    let ours = |pane: &Option<String>| pane.as_deref() == Some(seat);
+    let leg_left = |l: &crate::legs::Leg| ours(&l.pane) && l.state == crate::legs::State::Running;
+    let piece_left = |p: &crate::pieces::Piece| ours(&p.pane) && p.state == crate::pieces::State::Running;
+    let (dropped, freed) = store.locked(|| {
         let mut dropped = Vec::new();
+        let mut freed = Vec::new();
         // Read off the snapshot first: most spawns find nothing, and only a
         // row that names the id is read again to be written.
         let named = |t: &&Task| {
-            crate::legs::legs(t).iter().any(|l| owed(&l.pane, &l.ending))
-                || crate::pieces::record(t).pieces.iter().any(|p| owed(&p.pane, &p.ending))
+            crate::legs::legs(t).iter().any(|l| owed(&l.pane, &l.ending) || leg_left(l))
+                || crate::pieces::record(t).pieces.iter().any(|p| owed(&p.pane, &p.ending) || piece_left(p))
                 || crate::verification::passes(t).iter().any(|p| owed(&p.pane, &p.ending))
         };
         for t in store.tasks_shared().iter().filter(named) {
             let Some(mut row) = store.find_task(&t.id) else { continue };
             let mut parts = Vec::new();
+            let mut left = Vec::new();
             let mut legs = crate::legs::legs(&row);
-            for l in legs.iter_mut().filter(|l| owed(&l.pane, &l.ending)) {
-                l.ending = Ending::Ended;
-                parts.push(format!("leg {}", l.name));
+            let mut changed = false;
+            for l in legs.iter_mut() {
+                if leg_left(l) {
+                    // `legs::reset`'s shape, without the seat it would end.
+                    l.state = crate::legs::State::Pending;
+                    l.pane = None;
+                    l.ending = Ending::Standing;
+                    l.started = None;
+                    l.tree = None;
+                    l.join = None;
+                    left.push(format!("leg {}", l.name));
+                    changed = true;
+                } else if owed(&l.pane, &l.ending) {
+                    l.ending = Ending::Ended;
+                    parts.push(format!("leg {}", l.name));
+                    changed = true;
+                }
             }
-            if !parts.is_empty() {
+            if changed {
                 crate::legs::write(&mut row, &legs);
             }
             let mut rec = crate::pieces::record(&row);
-            let before = parts.len();
-            for p in rec.pieces.iter_mut().filter(|p| owed(&p.pane, &p.ending)) {
-                p.ending = Ending::Ended;
-                parts.push(format!("piece {}", p.n));
+            let mut changed = false;
+            for p in rec.pieces.iter_mut() {
+                if piece_left(p) {
+                    // `piece_seat::reset`'s shape, the binding left to the new seat.
+                    p.state = crate::pieces::State::Pending;
+                    p.pane = None;
+                    p.ending = Ending::Standing;
+                    p.started = None;
+                    p.tree = None;
+                    left.push(format!("piece {}", p.n));
+                    changed = true;
+                } else if owed(&p.pane, &p.ending) {
+                    p.ending = Ending::Ended;
+                    parts.push(format!("piece {}", p.n));
+                    changed = true;
+                }
             }
-            if parts.len() > before {
+            if changed {
                 crate::pieces::write(&mut row, &rec);
             }
             let mut passes = crate::verification::passes(&row);
@@ -3345,8 +3415,9 @@ pub fn retire_endings(store: &Store, seat: &str) {
             if parts.len() > before {
                 crate::verification::write(&mut row, &passes);
             }
-            if !parts.is_empty() && store.save_task(&row).is_ok() {
+            if (!parts.is_empty() || !left.is_empty()) && store.save_task(&row).is_ok() {
                 dropped.extend(parts.into_iter().map(|part| format!("{part} of {}", row.id)));
+                freed.extend(left.into_iter().map(|part| format!("{part} of {}", row.id)));
             }
         }
         dropped.extend(crate::barrier::retire(store, seat));
@@ -3354,15 +3425,18 @@ pub fn retire_endings(store: &Store, seat: &str) {
             crate::ending::forget_exit(store, seat);
             dropped.push("an accepted exit".to_string());
         }
-        dropped
+        (dropped, freed)
     });
-    if dropped.is_empty() {
+    if dropped.is_empty() && freed.is_empty() {
         return;
     }
     for what in &dropped {
         log_line(store, &format!("{seat} is a new seat: the ending still owed to {what}, which an earlier one ran, is dropped"));
     }
-    store.git_commit(&format!("wsp: {seat} is a new seat, and the endings an earlier one was owed are dropped"));
+    for what in &freed {
+        log_line(store, &format!("{seat} is a new seat: {what}, which an earlier one ran, has no seat and is started again"));
+    }
+    store.git_commit(&format!("wsp: {seat} is a new seat, and what an earlier one held is let go"));
 }
 
 /// Whether an ending is worth writing on its entry: not a failure after a
@@ -4295,9 +4369,33 @@ pub fn verdict_head(text: &str) -> String {
 ///
 /// The newest `sent back:` with no `review:` below it, and not "the newest log
 /// line", because the claim that seats the agent writes its own line first.
+/// Earlier reasons no seat was typed go ahead of it, oldest first (`wsp-1041`).
 /// `None` for a row that was not sent back, or has gone back to review since.
 /// One ASCII line, as every work order is.
 pub fn sent_back_order(t: &Task) -> Option<String> {
+    let (lead, answered) = sent_back_lead(t)?;
+    if answered {
+        return Some(ascii_line(&format!(
+            "{lead} The decision is under ## Decisions (`wsp show {id}`). Act on it, commit, and `wsp submit {id}` when done.",
+            id = t.id,
+        )));
+    }
+    let verdict = crate::verification::passes(t)
+        .pop()
+        .filter(|p| p.state == crate::verification::State::Blocks && !p.text.trim().is_empty())
+        .map(|p| format!(" The verdict begins: {}", util::fold(&verdict_head(&p.text))))
+        .unwrap_or_default();
+    let text = format!(
+        "{lead}{verdict} The whole verdict is under ## Verification (`wsp show {id}`). \
+         Fix what it found and commit; `wsp submit {id}` is refused at a commit a verifier already blocked, unchanged.",
+        id = t.id,
+    );
+    Some(ascii_line(&text))
+}
+
+/// [`sent_back_order`] up to the end of its reasons, which no verdict changes,
+/// and whether those are answers to the member's own question.
+fn sent_back_lead(t: &Task) -> Option<(String, bool)> {
     if t.status() != Status::Doing {
         return None;
     }
@@ -4314,26 +4412,78 @@ pub fn sent_back_order(t: &Task) -> Option<String> {
     if heads[back + 1..].iter().any(|h| h.starts_with("review:") || *h == "→ review") {
         return None;
     }
-    let reason = heads[back].trim_start_matches(SENT_BACK).trim();
-    if reason.starts_with(ANSWERED_BY) {
+    let mut reasons = crate::repair::undelivered_before_newest(t);
+    reasons.push(heads[back].trim_start_matches(SENT_BACK).trim().to_string());
+    let reason = crate::repair::in_order(&reasons);
+    if reasons.iter().all(|r| r.starts_with(ANSWERED_BY)) {
         // Not a verdict: the member asked, and was answered (`wsp-635`).
-        return Some(ascii_line(&format!(
-            " {id} was blocked on a question and the run reopened it, so it is yours to carry on: {reason}. \
-             The decision is under ## Decisions (`wsp show {id}`). Act on it, commit, and `wsp submit {id}` when done.",
+        let lead = format!(
+            " {id} was blocked on a question and the run reopened it, so it is yours to carry on: {reason}.",
             id = t.id,
-        )));
+        );
+        return Some((lead, true));
     }
-    let verdict = crate::verification::passes(t)
-        .pop()
-        .filter(|p| p.state == crate::verification::State::Blocks && !p.text.trim().is_empty())
-        .map(|p| format!(" The verdict begins: {}", util::fold(&verdict_head(&p.text))))
-        .unwrap_or_default();
-    let text = format!(
-        " {id} was sent back to doing, so it is yours to fix: {reason}.{verdict} The whole verdict is under ## Verification (`wsp show {id}`). \
-         Fix what it found and commit; `wsp submit {id}` is refused at a commit a verifier already blocked, unchanged.",
+    Some((format!(" {id} was sent back to doing, so it is yours to fix: {reason}.", id = t.id), false))
+}
+
+/// A seat took `said`, its first order's [`sent_back_order`]: what that carried
+/// is owed no longer, so the idle retry does not type it again (`wsp-1041`).
+/// A send-back written since `said` was composed stays owed (`wsp-1048`).
+pub fn sent_back_order_taken(store: &Store, id: &str, said: &str) {
+    order_taken(store, id, |t| {
+        // Both sentences that can follow the reasons start "The".
+        sent_back_lead(t).is_some_and(|(lead, _)| said.starts_with(&format!("{} The ", ascii_line(&lead))))
+    });
+}
+
+/// Records as delivered the send-backs up to the newest one an order carried:
+/// `carried` says whether the order has what the row, as it stood after that
+/// send-back, would have put in it.
+fn order_taken(store: &Store, id: &str, carried: impl Fn(&Task) -> bool) {
+    let Some(t) = store.find_task(id) else { return };
+    if crate::repair::undelivered_reason(&t).is_none() {
+        return;
+    }
+    let newest = (1..=crate::repair::send_backs(&t)).rev().find(|n| carried(&crate::repair::as_of_send_back(&t, *n)));
+    if newest.is_some() {
+        crate::repair::note_tell_delivered(store, id, newest);
+    }
+}
+
+/// What leg `leg`'s order says besides its own text: the send-backs no seat was
+/// typed (`wsp-1042`), without the one the order of that rework leg already is.
+/// `None` when nothing is owed. One ASCII line.
+pub fn leg_sent_back_order(t: &Task, leg: &str) -> Option<String> {
+    let own = crate::legs::legs(t).last().is_some_and(|l| l.name == leg) && crate::verification::leg_carries_newest(t);
+    owed_beside_order(t, own)
+}
+
+/// [`leg_sent_back_order`] for piece `n`'s seat (`wsp-1045`), without the
+/// send-back that appended that piece.
+pub fn piece_sent_back_order(t: &Task, n: usize) -> Option<String> {
+    let own = crate::verification::logged_since_send_back(t, &format!("wsp: appended piece {n} in "));
+    owed_beside_order(t, own)
+}
+
+fn owed_beside_order(t: &Task, own: bool) -> Option<String> {
+    if t.status() != Status::Doing {
+        return None;
+    }
+    let reason = crate::repair::undelivered_beside(t, own)?;
+    Some(ascii_line(&format!(
+        " {id} was also sent back with this, which no seat has been told: {reason}. Fix it too (`wsp show {id}`).",
         id = t.id,
-    );
-    Some(ascii_line(&text))
+    )))
+}
+
+/// [`sent_back_order_taken`] for a leg's seat and its [`leg_sent_back_order`].
+pub fn leg_sent_back_order_taken(store: &Store, id: &str, leg: &str, said: &str) {
+    order_taken(store, id, |t| leg_sent_back_order(t, leg).as_deref() == Some(said));
+}
+
+/// [`sent_back_order_taken`] for a piece's seat and its [`piece_sent_back_order`].
+pub fn piece_sent_back_order_taken(store: &Store, id: &str, n: usize, said: &str) {
+    order_taken(store, id, |t| piece_sent_back_order(t, n).as_deref() == Some(said));
 }
 
 fn ascii_line(s: &str) -> String {
@@ -6863,6 +7013,9 @@ pub mod tests {
         /// of what was *asked for*, like `ROTATED` beside it, because the verb it
         /// launches is one process per fill and a test cannot run it.
         pub static RESEATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// The keys the agent seat's keep-alive (wsp-878) launched
+        /// `wsp agent seat --key` with on this thread, for `RESEATED`'s reason.
+        pub static AGENT_STARTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// Set, and every despawn in this thread is refused with it.
         pub static DESPAWN_FAILS: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and a member's seat takes no tell on this thread (`deliver` is false).
@@ -6877,6 +7030,9 @@ pub mod tests {
         /// Set, and a member's seat answers every tell "delivery still pending" on this
         /// thread (`deliver_as` is `Pending`), ahead of [`TELL_REFUSED`].
         pub static TELL_PENDING_BACKEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Set, and a tell without `--anyway` to a member's seat is only held in its
+        /// spool on this thread (`deliver_as` is `Held`).
+        pub static TELL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The barrier checks whose ending a verb arranged on this thread
         /// (`wsp-230`) — a launched process each, which a test cannot run.
         pub static CHECKS_ENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -11730,6 +11886,46 @@ fn only_a_working_screen_is_ever_overruled() {
         assert!(store.bindings().contains_key("cpd-1"), "and keeps its binding");
         assert_eq!(leg_state(&store, "m-1", "plan"), crate::legs::State::Pending);
         assert_eq!(piece_of(&store, "m-2", 1).state, crate::pieces::State::Pending);
+    }
+
+
+    /// `wsp-960`: a leg and a piece `running` on a pane id a new seat has taken.
+    /// Before, the ending was written `ended` and the entry stayed `running` with
+    /// the id on it: a step an hour on started neither, so the row waited on a
+    /// seat that was no longer its own until somebody reset it. Now the new seat's
+    /// opening puts both back with no seat on them, and the next step starts them.
+    #[test]
+    fn a_running_leg_or_piece_whose_pane_id_a_new_seat_took_is_started_again_with_no_reset() {
+        let (_env, store) = scratch("reused-running");
+        staged(&store, "m-1", Status::Todo);
+        pieced(&store, "m-2", Status::Todo, &[(1, 1)], 3);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+        step(&store, &w, &Blind);
+        seat_leg(&store, "m-1", "plan", "cpd-1");
+        seat_piece(&store, "m-2", 1, "cpd-1");
+        edit_legs(&store, "m-1", |old| {
+            let mut v = old.to_vec();
+            v[0].started = Some("2020-01-01T00:00:00Z".into());
+            Ok(v)
+        });
+        let _ = spawned();
+        let _ = drained(&ENDED);
+
+        retire_endings(&store, "cpd-1");
+
+        let leg = leg_of(&store, "m-1", "plan");
+        assert_eq!((leg.state, leg.pane), (crate::legs::State::Pending, None), "the leg is given back");
+        let piece = piece_of(&store, "m-2", 1);
+        assert_eq!((piece.state, piece.pane), (crate::pieces::State::Pending, None), "and the piece");
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        assert!(log.contains("cpd-1 is a new seat: leg plan of m-1, which an earlier one ran, has no seat and is started again"), "{log}");
+        assert!(log.contains("cpd-1 is a new seat: piece 1 of m-2, which an earlier one ran, has no seat and is started again"), "{log}");
+
+        step(&store, &w, &Fixed::new(&[("cpd-1", State::Working)]));
+        let mut started = ids(spawned());
+        started.sort();
+        assert_eq!(started, ["m-1 · plan".to_string(), "m-2-1".to_string()], "both started again by the run");
+        assert!(drained(&ENDED).is_empty(), "and the seat holding cpd-1 now is left alone");
     }
 
     /// The fake clock, in the seat's own terms: every seat idle, its turn ended

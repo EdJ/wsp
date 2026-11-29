@@ -488,10 +488,13 @@ pub fn hub(store: &Store, args: &Args) -> i32 {
         Some("status") if args.rest.len() == 1 => {}
         // This spoke's own switch.
         Some(word @ ("enable" | "disable")) if args.rest.len() == 1 => return crate::cmd_hub::switch(store, args, word),
-        // The admin verbs (wsp-163): state, user, token, workspace, member, lease, events.
-        Some("state" | "user" | "token" | "workspace" | "member" | "lease" | "events") => return crate::cmd_hub::run(store, args),
+        // The admin verbs (wsp-163): state, stats, user, token, workspace, member, lease, events; and the
+        // messaging safeguards (wsp-996): reports, purge-messages (and `user mute-messaging`).
+        Some("state" | "stats" | "user" | "token" | "workspace" | "member" | "lease" | "events" | "reports" | "purge-messages") => {
+            return crate::cmd_hub::run(store, args)
+        }
         _ => {
-            eprintln!("usage: wsp hub status [--json] | enable | disable | state | user … | token … | workspace … | member … | lease ls | events (wsp help)");
+            eprintln!("usage: wsp hub status [--json] | enable | disable | state | stats | user … | token … | workspace … | member … | lease ls | events | reports | purge-messages <user> (wsp help)");
             return 2;
         }
     }
@@ -895,7 +898,7 @@ mod tests {
         assert_eq!(none["method"], "token");
         assert_eq!((none["workspaces"].clone(), none["workspaces_at"].clone(), none["admin"].clone()), (json!(null), json!(null), json!(null)));
         assert_eq!(none["machine"]["id"], json!(null), "no dial has made one yet");
-        crate::hub_members::Members { user: "ann".into(), workspaces: ["shared:team".to_string()].into(), at: 1_800_000_000 }.write(&store).unwrap();
+        crate::hub_members::Members { user: "ann".into(), workspaces: ["shared:team".to_string()].into(), at: 1_800_000_000, ..Default::default() }.write(&store).unwrap();
         let id = crate::hub_client::machine::this(&h).unwrap().id;
         let doc = serde_json::Value::Object(account_json(&store, &login, Some(&h)));
         assert_eq!(doc["workspaces"], json!(["shared:team"]));
@@ -903,7 +906,7 @@ mod tests {
         assert_eq!(doc["machine"]["id"], json!(id));
         assert!(!doc.to_string().contains("tok-sekrit"));
         // Another user's kept workspaces are not this login's.
-        crate::hub_members::Members { user: "bo".into(), workspaces: ["shared:x".to_string()].into(), at: 1 }.write(&store).unwrap();
+        crate::hub_members::Members { user: "bo".into(), workspaces: ["shared:x".to_string()].into(), at: 1, ..Default::default() }.write(&store).unwrap();
         assert_eq!(serde_json::Value::Object(account_json(&store, &login, Some(&h)))["workspaces"], json!(null));
     }
 

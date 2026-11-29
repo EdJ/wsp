@@ -1532,6 +1532,7 @@ impl Source for Poll<'_> {
             stuck: Default::default(),
             silent: Default::default(),
             holders: Default::default(),
+            agent_seat: None,
         };
         let lists = worklist::Running::read(self.store);
         // Every row's allocation, read once for the tick rather than once per

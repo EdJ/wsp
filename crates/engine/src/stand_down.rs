@@ -2,7 +2,7 @@
 //!
 //! The compounding project's governor, cpd-2308, stayed seated with nothing
 //! running under it: one more live `claude` holding its whole context while
-//! the machine paged (`wsp-332`). Two seats, two rules.
+//! the machine paged (`wsp-332`). Two seats, three rules.
 //!
 //! # A list's own seat: when its list is done
 //!
@@ -13,6 +13,24 @@
 //! mid-turn. **Not while a rotation is in flight** — the successor is a live
 //! agent on a slot that has not moved yet, and ending the post under it is the
 //! reseat nobody asked for.
+//!
+//! # A list's own seat: through a long hold
+//!
+//! A held list starts nothing and wakes its governor for nothing: cpd-1 sat
+//! 24 hours through one stop, 89 % of that list's governor memory
+//! (`wsp-618`). So the seat of a held list wsp runs is ended when the hold's
+//! `--until` is more than [`HELD_SECS`] away, or, with no `--until`, once it
+//! has sat that long through the hold (`--on` and `--for` name no time). A
+//! shorter `--until` keeps it, and so does one that has passed. Never on the
+//! first tick that sees the hold, nor while something is owed in the seat's
+//! spool, so what the hold itself says to the governor is read first. A list
+//! run by hand is left alone: its governor is who types the `go`.
+//!
+//! **Vacated, not stood down, and marked [`AWAY`].** The reconciler seats a
+//! successor when the list is running again (`go`), or, while still held, once
+//! `--until` has passed ([`expired_holds`]). What is said to the post
+//! meanwhile waits in its spool. A seat taken by hand during the same wait
+//! gets [`HELD_SECS`] of its own.
 //!
 //! # A project's seat: after a set idle time
 //!
@@ -48,6 +66,18 @@ pub const IDLE_MINUTES: u64 = 30;
 /// The record's own key for when the seat was first found with nothing to do.
 const IDLE_SINCE: &str = "idle_since";
 
+/// The longest a hold keeps its list's governor seated.
+pub const HELD_SECS: i64 = 60 * 60;
+
+/// On a vacated record: wsp ended this seat for a hold, and owes the list a
+/// successor when the hold is passed or expires.
+pub const AWAY: &str = "away_for_hold";
+
+/// Per held list, in the state directory: `since`, when the tick first saw it
+/// held, and `ended_for`, the `--until` (or empty) a seat was last ended for.
+/// Not on the governor record, which a reseat replaces whole.
+const HELD_FILE: &str = "held-lists.json";
+
 pub fn idle_minutes(state: &std::path::Path) -> u64 {
     std::fs::read_to_string(state.join("governor.json"))
         .ok()
@@ -62,6 +92,7 @@ pub fn tick(store: &Store, seats: &dyn Seats) {
 
 fn tick_at(store: &Store, seats: &dyn Seats, now: i64, idle_minutes: u64) {
     stand_down_done_lists(store);
+    end_held_seats(store, now);
     if idle_minutes > 0 {
         stand_down_idle_projects(store, seats, now, idle_minutes as i64 * 60);
     }
@@ -103,6 +134,66 @@ fn flag_open(store: &Store, scope: &str) -> bool {
         .filter(|m| !m.is_reply())
         .filter_map(|m| m.about.task().and_then(|id| store.find_task(id)))
         .any(|t| Seats::answering_scope(crate::cycle::seats(), store, &t).is_some_and(|s| s == scope))
+}
+
+fn end_held_seats(store: &Store, now: i64) {
+    let path = store.state.join(HELD_FILE);
+    let before: serde_json::Map<String, serde_json::Value> =
+        std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut after = serde_json::Map::new();
+    for w in store.worklists().iter().filter(|w| w.status() == WorklistStatus::Held && w.runs_itself()) {
+        let mut hold = before.get(&w.id).cloned().unwrap_or_else(|| serde_json::json!({ "since": now }));
+        let since = hold["since"].as_i64().unwrap_or(now);
+        let wait = w.held_until.clone().unwrap_or_default();
+        let until = Some(util::epoch_of(&wait)).filter(|u| *u > 0);
+        let seat = crate::governors::seat_of_scope(&w.id, &store.governors());
+        let over = seat.as_ref().is_some_and(|seat| match until {
+            Some(u) if u <= now => false,
+            Some(u) if hold["ended_for"].as_str() != Some(wait.as_str()) => u - now > HELD_SECS,
+            _ => now - since.max(util::epoch_of(&seat.since)) >= HELD_SECS,
+        });
+        let ready = since < now && !rotating(store, &w.id) && Seats::owed_to(crate::cycle::seats(), store, &w.id) == 0;
+        if let Some(seat) = seat.filter(|_| over && ready) {
+            end_for_hold(store, &w.id, &seat);
+            hold["ended_for"] = serde_json::json!(wait);
+        }
+        after.insert(w.id.clone(), hold);
+    }
+    if after != before {
+        let _ = std::fs::create_dir_all(&store.state);
+        let _ = std::fs::write(&path, serde_json::Value::Object(after).to_string());
+    }
+}
+
+fn end_for_hold(store: &Store, list: &str, seat: &crate::governors::Seat) {
+    // Read before the vacate, which empties the record the room is found by.
+    let sitting = crate::cycle::occupied(store, seat);
+    crate::governors::vacate(store, list);
+    store.edit_governor(list, |rec| {
+        rec.as_object_mut().map(|o| o.insert(AWAY.into(), serde_json::json!(util::now_iso()))).is_some()
+    });
+    let said = |tail: &str| {
+        crate::store::log_line(store, &format!("{list} is held for more than an hour — vacated its seat{tail}"))
+    };
+    let Some(pane) = sitting else { return said("; nobody was sitting in it") };
+    match crate::cycle::end_seat_when_idle(store, &pane) {
+        Ok(()) => said(&format!(
+            "; {pane} is ended once it is not mid-turn, and a successor is seated when the hold is passed or expires"
+        )),
+        Err(why) => said(&format!(", but could not arrange {pane}'s ending: {why}. `wsp despawn --pane {pane} --keep-tree` ends it")),
+    }
+}
+
+/// The held lists whose seat was ended for the hold and whose `--until` has
+/// passed: each is owed its successor now.
+pub fn expired_holds(store: &Store, now: i64) -> Vec<String> {
+    let expired = |scope: &str| {
+        store.worklist(scope).is_some_and(|w| {
+            let until = w.held_until.as_deref().map(util::epoch_of).unwrap_or(0);
+            w.status() == WorklistStatus::Held && until > 0 && until <= now
+        })
+    };
+    store.governors().iter().filter(|(s, r)| r.get(AWAY).is_some() && expired(s)).map(|(s, _)| s.clone()).collect()
 }
 
 fn stand_down_idle_projects(store: &Store, seats: &dyn Seats, now: i64, idle_secs: i64) {
@@ -336,5 +427,85 @@ mod tests {
         );
         tick_at(&store, &idle(), T0, 0);
         assert!(seated(&store, "run") && ended().is_empty());
+    }
+
+    /// A list wsp runs, held with `until` (seconds from `T0`), its own seat
+    /// filled by `cpd-2`.
+    fn held(store: &Store, until: Option<i64>) {
+        a_list(store, "run", WorklistStatus::Held, "m-1");
+        let mut w = store.worklist("run").unwrap();
+        w.held_until = until.map(|s| util::iso_at(T0 + s));
+        store.save_worklist(&w).unwrap();
+        sit(store, "cpd-2", T0 - 60 * MIN);
+    }
+
+    fn sit(store: &Store, pane: &str, since: i64) {
+        store.set_governor(
+            "run",
+            serde_json::json!({ "workspace": pane, "pane": pane, "host": util::hostname(), "since": util::iso_at(since) }),
+        );
+    }
+
+    fn at(store: &Store, secs: i64) {
+        tick_at(store, &idle(), T0 + secs, 0);
+    }
+
+    #[test]
+    fn a_hold_until_more_than_an_hour_ahead_ends_the_seat_and_its_expiry_owes_a_successor() {
+        let (_env, store) = world("held-long");
+        held(&store, Some(24 * 60 * MIN));
+        at(&store, 0);
+        assert!(ended().is_empty(), "not on the tick that first sees the hold");
+        at(&store, MIN);
+        assert_eq!(ended(), vec!["cpd-2".to_string()]);
+        assert!(!seated(&store, "run"), "vacated");
+        assert!(crate::governors::stood_at(&store.governors(), "run").is_none(), "not stood down");
+        assert!(expired_holds(&store, T0 + 23 * 60 * MIN).is_empty(), "nobody before the hold expires");
+        assert_eq!(expired_holds(&store, T0 + 24 * 60 * MIN), vec!["run".to_string()]);
+        sit(&store, "cpd-3", T0 + 24 * 60 * MIN);
+        at(&store, 30 * 60 * MIN);
+        assert!(ended().is_empty() && seated(&store, "run"), "the successor of an expired hold stays");
+        assert!(expired_holds(&store, T0 + 30 * 60 * MIN).is_empty(), "owed once");
+    }
+
+    #[test]
+    fn a_short_hold_keeps_the_seat() {
+        let (_env, store) = world("held-short");
+        held(&store, Some(50 * MIN));
+        for t in [0, MIN, 49 * MIN, 3 * 60 * MIN] {
+            at(&store, t);
+        }
+        assert!(ended().is_empty() && seated(&store, "run"));
+    }
+
+    #[test]
+    fn a_hold_with_no_end_ends_the_seat_after_an_hour_and_not_before() {
+        let (_env, store) = world("held-open");
+        held(&store, None);
+        at(&store, 0);
+        at(&store, 59 * MIN);
+        assert!(ended().is_empty() && seated(&store, "run"), "not before");
+        at(&store, 60 * MIN);
+        assert_eq!(ended(), vec!["cpd-2".to_string()]);
+        assert!(expired_holds(&store, T0 + 900 * 60 * MIN).is_empty(), "no end, so only a pass seats one");
+        // Taken by hand during the same hold: an hour of its own.
+        sit(&store, "cpd-3", T0 + 120 * MIN);
+        at(&store, 179 * MIN);
+        assert!(ended().is_empty());
+        at(&store, 180 * MIN);
+        assert_eq!(ended(), vec!["cpd-3".to_string()]);
+    }
+
+    #[test]
+    fn a_seat_owed_something_is_kept_until_it_has_read_it() {
+        let (_env, store) = world("held-owed");
+        held(&store, Some(24 * 60 * MIN));
+        crate::cycle::install_tests::OWED.with(|o| o.borrow_mut().insert("run".into(), 1));
+        at(&store, 0);
+        at(&store, MIN);
+        assert!(ended().is_empty());
+        crate::cycle::install_tests::OWED.with(|o| o.borrow_mut().clear());
+        at(&store, 2 * MIN);
+        assert_eq!(ended(), vec!["cpd-2".to_string()]);
     }
 }

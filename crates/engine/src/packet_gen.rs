@@ -380,8 +380,29 @@ fn package_name(dir: &Path) -> Option<String> {
     None
 }
 
+/// A pack's own verify line may name a crate by its directory (`-p engine` for
+/// `crates/engine`, whose package is `wsp-engine`), which matches no package: it
+/// is given the package's name. A `-p` that names a package of the repo stands.
+fn with_package_names(line: &str, repo: &Path) -> String {
+    let crates = repo.join("crates");
+    let is_package = |name: &str| {
+        let members = std::fs::read_dir(&crates).into_iter().flatten().flatten().map(|e| e.path());
+        std::iter::once(repo.to_path_buf()).chain(members).any(|d| package_name(&d).as_deref() == Some(name))
+    };
+    let mut words: Vec<String> = line.split(' ').map(String::from).collect();
+    for i in 1..words.len() {
+        if words[i - 1] == "-p" && !is_package(&words[i]) {
+            if let Some(package) = package_name(&crates.join(&words[i])) {
+                words[i] = package;
+            }
+        }
+    }
+    words.join(" ")
+}
+
 /// The pack's own text, tidied for a section a person reads: the empty `verify`
-/// lines the builder leaves outside its home layout are filled, and the line that
+/// lines the builder leaves outside its home layout are filled, a crate named by
+/// its directory in one it wrote is named by its package, and the line that
 /// advertises a search tool the packet's agent does not have is dropped.
 fn tidy(pack: &str, project: &str, repo: &Path) -> String {
     let mut out = Vec::new();
@@ -396,6 +417,10 @@ fn tidy(pack: &str, project: &str, repo: &Path) -> String {
                 Some(cmd) => out.push(format!("verify  {cmd}")),
                 None => continue,
             }
+            continue;
+        }
+        if line.starts_with("verify ") {
+            out.push(with_package_names(line, repo));
             continue;
         }
         if let Some(rest) = line.strip_prefix("CONTEXT PACK  compound@") {
@@ -418,15 +443,19 @@ fn with_verify(text: String, likely: &[String], repo: &Path) -> String {
     }
 }
 
-/// Build the pack for a row from the project's trunk. `Err` says why there is none.
-pub fn build_pack(store: &Store, t: &Task, kind: Kind, depth: &str) -> Result<Pack, String> {
+/// Build the pack for a row at `at`, else at the project's trunk. `Err` says why
+/// there is none.
+pub fn build_pack(store: &Store, t: &Task, kind: Kind, depth: &str, at: Option<&str>) -> Result<Pack, String> {
     let bin = pack_bin()?;
     let project = t.project.clone().ok_or("the row has no project")?;
     let root = crate::resolve::Index::new(store.projects())
         .root_for(&project, &t.named_paths())
         .ok_or_else(|| format!("{project} has no root"))?;
     let repo = crate::cmd_verify::toplevel(&util::expand(&root)).ok_or_else(|| format!("{root} is not a repository"))?;
-    let rev = crate::cmd_checkout::trunk_tip(&root).ok_or("the trunk has no tip")?;
+    let rev = match at {
+        Some(at) => at.to_string(),
+        None => crate::cmd_checkout::trunk_tip(&root).ok_or("the trunk has no tip")?,
+    };
     let dir = store.state_file(&format!("packet/{project}"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (index, table) = (dir.join("index.tsv"), dir.join("precedent.tsv"));
@@ -480,14 +509,19 @@ pub struct Generated {
 
 /// The section for `t` read from the tree at `root`. Never writes.
 pub fn generate(store: &Store, t: &Task, root: &Path) -> Generated {
-    generate_led(store, t, root, "")
+    generate_led(store, t, root, "", None)
+}
+
+/// [`generate`], with the pack built at the commit `at` where one is given.
+pub fn generate_at(store: &Store, t: &Task, root: &Path, at: Option<&str>) -> Generated {
+    generate_led(store, t, root, "", at)
 }
 
 /// [`generate`], with the files `lead` names (a leg's order) inlined before the
 /// ones the pack expects.
-pub fn generate_led(store: &Store, t: &Task, root: &Path, lead: &str) -> Generated {
+pub fn generate_led(store: &Store, t: &Task, root: &Path, lead: &str, at: Option<&str>) -> Generated {
     let (kind, _) = kind_of(&t.title, &overview_of(t));
-    let mut pack = build_pack(store, t, kind, "full");
+    let mut pack = build_pack(store, t, kind, "full", at);
     let compose = |overview: &str, pack: Option<&Pack>| -> String {
         let mut s = format!("{}\n", as_words(overview));
         if let Some(p) = pack {
@@ -499,7 +533,7 @@ pub fn generate_led(store: &Store, t: &Task, root: &Path, lead: &str) -> Generat
     let mut text = compose(&overview, pack.as_ref().ok());
     // Over the cap with room for no file: the thin pack, then a cut overview.
     if text.len() + 200 > CAP {
-        if let Ok(p) = build_pack(store, t, kind, "thin") {
+        if let Ok(p) = build_pack(store, t, kind, "thin", at) {
             pack = Ok(p);
             text = compose(&overview, pack.as_ref().ok());
         }
@@ -625,7 +659,7 @@ pub fn leg_eligible(leg: &crate::legs::Leg) -> Result<Kind, String> {
 /// The section for one leg of `t`, read from the tree at `root`. Never writes.
 pub fn generate_leg(store: &Store, t: &Task, leg: &crate::legs::Leg, root: &Path) -> Generated {
     let all = crate::legs::legs(t);
-    generate_led(store, &leg_task(t, leg, &all), root, &leg.order)
+    generate_led(store, &leg_task(t, leg, &all), root, &leg.order, None)
 }
 
 /// Write a generated packet into the row. Returns what was written.
@@ -716,6 +750,25 @@ mod tests {
         assert_eq!(test_command(&dir, "crates/base/src/lib.rs").as_deref(), Some("cargo test -p wsp-base"));
         assert_eq!(test_command(&dir, "crates/gone/src/x.rs"), None);
         assert_eq!(test_command(&dir, "src/x.rs").as_deref(), Some("cargo test x::"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verify_line_naming_a_crate_by_its_directory_names_its_package() {
+        let dir = std::env::temp_dir().join(format!("wsp-packet-dirname-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crates/engine")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"wsp\"\n").unwrap();
+        std::fs::write(dir.join("crates/engine/Cargo.toml"), "[package]\nname = \"wsp-engine\"\n").unwrap();
+        let out = tidy("verify  cargo test -p engine --lib cmd_task", "wsp", &dir);
+        assert_eq!(out, "verify  cargo test -p wsp-engine --lib cmd_task");
+        for line in ["verify  cargo test -p wsp-engine --lib cmd_task", "verify  cargo test -p wsp", "verify  cargo test -p gone"] {
+            assert_eq!(tidy(line, "wsp", &dir), line);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // A repo with no crates to name leaves the line as the builder wrote it.
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "verify  mkdir -p engine && make test";
+        assert_eq!(tidy(line, "wsp", &dir), line);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

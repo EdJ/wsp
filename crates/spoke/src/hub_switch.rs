@@ -168,6 +168,10 @@ pub struct Disabled {
     /// `(row, seat, why)`: an agent whose ending could not be arranged; its
     /// row is parked and its lease held.
     pub not_ended: Vec<(String, String, String)>,
+    /// The person's agent seat (wsp-878), ended at its next idle as the shared
+    /// rows' agents are: its pane, or why its ending could not be arranged.
+    /// `None` when no agent seat is recorded.
+    pub agent_seat: Option<Result<String, String>>,
 }
 
 /// How the disable reads and ends seats: the engine's own `seat_is_live` and
@@ -327,6 +331,10 @@ pub fn disable(store: &Store, home: &Path) -> Disabled {
         }
         out.parked.push(row);
     }
+
+    // The person's agent seat (wsp-878) speaks for the login on the hub, so
+    // it ends with the connection, at its next idle, as those agents do.
+    out.agent_seat = wsp_engine::repair::end_agent_seat_with(store, &|seat| (ops.end)(store, seat), "the hub connection is off");
 
     // 3. Flush the journal while the hub answers.
     let mut worker = hub_sync::Worker::new(home.to_path_buf());
@@ -1291,5 +1299,25 @@ mod tests {
     /// What `wsp hub disable` prints, line by line.
     fn disabled_lines(d: &Disabled) -> Vec<String> {
         crate::cmd_hub::disabled_text(d, false).lines().map(str::to_string).collect()
+    }
+
+    /// wsp-878: the person's agent seat speaks for the login, so `wsp hub
+    /// disable` (and `wsp logout`, which runs it) ends it at its next idle,
+    /// with the ending the shared rows' agents get, and clears its record. No
+    /// hub is needed: the agent seat is this wsp's own.
+    #[test]
+    fn hub_switch_disable_ends_the_agent_seat_at_its_next_idle_and_clears_its_record() {
+        let (env, store) = crate::testkit::isolated_store("hub-switch-agent-seat");
+        let _ops = Ops::on();
+        wsp_store::agent_seat::seat(&store, "cpd-a1");
+        let done = disable(&store, &env.home());
+        assert_eq!(done.agent_seat, Some(Ok("cpd-a1".to_string())), "{done:?}");
+        assert_eq!(ends(), vec!["cpd-a1".to_string()]);
+        assert_eq!(wsp_store::agent_seat::read(&store), None);
+        assert!(disabled_lines(&done).iter().any(|l| l.contains("agent's seat cpd-a1 ends when its turn is over")));
+        assert_eq!(crate::cmd_hub::disabled_text(&done, true).contains("agent_seat"), true);
+        let again = disable(&store, &env.home());
+        assert_eq!(again.agent_seat, None, "nothing recorded, nothing said");
+        assert!(!crate::cmd_hub::disabled_text(&again, true).contains("agent_seat"));
     }
 }

@@ -1315,12 +1315,39 @@ pub fn owed(text: &str, checked: &[crate::did::Checked]) -> String {
     format!("{}\n\nNot held:\n{}", text.trim(), not_held.join("\n"))
 }
 
-/// A blocking verdict's reason, told to the member's pane unless a rework leg
-/// carries it.
+/// Whether the newest send-back is the order of the open rework leg: it
+/// appended that leg. One that found a rework leg already open appended none,
+/// and no leg's order has it (`wsp-1042`).
+pub(crate) fn leg_carries_newest(t: &Task) -> bool {
+    crate::legs::rework_open(&crate::legs::legs(t)) && logged_since_send_back(t, "wsp: appended leg")
+}
+
+/// [`leg_carries_newest`] for pieces: the newest send-back appended a rework
+/// piece, whose overview it is (`wsp-1045`).
+pub(crate) fn pieces_carry_newest(t: &Task) -> bool {
+    crate::pieces::rework_open(&crate::pieces::record(t)) && logged_since_send_back(t, "wsp: appended piece ")
+}
+
+/// Whether a `## Log` line below the newest send-back holds `what`.
+pub(crate) fn logged_since_send_back(t: &Task, what: &str) -> bool {
+    let log = t.section("Log").unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines
+        .iter()
+        .rposition(|l| l.contains(crate::cycle::SENT_BACK))
+        .is_some_and(|at| lines[at + 1..].iter().any(|l| l.contains(what)))
+}
+
+/// A blocking verdict's reason, told to the member's pane unless the rework leg
+/// it appended carries it. The leg carries only this one: where an older reason
+/// is still owed, this one is owed after it, so the two are typed in order
+/// (`wsp-1041`).
 pub fn deliver_unless_reworked(store: &Store, member: &str, text: &str) {
-    let reworked = store.find_task(member).is_some_and(|t| crate::legs::rework_open(&crate::legs::legs(&t)));
-    if !reworked {
+    let t = store.find_task(member);
+    if !t.as_ref().is_some_and(leg_carries_newest) {
         crate::cmd_task::deliver_reason(store, member, text.trim());
+    } else if t.is_some_and(|t| !crate::repair::undelivered_before_newest(&t).is_empty()) {
+        crate::repair::note_tell_pending(store, member);
     }
     tell_if_capped(store, member, text);
 }

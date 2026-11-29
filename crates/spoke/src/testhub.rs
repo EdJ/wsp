@@ -16,6 +16,11 @@
 //! capture, names the two variables. With `WSP_HUB_REQUIRED=1` a missing hub
 //! fails the test instead (for CI).
 //!
+//! - `WSP_HUB_OLDER_BIN=<path to an older wsp-hub>`: a binary built before a
+//!   verb under test, for a test of what wsp says when the hub does not know
+//!   it ([`TestHub::start_older`]). Unset, that test returns early with a
+//!   notice of its own; `WSP_HUB_REQUIRED` does not ask for it.
+//!
 //! The test speaks to the hub over the wire alone: its first admin is made
 //! with `wsp-hub admin init`, users, workspaces, members and tokens by that
 //! admin's identity commands through the spoke's own [`hub_client`], and what
@@ -54,6 +59,8 @@ pub const BIN_ENV: &str = "WSP_HUB_BIN";
 pub const IMAGE_ENV: &str = "WSP_HUB_IMAGE";
 /// The variable that makes a missing hub a failure.
 pub const REQUIRED_ENV: &str = "WSP_HUB_REQUIRED";
+/// The variable naming a hub binary older than a verb under test.
+pub const OLDER_BIN_ENV: &str = "WSP_HUB_OLDER_BIN";
 
 /// What runs the hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +229,23 @@ impl TestHub {
             return None;
         };
         Some(TestHub::start_on(backend, setup))
+    }
+
+    /// A hub as `setup` asks, run from the binary [`OLDER_BIN_ENV`] names (one
+    /// built before a verb under test); `None` when it names none, said once
+    /// per test binary past the harness's capture.
+    pub fn start_older(setup: Setup) -> Option<TestHub> {
+        static OLDER_NOTICE: Once = Once::new();
+        let Some(bin) = std::env::var(OLDER_BIN_ENV).ok().filter(|v| !v.trim().is_empty()) else {
+            let test = std::thread::current().name().unwrap_or("?").to_string();
+            OLDER_NOTICE.call_once(|| {
+                let _ = std::io::stderr().write_all(
+                    format!("\nNOTICE: the tests of an older hub are SKIPPED in this test binary (first: {test}): set {OLDER_BIN_ENV}=<path to a wsp-hub built before the verb> to run them.\n").as_bytes(),
+                );
+            });
+            return None;
+        };
+        Some(TestHub::start_on(Backend::Bin(PathBuf::from(bin)), setup))
     }
 
     fn start_on(backend: Backend, setup: Setup) -> TestHub {

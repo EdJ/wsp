@@ -14,6 +14,11 @@
 //! | `wsp done <row>` | rows at review | refused | refused |
 //! | `wsp daemon reload` | yes | refused | refused |
 //! | `wsp check <row> --set --why …` (gated in `check`) | any row | rows on a list it governs, any change | its own row: raise a budget, add or correct a `cd`, narrow to its files, add a step |
+//! | `wsp grant mv <slot>` | refused | refused | refused |
+//! | `wsp granted mv …` | if the person allowed it | if the person allowed it | refused |
+//!
+//! `wsp granted` runs for the one slot the person named and nowhere else
+//! (`wsp-615`).
 //!
 //! **The role is read from the seat wsp recorded**, never from anything the
 //! caller says: the caller's seat (`WSP_SEAT_ID`, or backend's pane) is looked up
@@ -267,6 +272,146 @@ pub fn done(store: &Store, args: &Args) -> i32 {
         crate::store::log_line(store, &format!("done {} by {}", row.map(|t| t.id).unwrap_or_default(), role.name()));
     }
     crate::cmd_task::done(store, args, &crate::cmd_spawn::seat_is_live, crate::cycle::seats())
+}
+
+// ---- grant ------------------------------------------------------------------
+
+// `wsp mv` is on the person's own deny list, so a row whose last step is one
+// waited for the person to type it (`wsp-615`: 409 min, overnight). The person
+// ruled they may allow it to one seat, so no row waits on them. A deny beats any
+// allow in any settings layer, so the allowance is not a settings rule: the
+// person records the slot here once, and its occupant runs the verb as
+// `wsp granted mv`, which wsp gates.
+
+/// The verbs on the person's deny list that can be allowed to one seat.
+const GRANTABLE: &[&str] = &["mv"];
+
+/// Whether this caller may grant: the person, outside every seat and agent.
+/// There is no `--as-person`: an agent could type it, and grant itself the verb
+/// its deny list refuses. Like every gate here it guards against habit, not
+/// against a process that lies about its environment.
+pub fn grant_allowed(role: &Role, agent: bool) -> Result<(), String> {
+    match role {
+        Role::Outside if !agent => Ok(()),
+        Role::Outside => Err("only the person grants a verb, and this is an agent's process: run it in a shell of your own".into()),
+        other => Err(format!("only the person grants a verb, and this is {}: run it in a shell of your own", other.name())),
+    }
+}
+
+/// `wsp grant <verb> <slot>` and `wsp grant <verb> --end`.
+pub fn grant(store: &Store, args: &Args) -> i32 {
+    let agent = ["CLAUDECODE", "OPENCODE", crate::base::seat::SEAT_ENV]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    grant_as(store, args, &role(store), agent)
+}
+
+fn grant_as(store: &Store, args: &Args, role: &Role, agent: bool) -> i32 {
+    let end = args.has("end");
+    let (verb, needle) = match (args.rest.first(), args.rest.get(1)) {
+        (Some(v), n) if n.is_some() != end => (v, n),
+        _ => {
+            eprintln!("usage: wsp grant mv <primary|project|list> | wsp grant mv --end");
+            return 2;
+        }
+    };
+    if let Err(why) = grant_allowed(role, agent) {
+        return refuse(store, "grant", role, &why);
+    }
+    if !GRANTABLE.contains(&verb.as_str()) {
+        eprintln!("wsp: grant: `{verb}` cannot be granted; only: {}", GRANTABLE.join(", "));
+        return 2;
+    }
+    let slot = match needle {
+        Some(n) => {
+            let index = crate::resolve::Index::new(store.projects());
+            match crate::cmd_govern::scope_of(store, &index, n) {
+                Some(s) => Some(s),
+                None => {
+                    eprintln!("wsp: grant: {n} names no seat: `primary`, a project or a list");
+                    return 1;
+                }
+            }
+        }
+        None => None,
+    };
+    let path = store.state.join(crate::split::GRANTS_FILE);
+    let mut all: serde_json::Map<String, Value> =
+        std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // One seat to a verb: a new slot replaces the one before it.
+    match &slot {
+        Some(s) => all.insert(verb.clone(), json!(s)),
+        None => all.remove(verb),
+    };
+    if let Err(e) = crate::store::write_atomic(&path, &Value::Object(all).to_string()) {
+        eprintln!("wsp: grant: not recorded: {e}");
+        return 1;
+    }
+    let said = match &slot {
+        Some(s) => format!("the person allowed `wsp {verb}` to the {s} seat: whoever holds it runs `wsp granted {verb} …`, until `wsp grant {verb} --end`"),
+        None => format!("the person ended the allowance of `wsp {verb}`: no seat runs `wsp granted {verb}`"),
+    };
+    crate::store::log_line(store, &said);
+    println!("{said}");
+    if let Some(s) = &slot {
+        if crate::governors::seat_of_scope(s, &store.governors()).is_none() {
+            println!("nobody is in the {s} seat now: a row waits until somebody takes it");
+        }
+    }
+    0
+}
+
+/// The slot `seat` holds, when it is the one the person allowed `verb` to.
+fn granted_slot(store: &Store, seat: Option<&str>, verb: &str) -> Option<String> {
+    let slot = crate::split::allowed_slot(store, verb)?;
+    let held = crate::place::governs(&store.governors(), &crate::place::Seat::new(seat?))?;
+    (held == slot).then_some(slot)
+}
+
+/// `wsp granted <verb> …`.
+pub fn granted(store: &Store, args: &Args) -> i32 {
+    granted_as(store, args, crate::cmd_agent::my_pane().as_deref())
+}
+
+fn granted_as(store: &Store, args: &Args, seat: Option<&str>) -> i32 {
+    let Some(verb) = args.rest.first().filter(|v| GRANTABLE.contains(&v.as_str())) else {
+        eprintln!("usage: wsp granted mv <id> -p <project> | --parent <id>|none");
+        return 2;
+    };
+    let Some(slot) = granted_slot(store, seat, verb) else {
+        let why = match crate::split::allowed_slot(store, verb) {
+            Some(s) => format!("the person allowed `wsp {verb}` to the {s} seat only, and this is not it"),
+            None => format!("no seat is allowed `wsp {verb}`. The person allows one from a shell of their own with `wsp grant {verb} <primary|project|list>`"),
+        };
+        return refuse(store, "granted", &role(store), &why);
+    };
+    // Found before the move, so the line lands on the row that was moved.
+    let row = args.rest.get(1).and_then(|n| store.find_task(n)).map(|t| t.id);
+    let inner = Args {
+        cmd: verb.clone(),
+        rest: args.rest[1..].to_vec(),
+        flags: args.flags.clone(),
+        valued: args.valued.clone(),
+        read: Default::default(),
+        escaped: args.escaped,
+    };
+    // `GRANTABLE` is `mv` alone, and no other verb is ever granted.
+    let code = crate::cmd_task::mv(store, &inner);
+    // What `mv` read of the line was read, for the unread-flag check.
+    args.read.borrow_mut().extend(inner.read.into_inner());
+    let line = format!(
+        "the {slot} seat ({}) ran `wsp {verb} {}{}` on the person's allowance (exit {code})",
+        seat.unwrap_or_default(),
+        args.rest[1..].join(" "),
+        ["project", "parent"].iter().filter_map(|f| args.get(f).map(|v| format!(" --{f} {v}"))).collect::<String>()
+    );
+    crate::store::log_line(store, &line);
+    if let Some(mut t) = row.and_then(|id| store.task(&id)) {
+        if let Err(e) = crate::log::note(store, &mut t, &line) {
+            eprintln!("wsp: granted: not logged on {}: {e}", t.id);
+        }
+    }
+    code
 }
 
 // ---- daemon reload ------------------------------------------------------------
@@ -846,6 +991,29 @@ pub const VERBS: &[crate::verbs::Verb] = &[
         ],
     },
     crate::verbs::Verb {
+        names: &["grant"],
+        run: grant,
+        help: &[crate::verbs::Help {
+            section: crate::verbs::Section::Agents,
+            order: 311,
+            text: r##"  wsp grant mv <primary|proj|list> | --end
+                                    the person's, from a shell of their own: allow
+                                    `mv`, on their deny list, to that one lead or
+                                    custodian seat, whoever holds it, until --end"##,
+        }],
+    },
+    crate::verbs::Verb {
+        names: &["granted"],
+        run: granted,
+        help: &[crate::verbs::Help {
+            section: crate::verbs::Section::Agents,
+            order: 312,
+            text: r##"  wsp granted mv <id> -p proj | --parent <id>|none
+                                    `wsp mv` for the seat the person allowed it to;
+                                    refused to every other caller, logged on the row"##,
+        }],
+    },
+    crate::verbs::Verb {
     names: &["reap"],
     run: reap,
     help: &[crate::verbs::Help {
@@ -861,6 +1029,59 @@ pub const VERBS: &[crate::verbs::Verb] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `wsp-615`: the person allows `mv` once to one slot; its occupant moves a
+    /// member's row with nobody else acting, every other seat is refused, and a
+    /// successor in the slot keeps it.
+    #[test]
+    fn the_allowed_seat_moves_a_members_row_and_every_other_seat_is_refused() {
+        let (_env, store) = crate::testkit::isolated_store("grant-mv");
+        for id in ["g-1", "g-2", "g-3", "g-4"] {
+            let mut t = crate::model::Task::new("t", id);
+            t.parent = (id == "g-3" || id == "g-4").then(|| "g-2".to_string());
+            store.save_task(&t).unwrap();
+        }
+        let sit = |scope: &str, pane: &str| {
+            store.set_governor(scope, json!({ "workspace": pane, "pane": pane, "host": crate::util::hostname() }))
+        };
+        sit(crate::governors::PRIMARY, "seat-lead");
+        sit("other", "seat-other");
+        store.set_binding("seat-member", json!({ "task_id": "g-1" }));
+        let grant = Args::synth("grant", &["mv", "primary"], &[]);
+        let detach = |id: &str| Args::synth("granted", &["mv", id], &[("parent", "none")]);
+        let parent = |id: &str| store.task(id).unwrap().parent;
+
+        assert_eq!(granted_as(&store, &detach("g-3"), Some("seat-lead")), 2, "nothing allowed yet");
+        assert_eq!(grant_as(&store, &grant, &Role::Seat, true), 2, "a seat grants itself nothing");
+        assert_eq!(grant_as(&store, &grant, &Role::Primary, false), 2);
+        assert_eq!(grant_as(&store, &grant, &Role::Outside, true), 2, "nor an agent in no seat");
+        assert_eq!(grant_as(&store, &Args::synth("grant", &["rm", "primary"], &[]), &Role::Outside, false), 2);
+        assert_eq!(grant_as(&store, &Args::synth("grant", &["mv", "nowhere"], &[]), &Role::Outside, false), 1);
+        assert_eq!(crate::split::allowed_slot(&store, "mv"), None);
+
+        // Once, before any row needs it.
+        assert_eq!(grant_as(&store, &grant, &Role::Outside, false), 0);
+        for seat in [Some("seat-member"), Some("seat-other"), Some("seat-nobody"), None] {
+            assert_eq!(granted_as(&store, &detach("g-3"), seat), 2, "{seat:?}");
+        }
+        assert_eq!(parent("g-3").as_deref(), Some("g-2"));
+        let moved = detach("g-3");
+        assert_eq!(granted_as(&store, &moved, Some("seat-lead")), 0);
+        assert_eq!(parent("g-3"), None);
+        assert!(moved.read.borrow().contains("parent"), "the flag counts as read");
+        let log = store.task("g-3").unwrap().section("Log").unwrap_or_default();
+        assert!(log.contains("primary seat (seat-lead)") && log.contains("--parent none"), "{log}");
+
+        // Keyed to the slot: a successor keeps it, the one it replaced does not.
+        sit(crate::governors::PRIMARY, "seat-next");
+        assert_eq!(granted_as(&store, &detach("g-4"), Some("seat-lead")), 2);
+        assert_eq!(granted_as(&store, &detach("g-4"), Some("seat-next")), 0);
+        assert_eq!(parent("g-4"), None);
+
+        let end = Args::synth("grant", &["mv"], &[("end", "true")]);
+        assert_eq!(grant_as(&store, &end, &Role::Outside, false), 0);
+        assert_eq!(granted_as(&store, &detach("g-4"), Some("seat-next")), 2, "ended");
+    }
 
     #[test]
     fn burners_are_named_only_when_in_no_tree() {
@@ -1021,9 +1242,9 @@ mod tests {
         };
         assert_eq!(
             allow(PRIMARY_SETTINGS),
-            ["Bash(wsp despawn:*)", "Bash(wsp done:*)", "Bash(wsp reap:*)", "Bash(wsp daemon reload)"]
+            ["Bash(wsp despawn:*)", "Bash(wsp done:*)", "Bash(wsp reap:*)", "Bash(wsp daemon reload)", "Bash(wsp granted mv:*)"]
         );
-        assert_eq!(allow(GOVERNOR_SETTINGS), ["Bash(wsp despawn:*)", "Bash(wsp reap:*)", "Bash(wsp check:*)"]);
+        assert_eq!(allow(GOVERNOR_SETTINGS), ["Bash(wsp despawn:*)", "Bash(wsp reap:*)", "Bash(wsp check:*)", "Bash(wsp granted mv:*)"]);
         assert!(settings_args("opencode", Some("x"), false).is_empty());
         assert!(settings_args("claude", None, false).is_empty(), "a member gets neither file");
         assert_eq!(allow(RETRO_SETTINGS), ["Bash(wsp ls:*)", "Bash(wsp find:*)", "Bash(wsp show:*)"]);

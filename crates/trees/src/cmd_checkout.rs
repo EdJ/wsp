@@ -206,11 +206,22 @@ pub const READY_FLOW: &str = "A row in a run wsp runs ends with `wsp submit`, wh
      (rebased on the trunk, checks rerun where the trunk moved). A block sends the row back with nothing on the \
      trunk. Never `wsp land` it yourself, and never land by hand.";
 
+/// What a by-merge row's member is told instead of [`LANDING`] or
+/// [`READY_FLOW`] (`wsp-1019`): neither verb puts it on the trunk.
+pub const BY_MERGE_FLOW: &str = "This row lands when its PR is merged: before you `wsp submit`, push your branch \
+     and open its PR; after a send-back, push again before you submit again. Never merge it yourself, never \
+     `wsp land` it, and never land by hand.";
+
+/// The by-merge sentence of a member's work order (`wsp-1013`).
+pub const BY_MERGE_ORDER: &str = "This row lands when its PR is merged: before you submit, push your branch \
+     and open its PR; after a send-back, push again before you submit again. Never merge it yourself.";
+
 /// Which way a row ends, the one fact every text about ending reads (`wsp-379`).
 ///
 /// A member of a group wsp runs a verifier for (`Placing::run`) ends with
 /// `wsp submit` and never lands: the verifier's `--holds` does. A row in no such
-/// run lands itself, then reviews. The banner, the packet's work order and the
+/// run lands itself, then reviews. A by-merge row, in a run or not, does
+/// neither: its PR's merge lands it (`wsp-1019`). The banner, the packet's work order and the
 /// sentences wsp says about a member that did not end properly all ask this,
 /// so no two of them can tell the same row opposite things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +230,9 @@ pub enum Flow {
     Verified,
     /// Any other row: its own `wsp land`, then `wsp submit`.
     Own,
+    /// A by-merge row ([`crate::lands`]): its member pushes, opens the PR and
+    /// ends with `wsp submit`; the merge lands it.
+    ByMerge,
 }
 
 impl Flow {
@@ -227,9 +241,15 @@ impl Flow {
         if run { Flow::Verified } else { Flow::Own }
     }
 
-    /// The flow of a row by id, read from the lists that are running.
+    /// [`Flow::of`], unless the row lands by merge.
+    pub fn landing(by_merge: bool, run: bool) -> Flow {
+        if by_merge { Flow::ByMerge } else { Flow::of(run) }
+    }
+
+    /// The flow of a row by id, read from where it lands and the lists that
+    /// are running.
     pub fn of_task(store: &Store, task: &str) -> Flow {
-        Flow::of((engine().runs)(store, task))
+        Flow::landing(crate::lands::by_merge(store, task), (engine().runs)(store, task))
     }
 
     /// The `land` row of the banner.
@@ -237,6 +257,7 @@ impl Flow {
         match self {
             Flow::Verified => READY_FLOW,
             Flow::Own => LANDING,
+            Flow::ByMerge => BY_MERGE_FLOW,
         }
     }
 
@@ -245,6 +266,7 @@ impl Flow {
         match self {
             Flow::Verified => "your own, and it is the whole project — commit freely; `wsp submit` marks it ready and a verifier lands it, and `git show master:<path>` reads the trunk",
             Flow::Own => "your own, and it is the whole project — commit freely; `wsp land` puts it on the trunk, and `git show master:<path>` reads it",
+            Flow::ByMerge => "your own, and it is the whole project — commit freely; the row lands when its PR is merged, so push your branch and open the PR, and `git show master:<path>` reads the trunk",
         }
     }
 
@@ -259,6 +281,10 @@ impl Flow {
                 "Then commit, run `wsp land {task}`, and end with `wsp submit {task}`, its exit written to `$WSP_EXIT` as \
                  the packet's `Your exit` says: the land alone leaves the row waiting."
             ),
+            Flow::ByMerge => format!(
+                "Then commit and end with `wsp submit {task}`, its exit written to `$WSP_EXIT` as the packet's `Your exit` says. \
+                 {BY_MERGE_ORDER}"
+            ),
         }
     }
 
@@ -271,6 +297,9 @@ impl Flow {
             ),
             Flow::Own => format!(
                 "Its land is its own agent's act, `wsp land {id}`, and wsp starts the verifier on the land."
+            ),
+            Flow::ByMerge => format!(
+                "It lands when its PR is merged: its member pushes its branch, opens the PR and ends with `wsp submit {id}`."
             ),
         }
     }
@@ -466,6 +495,75 @@ pub fn ensure(repo: &Path, dir: &Path, task: &str, from: &str) -> Result<Made, S
     Ok(Made { fresh: true, orphan: orphan(repo, from, task) })
 }
 
+/// How long the fetch before a cut may take before it is given up.
+const FETCH_LIMIT: Duration = Duration::from_secs(20);
+
+/// Brings the trunk level with the project's remote before `task`'s tree is cut
+/// from it (compound-react-140 d1), so the row starts from what it will land on.
+///
+/// It never rewrites the trunk and never refuses the start: where the trunk is
+/// not level afterwards (no remote, a fetch that fails, commits the remote
+/// lacks) the tree is cut from the local trunk and the row's log says why.
+/// Nothing is done where nothing is cut from the trunk (the tree or the branch
+/// is there already), or for a name that is no row, such as a barrier check's.
+///
+/// Under the landing lock, so the trunk does not move under a land.
+fn freshen(store: &Store, trunk: &Path, branch: &str, task: &str, dir: &Path) {
+    if dir.join(".git").exists() || git(trunk, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{task}")]).is_some() {
+        return;
+    }
+    let Some(t) = store.find_task(task) else { return };
+    let remote = crate::model::project_of(&t)
+        .and_then(|p| store.project(&p))
+        .map_or_else(|| crate::model::DEFAULT_REMOTE.to_string(), |p| p.remote().to_string());
+    let Some(why) = landing(store, || Ok(follow(trunk, &remote, branch))).unwrap_or_else(Some) else { return };
+    let at = git(trunk, &["rev-parse", "--short", branch]).map(|s| s.trim().to_string()).unwrap_or_default();
+    let line = format!("tree cut from local {branch} {at}: {}", why.split_whitespace().collect::<Vec<_>>().join(" "));
+    eprintln!("wsp: {task}: {line}");
+    // Read again: the fetch took time, and the row may have been written since.
+    if let Some(mut t) = store.find_task(task) {
+        t.log(&format!("wsp: {line}"));
+        t.touch();
+        if let Err(e) = store.save_task(&t) {
+            eprintln!("wsp: {task}: that line did not reach the row's log: {e}");
+        }
+    }
+}
+
+/// Fetches `remote`'s `branch` and fast-forwards the trunk's to it. `Some` says
+/// why the trunk is not level with the remote's.
+fn follow(trunk: &Path, remote: &str, branch: &str) -> Option<String> {
+    if git(trunk, &["remote", "get-url", remote]).is_none() {
+        return Some(format!("there is no remote {remote} to fetch"));
+    }
+    let theirs = format!("refs/remotes/{remote}/{branch}");
+    let mut fetch = wsp_base::calls::Command::new("git");
+    fetch
+        .arg("-C")
+        .arg(trunk)
+        .args(["fetch", "--quiet", remote, &format!("+refs/heads/{branch}:{theirs}")])
+        .env_remove("GIT_INDEX_FILE")
+        // Nobody is there to type a password.
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if answer_within(fetch, FETCH_LIMIT).is_none() {
+        return Some(format!("{branch} could not be fetched from {remote}"));
+    }
+    let own = ahead(trunk, &theirs, branch).len();
+    if own > 0 {
+        return Some(format!("it has {} that {remote}/{branch} lacks, so it was not fast-forwarded", n_commits(own)));
+    }
+    // `--no-autostash` over a `merge.autostash` in the config: uncommitted work
+    // in the checkout is somebody's, and is never stashed (wsp-1012 d1).
+    let said = git_ok(trunk, &["merge", "--ff-only", "--no-autostash", "--quiet", &theirs]).err()?;
+    let incoming = git(trunk, &["diff", "--name-only", "--no-renames", branch, &theirs]).unwrap_or_default();
+    let uncommitted = dirty_files(trunk).iter().any(|(_, path)| incoming.lines().any(|f| f == path));
+    let why = match uncommitted {
+        true => "uncommitted changes in its checkout stop the fast-forward",
+        false => "it would not fast-forward",
+    };
+    Some(format!("{why} to {remote}/{branch}: {said}"))
+}
+
 /// The directory a workspace being opened on `task` should stand in.
 ///
 /// The one seam `spawn` uses, and the reason any of this is worth building. A
@@ -495,12 +593,13 @@ pub fn ensure(repo: &Path, dir: &Path, task: &str, from: &str) -> Result<Made, S
 /// for a claim with no recorded cwd, and the same sentence is waiting on the
 /// next `wsp checkout` of the task, which is where somebody is actually
 /// deciding what to do with the work.
-pub fn tree_for(root: &str, task: &str) -> Option<String> {
+pub fn tree_for(store: &Store, root: &str, task: &str) -> Option<String> {
     let root = util::expand(root);
     let repo = toplevel(&root)?;
     let trunk = trunk(&repo)?;
     let branch = trunk_branch(&trunk)?;
     let dir = checkout_dir(&trunk, task);
+    freshen(store, &trunk, &branch, task, &dir);
     // A branch already checked out in another worktree makes `add` refuse, which
     // is git declining to put two agents on one task — the same thing the claim
     // guard declines a moment later, and a good reason to fall back to the root
@@ -1617,6 +1716,13 @@ impl Landings {
         Landings { values }
     }
 
+    /// The trunk value each of `branch`'s lands left, newest first: what a
+    /// list's last barrier asks is still on the trunk (`wsp-1011`).
+    pub fn tips<'a>(&'a self, branch: &str) -> impl Iterator<Item = &'a str> + 'a {
+        let named = format!("merge {branch}:");
+        self.values.iter().filter(move |(_, why)| why.starts_with(&named)).map(|(tip, _)| tip.as_str())
+    }
+
     /// What `branch` put on the trunk, or `None` where the reflog does not
     /// place it. See the type's docs for why those are two different answers.
     ///
@@ -2030,6 +2136,11 @@ pub fn checkout(store: &Store, args: &Args) -> i32 {
         return 0;
     }
 
+    // Before `head` is read, so it names the commit the tree is cut from. A dry
+    // run fetches nothing.
+    if !args.has("dry-run") {
+        freshen(store, &w.trunk, &w.branch, &w.task, &w.dir);
+    }
     let head = git(&w.trunk, &["rev-parse", "--short", &w.branch]).map(|s| s.trim().to_string()).unwrap_or_default();
 
     // `-n` on the branch that *makes* a tree, which is here because the flag is
@@ -4846,13 +4957,82 @@ mod tests {
         repo(&dir);
         let root = dir.display().to_string();
 
-        let placed = tree_for(&root, "t-5").expect("a task in a repository gets a tree");
+        let store = Store::open();
+        let placed = tree_for(&store, &root, "t-5").expect("a task in a repository gets a tree");
         assert!(placed.ends_with(".worktrees/t-5"), "opened somewhere else: {placed}");
         assert!(checkout_dir(&dir, "t-5").join(".git").exists(), "the path is not a checkout");
 
         let bare = env.path("bare");
         std::fs::create_dir_all(&bare).unwrap();
-        assert_eq!(tree_for(&bare.display().to_string(), "t-5"), None, "a directory git does not know");
+        assert_eq!(tree_for(&store, &bare.display().to_string(), "t-5"), None, "a directory git does not know");
+    }
+
+    /// compound-react-140 d1: a row's tree is cut from the remote's head where
+    /// the local trunk is behind it; a trunk with commits of its own,
+    /// uncommitted changes in the way, or no remote to reach, is cut from as it
+    /// is and the row's log says which.
+    #[test]
+    fn a_rows_tree_is_cut_from_the_fetched_trunk_and_the_log_says_why_when_it_is_not() {
+        let (env, dir) = scratch("freshen");
+        repo(&dir);
+        let store = Store::open();
+        let root = dir.display().to_string();
+        let head = |d: &Path, r: &str| git(d, &["rev-parse", r]).unwrap().trim().to_string();
+        let start = |id: &str| {
+            store.save_task(&crate::model::Task::new("a task", id)).unwrap();
+            tree_for(&store, &root, id).expect("the row starts");
+            let log = store.find_task(id).unwrap().section("Log").unwrap_or_default().to_string();
+            (head(&checkout_dir(&dir, id), "HEAD"), log)
+        };
+        let commit = |d: &Path, file: &str| {
+            std::fs::write(d.join(file), "x\n").unwrap();
+            run(d, &["add", file]);
+            run(d, &["commit", "--quiet", "-m", file]);
+        };
+
+        let (at, log) = start("t-noremote");
+        assert_eq!(at, head(&dir, "master"));
+        assert!(log.contains("there is no remote origin to fetch"), "{log}");
+
+        let (origin, other) = (env.path("origin.git"), env.path("other"));
+        run(&dir, &["clone", "--quiet", "--bare", &root, &origin.display().to_string()]);
+        run(&dir, &["remote", "add", "origin", &origin.display().to_string()]);
+        run(&dir, &["clone", "--quiet", &origin.display().to_string(), &other.display().to_string()]);
+        commit(&other, "theirs.txt");
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"]);
+
+        let (at, log) = start("t-behind");
+        assert_eq!(at, head(&other, "HEAD"), "cut from the stale trunk: {log}");
+        assert_eq!(head(&dir, "master"), at, "the local trunk was not fast-forwarded");
+        assert!(dir.join("theirs.txt").exists(), "the trunk checkout did not follow");
+        assert!(!log.contains("tree cut from local"), "{log}");
+
+        // d1: an uncommitted edit the fast-forward would overwrite stops it, and
+        // stays as it was, even where the config asks git to stash it.
+        run(&dir, &["config", "merge.autostash", "true"]);
+        commit(&other, "kept.txt");
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"]);
+        std::fs::write(dir.join("kept.txt"), "in progress\n").unwrap();
+        let before = head(&dir, "master");
+        let (at, log) = start("t-dirty");
+        assert_eq!((at, head(&dir, "master")), (before.clone(), before), "not cut from the local trunk");
+        assert_eq!(std::fs::read_to_string(dir.join("kept.txt")).unwrap(), "in progress\n", "the checkout was touched");
+        assert_eq!(git(&dir, &["stash", "list"]).unwrap(), "", "the work was stashed");
+        assert!(log.contains("uncommitted changes in its checkout stop the fast-forward to origin/master"), "{log}");
+        run(&dir, &["checkout", "--quiet", "kept.txt"]);
+
+        commit(&other, "more.txt");
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"]);
+        commit(&dir, "mine.txt");
+        let mine = head(&dir, "master");
+        let (at, log) = start("t-diverged");
+        assert_eq!((at, head(&dir, "master")), (mine.clone(), mine.clone()), "the trunk was rewritten");
+        assert!(log.contains("it has 1 commit that origin/master lacks"), "{log}");
+
+        run(&dir, &["remote", "set-url", "origin", &env.path("gone.git").display().to_string()]);
+        let (at, log) = start("t-offline");
+        assert_eq!(at, mine);
+        assert!(log.contains("master could not be fetched from origin"), "{log}");
     }
 
     /// `overlap` asks this about every pane backend reports, so it has to be a

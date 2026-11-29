@@ -1343,10 +1343,18 @@ where
 /// event, the commit, and the poke a review or a block owes a run.
 pub fn write_task(store: &Store, t: &Task, verb: &str, caller: &crate::cmd_message::Caller) -> std::io::Result<()> {
     store.save_task(t)?;
-    store.log_event(
-        &format!("task-{verb}"),
-        json!({ "id": t.id, "project": t.project, "status": t.status().as_str(), "title": t.title, "by": caller.by }),
-    );
+    task_written(store, t, verb, caller, &[]);
+    Ok(())
+}
+
+/// [`write_task`] after its save, for a caller that saved `t` under its own
+/// lock. `asks`, the questions a block stands on, goes on the event.
+pub fn task_written(store: &Store, t: &Task, verb: &str, caller: &crate::cmd_message::Caller, asks: &[String]) {
+    let mut data = json!({ "id": t.id, "project": t.project, "status": t.status().as_str(), "title": t.title, "by": caller.by });
+    if !asks.is_empty() {
+        data["asks"] = json!(asks);
+    }
+    store.log_event(&format!("task-{verb}"), data);
     store.git_commit(&format!("wsp: {verb} {} — {}", t.id, t.title));
     // A shared row's lease that no claim holds (`wsp start`'s) goes back once
     // its work is over: the add-on decides.
@@ -1355,7 +1363,6 @@ pub fn write_task(store: &Store, t: &Task, verb: &str, caller: &crate::cmd_messa
     if matches!(verb, "review" | "blocked") {
         crate::cycle::poke_task(store, &t.id, verb);
     }
-    Ok(())
 }
 
 /// A status move, logged: `→ <status>`, and for a caller from the hub
@@ -1862,9 +1869,40 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 
 /// The delivery itself, by id: `wsp verified --blocks` sends a member back the
 /// way `reopen` does and says it through the same one path.
+///
+/// A reason that did not reach the pane earlier is typed ahead of this one, in
+/// the same sentence (`wsp-1040`).
+///
+/// With no pane nothing is typed, so the reason is owed to the next seat's first
+/// order (`wsp-1041`) — unless a rework leg or piece carries it and nothing older
+/// is owed.
+///
+/// A seat whose first order is not yet recorded is typed nothing either
+/// (`wsp-1044`): the reason is owed to that order, or to the idle retry where
+/// the order was already composed. A starting seat may be another piece's, so
+/// there only a rework leg counts as carrying it.
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
-    if matches!(deliver_as(store, id, &format!("wsp sent {id} back: {reason}")), Told::Pending | Told::No) {
-        crate::repair::note_tell_pending(store, id);
+    let t = store.find_task(id);
+    let through = t.as_ref().map(crate::repair::send_backs).unwrap_or_default();
+    let mut reasons = t.map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
+    let carried = !reasons.is_empty();
+    let starting = crate::repair::first_order_pending(store, id);
+    if starting || store.panes_for_task(id).is_empty() {
+        let reworked = store.find_task(id).is_some_and(|t| {
+            crate::verification::leg_carries_newest(&t) || (!starting && crate::verification::pieces_carry_newest(&t))
+        });
+        if carried || !reworked {
+            crate::repair::note_tell_pending(store, id);
+        }
+        return;
+    }
+    reasons.push(reason.to_string());
+    let line = format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons));
+    match deliver_with(store, id, &line, false, Some(through)) {
+        Told::Pending | Told::No | Told::NoPane => crate::repair::note_tell_pending(store, id),
+        Told::Held => crate::repair::note_tell_held(store, id, through),
+        Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
+        Told::Yes | Told::Unsayable => {}
     }
 }
 
@@ -1877,14 +1915,19 @@ pub fn deliver_notice(store: &Store, id: &str, text: &str) {
 /// Types `line` to the member's pane. `false` only when there was a pane and it
 /// did not get it; no pane is nothing owed.
 pub fn deliver(store: &Store, id: &str, line: &str) -> bool {
-    deliver_as(store, id, line) == Told::Yes
+    matches!(deliver_as(store, id, line), Told::Yes | Told::NoPane)
 }
 
 /// What typing a sentence to a member's pane came to (`wsp-469`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told {
-    /// The pane has the sentence, or there was no pane and nothing is owed.
+    /// The pane has the sentence.
     Yes,
+    /// There was no pane, so nothing was typed (`wsp-1053`).
+    NoPane,
+    /// `wsp tell` holds it in the seat's spool: typed at its next idle, and
+    /// never if the seat ends first (`wsp-1056`).
+    Held,
     /// The backend did not finish in time and will be asked again under the
     /// same id: not a refusal, and the seat is not at fault.
     Pending,
@@ -1902,7 +1945,7 @@ pub enum Told {
 /// ends a seat that was never asked twice (the verdict path of the same
 /// mistake `cmd_message`'s held answers made, `wsp-469`).
 pub fn deliver_as(store: &Store, id: &str, line: &str) -> Told {
-    deliver_with(store, id, line, false)
+    deliver_with(store, id, line, false, None)
 }
 
 /// [`deliver_as`] for a caller that has itself read the seat as idle at a
@@ -1911,15 +1954,23 @@ pub fn deliver_as(store: &Store, id: &str, line: &str) -> Told {
 /// reads idle and `wsp tell` reads as unable to vouch for itself (a compound
 /// seat whose last hook is stale and whose screen did not answer) was refused
 /// every idle tick and sat at an empty prompt until somebody typed `--anyway`.
-pub fn deliver_insisting(store: &Store, id: &str, line: &str) -> Told {
-    deliver_with(store, id, line, true)
+pub fn deliver_insisting(store: &Store, id: &str, line: &str, through: usize) -> Told {
+    deliver_with(store, id, line, true, Some(through))
 }
 
-fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
+/// The key `wsp tell --json` sets true on the receipt of a tell it only holds
+/// in the seat's spool (`wsp-1056`).
+pub const HELD_IN_SPOOL: &str = "spool";
+
+/// Set on the `wsp tell` that types a send-back: how far down the row's
+/// send-backs its sentence reaches, kept with a copy it holds (`wsp-1056`).
+pub const SEND_BACK_THROUGH: &str = "WSP_SEND_BACK_THROUGH";
+
+fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool, through: Option<usize>) -> Told {
     // Nothing to tell: a row nobody is holding has no pane, and saying so
     // would be noise on every reopen of finished work.
     if store.panes_for_task(id).is_empty() {
-        return Told::Yes;
+        return Told::NoPane;
     }
     // A reason built from a command's output (a rebase, a land, a check) carries
     // what `wsp tell` refuses (`wsp-846`).
@@ -1930,6 +1981,13 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         {
             if crate::cycle::tests::TELL_PENDING_BACKEND.with(|r| r.get()) {
                 return Told::Pending;
+            }
+            if !anyway && crate::cycle::tests::TELL_HELD.with(|r| r.get()) {
+                // What `wsp tell` records beside the copy it holds.
+                if let (Some(through), Some(seat)) = (through, store.panes_for_task(id).first()) {
+                    crate::repair::note_held_send_back(store, seat, id, line, through);
+                }
+                return Told::Held;
             }
             if crate::cycle::tests::TELL_REFUSED.with(|r| r.get()) {
                 return Told::No;
@@ -1949,14 +2007,19 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         return Told::Yes;
     }
     let Ok(exe) = wsp_base::util::self_exe() else { return Told::No };
-    let mut argv = vec!["tell", id, "-"];
+    let mut argv = vec!["tell", id, "-", "--json"];
     if anyway {
         argv.push("--anyway");
     }
-    let mut child = match wsp_base::calls::Command::new(exe)
+    let mut tell = wsp_base::calls::Command::new(exe);
+    match through {
+        Some(n) => tell.env(SEND_BACK_THROUGH, n.to_string()),
+        None => tell.env_remove(SEND_BACK_THROUGH),
+    };
+    let mut child = match tell
         .args(&argv)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
     {
@@ -1971,7 +2034,12 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         let _ = writeln!(to, "{line}");
     }
     let (told, said) = match child.wait_with_output() {
-        Ok(o) if o.status.success() => (Told::Yes, "it has the sentence".to_string()),
+        Ok(o) if o.status.success() => match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+            Ok(receipt) if receipt[HELD_IN_SPOOL] == true => {
+                (Told::Held, "held in its spool, owed until its seat is typed it".to_string())
+            }
+            _ => (Told::Yes, "it has the sentence".to_string()),
+        },
         Ok(o) if String::from_utf8_lossy(&o.stderr).contains(util::TERMINAL_OUTPUT) => {
             return unsayable(store, id, util::fold(&String::from_utf8_lossy(&o.stderr)).as_str());
         }
@@ -1983,7 +2051,7 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         Err(e) => (Told::No, format!("not delivered — {e}")),
     };
     crate::store::log_line(store, &format!("tell {id}: {said}"));
-    if told != Told::Yes {
+    if !matches!(told, Told::Yes | Told::Held) {
         crate::store::log_line(store, &format!(
             "{id} is at doing with the reason on its row, but its pane did not get it — wsp retries when its seat reads idle, or `wsp tell {id} --anyway -`"
         ));
@@ -2333,25 +2401,11 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
     }
     // A `## Checks` line that cannot start would be replayed at the landing and
     // fail there; it is refused here, where its author is.
-    if let Some(t) = args.rest.first().and_then(|n| store.find_task(n)) {
-        let bad = crate::check::malformed_in(&crate::check::task_steps(&t));
-        if !bad.is_empty() {
-            eprintln!("wsp: {} not moved to review — its ## Checks has line(s) that cannot start under `sh`:", t.id);
-            for b in &bad {
-                eprintln!("  - {b}");
-            }
-            eprintln!("  fix them with `wsp check {} --set --why \"…\" -` (a note after the command goes outside its backticks)", t.id);
-            return 2;
+    if let Some(lines) = args.rest.first().and_then(|n| store.find_task(n)).and_then(|t| checks_refusal(&t)) {
+        for line in lines {
+            eprintln!("{line}");
         }
-        let calls = crate::check::calls_itself_in(&t.id, &crate::check::task_steps(&t));
-        if !calls.is_empty() {
-            eprintln!("wsp: {} not moved to review — its ## Checks has line(s) that call its own check:", t.id);
-            for b in &calls {
-                eprintln!("  - {b}");
-            }
-            eprintln!("  fix them with `wsp check {} --set --why \"…\" -`", t.id);
-            return 2;
-        }
+        return 2;
     }
     // The rule steps the row's own diff calls for (layering, readonly, help),
     // run in the member's seat at the commit it is ready at (`wsp-858`): a red
@@ -2423,7 +2477,7 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
         if let Some(line) = crate::check::review_hint(store, &t) {
             eprintln!("  {}", p.yellow(&line));
         }
-        if let Some(line) = done_when_refused(&t) {
+        if let Some(line) = done_when_refused(&t, crate::split::allowed_slot(store, "mv").as_deref()) {
             eprintln!("  {}", p.yellow(&line));
         }
     }
@@ -2434,8 +2488,8 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
 /// refused (`wsp-312`): wsp-303's rested on `wsp mv`, and the seat could only
 /// ask and hold. A warning and never a refusal: the item may be the person's
 /// to finish, and the verifier reads the exit's `not held:` for it.
-fn done_when_refused(t: &Task) -> Option<String> {
-    crate::split::warn_done_when(&done_when_of(t), &t.id)
+fn done_when_refused(t: &Task, mv_slot: Option<&str>) -> Option<String> {
+    crate::split::warn_done_when(&done_when_of(t), &t.id, mv_slot)
 }
 
 /// The row's done-when: its `## Done when`, or the overview from the line that
@@ -2447,6 +2501,29 @@ fn done_when_of(t: &Task) -> String {
     let overview = t.section("Overview").unwrap_or_default();
     let at = overview.lines().position(|l| l.trim_start_matches(['#', ' ']).to_lowercase().starts_with("done when"));
     at.map(|n| overview.lines().skip(n).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
+/// What [`accept`] says to a row whose `## Checks` it will not take — a line
+/// that cannot start under `sh`, else one that calls its own check — a line each
+/// as printed. `wsp submit --dry-run` asks it of the section the exit would
+/// write, so the two cannot differ (`wsp-957`).
+pub fn checks_refusal(t: &Task) -> Option<Vec<String>> {
+    let steps = crate::check::task_steps(t);
+    let id = &t.id;
+    let mut bad = crate::check::malformed_in(&steps);
+    let (what, note) = if bad.is_empty() {
+        bad = crate::check::calls_itself_in(id, &steps);
+        ("call its own check", "")
+    } else {
+        ("cannot start under `sh`", " (a note after the command goes outside its backticks)")
+    };
+    if bad.is_empty() {
+        return None;
+    }
+    let mut out = vec![format!("wsp: {id} not moved to review — its ## Checks has line(s) that {what}:")];
+    out.extend(bad.iter().map(|b| format!("  - {b}")));
+    out.push(format!("  fix them with `wsp check {id} --set --why \"…\" -`{note}"));
+    Some(out)
 }
 
 /// The newest pass on the row when it is a block read at `tip`: the commit a
@@ -3968,7 +4045,7 @@ pub fn edit_prose(store: &Store, args: &Args, item: Prose) -> i32 {
         crate::log::append_to_body(&mut body, "decisions edited by hand");
     }
 
-    let refused = overview_names_refused(item.what, &item.id, one, &body);
+    let refused = overview_names_refused(item.what, &item.id, one, &body, crate::split::allowed_slot(store, "mv").as_deref());
 
     let saved = match item.what {
         "project" => store.project(&item.id).map(|mut p| {
@@ -4036,12 +4113,12 @@ pub fn edit_prose(store: &Store, args: &Args, item: Prose) -> i32 {
 /// seat reads, so it is said while its author is here. Only when the edit could
 /// reach `## Overview`. A worklist's overview is read by no one row's seat, and
 /// a project's is no order.
-fn overview_names_refused(what: &str, id: &str, one: Option<&str>, body: &str) -> Vec<String> {
+fn overview_names_refused(what: &str, id: &str, one: Option<&str>, body: &str, mv_slot: Option<&str>) -> Vec<String> {
     if what == "project" || one.is_some_and(|sec| sec != "Overview") {
         return Vec::new();
     }
     let own = (what != "worklist").then_some(id);
-    crate::split::warn_order(&crate::model::section_of(body, "Overview").unwrap_or_default(), own)
+    crate::split::warn_order(&crate::model::section_of(body, "Overview").unwrap_or_default(), own, mv_slot)
 }
 
 fn launch_editor(path: &std::path::Path) -> i32 {
@@ -4363,7 +4440,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
             crate::verbs::Help {
                 section: crate::verbs::Section::Tasks,
                 order: 70,
-                text: r##"  wsp inbox                         tasks with no project"##,
+                text: r##"  wsp inbox                         tasks with no project; the hub's messages
+                                    waiting on you are `wsp pending`"##,
             },
         ],
     },
@@ -6205,7 +6283,7 @@ pub mod tests {
         let t = store.find_task("m-1").unwrap();
         assert_eq!(t.status(), Status::Doing);
         assert!(t.section("Log").unwrap_or_default().contains(&format!("sent back: {words}")));
-        let out = crate::packet::build(&t, &std::env::temp_dir()).unwrap();
+        let out = crate::packet::build(&t, &std::env::temp_dir(), None).unwrap();
         assert!(out.find(words).expect(&out) < out.find("Wire the first half.").unwrap(), "the next seat reads the words first: {out}");
     }
 
@@ -6759,14 +6837,14 @@ pub mod tests {
     fn a_done_when_that_needs_a_refused_verb_is_warned_about_once_at_review() {
         let mut t = Task::new("detach the spec rows", "wsp-303");
         t.body = "## Overview\nThe rows were filed with `wsp add --parent`.\n\n## Done when\n- `wsp mv <id> --parent none` ran for each of the 86\n- wsp mv left wsp-302 alone\n".into();
-        let said = done_when_refused(&t).expect("warned");
+        let said = done_when_refused(&t, None).expect("warned");
         assert!(!said.contains('\n') && said.contains("needs `wsp mv`,") && !said.contains("`wsp add --parent"), "{said}");
         // The same done-when inside the overview, as most rows write it.
         t.body = "## Overview\nThe rows were filed with `wsp add --parent`.\n\n### Done when\n- the 86 are detached with `wsp mv`\n".into();
-        let said = done_when_refused(&t).expect("warned");
+        let said = done_when_refused(&t, None).expect("warned");
         assert!(said.contains("needs `wsp mv`,") && !said.contains("`wsp add --parent"), "{said}");
         t.body = "## Overview\nUse `wsp mv` if you must.\n\n## Done when\n`cargo test packet::` passes.\n".into();
-        assert_eq!(done_when_refused(&t), None);
+        assert_eq!(done_when_refused(&t, None), None);
     }
 
     /// wsp-154's overview told its own seat to `wsp add --parent`, and wsp-303's
@@ -6777,15 +6855,15 @@ pub mod tests {
     #[test]
     fn an_overview_that_tells_its_seat_a_refused_verb_is_said_when_it_is_written() {
         let body = "## Overview\n2. Sub-tasks of this row (`wsp add --parent`).\n- `wsp mv <id> --parent none` for each of the 86.\n\n## Details\nx\n";
-        let said = overview_names_refused("task", "wsp-154", Some("Overview"), body);
+        let said = overview_names_refused("task", "wsp-154", Some("Overview"), body, None);
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("`wsp add --parent`") && said[0].contains("wsp leg add wsp-154"), "{}", said[0]);
         assert!(said[1].contains("`wsp mv`") && said[1].contains("`wsp ask wsp-154 --person`"), "{}", said[1]);
-        assert_eq!(overview_names_refused("task", "wsp-154", None, body).len(), 2, "the whole body reaches Overview");
-        assert!(overview_names_refused("task", "wsp-154", Some("Details"), body).is_empty());
-        assert!(overview_names_refused("project", "wsp", None, body).is_empty());
-        assert_eq!(overview_names_refused("worklist", "spec-breakdown", None, body).len(), 2);
-        assert!(overview_names_refused("task", "wsp-154", Some("Overview"), "## Overview\nMake a.\n").is_empty());
+        assert_eq!(overview_names_refused("task", "wsp-154", None, body, None).len(), 2, "the whole body reaches Overview");
+        assert!(overview_names_refused("task", "wsp-154", Some("Details"), body, None).is_empty());
+        assert!(overview_names_refused("project", "wsp", None, body, None).is_empty());
+        assert_eq!(overview_names_refused("worklist", "spec-breakdown", None, body, None).len(), 2);
+        assert!(overview_names_refused("task", "wsp-154", Some("Overview"), "## Overview\nMake a.\n", None).is_empty());
     }
 
     /// `compounding-220`: the packet generated for the second seat of a
@@ -6805,7 +6883,7 @@ pub mod tests {
         assert_eq!(reseated().len(), 1, "a second seat is started");
 
         let t = store.find_task("m-1").unwrap();
-        let out = crate::packet::build(&t, &std::env::temp_dir()).unwrap();
+        let out = crate::packet::build(&t, &std::env::temp_dir(), None).unwrap();
         let (owed, original) = (out.find("the second half is what is owed").expect(&out), out.find("Wire the first half.").unwrap());
         assert!(owed < original, "the reason comes first: {out}");
         assert!(crate::packet::at_spawn(&store, Some("m-1"), true, false, false, true).is_some_and(|n| n as usize == out.len()));
@@ -6856,6 +6934,59 @@ pub mod tests {
         crate::verification::send_back(&mut t, util::now_iso(), "wsp's rebase", None, REBASE_FAILED, None);
         store.save_task(&t).unwrap();
         store
+    }
+
+    /// `m-1` as pieces with its one piece done and no seat, and a send-back as
+    /// a verdict makes it: the move, then the delivery.
+    fn pieces_row(tag: &str) -> Store {
+        let store = scratch(tag);
+        released(&store, "m-1", "claimed by pane cpd-1 · spawned at opus/high");
+        let mut t = store.find_task("m-1").unwrap();
+        let done = crate::pieces::Piece { state: crate::pieces::State::Done, ..crate::pieces::Piece::pending(1, "build", 1) };
+        crate::pieces::write(&mut t, &crate::pieces::Record { pieces: vec![done], ..Default::default() });
+        store.save_task(&t).unwrap();
+        store
+    }
+
+    fn pieces_blocked_with(store: &Store, text: &str) {
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+        store.save_task(&t).unwrap();
+        crate::verification::deliver_unless_reworked(store, "m-1", text);
+    }
+
+    /// `wsp-1045`: the rework piece a send-back appends carries it.
+    #[test]
+    fn a_pieces_send_back_that_appends_a_rework_piece_is_not_owed() {
+        let store = pieces_row("piecesappends");
+        pieces_blocked_with(&store, "the first thing owed");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(crate::pieces::record(&t).pieces.len(), 2);
+        assert_eq!(crate::repair::undelivered_reason(&t), None, "{:?}", t.section("Log"));
+    }
+
+    /// `wsp-1045`: one that appends none, a rework being open already, is in no
+    /// piece's overview: it is owed, and the next seat's order carries it once.
+    #[test]
+    fn a_pieces_send_back_that_appends_no_rework_piece_is_owed_to_the_next_order_once() {
+        let store = pieces_row("piecesnone");
+        pieces_blocked_with(&store, "the first thing owed");
+        pieces_blocked_with(&store, "the second thing owed");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(crate::pieces::record(&t).pieces.len(), 2, "none appended");
+        let owed = crate::repair::undelivered_reason(&t).expect("marked owed");
+        assert!(owed.contains("the second thing owed") && !owed.contains("the first thing owed"), "{owed}");
+
+        let said = crate::cycle::sent_back_order(&t).unwrap();
+        assert_eq!(said.matches("the second thing owed").count(), 1, "{said}");
+        let piece = crate::cycle::piece_sent_back_order(&t, 2).expect("a piece's seat is told too");
+        assert_eq!(piece.matches("the second thing owed").count(), 1, "{piece}");
+        assert!(!piece.contains("the first thing owed"), "its overview has that one: {piece}");
+
+        crate::cycle::piece_sent_back_order_taken(&store, "m-1", 2, &piece);
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(crate::repair::undelivered_reason(&t), None);
+        assert_eq!(crate::cycle::piece_sent_back_order(&t, 2), None, "once");
     }
 
     /// `wsp-846`: the seat is told, without the carriage returns `wsp tell` refuses.

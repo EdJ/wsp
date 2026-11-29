@@ -802,7 +802,8 @@ fn step_6_a_tell_crosses_to_eds_seat_and_the_reply_comes_back(ed: &Spoke, jesper
     // with the footer that says how to answer it.
     ed.wait(STEP6, "the tell typed into Ed's seat", WAIT, |s| s.typed().iter().any(|l| l.contains(text)));
     let told = ed.typed().into_iter().find(|l| l.contains(text)).unwrap();
-    assert!(told.contains(&format!("seat:{mine}@jesper says: {text}")), "{STEP6}: Ed's seat reads who spoke: {told}");
+    // From another user, so dressed as quoted, attributed data (wsp-987).
+    assert!(told.contains(&format!(": \"{text}\" · ")) && told.contains(&format!("[from seat:{mine}@jesper · reply: ")), "{STEP6}: Ed's seat reads who spoke: {told}");
     let log = ed.cycle_log();
     assert!(
         log.contains(&format!("told the seat on {theirs}: from seat:{mine}@jesper through the hub")),
@@ -818,7 +819,7 @@ fn step_6_a_tell_crosses_to_eds_seat_and_the_reply_comes_back(ed: &Spoke, jesper
     assert!(ok, "{STEP6}: Ed's seat on {theirs} replies --re {id}: {out}");
     jesper.wait(STEP6, "the reply typed into Jesper's seat", WAIT, |s| s.typed().iter().any(|l| l.contains(reply)));
     let back = jesper.typed().into_iter().find(|l| l.contains(reply)).unwrap();
-    assert!(back.contains(&format!("seat:{theirs}@ed says: {reply}")), "{STEP6}: Jesper's seat reads Ed's seat spoke: {back}");
+    assert!(back.contains(&format!(": \"{reply}\" · ")) && back.contains(&format!("[from seat:{theirs}@ed · reply: ")), "{STEP6}: Jesper's seat reads Ed's seat spoke: {back}");
 }
 
 const STEP7: &str = "step 7 (Jesper's spoke loses the hub mid-row, keeps working, and on reconnect its journal fast-forwards and Ed sees the work)";

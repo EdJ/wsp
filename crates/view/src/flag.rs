@@ -57,6 +57,9 @@ pub struct Flags {
     pub retro: Vec<String>,
     /// The person's questions closed in the last ten minutes, newest first.
     pub closed: Vec<Closed>,
+    /// The hub messages handed to the person (`attention::needs_you`), oldest
+    /// first; empty with a project asked for.
+    pub messages: Vec<Value>,
 }
 
 /// `flag --person --json`: the hands, newest first.
@@ -104,5 +107,6 @@ pub fn yours_json(f: &Flags) -> Value {
         // The person's questions closed in the last ten minutes, so a
         // reader can tell *answered in the pane* from *gone*.
         "closed": f.closed.iter().map(closed_json).collect::<Vec<_>>(),
+        "messages": f.messages,
     })
 }

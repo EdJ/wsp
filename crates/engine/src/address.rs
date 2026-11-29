@@ -24,14 +24,21 @@
 //!   members; `@` of the user logged in here goes through the hub too, so the
 //!   message has a record there like any other
 //! - `agent:<user>`: another user's agent, the remote form the hub routes; for
-//!   the user logged in here it is refused until the agent seat is (`wsp-879`)
+//!   the user logged in here, the live seat this wsp's agent-seat record names
+//!   (wsp-874's), and refused while there is none or it has ended, so a
+//!   message the hub holds for it stays queued there until the seat is
+//!   reseated (`wsp-879`)
 //!
 //! **Pure over a [`Book`]**, a snapshot of the records the answer is read
 //! from, so every address and every refusal can be proved without a backend.
 //! "Live" here means what wsp's own records say is standing: a binding, a
 //! governor record with a pane in it, a pass or a check not yet ended. Whether
 //! a backend still answers for that pane is the caller's question, and `tell`
-//! asks it the way it always has ([`crate::cmd_agent`]'s `locate_seat`).
+//! asks it the way it always has ([`crate::cmd_agent`]'s `locate_seat`). The
+//! agent seat is the one exception: [`Book::read`] keeps its pane only while
+//! the backend has an agent in it, as the identity it carries does
+//! ([`crate::cmd_whoami::speaks_as`]), because a message handed to an ended
+//! agent seat is acknowledged to the hub and then lost with the seat.
 //!
 //! A bare word is not an address, so [`parse`] gives `None` and the caller
 //! goes on reading it as a row or seat id, as before. A refusal says what is
@@ -120,6 +127,9 @@ pub struct Book {
     pub remote_rows: BTreeSet<String>,
     /// Shared lists another user's spoke drives (`drive.json`'s `driven_by`).
     pub remote_lists: BTreeSet<String>,
+    /// The pane of this wsp's agent seat (`agent_seat.json`, wsp-874), while
+    /// the backend has an agent in it: what `agent:<login>` names here.
+    pub agent_seat: Option<String>,
 }
 
 impl Book {
@@ -140,6 +150,7 @@ impl Book {
             login,
             remote_rows,
             remote_lists,
+            agent_seat: live_agent_seat(store),
         }
     }
 
@@ -171,6 +182,7 @@ impl Book {
         self.bindings.contains_key(id)
             || self.governors.keys().any(|s| self.governor_pane(s).as_deref() == Some(id))
             || self.agents.values().any(|a| a.get("seat").and_then(Value::as_str) == Some(id))
+            || self.agent_seat.as_deref() == Some(id)
     }
 
     /// Every scope with somebody in its seat, for a refusal to name.
@@ -242,8 +254,15 @@ fn at_name(book: &Book, name: &str) -> Result<Vec<Named>, String> {
     Ok(vec![remote(format!("agent:{name}"), format!("the agent of {name}, through the hub"))])
 }
 
+/// The agent seat's pane, where one is recorded and the backend has an agent
+/// in it; a pane it cannot read is none, as an identity fails closed.
+fn live_agent_seat(store: &Store) -> Option<String> {
+    wsp_store::agent_seat::read(store).map(|s| s.pane).filter(|p| crate::cmd_whoami::pane_alive(p))
+}
+
 /// `agent:<user>`: the remote form for another user; for the user logged in
-/// here, refused until this machine has an agent seat to deliver to (`wsp-879`).
+/// here, this wsp's live agent seat, or a refusal while there is none, which
+/// keeps a message the hub delivers for it queued there (`wsp-879`).
 fn agent(book: &Book, user: &str) -> Result<Vec<Named>, String> {
     if user.is_empty() {
         return Err("`agent:` names no user — `agent:<user>`, or `@<name>`".into());
@@ -252,7 +271,12 @@ fn agent(book: &Book, user: &str) -> Result<Vec<Named>, String> {
         return Err(format!("`agent:{user}` needs a login to send through the hub — `wsp login` first"));
     };
     if me == user {
-        return Err(format!("no agent seat here for {user} — `agent:{user}` reaches nobody on this machine yet"));
+        return match &book.agent_seat {
+            Some(pane) => Ok(vec![named(pane, format!("the agent of {user}"))]),
+            None => Err(format!(
+                "no agent seat here for {user}, or it has ended — `wsp agent status` says why; the keep-alive reseats an enabled agent"
+            )),
+        };
     }
     Ok(vec![remote(format!("agent:{user}"), format!("the agent of {user}, through the hub"))])
 }
@@ -671,14 +695,28 @@ mod tests {
     }
 
     #[test]
-    fn agent_of_another_user_is_remote_and_of_this_user_is_refused() {
+    fn agent_of_another_user_is_remote_and_of_this_user_with_no_seat_is_refused() {
         assert_eq!(parse("agent:jesper"), Some(Address::Agent("jesper".into())));
         let b = logged_in("ed");
         let found = at("agent:jesper", &b).unwrap();
         assert_eq!((found[0].pane.as_str(), found[0].remote), ("agent:jesper", true));
         let why = at("agent:ed", &b).unwrap_err();
-        assert!(why.contains("no agent seat here"), "{why}");
+        assert!(why.contains("no agent seat here for ed"), "{why}");
         assert!(at("agent:jesper", &book()).unwrap_err().contains("wsp login"));
+    }
+
+    /// `wsp-879`: the agent of the user logged in here is this wsp's live
+    /// agent seat; another user's agent is still the hub's, seat or no seat.
+    #[test]
+    fn agent_of_this_user_is_the_live_agent_seat() {
+        let b = Book { agent_seat: Some("cpd-a1".into()), ..logged_in("ed") };
+        let found = at("agent:ed", &b).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].pane.as_str(), found[0].remote), ("cpd-a1", false));
+        assert_eq!(found[0].what, "the agent of ed");
+        assert_eq!(panes(at("@cpd-a1", &b)), vec!["cpd-a1"], "the agent seat is a seat here");
+        let found = at("agent:jesper", &b).unwrap();
+        assert_eq!((found[0].pane.as_str(), found[0].remote), ("agent:jesper", true));
     }
 
     #[test]

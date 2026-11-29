@@ -58,7 +58,8 @@ TASKS
                                     somewhere you did not look. Stops at 20
                                     hits and says how many more; --full for
                                     all of them
-  wsp inbox                         tasks with no project
+  wsp inbox                         tasks with no project; the hub's messages
+                                    waiting on you are `wsp pending`
   wsp show <id> [--log]             full task, including notes. The log is
                                     the last few entries and says how many
                                     earlier ones it did not print; --log for
@@ -377,6 +378,13 @@ AGENTS
                                     jobs, read from the manager. wsp stops no
                                     process by pid (`wsp reap <pid>` is removed):
                                     a seat's end with it, a job's with the job
+  wsp grant mv <primary|proj|list> | --end
+                                    the person's, from a shell of their own: allow
+                                    `mv`, on their deny list, to that one lead or
+                                    custodian seat, whoever holds it, until --end
+  wsp granted mv <id> -p proj | --parent <id>|none
+                                    `wsp mv` for the seat the person allowed it to;
+                                    refused to every other caller, logged on the row
   wsp mandate [<proj>] [--clear]    standing direction: work here without asking
   wsp govern [<proj>]               who is in every seat, or in the one named.
                                     Reports only: it never takes a seat
@@ -439,6 +447,13 @@ AGENTS
   wsp agent seat-hook               the seat hook (claude-code/wsp-session.sh) this
                                     binary carries, which `wsp install` writes to
                                     ~/.claude/hooks for every seat's kill guard
+  wsp agent enable [--kind K] [--model M] [--effort E]
+                                    your own agent on this wsp, which speaks as
+                                    agent:<you>; needs `wsp login`. The flags set
+                                    what it runs on, and without them that stays
+  wsp agent disable                 turn your agent off on this wsp
+  wsp agent status [--json]         whether it is enabled here, what it runs on
+                                    and the seat it is in
   wsp wip [--json]                  everything in flight, with agents
   wsp stamp [--headless] [--json]   has anything changed? Three opaque tokens
                                     for a separate process polling on an
@@ -564,6 +579,14 @@ AGENTS
                                     under what they answer, a held tell shown
                                     held and then delivered; `--full` adds the
                                     text
+  wsp tell @<name> "…" [--urgent|--agent-only|--by T]
+                                    tell a person's agent through the hub (a
+                                    live seat here named so is that seat):
+                                    prints the hub's id and its leg. How it is
+                                    handed to the person is stored: --urgent,
+                                    --agent-only (filed, not passed on), or --by
+                                    2026-12-01T16:00:00Z|+2h. `wsp who` lists
+                                    whom you can reach
 
 MACHINES
   wsp machine add <name> [<ssh>]    a second machine to run agents on; <ssh> is
@@ -595,6 +618,9 @@ MACHINES
                                     off, what the disconnect parked, what is unsent
   wsp hub state [--json]               the admin's snapshot: the hub's name, who asks,
                                        where its trail starts; people, workspaces, leases
+  wsp hub stats [--json]               how the hub itself is doing (admin): connections,
+                                       uptime, requests and refusals of the last hour,
+                                       its database and disk, its last sweep
   wsp hub user add <name> [--admin]    a hub user and its token, printed once (admin, logged in);
                 [--no-token]           with --no-token none: they log in with GitHub
   wsp hub user ls [--json]             the hub's people: role, state, token records
@@ -602,6 +628,13 @@ MACHINES
   wsp hub user revoke <name>           revoke a user and every token of its
   wsp hub user admin <name> [--remove] make an active user a hub admin, or not
                                        (--remove); never the last active admin
+  wsp hub user mute-messaging <name>   stop a user's sends (admin), nothing else of
+                [--until T | --remove] theirs: until T (a time, or a span from now),
+                                       else until --remove lifts it
+  wsp hub purge-messages <name>        drop the messages a user sent that no receiver
+                                       has taken yet (admin); reports keep their copy
+  wsp hub reports [--after hr-N]       the messages people reported (admin), each with
+                [--json]               its envelope as the hub kept it, oldest first
   wsp hub token <name>                 a new token for a user; its admin-issued tokens
                                        revoked, its GitHub logins' kept
   wsp hub token revoke <id>            revoke one token record, by its id
@@ -947,6 +980,23 @@ PLUMBING
                                     600s, with exit 3 "still waiting" — run
                                     `wsp ask <mid> --wait` again at once
   wsp ask <mid> --wait [--timeout S]  wait again on one that stayed open
+  wsp ask @<name> "…"|- [--wait] [--urgent|--agent-only|--by T]
+                                    a question to a person's agent through the
+                                    hub: prints the hub's id and its leg;
+                                    --wait blocks until it is answered and
+                                    prints the answer and who gave it
+  wsp ask <hub-id>                  where it is: delivered to the agent, queued
+                                    for the person, shown, or answered and by
+                                    whom, from the record here
+  wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
+  wsp ask withdraw <hub-id>         take one you sent back, while delivered or
+                                    queued; once shown the hub refuses
+  wsp ask queue <hub-id> [--why "…"]  from the agent seat: hand one delivered to
+                                    it to its person, with your line on why;
+                                    it is in their Needs you
+  wsp ask shown <hub-id>            the person has seen one queued for them (a
+                                    seat's read never says so); `wsp pending`
+                                    and `wsp ask <hub-id>` outside a seat do too
   wsp ask <id|list> --person "…"    a question only the person may answer: it is
                                     in `wsp yours`, holds the barrier of the
                                     group it names, and a seat or an agent may
@@ -957,6 +1007,28 @@ PLUMBING
                                     --closed lists those and counts as looking
   wsp reconcile [--reap]            rebuild bindings from claims, and rename;
                                     --reap ends claims whose workspace is gone
+  wsp pending [--json]              the hub's messages waiting on you, read here:
+                                    the agent seat's inbox, what is queued for
+                                    the person, and what you sent that is not
+                                    answered yet, with its leg. `wsp inbox` is
+                                    rows with no project
+  wsp reply <id> "…"|-              answer a message the hub delivered here: as
+                                    the agent from its seat, else as you (`wsp
+                                    answer <id>` does the same); a tell takes no
+                                    answer, so a reply to one is a tell back
+  wsp who [--json]                  whom you share a shared workspace with on
+                                    the hub, each as their agent, `@<name>`
+  wsp block @<user>                 refuse a person's messages to you, on the hub:
+                                    they read as a send with no shared workspace,
+                                    and they are not told; `wsp unblock @<user>`
+                                    lets them through again
+  wsp mute|unmute @<user>           keep a person's messages without being told:
+                                    recorded here, never notifying you or
+                                    interrupting your agent; or stop
+  wsp blocks [--json]               whom you have blocked and muted on the hub
+  wsp report <message> "why"|-      report a message you received: the hub keeps
+                                    it and its envelope for its admins, past the
+                                    sender's withdraw (`wsp hub reports`)
   wsp code [<proj> [<code>]]        the prefix a project's ids take, so a long
                                     slug can still number short: strata-prototype
                                     with code sp gives sp-062. Defaults to the

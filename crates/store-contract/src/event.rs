@@ -215,6 +215,26 @@ pub enum EventKind {
     // reader that does not know the kind reads it as `Unknown`.
     #[serde(rename = "msg.leg")]
     MsgLeg,
+    // The hub's safeguards (wsp-995). A reader that does not know one reads
+    // it as `Unknown`.
+    //
+    // A user reported a message they received (`msg.report`), written into
+    // the feed of each active hub admin. The subject is the admin whose feed
+    // it is in, the workspace private, the principal the reporter as the hub
+    // stamped them, the payload `{"report", "message"}`: the hub's ids for the
+    // report and for the message.
+    #[serde(rename = "msg.reported")]
+    MsgReported,
+    // An admin stopped or restarted a user's sends (`hub.user.messaging`).
+    // The subject is the user, the workspace private, the principal the
+    // admin, the payload `{"suspended", "until"?}`: what it is now.
+    #[serde(rename = "hub.user.messaging_set")]
+    HubUserMessagingSet,
+    // An admin dropped a user's undelivered messages (`hub.messages.purge`).
+    // The subject is the user who sent them, the workspace private, the
+    // principal the admin, the payload `{"purged"}`: how many were dropped.
+    #[serde(rename = "hub.messages.purged")]
+    HubMessagesPurged,
     // Text (2.5).
     #[serde(rename = "text.set")]
     TextSet,

@@ -9,6 +9,10 @@
 //!   under `files`; the store holds one order for the tell, `acknowledged`, and
 //!   the files tell writes none.
 //!
+//! - `a_send_back_held_in_the_spool_…` (`wsp-1056`): a send-back held in a
+//!   busy seat's spool, then typed once, by the `--anyway` tell the idle retry
+//!   runs or by the daemon's flush, and recorded on the row as delivered.
+//!
 //! The answer's half (an answer to a busy asker is one order, its `Sent` hop
 //! written once the order is acknowledged) is `cmd_message::tests`, against
 //! the same orders machine and the daemon's own delivery worker.
@@ -109,13 +113,20 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// `wsp` on this rig's store, as no seat, with nothing of the caller's `WSP_*`.
+/// `wsp` on this rig's store, as no seat, with nothing of the caller's `WSP_*`
+/// and a home of its own: with the caller's, a daemon here reads their hub
+/// login and mirrors their rows.
 fn wsp(state: &Path) -> Command {
     let mut cmd = Command::new(WSP);
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
         cmd.env_remove(k);
     }
     cmd.env("WSP_STATE", state).env("WSP_HOME", state.parent().unwrap().join("home"));
+    let home = state.parent().unwrap().join("user");
+    cmd.env("HOME", &home);
+    for (k, under) in [("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", ".state"), ("XDG_DATA_HOME", ".data"), ("XDG_CACHE_HOME", ".cache")] {
+        cmd.env(k, home.join(under));
+    }
     cmd
 }
 
@@ -315,4 +326,122 @@ fn a_tell_under_store_says_what_files_says_and_is_one_acknowledged_order() {
     assert!(ordered.iter().all(|o| o.state == OrderState::Acknowledged), "{ordered:?}");
     let typed: Vec<String> = rig.typed().into_iter().filter(|t| t.contains("the line") || t.contains("the json")).collect();
     assert_eq!(typed.len(), 4, "each tell typed once: {typed:?}");
+}
+
+/// `wsp-1056`, through the real `wsp tell` receipt: a row is sent back while its
+/// seat is mid-turn, so the reason is only held in the seat's spool, and the
+/// `wsp reopen` that did it leaves it owed. It is then typed once, whole: by the
+/// `--anyway` tell of the held sentence the idle retry runs, though holding it
+/// is on the event log under the same id, or (`flushed`) by the daemon from the
+/// spool. Either records it on the row as delivered.
+fn a_held_send_back_is_typed_once(tag: &str, reason: &str, flushed: bool) {
+    let mut rig = Rig::up(tag, Some("files"));
+    let mut ed = rig.client(Principal::Person("ed".into()));
+    let (_tcp, seat) = idle_seat(&rig, &mut ed);
+    let s = seat.as_str();
+    let state = rig.state.clone();
+    let sup = rig.dir.join("sup");
+    let piped = |args: &[&str], stdin: &str| {
+        let mut child = wsp(&state)
+            .args(args)
+            .env("WSP_HOST", "manager")
+            .env("WSP_ORDERS", "files")
+            .env("COMPOUND_SUP", &sup)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "wsp {args:?}: {said}{}", String::from_utf8_lossy(&out.stderr));
+        said
+    };
+    let run = |args: &[&str]| piped(args, "");
+    run(&["add", "a row sent back", "--project", "none"]);
+    let rows: serde_json::Value = serde_json::from_str(&run(&["ls", "--json"])).unwrap();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "the rig's store holds only its own row");
+    let row = rows[0]["id"].as_str().unwrap_or_else(|| panic!("{rows}")).to_string();
+    assert_eq!(rows[0]["title"], "a row sent back", "{rows}");
+    run(&["claim", &row, "--pane", s]);
+    run(&["caption", &row, "a row sent back"]);
+    run(&["review", &row, "ready"]);
+
+    turn_started(&rig, &seat);
+    let end = Instant::now() + BUDGET;
+    while seat_state(&mut ed, s) != Some(SeatState::Working) {
+        assert!(Instant::now() < end, "the seat never read working: {}", rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Without the daemon nothing but the tells below types.
+    if !flushed {
+        if let Some(mut d) = rig.daemon.take() {
+            let _ = d.kill();
+            let _ = d.wait();
+        }
+    }
+    let typed = || {
+        let run = rig.dir.join("exec").join(wsp_manager::seats::RUN_DIR);
+        let all: String = fs::read_dir(&run)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| fs::read_to_string(e.path().join("typed")).ok())
+            .collect();
+        all
+    };
+
+    let full = format!("wsp sent {row} back: {reason}");
+    piped(&["reopen", &row, "-"], reason);
+    assert!(rig.cycle_log().contains("held in its spool"), "{}", rig.cycle_log());
+    assert!(run(&["show", &row]).contains("did not reach its pane"), "owed on the row");
+    assert!(!typed().contains("the check is red"), "{}", typed());
+
+    turn_ended(&rig, &seat);
+    if flushed {
+        let end = Instant::now() + BUDGET;
+        while !run(&["show", &row]).contains("reason reached its pane") {
+            assert!(Instant::now() < end, "never flushed: {}", rig.cycle_log());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        // On stdin, as the retry gives it.
+        let receipt: serde_json::Value =
+            serde_json::from_str(piped(&["tell", &row, "-", "--json", "--anyway"], &full).trim()).unwrap();
+        assert_eq!(receipt["told"].as_bool(), Some(true), "{receipt}\n{}", rig.cycle_log());
+    }
+    assert!(run(&["show", &row]).contains("reason reached its pane"), "owed no longer");
+    let got = typed();
+    // The flush types a sentence on one line, `--anyway` as it was written.
+    let one_line = |s: &str| s.replace('\n', " ");
+    assert!(one_line(&got).contains(&one_line(&format!("back: {reason}"))), "typed whole: {got}");
+    assert_eq!(got.matches("the check is red").count(), 1, "{got}");
+
+    if !flushed {
+        // The held copy went with it, so this is a repeat of a sentence typed.
+        let again: serde_json::Value =
+            serde_json::from_str(piped(&["tell", &row, "-", "--json", "--anyway"], &full).trim()).unwrap();
+        assert_eq!(again["told"].as_bool(), Some(false), "{again}");
+    }
+}
+
+/// The seat takes a turn: the hook's word in it, and the manager's `turn`.
+fn turn_started(rig: &Rig, seat: &wsp_wire::place::Seat) {
+    let said = rig.state.join(wsp_wire::place_compound::SEATS).join(seat.as_str()).join("said.json");
+    fs::write(&said, json!({ "state": "working", "at": wsp_base::util::now_iso() }).to_string()).unwrap();
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    rig.manager()
+        .emit(Message::Turn(Turn { seat: HostSeat(seat.as_str().into()), epoch: Epoch(0), edge: TurnEdge::Began, at: At(now_ms), order: None }))
+        .unwrap();
+}
+
+#[test]
+fn a_send_back_held_in_the_spool_is_not_a_repeat_to_an_anyway_tell() {
+    a_held_send_back_is_typed_once("held", "the check is red", false);
+}
+
+#[test]
+fn a_send_back_held_in_the_spool_and_flushed_is_owed_no_longer() {
+    a_held_send_back_is_typed_once("heldflush", "the check is red\nand the whole of its output", true);
 }

@@ -23,3 +23,7 @@
 {"type":"reply","id":18,"err":{"code":"too_large","text":"TooLarge"},"events":[]}
 {"type":"reply","id":19,"err":{"code":"unknown","text":"Unknown"},"events":[]}
 {"type":"refused","code":"forbidden","text":"ann is not on this hub's list"}
+{"type":"reply","id":20,"err":{"code":"rate_limited","text":"past 20 to bo; try again in 1740s","rate_limited":{"retry_after":1740,"limit":"per_sender_hour","max":20}},"events":[]}
+{"type":"reply","id":21,"err":{"code":"rate_limited","text":"past 100 to bo; try again in 43200s","rate_limited":{"retry_after":43200,"limit":"per_sender_day","max":100}},"events":[]}
+{"type":"reply","id":22,"err":{"code":"rate_limited","text":"past 10 to bo; try again in 0s","rate_limited":{"retry_after":0,"limit":"queue_share","max":10}},"events":[]}
+{"type":"reply","id":23,"err":{"code":"rate_limited","text":"past 3 to bo; try again in 60s","rate_limited":{"retry_after":60,"limit":"unknown","max":3}},"events":[]}

@@ -118,8 +118,9 @@ pub(crate) struct Inputs {
     /// Where the row's log says an attempt at a leg was ended with the leg not
     /// done: a reset by hand, or a spawn that failed (`wsp-902`).
     pub leg_marks: Vec<LegMark>,
-    /// Where the row's group window opens: the previous group's pass, off its
-    /// `worklist-go`; for the first group, the list's start ([`start_in`]).
+    /// Where the row's group window opens ([`window_open`]): the previous
+    /// group's pass, off its `worklist-go`; for the first group, and one behind
+    /// a group finished at the list's start, that start ([`start_in`]).
     /// `None` where neither is recorded: it opens at the first start. What the row did, or waited, before it is the previous
     /// window's, and its phases are read from here on (`wsp-857`: read-api's
     /// wsp-373 first spawned days before its window, and the days were booked
@@ -231,6 +232,15 @@ fn passes_in(events: &[(i64, String, Value)], list: &str) -> Vec<(usize, i64)> {
 /// alike (`wsp-934`).
 pub(crate) fn start_in(events: &[(i64, String, Value)], list: &str) -> Option<i64> {
     events.iter().filter(|(_, k, d)| k == "worklist-go" && d["id"].as_str() == Some(list) && d["started"] == true).map(|(t, _, _)| *t).min()
+}
+
+/// Where group `n`'s window (from 1) opens: the previous group's pass. The
+/// first group, and one behind a group finished when the list started
+/// ([`crate::worklist::FINISHED_AT_START`]), has no such pass and opens at the
+/// list's start (`wsp-953`).
+pub(crate) fn window_open(groups: &[crate::model::Group], n: usize, passed: Option<i64>, started: Option<i64>) -> Option<i64> {
+    let at_start = n == 1 || n.checked_sub(2).and_then(|g| groups.get(g)).is_some_and(|g| g.verdict.ends_with(crate::worklist::FINISHED_AT_START));
+    passed.or(started.filter(|_| at_start))
 }
 
 /// The holds of `list` in an event log's lines, in order, `(start, end, why)`:
@@ -647,6 +657,8 @@ pub(crate) const REWORK_CAUSE: &str = "rework: the row sent back after review an
 /// holds for the person, or a question the seat put to the person and had no
 /// answer to. Not rework: no verdict asked the seat to change anything.
 pub(crate) const PERSON_STEP_CAUSE: &str = "the row waits for a person's step";
+/// The cause of a gap inside a stretch the row stood blocked on no person's ask.
+const BLOCKED_CAUSE: &str = "the row stood blocked";
 
 /// Whether a decision says the row holds for the person: it names the person
 /// and says `hold`, or that it waits until the person or for the person
@@ -1350,6 +1362,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
         }
     }
     let _ = begin;
+    book_blocked(i, &mut out);
     out.sort_by_key(|p| (p.start, p.end));
     clip_to_window(&mut out, i.window);
     out
@@ -1664,6 +1677,15 @@ pub(crate) fn read_row(store: &Store, needle: &str) -> Result<crate::model::Task
     }
 }
 
+/// Each retired id as the one its row answers to now. A rename rewrites the
+/// event log and the records, not `cycle.log`: whoever reads its lines reads
+/// them through this ([`crate::store::substitute_tokens`], `wsp-919`), and the
+/// log is left as written. A retired id a task is filed under again is that
+/// task's ([`Store::ids_had`]).
+pub(crate) fn retired_ids(store: &Store) -> std::collections::BTreeMap<String, String> {
+    store.renamed_ids().into_iter().filter(|(old, _)| store.task(old).is_none()).collect()
+}
+
 pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
     let mut i = Inputs { id: id.to_string(), ..Default::default() };
     let group = store.worklists().into_iter().find_map(|w| {
@@ -1691,13 +1713,16 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         }
     }
     let list = group.as_ref().map(|(l, _, _)| l.clone());
+    // For this row and for the rows a cap line names.
+    let retired = retired_ids(store);
     if let Ok(text) = std::fs::read_to_string(store.state_file("cycle.log")) {
         for line in text.lines() {
             if line.len() < 21 || line.as_bytes()[19] != b'Z' || !line.is_char_boundary(20) {
                 continue;
             }
             let (ts, rest) = line.split_at(20);
-            let rest = rest.trim_start();
+            let rest = crate::store::substitute_tokens(rest.trim_start(), &retired).0;
+            let rest = rest.as_str();
             let stopped = |l: &str| rest.starts_with(STOPPED_CHECK) && rest.contains(&format!("{l}-check-"));
             if names(rest, id) || list.as_deref().is_some_and(|l| stopped(l) || (names(rest, l) && (rest.contains("barrier") || rest.contains("Barrier") || rest.contains("--check")))) {
                 i.cycle.push((util::epoch_of(ts), rest.to_string()));
@@ -1727,9 +1752,10 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         i.parks = parks_of(&ev, l, util::epoch_secs());
         i.holds = holds_of(&ev, l, util::epoch_secs());
         i.passes = passes_in(&ev, l);
-        i.window = group.as_ref().and_then(|(_, n, _)| match n {
-            1 => start_in(&ev, l),
-            _ => i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min(),
+        let groups = store.worklist(l).map(|w| w.groups()).unwrap_or_default();
+        i.window = group.as_ref().and_then(|(_, n, _)| {
+            let passed = i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min();
+            window_open(&groups, *n, passed, start_in(&ev, l))
         });
         // Read only inside a hold ([`seat_stop`]). A check's stop is its own
         // session's: its seat id is handed out again (`wsp-932`).
@@ -2070,12 +2096,7 @@ fn seat_sessions(i: &Inputs, windows: &[(i64, i64)]) -> Vec<String> {
         // is the seat's where it began inside one of the row's own seated spans,
         // a claim (less a spawn's start) to the review or release after it, and
         // not inside a leg.
-        let ends: Vec<i64> = i.events.iter().filter(|(_, k, d)| d["id"] == i.id.as_str() && (k == "task-review" || k == "task-released")).map(|(t, _, _)| *t).collect();
-        let spans: Vec<(i64, i64)> = i
-            .kind("task-claimed", &i.id)
-            .into_iter()
-            .map(|(c, _)| (c - FOUND_SLACK, ends.iter().copied().filter(|e| *e >= c).min().unwrap_or(i64::MAX)))
-            .collect();
+        let spans: Vec<(i64, i64)> = i.kind("task-claimed", &i.id).into_iter().map(|(c, _)| (c - FOUND_SLACK, claim_end(i, c).unwrap_or(i64::MAX))).collect();
         for (first, r) in &i.found {
             let seated = spans.iter().any(|(a, b)| first >= a && first < b);
             let in_leg = windows.iter().any(|(a, b)| first >= a && first <= b);
@@ -2087,14 +2108,21 @@ fn seat_sessions(i: &Inputs, windows: &[(i64, i64)]) -> Vec<String> {
     out
 }
 
+/// The first review or release of the row at or after its claim at `claimed`.
+fn claim_end(i: &Inputs, claimed: i64) -> Option<i64> {
+    i.events.iter().filter(|(t, k, d)| *t >= claimed && d["id"] == i.id.as_str() && (k == "task-review" || k == "task-released")).map(|(t, _, _)| *t).min()
+}
+
 /// How long before its claim a found transcript may begin and still be the
 /// seat's: the spawn's start, which is before the seat claims.
 const FOUND_SLACK: i64 = 120;
 
 /// The transcripts that may be the row's own seat's where no `session-learned`
 /// names one (`wsp-313`), each with its first stamp: the burn ledger's and live
-/// record's for every pane that claimed the row (a path, else a session id), and
-/// every transcript in Claude Code's directory for the row's tree, which keeps
+/// record's for every pane that claimed the row (a path, else a session id; since
+/// the id is handed out again, a claim with a [`claim_end`] gives only those begun
+/// inside its own span, `wsp-1037`, and one without only its own session,
+/// `wsp-962`), and every transcript in Claude Code's directory for the row's tree, which keeps
 /// its name after the tree is gone, under each id the row has had (`wsp-900`: a
 /// renamed row's tree was named for the old one). [`seat_sessions`] keeps those that began
 /// inside the seat's own span; a verifier reading the same tree began after the
@@ -2106,14 +2134,23 @@ fn found_transcripts(store: &Store, i: &Inputs) -> Vec<(i64, String)> {
             refs.push(r);
         }
     };
-    for (_, d) in i.kind("task-claimed", &i.id) {
+    let mut sessions = None;
+    for (claimed, d) in i.kind("task-claimed", &i.id) {
         let Some(pane) = d["pane"].as_str().filter(|p| !p.is_empty()) else { continue };
-        let mut lines = crate::cmd_burn::ledger_lines(&store.state, pane);
-        lines.extend(crate::cmd_burn::reading_in(&store.state, pane));
+        let end = claim_end(i, claimed);
+        let lines: Vec<Value> = if end.is_some() {
+            let mut all = crate::cmd_burn::ledger_lines(&store.state, pane);
+            all.extend(crate::cmd_burn::reading_in(&store.state, pane));
+            all
+        } else {
+            sessions.get_or_insert_with(|| crate::cmd_cost::Sessions::of(store)).reading(pane, claimed).into_iter().collect()
+        };
         for l in lines {
             let path = l["transcript"].as_str().filter(|t| t.starts_with('/')).map(String::from);
             let by_id = || l["session_id"].as_str().and_then(|s| crate::host::LOCAL.transcript_of(s, "")).map(|p| p.to_string_lossy().to_string());
-            if let Some(r) = path.or_else(by_id) {
+            let Some(r) = path.or_else(by_id) else { continue };
+            // Held to this claim's span here: [`seat_sessions`] asks only for any of the row's.
+            if end.is_none_or(|e| first_act(&r).is_some_and(|t| t >= claimed - FOUND_SLACK && t < e)) {
                 add(r);
             }
         }
@@ -2424,6 +2461,8 @@ pub(crate) struct RowFigures {
     pub spans: Vec<crate::wallbuckets::Span>,
     pub active: Vec<(i64, i64)>,
     pub blocked: Vec<(i64, i64)>,
+    /// The blocked stretches that name an ask ([`blocked_on`]).
+    pub blocked_on: Vec<(i64, i64, String)>,
     /// Every transcript the seat's calls come from was found: where one was
     /// not, its seat time cannot be told from idle and is not called waiting.
     pub measured: bool,
@@ -2610,30 +2649,107 @@ pub(crate) fn own_shells(i: &Inputs) -> Vec<(i64, i64)> {
 }
 
 /// When the row stood blocked: from each `task-blocked` to the next event that
-/// moves its status (a release, a todo, a reopen, a review, a park), or to the
-/// row's last phase end.
+/// moves its status (a todo, a reopen, a review, a park), or to the row's last
+/// phase end. A release moves none: a blocked exit's seat is ended and the row
+/// stays blocked (`wsp-918`).
 pub(crate) fn blocked_spans(i: &Inputs, end: i64) -> Vec<(i64, i64)> {
+    blocks(i, end).into_iter().map(|b| (b.0, b.1)).collect()
+}
+
+/// [`blocked_spans`], each with the questions its `task-blocked` events name.
+fn blocks(i: &Inputs, end: i64) -> Vec<(i64, i64, Vec<String>)> {
     let mut out = Vec::new();
     let mut from: Option<i64> = None;
+    let mut asks: Vec<String> = Vec::new();
     let mut evs: Vec<&(i64, String, Value)> = i.events.iter().filter(|(_, _, d)| d["id"] == i.id.as_str()).collect();
     evs.sort_by_key(|e| e.0);
-    for (t, k, _) in evs {
+    for (t, k, d) in evs {
         match k.as_str() {
             "task-blocked" => {
                 from.get_or_insert(*t);
+                asks.extend(d["asks"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)));
             }
-            "task-todo" | "task-doing" | "task-reopen" | "task-review" | "task-released" | "task-parked" | "task-done" | "task-claimed" => {
+            "task-todo" | "task-doing" | "task-reopen" | "task-reopened" | "task-review" | "task-parked" | "task-done" | "task-claimed" => {
                 if let Some(f) = from.take() {
-                    out.push((f, (*t).max(f)));
+                    out.push((f, (*t).max(f), std::mem::take(&mut asks)));
                 }
             }
             _ => {}
         }
     }
     if let Some(f) = from {
-        out.push((f, end.max(f)));
+        out.push((f, end.max(f), asks));
     }
     out
+}
+
+/// The ask a block is named by, of those its events name: the person's where
+/// one is, else the first the log has the raising of. `(raised, id, its event,
+/// the person's)`.
+fn named_ask<'a>(i: &'a Inputs, asks: &'a [String]) -> Option<(i64, &'a str, &'a Value, bool)> {
+    let raised = |m: &str| i.events.iter().find(|(_, k, d)| k == "message-raised" && d["id"] == m);
+    let asked: Vec<_> = asks.iter().filter_map(|m| raised(m).map(|(t, _, d)| (*t, m.as_str(), d, for_the_person(&d["for"])))).collect();
+    asked.iter().find(|a| a.3).or_else(|| asked.first()).copied()
+}
+
+/// Each blocked stretch whose `task-blocked` names an ask, `(from, to, words)`:
+/// the ask's id and its question's first line, for the wall buckets
+/// (`wsp-1035`). The id alone where the log has no raising of it.
+pub(crate) fn blocked_on(i: &Inputs, end: i64) -> Vec<(i64, i64, String)> {
+    let words = |asks: &[String]| match named_ask(i, asks) {
+        Some((_, mid, d, _)) => Some(match d["title"].as_str().filter(|t| !t.is_empty()) {
+            Some(title) => format!("{mid}: {}", cut_at_word(title, 160)),
+            None => mid.to_string(),
+        }),
+        None => asks.first().cloned(),
+    };
+    blocks(i, end).into_iter().filter_map(|(from, to, asks)| Some((from, to, words(&asks)?))).collect()
+}
+
+/// What a block that began at `from` and ran to `to` waited on: the person's
+/// step where one of its asks is the person's, else the block, naming its ask.
+fn block_cause(i: &Inputs, from: i64, to: i64, asks: &[String]) -> String {
+    let Some((t, mid, _, person)) = named_ask(i, asks) else {
+        return format!("{BLOCKED_CAUSE} — on a person or a fix, from {}", clock(from));
+    };
+    let (cause, whom) = if person { (PERSON_STEP_CAUSE, "person") } else { (BLOCKED_CAUSE, "governor") };
+    let answer = i.events.iter().filter(|(a, k, d)| k == "message-raised" && d["reply_to"] == mid && *a >= t && *a <= to).map(|(a, _, _)| *a).min();
+    let until = match answer {
+        Some(a) => format!("until the {whom} answered at {}", clock(a)),
+        None => format!("unanswered at {}", clock(to)),
+    };
+    format!("{cause} — question {mid} to the {whom}, asked at {}, {until}", clock(t))
+}
+
+/// A gap inside a stretch the row stood blocked is that block, not a release, a
+/// reset leg nor nothing the logs name (`wsp-918`). A park or a hold of the
+/// list, the row's own park and a person's step already named keep their cause.
+fn book_blocked(i: &Inputs, out: &mut Vec<Phase>) {
+    let end = out.iter().map(|p| p.end).max().unwrap_or(0);
+    for (from, to, asks) in blocks(i, end) {
+        let cause = block_cause(i, from, to, &asks);
+        let mut next = Vec::with_capacity(out.len());
+        for p in out.drain(..) {
+            let kept = p.waiting_for.as_deref().is_none_or(|w| {
+                // `ROW_PARKED` opens `PARKED_CAUSE` too, which a release is booked under.
+                let parked = w.starts_with(ROW_PARKED) && !w.starts_with(PARKED_CAUSE);
+                parked || [PARKED_LIST, LIST_HELD, PERSON_STEP_CAUSE].iter().any(|c| w.starts_with(c)) || i.parks.iter().any(|k| w.contains(&k.words()))
+            });
+            let (a, b) = (p.start.max(from), p.end.min(to));
+            if !p.gap || p.shared || kept || a >= b {
+                next.push(p);
+                continue;
+            }
+            if p.start < a {
+                next.push(Phase { end: a, ..p.clone() });
+            }
+            next.push(Phase { start: a, end: b, waiting_for: Some(cause.clone()), ..p.clone() });
+            if b < p.end {
+                next.push(Phase { start: b, ..p });
+            }
+        }
+        *out = next;
+    }
 }
 
 /// The fixed parts of a row, from what [`gather`] read and the phases [`build`] made.
@@ -2710,6 +2826,7 @@ pub(crate) fn row_figures(store: &Store, id: &str) -> RowFigures {
     let seat = seat_report(&i, &phases, &run, &transcript_ref);
     let mut f = figures_of(&phases, &seat);
     f.blocked = blocked_spans(&i, f.end);
+    f.blocked_on = blocked_on(&i, f.end);
     f.markers = idle_markers(&i);
     f.shells = own_shells(&i);
     (f.spawn_to_first, f.verifier_spawn_to_first, f.verifier_test_secs, f.verdict_to_despawn) = fixed_of(&i, &phases);
@@ -2736,7 +2853,7 @@ pub(crate) fn figures_of(phases: &[Phase], seat: &SeatReport) -> RowFigures {
             f.shared_gap += p.seconds();
             *f.shared_waits.entry(why.clone()).or_insert(0) += p.seconds();
         }
-        if !p.shared && (why.starts_with(PARKED_CAUSE) || why.starts_with(REWORK_CAUSE) || why.starts_with(PERSON_STEP_CAUSE)) {
+        if !p.shared && (why.starts_with(PARKED_CAUSE) || why.starts_with(REWORK_CAUSE) || why.starts_with(PERSON_STEP_CAUSE) || why.starts_with(BLOCKED_CAUSE)) {
             f.between_attempts += p.seconds();
         }
         *f.waits.entry(why).or_insert(0) += p.seconds();
@@ -2879,6 +2996,58 @@ mod tests {
 
     fn ev(t: i64, kind: &str, d: Value) -> (i64, String, Value) {
         (t, kind.into(), d)
+    }
+
+    /// `wsp-962`: a claim with no review or release has no end to its span, so
+    /// a later seat on its reused pane id began inside it.
+    #[test]
+    fn a_claim_never_ended_keeps_its_own_session_not_a_later_one_of_its_pane() {
+        let env = util::isolated("timeline-open-claim");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, at) in [("r-1", "2026-11-17T10:00:00Z"), ("r-2", "2026-11-23T10:00:00Z")] {
+            let mut t = crate::model::Task::new(id, id);
+            t.body = format!("## Log\n- {at} claimed by pane cpd-7\n");
+            store.save_task(&t).unwrap();
+        }
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "task-claimed", "ts": "2026-11-17T10:00:00Z", "data": { "id": "r-1", "pane": "cpd-7" } }).to_string() + "\n").unwrap();
+        let session = |name: &str, first: &str, ended: &str| {
+            let path = env.state().join(name);
+            std::fs::write(&path, json!({ "type": "user", "timestamp": first }).to_string() + "\n").unwrap();
+            let path = path.to_string_lossy().to_string();
+            (json!({ "seat": "cpd-7", "ended": ended, "transcript": path, "turns": 3 }).to_string() + "\n", path)
+        };
+        let (own_line, own) = session("own.jsonl", "2026-11-17T10:01:00Z", "2026-11-17T10:30:00Z");
+        let (later_line, _) = session("later.jsonl", "2026-11-23T10:01:00Z", "2026-11-23T10:30:00Z");
+        let ledger = env.state().join(crate::place_super::SPENT_FILE);
+        std::fs::write(&ledger, own_line + &later_line).unwrap();
+        assert_eq!(seat_sessions(&gather(&store, "r-1"), &[]), [own]);
+        std::fs::write(&ledger, later_line).unwrap();
+        assert!(seat_sessions(&gather(&store, "r-1"), &[]).is_empty());
+    }
+
+    /// `wsp-1037`: a released claim's pane id is handed out again, and a later
+    /// seat on it began inside the span of the row's next, still open, claim.
+    #[test]
+    fn a_released_claims_pane_offers_no_session_begun_after_it() {
+        let env = util::isolated("timeline-released-claim");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        store.save_task(&crate::model::Task::new("r-1", "r-1")).unwrap();
+        let events: String = [("task-claimed", "2026-11-17T10:00:00Z", "cpd-7"), ("task-released", "2026-11-17T11:00:00Z", "cpd-7"), ("task-claimed", "2026-11-20T10:00:00Z", "cpd-8")]
+            .map(|(kind, ts, pane)| json!({ "kind": kind, "ts": ts, "data": { "id": "r-1", "pane": pane } }).to_string() + "\n")
+            .concat();
+        std::fs::write(env.state().join("events.jsonl"), events).unwrap();
+        let session = |name: &str, first: &str| {
+            let path = env.state().join(name);
+            std::fs::write(&path, json!({ "type": "user", "timestamp": first }).to_string() + "\n").unwrap();
+            let path = path.to_string_lossy().to_string();
+            (json!({ "seat": "cpd-7", "ended": first, "transcript": path, "turns": 3 }).to_string() + "\n", path)
+        };
+        let (own_line, own) = session("own.jsonl", "2026-11-17T10:01:00Z");
+        let (later_line, _) = session("later.jsonl", "2026-11-23T10:01:00Z");
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), own_line + &later_line).unwrap();
+        assert_eq!(seat_sessions(&gather(&store, "r-1"), &[]), [own]);
     }
 
     /// `wsp-932`: a barrier check's seat id handed out again, days later, to
@@ -4538,6 +4707,80 @@ mod tests {
         assert_eq!((gaps[1].0, gaps[1].1), (1500, 1990));
         assert!(gaps[1].2.starts_with(REWORK_CAUSE), "{gaps:?}");
         assert_eq!(figures_of(&ph, &SeatReport::default()).between_attempts, 1790);
+    }
+
+    /// A row blocked by its exit at 1000, its seat released at 1010, the ask
+    /// answered and the row reopened at `answered`.
+    fn blocked_by_exit(to: Value, answered: i64) -> Vec<(i64, String, Value)> {
+        vec![
+            ev(110, "task-claimed", json!({"id": "r-1", "pane": "p1"})),
+            ev(112, "session-learned", json!({"id": "r-1", "pane": "p1", "session": "s1"})),
+            ev(999, "message-raised", json!({"id": "m-p", "about": {"task": "r-1"}, "for": to, "from": {"pane": "p1"}, "shape": "question"})),
+            ev(1000, "task-blocked", json!({"id": "r-1", "asks": ["m-p"]})),
+            ev(1010, "task-released", json!({"id": "r-1"})),
+            ev(answered, "message-raised", json!({"id": "m-a", "about": {"task": "r-1"}, "for": null, "from": {"human": true}, "reply_to": "m-p", "shape": "notification"})),
+            ev(answered, "task-reopen", json!({"id": "r-1"})),
+        ]
+    }
+
+    /// The seconds the wall buckets read as blocked.
+    fn blocked_on_the_wall(i: &Inputs, ph: &[Phase]) -> i64 {
+        let f = figures_of(ph, &SeatReport::default());
+        let member = crate::wallbuckets::MemberIn { id: i.id.clone(), blocked: blocked_spans(i, f.end), spans: f.spans, measured: false, ..Default::default() };
+        let w = crate::wallbuckets::group_wall(&[member], None, None).unwrap();
+        w.waits.iter().filter(|((_, c), _)| c.starts_with("blocked")).map(|(_, s)| *s).sum()
+    }
+
+    /// `wsp-918`, compound-003: a member blocked by its exit, its seat released,
+    /// answered an hour later. The hour is the person's step naming the ask (or,
+    /// for a governor's ask, the block naming it), not a release waiting.
+    #[test]
+    fn a_member_blocked_by_exit_and_released_is_blocked_until_its_answer() {
+        for (to, cause) in [(json!("person"), PERSON_STEP_CAUSE), (json!({"seat": "g"}), BLOCKED_CAUSE)] {
+            let mut events = blocked_by_exit(to, 4600);
+            events.push(ev(4700, "task-claimed", json!({"id": "r-1", "pane": "p2"})));
+            events.push(ev(4900, "task-review", json!({"id": "r-1"})));
+            let cycle = vec![(100, "starting r-1 on claude (new)".to_string()), (4690, "starting r-1 on claude (new)".to_string())];
+            let i = Inputs { id: "r-1".into(), events, cycle, ..Default::default() };
+            assert_eq!(blocked_spans(&i, 4900), vec![(1000, 4600)], "the release ends no block");
+            let ph = build(&i);
+            let held: Vec<&Phase> = ph.iter().filter(|p| p.gap && p.waiting_for.as_deref().is_some_and(|w| w.starts_with(cause))).collect();
+            assert_eq!(held.iter().map(|p| (p.start, p.end)).collect::<Vec<_>>(), vec![(1010, 4600)], "{ph:#?}");
+            let why = held[0].waiting_for.as_deref().unwrap();
+            assert!(why.contains("question m-p") && why.contains("answered at"), "{why}");
+            assert!(ph.iter().any(|p| p.start == 4600 && p.waiting_for.as_deref().is_some_and(|w| w.starts_with(PARKED_CAUSE))), "after the answer it waits to be started: {ph:#?}");
+            assert_eq!(blocked_on_the_wall(&i, &ph), 3600);
+        }
+    }
+
+    /// `wsp-918`, wsp-587: a leg row blocked by its exit and answered hours
+    /// later. The stretch is the person's step naming the ask — where the leg's
+    /// seat ended with the leg put back, and where the next leg waited and the
+    /// logs named nothing.
+    #[test]
+    fn a_leg_row_blocked_by_exit_is_the_persons_step_until_its_answer() {
+        let mut events = blocked_by_exit(json!("person"), 20_000);
+        events.push(ev(20_300, "task-review", json!({"id": "r-1"})));
+        let legs = vec![LegIn { name: "finish".into(), ..Default::default() }];
+        let starting = |t: i64| (t, "starting leg finish of r-1".to_string());
+        let reset = Inputs {
+            id: "r-1".into(),
+            events: events.clone(),
+            cycle: vec![starting(100), (1010, "ended p1, which exited".to_string()), starting(20_100)],
+            legs: legs.clone(),
+            leg_panes: vec![(100, "finish".into(), "p1".into())],
+            ..Default::default()
+        };
+        events.push(ev(500, "leg-added", json!({"id": "r-1", "leg": "finish"})));
+        let waiting = Inputs { id: "r-1".into(), events, cycle: vec![starting(20_100)], legs, ..Default::default() };
+        for i in [reset, waiting] {
+            let ph = build(&i);
+            let step: Vec<&Phase> = ph.iter().filter(|p| p.gap && p.waiting_for.as_deref().is_some_and(|w| w.starts_with(PERSON_STEP_CAUSE))).collect();
+            assert_eq!(step.iter().map(|p| (p.start, p.end)).collect::<Vec<_>>(), vec![(1010, 20_000)], "{ph:#?}");
+            assert!(step[0].waiting_for.as_deref().unwrap().contains("question m-p"), "{ph:#?}");
+            assert!(!ph.iter().any(|p| p.start < 20_000 && p.waiting_for.as_deref().is_some_and(|w| w.starts_with("nothing the logs name"))), "{ph:#?}");
+            assert_eq!(blocked_on_the_wall(&i, &ph), 19_000);
+        }
     }
 
     /// wsp-635's 65m (`wsp-645`): a stretch no park explains still names its row.

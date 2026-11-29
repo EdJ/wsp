@@ -773,7 +773,20 @@ pub fn flush_held_tells(
                 let row = held_row(store, &seat);
                 let next = row.as_deref().and_then(|r| store.panes_for_task(r).into_iter().find(|p| *p != seat));
                 settle_key(store, &key, &held.iter().map(|(q, _)| *q).collect::<Vec<_>>());
+                let send_backs = crate::repair::forget_held_send_backs(store, &seat);
                 for (_, text) in &held {
+                    // **A send-back still owed is the row's to carry**
+                    // (`wsp-1056`): its next seat is typed it from there, so it
+                    // is neither offered on nor said back.
+                    let said = crate::cmd_agent::undressed(text).trim_end();
+                    let owed = send_backs.iter().find(|h| {
+                        h.said == said && store.find_task(&h.row).is_some_and(|t| crate::repair::undelivered_reason(&t).is_some())
+                    });
+                    if let Some(h) = owed {
+                        store.log_event("agent-told-settled", json!({ "pane": seat, "how": "dropped", "at": util::epoch_secs() }));
+                        crate::store::log_line(store, &format!("told {seat}: the seat ended with {}'s send-back held — still owed on the row", h.row));
+                        continue;
+                    }
                     if let Some(next) = &next {
                         hold_tell_for(store, next, text, row.as_deref());
                     }
@@ -791,6 +804,7 @@ pub fn flush_held_tells(
                         break;
                     }
                     settle_key(store, &key, &[*seq]);
+                    crate::repair::held_send_back_typed(store, &seat, crate::cmd_agent::undressed(text));
                     store.log_event("agent-told-settled", json!({ "pane": seat, "how": "delivered", "at": util::epoch_secs() }));
                     sent += 1;
                 }
@@ -799,6 +813,26 @@ pub fn flush_held_tells(
         }
     }
     (sent, dropped)
+}
+
+/// `said` has just been typed to `seat` past its held tells (`--anyway`): the
+/// copies of it go, so none is typed twice. A copy that says anything else
+/// stays for the flush.
+pub fn drop_held_typed(store: &Store, seat: &str, said: &str) {
+    let said = said.trim_end();
+    let seqs: Vec<u64> = held_tells(store, seat)
+        .into_iter()
+        .filter(|(_, held)| crate::cmd_agent::undressed(held).trim_end() == said)
+        .map(|(seq, _)| seq)
+        .collect();
+    if seqs.is_empty() {
+        return;
+    }
+    settle_key(store, &held_key(seat), &seqs);
+    for _ in &seqs {
+        store.log_event("agent-told-settled", json!({ "pane": seat, "how": "dropped", "at": util::epoch_secs() }));
+    }
+    crate::repair::held_send_back_typed(store, seat, said);
 }
 
 /// A held tell whose seat ended before it was read, said back to its sender
@@ -2839,6 +2873,58 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         assert_eq!(held_tells(&store, &seat).len(), 2, "a different sentence still queues");
         assert_eq!(tell("rebase onto the trunk", &[("again", "")]), 0);
         assert_eq!(held_tells(&store, &seat).len(), 3, "`--again` queues it anyway");
+    }
+
+    /// `wsp-1056`: a send-back held for a seat is the row's until typed. A seat
+    /// that ends with it leaves it owed there, neither offered on nor said back;
+    /// one that takes it, from the spool or past it, is owed it no longer,
+    /// though the row's log words it otherwise than the sentence typed.
+    #[test]
+    fn a_send_back_held_for_a_seat_that_ends_stays_owed_on_its_row() {
+        use crate::place::State;
+        let env = util::isolated("wake-held-sendback");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        store.save_task(&crate::model::Task::new("wsp-702 a row sent back", "wsp-702")).unwrap();
+        let back = || {
+            let mut t = store.find_task("wsp-702").unwrap();
+            crate::log::note(&store, &mut t, "sent back: the verifier blocked: not held — the whole verdict is under ## Verification").unwrap();
+            crate::repair::note_tell_pending(&store, "wsp-702");
+        };
+        let owed = || crate::repair::undelivered_reason(&store.find_task("wsp-702").unwrap());
+        let said = "wsp sent wsp-702 back: the check is red\nand its output";
+        let held = crate::cmd_agent::dressed("person", "m-1", said, true);
+        let hold = |seat: &str, through: usize| {
+            crate::repair::note_held_send_back(&store, seat, "wsp-702", said, through);
+            hold_tell_for(&store, seat, &held, Some("wsp-702"));
+        };
+        store.set_binding("cpd-2", json!({ "pane": "cpd-2", "task_id": "wsp-702" }));
+        let mut send = |_: &str, _: &str| true;
+
+        back();
+        hold("cpd-1", 1);
+        assert_eq!(flush_held_tells(&store, &|_| Seen::Missing, &mut send), (0, 1));
+        assert!(owed().is_some());
+        assert!(held_tells(&store, "cpd-2").is_empty(), "not offered on beside the row's own retry");
+        assert!(crate::message::raised(&store).is_empty(), "nor said back");
+        assert!(crate::repair::held_send_backs(&store, "cpd-1").is_empty());
+
+        hold("cpd-2", 1);
+        assert_eq!(flush_held_tells(&store, &|_| Seen::Is(State::Idle), &mut send), (1, 0));
+        assert_eq!(owed(), None);
+
+        // Typed past the spool: its copy goes, another tell stays, and one
+        // sent back since the copy was held is still owed.
+        back();
+        hold("cpd-2", 2);
+        hold_tell(&store, "cpd-2", "something else");
+        back();
+        drop_held_typed(&store, "cpd-2", "wsp sent wsp-702 back: other words");
+        assert_eq!(held_tells(&store, "cpd-2").len(), 2);
+        drop_held_typed(&store, "cpd-2", said);
+        assert_eq!(held_tells(&store, "cpd-2").len(), 1, "the other tell is kept");
+        assert_eq!(owed().as_deref(), Some("the verifier blocked: not held — the whole verdict is under ## Verification"));
+        assert!(store.find_task("wsp-702").unwrap().section("Log").unwrap().contains("up to send-back 2"));
     }
 
     /// `wsp-659` item 2: the primary's tell to compounding-698's seat was

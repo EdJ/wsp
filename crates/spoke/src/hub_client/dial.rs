@@ -365,7 +365,7 @@ mod tests {
     use wsp_hub_protocol::{Code, Failure, Outcome, Reply, ReqId};
 
     fn reply(id: u64, text: String) -> Frame {
-        Frame::Reply(Reply { id: ReqId(id), outcome: Outcome::Err(Failure { code: Code::Stale, text, refusal: None }), events: Vec::new() })
+        Frame::Reply(Reply { id: ReqId(id), outcome: Outcome::Err(Failure::new(Code::Stale, text)), events: Vec::new() })
     }
 
     fn line(f: &Frame) -> Vec<u8> {

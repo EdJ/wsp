@@ -34,6 +34,8 @@ pub const READ_ONLY: &[&str] = &[
     "reap",     // `--list`: the manager's seats and jobs (wsp-057; `reap <pid>` is gone)
     "state",    // the contract `State` the files make (wsp-308)
     "whoami",   // who the hub says this process is (wsp-165)
+    "pending",  // the hub messages waiting on the caller, from the records here (wsp-877)
+    "blocks",   // whom the caller blocked and muted, as the hub says (wsp-996)
 ];
 
 /// Verbs that write, or that write for some of their forms.
@@ -41,14 +43,15 @@ pub const READ_ONLY: &[&str] = &[
 pub const ACTIONS: &[&str] = &[
     "add", "decide", "note", "start", "block", "park", "unpark", "review", "reopen", "todo", "mv", "tag", "ref", "prio", "allocate", "next", "edit",
     "rename", "caption", "rm", "archive", "ask", "answer", "yours", "ack", "watch", "verified", "check", "spawn", "despawn",
-    "attend", "claim", "release", "pin", "unpin", "agent", "doctor", "say", "tell", "flag", "reconcile",
+    "attend", "claim", "release", "pin", "unpin", "doctor", "say", "tell", "flag", "reconcile",
     "attempts", "leg", "install", "daemon", "brief", "commit-help", "machine", "migrate", "code", "retro", "packet", "sandbox",
-    "mandate", "cold", "after", "scratch", "artefact", "done", "stuck", "verifications", "panel", "init",
+    "mandate", "cold", "after", "scratch", "artefact", "done", "stuck", "verifications", "panel", "init", "grant", "granted",
     "project", "product", "initiative", "resume", "govern", "view", "kanban", "checkout", "land", "verify", "report", "throttle", "submit", "login", "logout", "publish",
+    "reply", "who", "unblock", "mute", "unmute",
 ];
 
 /// Verbs that write except for the listed sub-verbs.
-pub const MIXED: &[(&str, &[&str])] = &[("worklist", &["ls", "show"]), ("piece", &["show"]), ("hub", &["status"])];
+pub const MIXED: &[(&str, &[&str])] = &[("worklist", &["ls", "show"]), ("piece", &["show"]), ("hub", &["status"]), ("agent", &["status"])];
 
 /// The name the registry lists first for a word (`wl` → `worklist`).
 fn canonical(word: &str) -> &str {

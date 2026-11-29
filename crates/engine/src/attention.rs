@@ -627,6 +627,89 @@ pub fn stand_down(store: &Store) {
     store.set_watch(KEY, rec);
 }
 
+// ── Needs you: a message handed to the person (wsp-880) ─────────────────────
+
+/// What the agent seat queued for its person (`wsp ask queue`), as Needs you
+/// on the person's own wsp lists it: each message received here to
+/// `agent:<user>` at leg `queued` (not yet read) or `shown` (read, not yet
+/// answered), oldest first. Only the receiving end's inbox holds one, so it
+/// is in this user's Needs you and nobody else's: the sender's wsp keeps it
+/// in its sent box, and a seat's `wsp pending` lists the agent's inbox.
+///
+/// Each entry: `id` (the hub's), `for` (`person:<user>`), `from` (the hub's
+/// stamp, `person:jesper` or `agent:jesper`), `sender` (wsp-992's sender line,
+/// `Jesper's agent (agent:jesper)`), `kind`, `leg`, `why` (the agent's line),
+/// `text`, `at`, and the verbs: `reply` answers it as the person, `shown` is
+/// what the app runs once it has drawn it in focus.
+pub fn needs_you(store: &Store) -> Vec<Value> {
+    use crate::cmd_message::{agent_user, hub_box, HubBox, HubFacts};
+    use wsp_store_contract::Leg;
+    let mut out: Vec<(i64, String, Value)> = Vec::new();
+    for (id, rec) in hub_box(store, HubBox::Received) {
+        let f = HubFacts::of(&rec);
+        if agent_user(&rec).is_none() || !matches!(f.leg, Leg::Queued | Leg::Shown) || crate::cmd_message::is_muted(&rec) {
+            continue;
+        }
+        let at = rec.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
+        let entry = needs_you_entry(&id, &rec);
+        out.push((at, id, entry));
+    }
+    out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    out.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// One entry of [`needs_you`]: the received record `rec` of the hub's message `id`.
+pub fn needs_you_entry(id: &str, rec: &Value) -> Value {
+    use crate::cmd_message::{agent_user, record_sender, HubFacts};
+    let f = HubFacts::of(rec);
+    let from = record_sender(rec);
+    let at = rec.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
+    json!({
+        "id": id, "for": format!("person:{}", agent_user(rec).unwrap_or_default()),
+        "from": crate::sender::id(&from), "sender": crate::sender::line(&from),
+        "kind": serde_json::to_value(f.kind).unwrap_or_default(), "leg": serde_json::to_value(f.leg).unwrap_or_default(),
+        "why": f.why, "text": rec.get("text").and_then(|t| t.as_str()).unwrap_or_default(), "at": util::iso_at(at),
+        "reply": format!("wsp reply {id} -"), "shown": format!("wsp ask shown {id}"),
+    })
+}
+
+/// The line Needs you shows for one of [`needs_you`]'s entries: who it is
+/// from (the sender line), the agent's line on why, and the verb.
+pub fn needs_you_line(entry: &Value) -> String {
+    let s = |k: &str| entry[k].as_str().unwrap_or_default().to_string();
+    let verb = match s("kind").as_str() {
+        "ask" => "asks",
+        _ => "says",
+    };
+    let why = match entry["why"].as_str() {
+        Some(w) => format!(" · your agent: {}", crate::cmd_message::quoted(w)),
+        None => String::new(),
+    };
+    format!("{} {verb} {}{why} · `{}` answers it as you", s("sender"), crate::cmd_message::quoted(s("text").trim_end()), s("reply"))
+}
+
+/// The fields an entry of [`needs_you`] carries on its ask in the local API
+/// (the mirror's `hub:<id>`), as an open question for the person carries
+/// them ([`crate::classify`]): `attention` = `needs-you`, `attention_text`
+/// ([`needs_you_line`]), and `action`, **Reply** (`wsp reply <id> <sentence>`).
+pub fn needs_you_fields(entry: &Value) -> Vec<(&'static str, String)> {
+    use crate::classify::{Action, Attention, Button, Kind as Attn, Sentence};
+    let args = vec![entry["id"].as_str().unwrap_or_default().to_string()];
+    let reply = Button {
+        label: "Reply".into(),
+        verb: "reply".into(),
+        args: args.clone(),
+        sentence: Sentence::Needed,
+        prefix: None,
+        stdin: None,
+        each: Vec::new(),
+        confirm: false,
+        then: Vec::new(),
+    };
+    let action = Action { verb: "reply".into(), args, sentence: Sentence::Needed, buttons: vec![reply], items: Vec::new(), open: 0 };
+    Attention { kind: Attn::NeedsYou, text: needs_you_line(entry), waiting_on: Vec::new(), due: None, action: Some(action) }.fields()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

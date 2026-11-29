@@ -140,6 +140,44 @@ a member that did not hold still holds the barrier. A `manual` group whose stop
 states a default, and is not the last, gets a check agent even where the stop
 names the person.
 
+## A step only the person can do (wsp-920)
+
+A run, a click, an install: a step, not a decision.
+
+**At planning.** A step only the person can do is its own row, in a `--agent
+manual` group closing the list, never part of a row a seat works. Where other
+work needs the step done first, cut the list there (wsp-091): the first list
+ends at the person's step, and the second waits on it (`wsp worklist after`) and
+is started once the step is done.
+
+**At a member's exit.** The step is owed, not asked: a `person:` ask is a
+decision and holds the row until it is answered. The member does the seat's own
+work, writes the step as `owed:` `- person: <step>` and drops the ask. The row
+goes to review, wsp logs the step and tells the governor it belongs to the
+list's closing person row, and the step is its own closing row.
+
+**A denied verb, allowed to one seat (wsp-615).** `wsp mv` is on the person's
+deny list, so every agent seat is refused it. The person may allow it, once and
+ahead of time, to one lead or custodian seat: from a shell of their own,
+`wsp grant mv primary`, or `wsp grant mv <project|list>`. A member whose row
+needs a move then asks that seat, not the person
+(`wsp tell primary -` or `wsp tell governor:<scope> -`), and that seat runs
+`wsp granted mv …`. Nobody else acts, so the row does not wait for the person.
+With no allowance, the member asks the person as before.
+
+- The allowance names the slot, not a pane: a rotation or a respawn keeps it. It
+  stands until `wsp grant mv --end`, or until another slot is named, which
+  replaces it.
+- An empty slot runs nothing. Name a slot that is kept seated, such as the
+  primary or a project's custodian; a list's slot ends with its list.
+- A seat started before `wsp install` wrote the new primary and governor settings
+  does not have the allow rule yet.
+- Every other seat is refused, and each call is logged on the row moved.
+- wsp reads the seat from its own records. It refuses a grant from a seat or an
+  agent's process, which guards against habit and not against a process that edits
+  its environment or takes the slot with `wsp govern`. To have Claude Code refuse
+  the grant too, add `Bash(wsp grant:*)` to your deny list.
+
 ## A done-when that waits on another list's run (wsp-870)
 
 An item such as "the next check of <row> ends with no exit 143" is shown by
@@ -182,3 +220,27 @@ then tells the governor to install at once (the standing approval of
 2026-11-24) and to have the barrier checked again: `wsp worklist park <list>
 "…"`, then `wsp worklist resume <list>`. The fresh check re-reads the figure.
 `go` is not used for it, since it passes the barrier unchecked.
+
+## A figure that needs a day (wsp-617)
+
+A figure taken over a span of time (a day of calls on the installed trunk, a
+week of incidents, a fortnight) is not waited out by a stop or a hold.
+m1-agent-manager stood 61 minutes, 46 % of its wall, at a stop for the install
+and a day, and then went on without the day; m3-agent-manager did the same.
+Jesper's pick (2026-11-20): an interim read plus a follow-up row.
+
+**At planning.**
+
+- No stop before the measure asks for the span. It asks at most for what can be
+  read as soon as the trunk is installed.
+- The measure row reads the window there is since the install and calls the
+  result interim: the window's start and length beside each figure, each one met,
+  missed or owed for want of window.
+- The figures over the whole span are a follow-up row, filed with the plan and in
+  no list that waits for it. Its overview names the install the span counts from
+  and the earliest time it is due, and it is parked until then (`wsp park <row>
+  "due <when>, a day after <the install>"`).
+
+This stands until `wsp measure` (wsp-778) is built. A measure is then declared,
+sampled while no seat is held, and `wsp measure report` is the interim read.
+

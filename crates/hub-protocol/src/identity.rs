@@ -3,11 +3,18 @@
 //! (`verb`, `args`, and the request's `key`), spelled exactly as the
 //! contract's `Command` spells the same seven verbs; the hub's identity machine
 //! decides them, and they are the only commands a hub runs. `hub.user.admin`
-//! came after the first six: a hub older than it decodes it as an unknown
-//! verb and answers it `unsupported`.
+//! came after the first six, and an admin's two safeguards
+//! (`hub.user.messaging`, `hub.messages.purge`; wsp-991) after it: a hub older
+//! than one decodes it as an unknown verb and answers it `unsupported`.
+//!
+//! The safeguards are an admin's alone (anyone else is `forbidden`), and each
+//! is a hub event, kept for the hub's `event_days`: `hub.user.messaging_set`
+//! and `hub.messages.purged` (the contract's `EventKind`). Cutting a person
+//! off entirely is what it was: `hub.user.revoke`, `hub.token.revoke` and
+//! `hub.member.set`.
 
 use serde::{Deserialize, Serialize};
-use wsp_store_contract::{SharedName, TokenId, UserName};
+use wsp_store_contract::{At, SharedName, TokenId, UserName};
 
 /// The identity commands, as [`IdentityCommand`] names them on the wire.
 pub const COMMAND_VERBS: &[&str] = &[
@@ -18,6 +25,8 @@ pub const COMMAND_VERBS: &[&str] = &[
     "hub.workspace.add",
     "hub.member.set",
     "hub.user.admin",
+    "hub.user.messaging",
+    "hub.messages.purge",
 ];
 
 /// One identity command, tagged by `verb`, with its `args`.
@@ -55,6 +64,25 @@ pub enum IdentityCommand {
     /// included) is `illegal`.
     #[serde(rename = "hub.user.admin")]
     HubUserAdmin { name: UserName, admin: bool },
+    /// Stop a user's sends (`suspended: true`), until `until` on the hub's
+    /// clock where it is said, else until an admin restarts them
+    /// (`suspended: false`, no `until`). It stops `msg.send` and nothing
+    /// else: the user's rows, leases, reads and other verbs are untouched,
+    /// and so are messages already queued. A suspended user's send is
+    /// refused `forbidden`, the text saying messaging is suspended and until
+    /// when. Setting what is, is an empty decision; `until` with
+    /// `suspended: false`, or not in the future, is `invalid`.
+    #[serde(rename = "hub.user.messaging")]
+    HubUserMessaging {
+        user: UserName,
+        suspended: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<At>,
+    },
+    /// Drop the messages `user` sent that no receiver has taken yet, from
+    /// every receiver's queue. A report's copy of a message is kept.
+    #[serde(rename = "hub.messages.purge")]
+    HubMessagesPurge { user: UserName },
 }
 
 impl IdentityCommand {
@@ -68,6 +96,8 @@ impl IdentityCommand {
             IdentityCommand::HubWorkspaceAdd { .. } => "hub.workspace.add",
             IdentityCommand::HubMemberSet { .. } => "hub.member.set",
             IdentityCommand::HubUserAdmin { .. } => "hub.user.admin",
+            IdentityCommand::HubUserMessaging { .. } => "hub.user.messaging",
+            IdentityCommand::HubMessagesPurge { .. } => "hub.messages.purge",
         }
     }
 }

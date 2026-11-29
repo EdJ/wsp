@@ -678,10 +678,10 @@ pub fn plan(store: &Store, t: &Task, tg: &Target, at: Option<&str>) -> Plan {
         }
     }
     let rules = project_steps(store, t);
-    // The changed paths are read for the help snapshot too (`wsp-564`), so a
-    // repository that carries `fixtures/help.txt` always has them.
+    // The changed paths are read for the built-in rules too (`wsp-564`), so a
+    // repository that keeps one of their files always has them.
     let at_sha = |path: &str| git(&tg.repo, &["show", &format!("{}:{path}", tg.sha)]);
-    let wants_paths = rules.iter().any(|s| s.of == Of::Rule && !s.barrier && !s.end) || [HELP_FIXTURE, LAYERING_FILE, READONLY_FILE].iter().any(|f| at_sha(f).is_some());
+    let wants_paths = rules.iter().any(|s| s.of == Of::Rule && !s.barrier && !s.end) || [HELP_FIXTURE, VIEW_TEST_FILE, LAYERING_FILE, READONLY_FILE].iter().any(|f| at_sha(f).is_some());
     // A broad `cargo test` step is narrowed by what changed (`wsp-433`), so
     // the paths are read for one too.
     let narrowable = |c: &str| c.trim_start().starts_with("cargo test") || c.trim_start().starts_with("cargo nextest run");
@@ -816,6 +816,62 @@ pub fn help_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> O
     })
 }
 
+/// The test that holds the `--json` projections to `tests/fixtures/view/`.
+pub const VIEW_TEST_FILE: &str = "tests/view_golden.rs";
+/// The test that holds `wsp-view` over `State` to the same bytes (`wsp-1050`).
+pub const VIEW_STATE_FILE: &str = "tests/view_state.rs";
+pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden --test view_state";
+
+/// The paths that can move what [`VIEW_TEST_FILE`] records. Coarse on purpose:
+/// whole source directories, not the files that read for a projection. A list
+/// traced by hand twice missed one, and a run too many costs about 10s where a
+/// run too few lands a stale recording. So most of what these catch renders
+/// nothing, and none of that is costly enough to carve out.
+pub const VIEW_GLOBS: &[&str] = &[
+    "src/**",
+    "crates/engine/src/**",
+    "crates/view/**",
+    // The seats and machines of `wip` and `machine ls`, the records `ls` and
+    // `show` print, and `throttle`.
+    "crates/seats/src/**",
+    "crates/store/src/**",
+    "crates/trees/src/**",
+    // The record, and the seeded store it is taken from.
+    "tests/fixtures/view/**",
+    "tests/view_seed/**",
+    VIEW_TEST_FILE,
+    VIEW_STATE_FILE,
+];
+
+/// The one source left out (`wsp-1047`): most rows of the engine touch it. It
+/// gathers what `ls` and `show` print, so a change there alone that moves
+/// their bytes is not caught by this rule.
+pub const VIEW_UNWATCHED: &str = "crates/engine/src/cmd_task.rs";
+
+/// The two view snapshot tests, when a path the landing changed is under
+/// [`VIEW_GLOBS`], other than [`VIEW_UNWATCHED`], and the repository keeps the
+/// first (`wsp-1047`). Two rows added a `--json` key and landed with the recorded
+/// bytes stale: their checks ran their own modules' tests, and nothing ran this
+/// one until an install's full verify.
+///
+/// `read` gives a path's content at the commit under check.
+pub fn view_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> Option<Step> {
+    read(VIEW_TEST_FILE)?;
+    let on: Vec<String> = changed.iter().filter(|p| *p != VIEW_UNWATCHED && VIEW_GLOBS.iter().any(|g| captures(g, p).is_some())).cloned().collect();
+    if on.is_empty() {
+        return None;
+    }
+    Some(Step {
+        name: "view golden".into(),
+        command: VIEW_COMMAND.into(),
+        limit: Duration::from_secs(20 * 60),
+        of: Of::Rule,
+        on,
+        barrier: false,
+        end: false,
+    })
+}
+
 /// The layering test a repository keeps, and the readonly classification.
 pub const LAYERING_FILE: &str = "tests/layering.rs";
 pub const LAYERING_COMMAND: &str = "cargo test --test layering";
@@ -828,7 +884,8 @@ fn adds_module_or_verb(path: &str, content: &str) -> bool {
     path.ends_with(".rs") && (matches!(path, "src/main.rs" | "src/registry.rs" | "src/verbs.rs") || content.contains("const VERBS"))
 }
 
-/// The layering and readonly tests, when a path the landing changed can add a
+/// The help and view snapshot tests ([`help_step`], [`view_step`]), and the
+/// layering and readonly tests, when a path the landing changed can add a
 /// module or a verb (`wsp-569`). Both ran only at the group's barrier, which
 /// stops at the first failure and holds the whole group; a row that adds a
 /// module (an upward `use`) or a verb (unclassified in `src/readonly.rs`) finds
@@ -837,7 +894,7 @@ fn adds_module_or_verb(path: &str, content: &str) -> bool {
 ///
 /// `read` gives a path's content at the commit under check.
 pub fn structure_steps(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> Vec<Step> {
-    let mut out: Vec<Step> = help_step(read, changed).into_iter().collect();
+    let mut out: Vec<Step> = help_step(read, changed).into_iter().chain(view_step(read, changed)).collect();
     let on: Vec<String> = changed.iter().filter(|p| adds_module_or_verb(p, &read(p).unwrap_or_default())).cloned().collect();
     if on.is_empty() {
         return out;
@@ -882,7 +939,7 @@ pub enum AtReview {
 /// verifier's and the barrier's runs are left to find it.
 pub const REVIEW_RULE_LIMIT: Duration = Duration::from_secs(4 * 60);
 
-/// The rule-derived steps (help, layering, readonly) the diff from `base` to
+/// The rule-derived steps (help, view golden, layering, readonly) the diff from `base` to
 /// `sha` in `repo` calls for: the same [`structure_steps`] and
 /// [`layering_step`] a landing's check plans, and no rule of its own.
 pub fn rule_steps_at(repo: &Path, base: &str, sha: &str) -> Vec<Step> {
@@ -1563,6 +1620,41 @@ pub fn key_text(key: &JobKey) -> String {
     format!("{}/{}/{}", key.row.0, key.attempt, key.job)
 }
 
+// ---- wsp's own stops --------------------------------------------------------
+
+/// Where the stops of row `id`'s tree are recorded, a `<ms> <pids>` line each.
+fn stops_file(store: &Store, id: &str) -> PathBuf {
+    store.state_file("checks").join(format!("{id}.stopped"))
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// Record that wsp is about to stop `pids` in row `id`'s tree. Written before
+/// the signal: the check they end settles before the stop's own line is said.
+pub fn note_tree_stop(store: &Store, id: &str, pids: &[u32]) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(store.state_file("checks"));
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(stops_file(store, id)) {
+        let _ = writeln!(f, "{} {}", now_ms(), pids.join(" "));
+    }
+}
+
+/// The pids wsp stopped in row `id`'s tree within the last `during`.
+fn stopped_during(store: &Store, id: &str, during: Duration) -> Option<String> {
+    let since = now_ms().saturating_sub(during.as_millis());
+    let said = std::fs::read_to_string(stops_file(store, id)).ok()?;
+    let pids: Vec<&str> = said
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(at, _)| at.parse::<u128>().is_ok_and(|at| at >= since))
+        .map(|(_, pids)| pids)
+        .collect();
+    (!pids.is_empty()).then(|| pids.join(" "))
+}
+
 // ---- running ----------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1585,6 +1677,11 @@ pub enum Done {
     /// "limit too tight" is, and not a failed step: the row is not sent back for
     /// it. The path that was missing.
     TreeMissing(String),
+    /// Red in a run during which wsp stopped processes in the row's tree
+    /// ([`note_tree_stop`], `wsp-1051`): the stop may be what ended it, so it
+    /// is not judged. The red as it read, and the pids stopped. Set when the
+    /// run is settled, never by a run.
+    Stopped(String),
     /// An earlier step failed, so this one was not run.
     Skipped,
     /// Red, and every failure in its output is a known trunk red
@@ -2690,6 +2787,7 @@ pub fn why_failed(r: &Ran) -> String {
         Done::NoTests(why) => why.clone(),
         Done::Hung(pids) => format!("hung (no output, no CPU) — pids {}", pids.lines().filter_map(|l| l.split_whitespace().next()).collect::<Vec<_>>().join(" ")),
         Done::TreeMissing(path) => format!("tree missing: {path}"),
+        Done::Stopped(why) => why.clone(),
         _ => String::new(),
     }
 }
@@ -2727,12 +2825,13 @@ pub fn account(ran: &[Ran]) -> String {
                 let twice = if first.is_some() { " both times" } else { "" };
                 ("✗", format!("{}s · {}{twice}", secs(r.took), why_failed(r)))
             }
+            (Done::Stopped(_), _) => ("?", format!("{}s · stopped, not judged: {}", secs(r.took), why_failed(r))),
             (Done::Skipped, _) => ("–", "skipped".to_string()),
             (Done::HeldOver(what), _) => ("✓", format!("{}s · red only on the trunk red {what}, held over until that row lands", secs(r.took))),
         };
         let via = r.via.map(|v| format!(" · by {v}")).unwrap_or_default();
         out.push(format!("{mark} {} · {}{via} · {rest} · {}", r.step.name, r.step.command.lines().next().unwrap_or_default(), why_in(&r.step)));
-        if r.done.is_red() || matches!(r.done, Done::TreeMissing(_)) {
+        if r.done.is_red() || matches!(r.done, Done::TreeMissing(_) | Done::Stopped(_)) {
             out.extend(r.tail.lines().map(|l| format!("  | {l}")));
         } else if let Some((_, tail)) = &r.first {
             out.extend(tail.lines().map(|l| format!("  ~ {l}")));
@@ -2848,6 +2947,9 @@ pub enum Settled {
     /// A step's tree was not there (`wsp-067`): an environment fault, not a
     /// verdict. The row stays where it is and the gate runs the check again.
     TreeMissing,
+    /// wsp stopped processes in the row's tree during a red run (`wsp-1051`):
+    /// not a verdict. The row stays where it is and the gate runs it again.
+    Stopped,
     /// The row or its entry is gone.
     Lost,
 }
@@ -2903,9 +3005,23 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
         Done::TreeMissing(path) => Some(path.clone()),
         _ => None,
     });
+    // `wsp-1051`: a red in a run that wsp's own tree stop reached into is the
+    // stop's as far as anyone can tell, so it is run again and not judged.
+    let stop = stopped_during(store, id, took).filter(|_| ran.iter().any(|r| r.done.is_red()));
+    let judged: Vec<Ran> = ran
+        .iter()
+        .map(|r| match (&stop, &r.done) {
+            (Some(pids), Done::Failed { .. }) => {
+                Ran { done: Done::Stopped(format!("{} while wsp stopped this tree's processes (TERM {pids})", why_failed(r))), ..r.clone() }
+            }
+            _ => r.clone(),
+        })
+        .collect();
+    let ran = &judged[..];
+    let stopped = ran.iter().any(|r| matches!(r.done, Done::Stopped(_)));
     let state = if passed(ran) {
         RunState::Passed
-    } else if busy.is_some() || missing.is_some() {
+    } else if busy.is_some() || missing.is_some() || stopped {
         RunState::Waiting
     } else {
         RunState::Failed
@@ -2941,6 +3057,10 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
             t.updated = util::now_iso();
             t.log(&format!("wsp: check tree missing: {path} — an environment fault, not the work; the row stays where it is and the check runs again"));
             out = Settled::TreeMissing;
+        } else if stopped {
+            t.updated = util::now_iso();
+            t.log("wsp: check stopped by wsp's own tree stop, not judged — the row stays where it is and the check runs again");
+            out = Settled::Stopped;
         } else if state == RunState::Waiting {
             t.updated = util::now_iso();
             t.log(&format!("wsp: check {WAITING}{} — the row stays where it is", busy.as_deref().unwrap_or_default()));
@@ -3179,6 +3299,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
                 Done::Passed => (p.green("✓"), String::new()),
                 Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
                 Done::TreeMissing(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
+                Done::Stopped(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
                 Done::Skipped => (p.dim("–"), " · skipped".to_string()),
                 Done::HeldOver(what) => (p.green("✓"), format!(" · held over the trunk red {what}")),
             };
@@ -3202,7 +3323,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
             serde_json::json!({ "task": t.id, "commit": tg.sha, "passed": ok, "took": took.as_secs(), "reused": tally(&ran).0, "ran": tally(&ran).1, "steps": account(&ran) })
         );
     } else if !auto {
-        if !ok {
+        if !ok && settled != Settled::Stopped {
             let skip = if matches!(settled, Settled::Malformed | Settled::TreeMissing) { 0 } else { 2 };
             for l in owed(&ran, &tg.sha).lines().skip(skip) {
                 println!("    {}", p.dim(l));
@@ -3211,6 +3332,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
         let tail = match (&settled, record) {
             (Settled::SentBack, _) => format!(" · {} is back at doing with this as what is owed", t.id),
             (Settled::Waiting, _) => format!(" · timed out under load, rerunning once the load falls; {} stays where it is", t.id),
+            (Settled::Stopped, _) => format!(" · stopped by wsp's own tree stop, not judged; {} stays where it is and the check runs again", t.id),
             (Settled::TreeMissing, _) => format!(" · a tree was missing, not a failure; {} stays where it is", t.id),
             (_, false) => " · nothing written on the row".to_string(),
             _ => String::new(),
@@ -3637,7 +3759,7 @@ fn barrier(store: &Store, args: &Args, project: &str) -> i32 {
         let (mark, tail) = match &r.done {
             Done::Passed => (p.green("✓"), String::new()),
             Done::Failed { .. } | Done::Malformed(_) | Done::Hung(_) | Done::NoTests(_) => (p.red("✗"), format!(" · {}", why_failed(r))),
-            Done::TreeMissing(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
+            Done::TreeMissing(_) | Done::Stopped(_) => (p.dim("?"), format!(" · {}", why_failed(r))),
             Done::Skipped => (p.dim("–"), " · skipped".to_string()),
             Done::HeldOver(what) => (p.green("✓"), format!(" · held over the trunk red {what}")),
         };
@@ -4138,7 +4260,8 @@ pub fn gate(store: &Store, member: &Task) -> Gate {
     let same = |read: &Option<String>| read.as_deref().is_some_and(|x| v::same_commit(x, &sha));
     let mine = v::runs(member).into_iter().rev().find(|r| same(&r.read));
     if mine.as_ref().is_some_and(|r| r.state == RunState::Waiting) {
-        // Timed out under load: owed a rerun, and the rerun waits for the load.
+        // Timed out under load, a tree missing or stopped by wsp: owed a
+        // rerun, and the rerun waits for the load.
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         if !crate::throttle::load1().is_none_or(|l| crate::throttle::load_released(l, cores)) {
             return Gate::Wait;
@@ -4725,6 +4848,50 @@ mod tests {
         assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Review, "not sent back");
     }
 
+    /// `wsp-1051`: a step wsp's own tree stop TERMs (and TERMed again on its
+    /// second run) is recorded as stopped, owed a rerun, and the row is not
+    /// sent back. A red with no stop during its run still sends it back.
+    #[test]
+    fn a_step_wsps_tree_stop_terms_is_recorded_as_stopped_and_the_row_is_not_sent_back() {
+        let (_env, store, sha) = world("tree-stop", "- s: true", "exit 0\n");
+        let (dir, log) = scratch_log("tree-stop");
+        let pid_file = dir.join("step.pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let at_pid = pid_file.display();
+        let step = sh(&format!("if [ -f '{at_pid}' ]; then kill -TERM $$; fi; echo $$ > '{at_pid}.tmp' && mv '{at_pid}.tmp' '{at_pid}'; exec sleep 30"), 60);
+        let at = begin(&store, "pj-001", &sha, 3600, false).unwrap();
+        let started = Instant::now();
+        let run = {
+            let (dir, log) = (dir.clone(), log.clone());
+            std::thread::spawn(move || run_again(&dir, &step, &log, None, &Runner::Inproc))
+        };
+        let pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "the step never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let looked = std::cell::Cell::new(false);
+        crate::ending::stop_tree(&store, "despawn of cpd-1", &|| {
+            let left = crate::check_tree::Left { row: "pj-001".into(), tree: dir.display().to_string(), pids: vec![pid], spared: Vec::new() };
+            (!looked.replace(true)).then_some(left)
+        });
+        let ran = run.join().unwrap();
+        assert!(ran.done.is_red(), "the run itself reads red: {:?}", ran.done);
+        assert_eq!(settle(&store, "pj-001", &at, std::slice::from_ref(&ran), started.elapsed()), Settled::Stopped);
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(t.status(), Status::Review, "not sent back");
+        let entry = &v::runs(&t)[0];
+        assert_eq!(entry.state, RunState::Waiting, "owed a rerun, not a verdict");
+        assert!(entry.text.contains("stopped, not judged") && entry.text.contains(&format!("TERM {pid}")), "{}", entry.text);
+        assert!(!t.section("Log").unwrap().contains("sent back"));
+
+        std::thread::sleep(Duration::from_millis(20));
+        let at = begin(&store, "pj-001", &sha, 3600, false).expect("the rerun may start");
+        assert_eq!(settle(&store, "pj-001", &at, &[ran], Duration::ZERO), Settled::SentBack, "the stop was before this run");
+    }
+
     /// The same step declared at 1s, with a run of 3s after the build, is past
     /// twice its limit: the row is sent back, and the build is not counted.
     #[test]
@@ -4989,7 +5156,7 @@ mod tests {
     /// A row's own tree, made by wsp, with one commit of the member's on it.
     fn member_world(name: &str) -> (util::Isolated, Store, PathBuf) {
         let (env, store, _) = world(name, "- x: true", "exit 0\n");
-        let tree = PathBuf::from(crate::cmd_checkout::tree_for(&env.path("repo").display().to_string(), "pj-001").unwrap());
+        let tree = PathBuf::from(crate::cmd_checkout::tree_for(&store, &env.path("repo").display().to_string(), "pj-001").unwrap());
         std::fs::write(tree.join("mine"), "1\n").unwrap();
         git_run(&tree, &["add", "mine"]);
         git_run(&tree, &["commit", "--quiet", "-m", "pj-001: mine"]);
@@ -5897,6 +6064,28 @@ exit 101
         // The snapshot updated beside it: the step still runs, and its test passes.
         let both = commit_files(&repo, &[("src/cmd_new.rs", "pub const VERBS: &[crate::verbs::Verb] = &[];\n// more\n"), (HELP_FIXTURE, "help 2\n")]);
         assert!(names(&at(&both)).iter().any(|s| s.name == "help"));
+    }
+
+    #[test]
+    fn a_source_in_the_diff_adds_the_view_golden_test_and_cmd_task_alone_does_not() {
+        let (env, store, _) = world("view-step", "- ok: true", "exit 0\n");
+        let repo = env.path("repo");
+        let t = store.find_task("pj-001").unwrap();
+        let kept = commit_files(&repo, &[(VIEW_TEST_FILE, "// view\n")]);
+        let commands = |base: &str, sha: &str| {
+            let tg = Target { since: Some(base.to_string()), ..target(&store, &t, Some(sha)).unwrap() };
+            plan(&store, &t, &tg, Some(sha)).steps.into_iter().map(|s| s.command).collect::<Vec<_>>()
+        };
+        let mut at = kept;
+        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/after.rs", true), ("crates/engine/src/history.rs", true), ("crates/seats/src/cmd_machine.rs", true), ("crates/store/src/model.rs", true), ("crates/trees/src/throttle.rs", true), ("tests/fixtures/view/yours.json", true), (VIEW_STATE_FILE, true), ("docs/notes.md", false), ("crates/engine/src/cmd_task.rs", false)] {
+            let sha = commit_files(&repo, &[(path, "// changed\n")]);
+            let steps = commands(&at, &sha);
+            assert_eq!(steps.iter().any(|c| c == VIEW_COMMAND), runs, "{path}: {steps:?}");
+            assert_eq!(rule_steps_at(&repo, &at, &sha).iter().any(|s| s.command == VIEW_COMMAND), runs, "{path} at review");
+            at = sha;
+        }
+        // A repository without the test: not its business.
+        assert!(view_step(&|_| None, &["src/spend.rs".to_string()]).is_none());
     }
 
     #[test]

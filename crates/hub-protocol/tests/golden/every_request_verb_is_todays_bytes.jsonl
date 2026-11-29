@@ -42,3 +42,17 @@
 {"type":"request","v":1,"id":42,"by":"person:ann","verb":"msg.leg","args":{"id":"hm-1","leg":"shown"}}
 {"type":"request","v":1,"id":43,"by":"person:ann","verb":"msg.list","args":{"box":"sent","leg":"answered","after":"hm-1"}}
 {"type":"request","v":1,"id":44,"by":"person:ann","verb":"msg.list","args":{"box":"received"}}
+{"type":"request","v":1,"id":45,"by":"person:ann","verb":"msg.block","args":{"user":"bo","on":true}}
+{"type":"request","v":1,"id":46,"by":"person:ann","verb":"msg.block","args":{"user":"bo","on":false}}
+{"type":"request","v":1,"id":47,"by":"person:ann","verb":"msg.mute","args":{"user":"bo","on":true}}
+{"type":"request","v":1,"id":48,"by":"person:ann","verb":"msg.blocks","args":{}}
+{"type":"request","v":1,"id":49,"by":"person:ann","verb":"msg.report","args":{"id":"hm-1","why":"keeps asking after I said no"}}
+{"type":"request","v":1,"id":50,"by":"person:ann","verb":"agent.usage","args":{"turns":1,"spend_micros":41250}}
+{"type":"request","v":1,"id":51,"by":"person:ann","verb":"agent.usage.read","args":{}}
+{"type":"request","v":1,"id":52,"by":"person:ann","verb":"hub.reports","args":{}}
+{"type":"request","v":1,"id":53,"by":"person:ann","verb":"hub.reports","args":{"after":"hr-3"}}
+{"type":"request","v":1,"id":54,"key":"k-54","by":"person:ann","verb":"hub.user.messaging","args":{"user":"bo","suspended":true,"until":1800086400000}}
+{"type":"request","v":1,"id":55,"key":"k-55","by":"person:ann","verb":"hub.user.messaging","args":{"user":"bo","suspended":true}}
+{"type":"request","v":1,"id":56,"key":"k-56","by":"person:ann","verb":"hub.user.messaging","args":{"user":"bo","suspended":false}}
+{"type":"request","v":1,"id":57,"key":"k-57","by":"person:ann","verb":"hub.messages.purge","args":{"user":"bo"}}
+{"type":"request","v":1,"id":58,"by":"person:ann","verb":"hub.stats","args":{}}

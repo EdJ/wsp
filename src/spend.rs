@@ -13,14 +13,22 @@
 //! row's attempts (claims and legs), first one wins. Seat ids are handed out
 //! again, so an entry holds the session [`Sessions::reading`] reads for it, not
 //! every line of its id (`wsp-932`). A row is in the first list that holds it;
-//! its project is its own, else its list's home. A line no entry reads is
-//! `unplaced`. Only the passes and attempts of rows written since the window
-//! opened are asked after.
+//! its project is its own, else its list's home. Rows are read live and
+//! archived. A session is `unplaced` when no entry reads its line, or the one
+//! that does names no project; the report counts each. Only the passes and
+//! attempts of rows written since the window opened are asked after.
+//!
+//! **A session two rows shared on one seat**, whose line names no transcript,
+//! is read for neither (`wsp-1030`: no line says which part is whose). The seat
+//! still held it, so after every entry that reads one, it is placed on the
+//! later claim, the one it ended in (`wsp-1039`). That places the session; each
+//! attempt's figures stay its own claim's.
 //!
 //! **A landed row** is one with a verifier's `holds` decided in the 30 days;
 //! the cost per landed row is the 30 days' cost over them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -63,6 +71,20 @@ fn session_key(seat: &str, ended: i64) -> String {
     format!("{seat}@{ended}")
 }
 
+/// A row's claim or leg: where it sat, since when, and where the row is.
+struct Claim {
+    pane: String,
+    opened: i64,
+    row: String,
+    place: Place,
+}
+
+/// Whether a ledger line names a transcript that says when its session began.
+fn names_a_transcript(line: &Value) -> bool {
+    let named = ["transcript", "session_id"].iter().find_map(|k| line[*k].as_str().filter(|v| !v.is_empty()));
+    named.and_then(crate::timeline::first_act).is_some()
+}
+
 /// The sessions the store's entries have placed so far.
 struct Placer {
     sessions: Sessions,
@@ -83,6 +105,28 @@ impl Placer {
         let Some(ended) = self.sessions.reading(pane, opened).and_then(|r| r["ended"].as_str().map(util::epoch_of)) else { return };
         self.out.entry(session_key(pane, ended)).or_insert_with(place);
     }
+
+    /// Place each session two rows shared: the first line of the seat since the
+    /// earlier row's claim, ended after the later one's, naming no transcript.
+    /// The latest claim is asked first, so it holds a session more rows shared.
+    fn put_shared(&mut self, state: &Path, mut claims: Vec<Claim>) {
+        claims.sort_by_key(|c| Reverse(c.opened));
+        for (i, c) in claims.iter().enumerate() {
+            if self.latest.get(&c.pane).is_none_or(|t| *t < c.opened) {
+                continue;
+            }
+            let Some(before) = claims[i + 1..].iter().find(|b| b.pane == c.pane && b.row != c.row && b.opened < c.opened) else { continue };
+            let first = crate::cmd_burn::ledger_lines(state, &c.pane)
+                .into_iter()
+                .map(|l| (l["ended"].as_str().map_or(0, util::epoch_of), l))
+                .filter(|l| l.0 >= before.opened)
+                .min_by_key(|l| l.0);
+            let Some((ended, line)) = first else { continue };
+            if ended >= c.opened && !names_a_transcript(&line) {
+                self.out.entry(session_key(&c.pane, ended)).or_insert_with(|| c.place.clone());
+            }
+        }
+    }
 }
 
 /// The place of every session of `lines` an entry reads, by [`session_key`]
@@ -90,9 +134,13 @@ impl Placer {
 /// after `since`.
 fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>, usize) {
     let heads = store.task_heads();
+    // A row filed away since its seat ran is placed as it was when live.
+    let archived = store.archived_tasks();
     let lists = store.worklists();
     let index = crate::resolve::Index::new(store.projects());
-    let project_of: HashMap<&str, &Option<String>> = heads.iter().map(|h| (h.id.as_str(), &h.project)).collect();
+    // Live last: a live row answers for its id before an archived one.
+    let project_of: HashMap<&str, &Option<String>> =
+        archived.iter().map(|t| (t.id.as_str(), &t.project)).chain(heads.iter().map(|h| (h.id.as_str(), &h.project))).collect();
     let home: HashMap<String, Option<String>> = lists
         .iter()
         .map(|w| (w.id.clone(), crate::worklist::home_with(w, &index, |id| project_of.get(id).map(|p| (*p).clone())).map(|h| h.project)))
@@ -130,20 +178,26 @@ fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>,
     // Rows written since the window opened: a seat that ended in it wrote its
     // row when it did (a release line, a pass's spend). A day of slack for a
     // clock that is not the ledger's.
-    let tasks: Vec<crate::model::Task> =
-        heads.iter().filter(|h| util::epoch_of(&h.updated) >= since - DAY).filter_map(|h| store.task(&h.id)).collect();
+    let written = |updated: &str| util::epoch_of(updated) >= since - DAY;
+    let tasks: Vec<crate::model::Task> = heads
+        .iter()
+        .filter(|h| written(&h.updated))
+        .filter_map(|h| store.task(&h.id))
+        .chain(archived.iter().filter(|t| written(&t.updated)).cloned())
+        .collect();
     let row = |t: &crate::model::Task| {
         let list = list_of.get(&t.id).cloned();
         let project = t.project.clone().or_else(|| list.as_ref().and_then(|l| home.get(l).cloned().flatten()));
         Place { list, project }
     };
-    let mut landed = 0;
+    // By id: a row can be filed under one name twice.
+    let mut landed: HashSet<&str> = HashSet::new();
     for t in &tasks {
         let passes = crate::verification::passes(t);
         if passes.iter().any(|p| {
             p.state == crate::verification::State::Holds && p.decided.as_deref().is_some_and(|d| util::epoch_of(d) >= since)
         }) {
-            landed += 1;
+            landed.insert(&t.id);
         }
         for pass in passes {
             if let Some(pane) = pass.pane.as_deref() {
@@ -151,12 +205,15 @@ fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>,
             }
         }
     }
+    let mut claims = Vec::new();
     for t in &tasks {
         for a in attempts_of(t).into_iter().filter(|a| !a.never_took() && !a.pane.is_empty()) {
             placer.put(&a.pane, &a.at, || row(t));
+            claims.push(Claim { opened: util::epoch_of(&a.at), pane: a.pane, row: t.id.clone(), place: row(t) });
         }
     }
-    (placer.out, landed)
+    placer.put_shared(&store.state, claims);
+    (placer.out, landed.len())
 }
 
 /// The report as of `now`, in the shape compound draws.
@@ -222,6 +279,13 @@ pub fn spend(store: &Store, args: &Args) -> i32 {
         for pr in &projects {
             println!("{:<24} {:>10} {:>9}", pr["id"].as_str().unwrap_or(""), money(&pr["cost"]), pr["sessions"]);
         }
+    }
+    let u = &r["unplaced"];
+    if u["sessions"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "unplaced: {} sessions · {} read by no row, check or governor seat · {} by one with no project",
+            u["sessions"], u["no_entry"], u["no_project"]
+        );
     }
     println!();
     println!("{}", p.dim(&format!("list prices read {}, from the stop ledger — ended seats only; wsp burn has the live ones · --json by day and model", crate::place_super::PRICES_READ)));
@@ -338,6 +402,30 @@ mod tests {
         assert_eq!(r["rows"], json!({ "landed_30d": 1, "cost_per_landed_row": 6.75 }));
     }
 
+    /// `wsp-961`: a row archived after its seat ran keeps that session on its
+    /// list and project, and what stays unplaced is counted by why.
+    #[test]
+    fn a_row_archived_after_its_seat_ran_is_placed_as_when_it_was_live() {
+        let (_env, store) = fixture("spend-archived");
+        let before = report(&store, util::epoch_of(NOW));
+        for id in ["m-1", "m-2"] {
+            store.archive_task(&store.task(id).unwrap()).unwrap();
+            assert!(store.task(id).is_none(), "archived");
+        }
+        let after = report(&store, util::epoch_of(NOW));
+        assert_eq!(after["lists"][0], json!({ "slug": "pass-9", "project": "compounding", "cost": 6.5, "today": 0.0, "output": 650, "sessions": 4 }));
+        assert_eq!(after["unplaced"], json!({ "sessions": 1, "no_entry": 1, "no_project": 0 }));
+        assert_eq!(after, before);
+
+        // A row in no project, in no list: read, and still unplaced.
+        let mut t = Task::new("m-3", "m-3");
+        t.body = "## Log\n- 2026-11-17T08:00:00Z claimed by pane cpd-9\n".into();
+        store.save_task(&t).unwrap();
+        store.archive_task(&t).unwrap();
+        let r = report(&store, util::epoch_of(NOW));
+        assert_eq!(r["unplaced"], json!({ "sessions": 1, "no_entry": 0, "no_project": 1 }));
+    }
+
     #[test]
     fn a_line_held_twice_counts_once_and_the_unreadable_lines_are_counted() {
         let env = util::isolated("spend-twice");
@@ -433,6 +521,44 @@ mod tests {
         std::fs::remove_file(st.join("spent.jsonl")).unwrap();
         line(&st, "cpd-7", "2026-11-10T10:30:00Z", "claude-opus-5-5", 9_000_000, 900);
         assert_eq!(lists(&report(&store, util::epoch_of(NOW))), [("later".to_string(), 9.0)]);
+    }
+
+    /// The report where one seat releases a row and claims a second, and banks
+    /// one line, ended after both, naming what `transcript` gives.
+    fn two_rows_on_one_seat(name: &str, transcript: impl FnOnce(&Path) -> String) -> Value {
+        let env = util::isolated(name);
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, project, hour) in [("t-1", "first", 1), ("t-2", "second", 2)] {
+            let mut t = Task::new(id, id);
+            t.project = Some(project.into());
+            t.body = format!("## Log\n- 2026-11-10T0{hour}:00:00Z claimed by pane cpd-7\n- 2026-11-10T0{hour}:30:00Z released after 30m · ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out\n");
+            store.save_task(&t).unwrap();
+        }
+        let line = json!({ "seat": "cpd-7", "ended": "2026-11-10T03:00:00Z", "session_id": "", "transcript": transcript(&env.state()), "cost": 2_000_000 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        report(&store, util::epoch_of(NOW))
+    }
+
+    /// `wsp-1039`: the line names no transcript, so the session is the later
+    /// row's.
+    #[test]
+    fn a_session_two_rows_shared_is_placed_on_the_later_claim() {
+        let r = two_rows_on_one_seat("spend-two-rows", |_| String::new());
+        assert_eq!(r["unplaced"]["sessions"], 0, "{r}");
+        assert_eq!(r["projects"], json!([{ "id": "second", "cost": 2.0, "output": 0, "sessions": 1 }]));
+    }
+
+    /// A transcript says the session began before either claim: it is neither
+    /// row's, and the shared placing leaves it so.
+    #[test]
+    fn a_session_begun_before_both_claims_stays_unplaced() {
+        let r = two_rows_on_one_seat("spend-two-rows-begun-before", |dir| {
+            let path = dir.join("begun-before.jsonl");
+            std::fs::write(&path, "{\"timestamp\":\"2026-11-10T00:30:00Z\"}\n").unwrap();
+            path.display().to_string()
+        });
+        assert_eq!(r["unplaced"]["sessions"], 1, "{r}");
     }
 
     #[test]

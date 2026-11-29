@@ -25,6 +25,11 @@
 //! | [`Store::clear_governor`] | a custodial seat standing down | [`governor_ended`] | `seat-gone`, *agent closed* |
 //! | [`Store::save_worklist`] | a list going done or parked, or a barrier passing | [`list_moved`] | `lapsed`, *list is done*, *barrier 2 was passed* |
 //!
+//! The seat and claim endings leave [`the_rows`] own question — one that waits
+//! on a row with no pane behind it, as a `not held` exit's ask does: the exit
+//! ends its seat, and the answer reopens the row (`wsp-917`). The row finishing
+//! still closes it.
+//!
 //! **A transition, not a state.** `save_task` is the write every `wsp note`
 //! makes too, so it reads the status on disk first and acts only when the row
 //! is *entering* a status that finishes it. That is also what makes a **reopen
@@ -129,26 +134,39 @@ pub fn rows_moved(store: &Store, tasks: &[String], why: &str) -> Vec<String> {
     })
 }
 
+/// Whether `m` is **the row's own question**: it names a row in
+/// [`Waiting::task`] and no pane in [`Waiting::pane`], so the row waits on it
+/// and no seat sits still behind it. What a `not held` exit raises is one
+/// (`wsp-917`): its seat is ended as the exit is taken and the answer reopens
+/// the row on a fresh seat, so the seat that asked going is no reason to close
+/// it. So is what wsp raises about a row with no pane behind it (`wsp-851`).
+/// Only the row finishing closes it — [`row_moved`].
+pub fn the_rows(m: &Message) -> bool {
+    m.waiting.as_ref().is_some_and(|w| w.pane.is_empty() && !w.task.is_empty())
+}
+
 /// The agent in `pane` is gone — closed, despawned, or its seat vanished:
-/// everything it asked or raised from there is closed. *Agent closed.*
+/// everything it asked or raised from there is closed. *Agent closed.* Not
+/// [`the_rows`] own question, which an exit raised for the row and not for the
+/// seat that wrote it (`wsp-917`: the person's question on wsp-587 lasted 0 s).
 pub fn seat_ended(store: &Store, pane: &str) -> Vec<String> {
     close_where(store, &Party::seat_gone(), |m| {
         let asked = m.waiting.as_ref().is_some_and(|w| w.pane == pane);
         let raised = matches!(&m.from, Party::Pane { pane: p, .. } if p == pane);
-        (asked || raised).then(|| AGENT_CLOSED.to_string())
+        ((asked || raised) && !the_rows(m)).then(|| AGENT_CLOSED.to_string())
     })
 }
 
 /// A claim on `task` ended: whoever held it is not on it any more, so what was
 /// asked while holding it is closed. What others raised *about* the row is not
 /// — a governor's note on the row is still true; only a row *finishing* closes
-/// those, and that is [`row_moved`]. Nor is what wsp raised with no pane behind
-/// it: it names the row in [`Waiting::task`] and nobody asked it while holding
-/// the claim, so it stands after the release (`wsp-851`: a parked row's own seat
-/// letting go closed the person's question about it).
+/// those, and that is [`row_moved`]. Nor is [`the_rows`] own question: no pane
+/// sits behind it, so it stands after the release — what wsp raised about a
+/// parked row (`wsp-851`) and what an exit raised as its seat let go
+/// (`wsp-917`).
 pub fn claim_ended(store: &Store, task: &str) -> Vec<String> {
     close_where(store, &Party::seat_gone(), |m| {
-        let held = m.waiting.as_ref().is_some_and(|w| w.task == task && !(w.pane.is_empty() && m.from == Party::wsp()));
+        let held = m.waiting.as_ref().is_some_and(|w| w.task == task) && !the_rows(m);
         held.then(|| AGENT_CLOSED.to_string())
     })
 }
@@ -173,8 +191,9 @@ pub fn standing_notice(list: &str, text: &str) -> Message {
 /// Whether `m` is a [`standing_notice`]: [`list_moved`] leaves it, and nothing
 /// reads it as the list waiting or held.
 pub fn is_standing_notice(m: &Message) -> bool {
-    let Some(list) = m.about.scope() else { return false };
-    m.from == Party::wsp() && m.waiting.as_ref().is_some_and(|w| w.pane.is_empty() && w.task == list)
+    // About the list itself: what wsp asks about a group of it is an ask.
+    let About::Scope(list) = &m.about else { return false };
+    m.from == Party::wsp() && m.waiting.as_ref().is_some_and(|w| w.pane.is_empty() && w.task == *list)
 }
 
 /// The reason every seat-shaped ending gives.
@@ -270,6 +289,14 @@ mod tests {
             q
         }));
         out.push(("note", Message::new(p1(), Kind::Note, "heads up").about(on_row())));
+        // What a `not held` exit raises from p1 as its seat ends: the row waits
+        // on it and no pane does (`wsp-917`).
+        out.push(("exit-person", ask(p1(), "", "t-1", on_row()).for_the_person()));
+        out.push(("exit-governor", {
+            let mut q = ask(p1(), "", "t-1", on_row());
+            q.for_seat = Some("gov".into());
+            q
+        }));
         out.push(("post", ask(Party::seat("gov"), "gp", "", About::Task("t-9".into())).for_the_person()));
         out.push(("barrier-1", {
             let mut q = ask(Party::pane("pb", ""), "pb", "", About::Group { scope: "wl".into(), group: 1 });
@@ -332,7 +359,9 @@ mod tests {
                 s.save_worklist(&w).unwrap();
             })
         };
-        let on_the_row = ["person", "governor", "choices", "held", "note"];
+        let on_the_row = ["person", "governor", "choices", "held", "note", "exit-person", "exit-governor"];
+        // An exit's asks are the row's, not the seat's: only the row finishing closes them.
+        let from_the_seat = ["person", "governor", "choices", "held", "note"];
         let by_the_agent = ["person", "governor", "choices", "held"];
         let table: Vec<(&str, Step, Vec<&str>, &str, &str)> = vec![
             ("row to review", moved(Status::Review), on_the_row.to_vec(), "lapsed", "row went to review"),
@@ -350,7 +379,7 @@ mod tests {
             (
                 "seat ended (despawn, release, a pane gone)",
                 Box::new(|s: &Store| assert!(s.clear_binding("p1"))),
-                on_the_row.to_vec(),
+                from_the_seat.to_vec(),
                 "seat-gone",
                 AGENT_CLOSED,
             ),
