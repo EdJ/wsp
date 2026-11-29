@@ -51,7 +51,7 @@ pub const ACTIONS: &[&str] = &[
 ];
 
 /// Verbs that write except for the listed sub-verbs.
-pub const MIXED: &[(&str, &[&str])] = &[("worklist", &["ls", "show"]), ("piece", &["show"]), ("hub", &["status"]), ("agent", &["status"]), ("share", &["ls"])];
+pub const MIXED: &[(&str, &[&str])] = &[("worklist", &["ls", "show"]), ("piece", &["show"]), ("hub", &["status"]), ("agent", &["status"]), ("share", &["ls"]), ("knowledge", &["ls", "read", "load", "grep", "lint"])];
 
 /// The name the registry lists first for a word (`wl` → `worklist`).
 fn canonical(word: &str) -> &str {
