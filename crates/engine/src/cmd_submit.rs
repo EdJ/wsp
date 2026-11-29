@@ -860,6 +860,11 @@ fn end_at_stop(store: &Store, seat: &str) -> i32 {
 /// `blocked:` line, which is the exit's first ask only — and so is one given
 /// after an earlier answer already reopened the row. A person's is a decision
 /// already, from the close. The `decided:` line keeps a repeat from counting.
+///
+/// **A late answer moves nothing and is still heard (`wsp-1010`).** On a row
+/// already reopened it is a `sent back:` line of its own, typed to the seat now
+/// on the row and, with none yet, in the packet the next one reads. On a row
+/// blocked again since the ask, it is a decision and the newer block stands.
 pub fn answered(store: &Store, q: &Message, answer: &str) {
     let Some(w) = q.waiting.as_ref().filter(|w| w.pane.is_empty() && !w.task.is_empty()) else { return };
     let secs = (util::epoch_secs() - util::epoch_of(&q.at)).max(0);
@@ -877,19 +882,35 @@ pub fn answered(store: &Store, q: &Message, answer: &str) {
         if !ours || counted {
             return None;
         }
-        t.log(&format!("{done}{}m after it was asked", secs / 60));
+        let earlier = crate::cycle::asked_before_newest_block(&t, &q.id);
         let kept = (!q.for_person).then(|| crate::decisions::decide_task(&mut t, &format!("answering its block ({}): {reason}", fold(&q.text)), &[]));
+        let mark = match &kept {
+            Some(d) if earlier => format!(", {} {d}", crate::cycle::EARLIER_BLOCK),
+            _ => String::new(),
+        };
+        t.log(&format!("{done}{}m after it was asked{mark}", secs / 60));
+        // Reopened already: what a seat reads as owed, and is typed.
+        let late = matches!(t.status(), Status::Doing | Status::Todo)
+            .then(|| format!("a later answer, to its ask ({}): {reason}", util::truncate(&fold(&q.text), 80)));
+        if let Some(late) = &late {
+            t.log(&format!("{} {late}", crate::cycle::SENT_BACK));
+        }
         t.touch();
         store.save_task(&t).ok()?;
-        Some((t, kept))
+        Some((t, kept, earlier, late))
     });
-    let Some((t, kept)) = took else { return };
+    let Some((t, kept, earlier, late)) = took else { return };
     store.log_event("decision-waited", serde_json::json!({ "id": t.id, "question": q.id, "asked": q.at, "secs": secs }));
     if let Some(d) = kept {
         println!("  {}", Paint::new().dim(&format!("kept as decision {d} on {}: every later seat reads it", t.id)));
     }
-    if t.status() != Status::Blocked {
+    if t.status() != Status::Blocked || earlier {
         store.git_commit(&format!("wsp: {} — {} is answered", t.id, q.id));
+        if let Some(late) = late {
+            crate::cmd_task::deliver_reason(store, &t.id, &late);
+        } else if t.status() == Status::Blocked {
+            println!("  {}", Paint::new().dim(&format!("{} has blocked again since that ask: it stays blocked on the newer one", t.id)));
+        }
         return;
     }
     // The answer is a decision on the row by now, so the reopen keeps no second.
@@ -2093,7 +2114,77 @@ mod tests {
         answered(&store, &panel, "yes, drop it");
         let d: Vec<String> = crate::model::decisions_of(&store.task("wsp-101").unwrap().body).into_iter().map(|d| d.text).collect();
         assert_eq!(d, ["answering its block (Drop the old panel?): yes, drop it", "answering its block (Accept the in-tree runs?): accept them"]);
-        assert_eq!(log(&store).matches("sent back:").count(), 1, "reopened once");
+        assert_eq!(log(&store).matches("sent back:").count(), 2, "the reopen, and the later answer once");
+        let owed = crate::packet::owed(&store.task("wsp-101").unwrap()).expect("no seat yet, so the packet carries it");
+        assert!(owed.contains("a later answer, to its ask (Accept the in-tree runs?): accept them"), "{owed}");
+    }
+
+    /// An exit that blocks on `asks`, and the questions it raised, as a
+    /// governor's to answer.
+    fn blocked_on(env: &crate::util::Isolated, store: &Store, asks: &[&str]) -> Vec<crate::message::Message> {
+        let lines: String = asks.iter().map(|a| format!("- governor: {a}\n")).collect();
+        let text = format!("summary: half done\n\nCalls are owed.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n{lines}\nowed:\n- the UI half\n");
+        assert_eq!(run(env, store, &text, &[]), 0, "{}", log(store));
+        asks.iter()
+            .map(|words| {
+                let mut q = store.messages().into_values().find(|q| q.text.contains(words)).expect("the ask");
+                q.for_person = false;
+                q
+            })
+            .collect()
+    }
+
+    /// `wsp-1010`: the answer after the one that reopened the row is typed to
+    /// the seat now on it.
+    #[test]
+    fn a_later_answer_is_told_to_the_seat_now_on_the_row() {
+        let (env, store, _tree) = member("submit-later-answer", ARTEFACTS);
+        let q = blocked_on(&env, &store, &["Accept the in-tree runs?", "Drop the old panel?"]);
+        answered(&store, &q[1], "yes, drop it");
+        store.set_binding("seat-next", serde_json::json!({ "task_id": "wsp-101" }));
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        answered(&store, &q[0], "accept them");
+        answered(&store, &q[0], "accept them");
+        let told = crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert_eq!(told.len(), 1, "once: {told:?}");
+        assert!(told[0].0 == "wsp-101" && told[0].1.contains("accept them"), "{told:?}");
+    }
+
+    /// `wsp-1010`: an ask of an earlier exit, answered after the row blocked
+    /// again, is a decision; the newer block stands, for this call and for the
+    /// run, which reopens on a decision made since a block.
+    #[test]
+    fn an_answer_to_an_earlier_exits_ask_leaves_the_newer_block_standing() {
+        let (env, store, _tree) = member("submit-earlier-ask", ARTEFACTS);
+        let old = blocked_on(&env, &store, &["Accept the in-tree runs?", "Drop the old panel?", "Keep the flag?"]);
+        answered(&store, &old[0], "accept them");
+        let row = || store.task("wsp-101").unwrap();
+        // The first exit, long before the second: stamps are whole seconds.
+        let mut t = row();
+        let at = crate::model::decisions_of(&t.body)[0].at.clone();
+        t.body = t.body.replace(&at, "2026-11-20T00:00:00Z");
+        store.save_task(&t).unwrap();
+        let new = blocked_on(&env, &store, &["Which layer owns it?"]);
+
+        answered(&store, &old[1], "yes, drop it");
+        assert_eq!(row().status_raw, "blocked", "the newer block stands");
+        assert!(crate::model::decisions_of(&row().body).iter().any(|d| d.text.ends_with("yes, drop it")), "{}", log(&store));
+        assert!(crate::cycle::answer_since_block(&row()).is_none(), "the run does not reopen it: {}", log(&store));
+
+        // A person's is a decision from the close, before `answered` is called.
+        let mut person = old[2].clone();
+        person.for_person = true;
+        let mut t = row();
+        crate::decisions::decide_task(&mut t, &format!("answering {}: keep it", person.id), &[]);
+        store.save_task(&t).unwrap();
+        assert!(crate::cycle::answer_since_block(&row()).is_none(), "nor in between: {}", log(&store));
+        answered(&store, &person, "keep it");
+        assert_eq!(row().status_raw, "blocked");
+        assert!(crate::cycle::answer_since_block(&row()).is_none());
+        assert_eq!(log(&store).matches("sent back:").count(), 1, "only the first reopen");
+
+        answered(&store, &new[0], "the engine");
+        assert_ne!(row().status_raw, "blocked", "the newest ask's answer reopens it");
     }
 
     /// `wsp-917`: a `not held` exit's ask is the row's, not the seat's. Raised

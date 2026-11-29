@@ -2309,8 +2309,33 @@ pub fn blocked_since(t: &Task) -> Option<i64> {
 /// because the row carries a decision made since the block (`wsp-635`).
 pub const ANSWERED_BY: &str = "answered by decision";
 
+/// What ends the `decided:` line of an answer to an ask of an earlier block,
+/// before the id of the decision it was kept as.
+pub const EARLIER_BLOCK: &str = "to an earlier block, kept as";
+
+/// Whether the ask `qid` was raised by a block that is not the row's newest:
+/// a `blocked:` line stands below its `asked (` one (`wsp-1010`).
+pub fn asked_before_newest_block(t: &Task, qid: &str) -> bool {
+    let log = t.section("Log").unwrap_or_default();
+    let said: Vec<&str> = log.lines().filter_map(|l| Some(l.trim().strip_prefix("- ")?.split_once(' ')?.1)).collect();
+    let mine = format!(" · {qid}");
+    let asked = said.iter().rposition(|l| l.starts_with("asked (") && l.ends_with(&mine));
+    let blocked = said.iter().rposition(|l| l.starts_with("blocked:"));
+    matches!((asked, blocked), (Some(a), Some(b)) if b > a)
+}
+
+/// Whether `d` answers an ask of an earlier block, so not the one the row
+/// stands on. A person's names its question, and is on the row from the close,
+/// before anything is written beside it; a seat's is marked [`EARLIER_BLOCK`].
+fn answers_an_earlier_block(t: &Task, d: &crate::model::Decision) -> bool {
+    let named = d.text.strip_prefix("answering ").and_then(|r| r.split_once(": "));
+    let marked = format!("{EARLIER_BLOCK} {}", d.id);
+    named.is_some_and(|(q, _)| asked_before_newest_block(t, q)) || t.section("Log").is_some_and(|l| l.lines().any(|x| x.ends_with(&marked)))
+}
+
 /// The decision that answers a blocked member's question: the newest on its
-/// row recorded at or after its newest `blocked:` line.
+/// row recorded at or after its newest `blocked:` line, and not the late answer
+/// to an ask of an earlier one.
 ///
 /// **A decision is an answer** (`wsp-635`). On 2026-11-14 compounding-547 asked
 /// a question, blocked, and its seat ended; the list's custodian answered with
@@ -2325,7 +2350,7 @@ pub fn answer_since_block(t: &Task) -> Option<crate::model::Decision> {
     crate::model::decisions_of(&t.body)
         .into_iter()
         .rev()
-        .find(|d| !d.id.is_empty() && d.at.len() == 20 && util::epoch_of(&d.at) >= since)
+        .find(|d| !d.id.is_empty() && d.at.len() == 20 && util::epoch_of(&d.at) >= since && !answers_an_earlier_block(t, d))
 }
 
 /// A blocked member of the running group whose row has a decision made since
