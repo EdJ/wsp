@@ -288,10 +288,11 @@ impl LeaseRelease {
 
 /// `msg.send`'s `args`: a tell to an address the sending spoke does not hold.
 ///
-/// `as_agent`, `kind` and `deliver` came after the rest: each is left out
-/// when it is the default, so a send that says none of them is the bytes it
-/// was, and one written before them reads as a tell, delivered when the
-/// person is active, from the connection's own principal.
+/// `as_agent`, `kind`, `deliver` and `corrects` came after the rest: each is
+/// left out when it is the default, so a send that says none of them is the
+/// bytes it was, and one written before them reads as a tell, delivered when
+/// the person is active, from the connection's own principal, correcting
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MsgSend {
     /// The address as the sender wrote it: `seat:<row>`, `governor:<list>`,
@@ -321,6 +322,19 @@ pub struct MsgSend {
     /// How the recipient's agent hands it to its person.
     #[serde(default, skip_serializing_if = "Deliver::is_when_active")]
     pub deliver: Deliver,
+    /// The message this one corrects, by the hub's id: a visible correction
+    /// (docs/personal-agents.md, "Accountability"), sent as a message of its
+    /// own. Left out when absent, so a send that says none is the bytes it
+    /// was.
+    ///
+    /// Who may correct what is the hub's guard (wsp-hub-006): only the
+    /// corrected message's sender user, as person or as agent, and only to
+    /// the same recipient. Anyone else is refused, with nothing written.
+    /// Nothing is rewritten either way: the first message keeps its text, and
+    /// the correction is a second message that names it. The store keeps its
+    /// copy as `Ask::corrects` (wsp-store-contract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<String>,
 }
 
 impl MsgSend {
@@ -328,7 +342,7 @@ impl MsgSend {
     /// is active: what `msg.send` was before its additive fields, the same
     /// bytes.
     pub fn tell(to: String, from: String, seat: Option<String>, text: String, re: Option<String>) -> MsgSend {
-        MsgSend { to, from, seat, text, re, as_agent: false, kind: AskKind::Tell, deliver: Deliver::WhenActive }
+        MsgSend { to, from, seat, text, re, as_agent: false, kind: AskKind::Tell, deliver: Deliver::WhenActive, corrects: None }
     }
 }
 
@@ -344,9 +358,10 @@ fn is_tell(kind: &AskKind) -> bool {
 /// One message the hub routes: what `msg.take` hands a spoke, and what
 /// `msg.leg` and `msg.list` answer.
 ///
-/// `by`, `kind`, `deliver`, `leg`, `answered_by`, `why` and `muted` came
-/// after the rest: each is left out when it is the default, so a message
-/// written before them reads as a tell at leg `delivered`, not muted.
+/// `by`, `kind`, `deliver`, `leg`, `answered_by`, `why`, `muted` and
+/// `corrects` came after the rest: each is left out when it is the default,
+/// so a message written before them reads as a tell at leg `delivered`, not
+/// muted, correcting nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMessage {
     /// The hub's id for it, unique on the hub.
@@ -395,6 +410,11 @@ pub struct HubMessage {
     /// on the sender's, so a sender cannot tell it was muted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// As sent ([`MsgSend::corrects`]), on both ends' copies (`msg.take`,
+    /// `msg.list`). Left out when absent, so a message written before it
+    /// reads as correcting nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<String>,
 }
 
 /// `msg.leg`'s `args`: move the 1:1 message `id` to `leg`. Answered with the

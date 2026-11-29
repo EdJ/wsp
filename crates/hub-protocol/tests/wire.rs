@@ -421,6 +421,9 @@ fn requests() -> Vec<Frame> {
     out.extend(safeguard_requests());
     // `hub.stats`, after the frames frozen before it.
     out.push(Call::Verb(Verb::HubStats(NoArgs {})));
+    // wsp-1073's correction, after the frames frozen before it: a `msg.send` that
+    // corrects an earlier message, to the same recipient, as the agent.
+    out.push(Call::Sync(SyncCall::MsgSend(a_correction())));
     out.into_iter().enumerate().map(|(i, c)| request(i as u64 + 1, c)).collect()
 }
 
@@ -445,6 +448,20 @@ fn msg_requests() -> Vec<SyncCall> {
         SyncCall::MsgList(MsgList { mailbox: MsgBox::Sent, leg: Some(Leg::Answered), after: Some("hm-1".into()) }),
         SyncCall::MsgList(MsgList { mailbox: MsgBox::Received, leg: None, after: None }),
     ]
+}
+
+/// wsp-1073: ann's agent corrects `hm-1`, which it sent to `agent:bo`.
+fn a_correction() -> MsgSend {
+    MsgSend {
+        as_agent: true,
+        corrects: Some("hm-1".into()),
+        ..MsgSend::tell("agent:bo".into(), "agent".into(), None, "friday, not thursday".into(), None)
+    }
+}
+
+/// wsp-1073: the correction as the hub keeps it, on either end's copy.
+fn a_correcting_message() -> HubMessage {
+    HubMessage { id: "hm-2".into(), text: "friday, not thursday".into(), corrects: Some("hm-1".into()), ..an_agent_message(Leg::Delivered) }
 }
 
 /// wsp-995's requests: block, mute and their read, a report, an agent's
@@ -590,6 +607,7 @@ fn a_message(seat: Option<&str>, re: Option<&str>) -> HubMessage {
         answered_by: None,
         why: None,
         muted: false,
+        corrects: None,
     }
 }
 
@@ -682,6 +700,9 @@ fn answers() -> Vec<Frame> {
         // `hub.stats`: with peers, minutes, refusals, a disk and a sweep, and a hub just started that can tell no disk.
         ok(43, Answer::Stats(a_hub_stats()), vec![]),
         ok(44, Answer::Stats(a_fresh_hub_stats()), vec![]),
+        // wsp-1073: a correcting message, as `msg.leg` answers it and beside the one it corrects in `msg.list`.
+        ok(45, Answer::Message(a_correcting_message()), vec![]),
+        ok(46, Answer::Messages(vec![an_agent_message(Leg::Delivered), a_correcting_message()]), vec![]),
     ]
 }
 
@@ -786,6 +807,30 @@ fn a_report() -> Report {
 #[test]
 fn every_answer_is_todays_bytes() {
     table(&answers(), ANSWERS, answer_ordinal, ok_name);
+}
+
+/// wsp-1073: `corrects` round-trips on `msg.send` and on the message record,
+/// and is left out when absent, so a send or a message that says none is the
+/// bytes it was and one written before it reads as correcting nothing.
+#[test]
+fn corrects_is_carried_and_left_out_when_absent() {
+    let send = a_correction();
+    let line = serde_json::to_string(&send).unwrap();
+    assert!(line.contains(r#""corrects":"hm-1""#), "{line}");
+    assert_eq!(serde_json::from_str::<MsgSend>(&line).unwrap(), send);
+    let plain = MsgSend { corrects: None, ..send };
+    let line = serde_json::to_string(&plain).unwrap();
+    assert!(!line.contains("corrects"), "{line}");
+    assert_eq!(serde_json::from_str::<MsgSend>(&line).unwrap(), plain);
+
+    let msg = a_correcting_message();
+    let line = serde_json::to_string(&msg).unwrap();
+    assert!(line.contains(r#""corrects":"hm-1""#), "{line}");
+    assert_eq!(serde_json::from_str::<HubMessage>(&line).unwrap(), msg);
+    let plain = HubMessage { corrects: None, ..msg };
+    let line = serde_json::to_string(&plain).unwrap();
+    assert!(!line.contains("corrects"), "{line}");
+    assert_eq!(serde_json::from_str::<HubMessage>(&line).unwrap(), plain);
 }
 
 // ---------------------------------------------------------------- codes
