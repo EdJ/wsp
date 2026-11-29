@@ -2517,20 +2517,28 @@ fn claimed_elsewhere(store: &Store, id: &str, list: &str, claims: &std::collecti
 }
 
 /// A member that has left group `at` ends its wait there, answered or not:
-/// added back, it is said again (`wsp-959`). Written only for a row outside the
-/// group, where no start is being read off the last line of its log.
+/// added back, it is said again (`wsp-959`). Written only while the wait is the
+/// newest thing [`said_once_per_reason`] would read, so once per departure.
+/// A start or a claim since is a new wait already, and nothing is written over
+/// it: the run and the room read a start in flight off the log's last line.
 fn forget_parked(store: &Store, list: &str, at: usize, pos: &Position) {
     use crate::message::Party;
     let place = format!("{PARKED_WAIT} {list} group {at}:");
+    let gone = format!("{place} no longer in the group");
     for m in store.messages().into_values().filter(|m| m.from == Party::wsp()) {
         let Some(row) = m.about.task() else { continue };
         if m.title() != parked_headline(row, list) || pos.members.iter().any(|s| s.id == row) {
             continue;
         }
-        let said = |l: &str| undated(l.trim()).starts_with(&place);
-        if store.find_task(row).is_some_and(|t| t.section("Log").unwrap_or_default().lines().any(said)) {
-            said_once_per_reason(store, row, &place, &format!("{place} no longer in the group"));
-        }
+        // Read and written under one lock, so no start lands between the two.
+        store.locked(|| {
+            let Some(mut t) = store.find_task(row) else { return };
+            let log = t.section("Log").unwrap_or_default();
+            let newest = log.lines().map(|l| undated(l.trim())).filter(|l| l.starts_with(&place) || a_new_wait(l)).last();
+            if newest.is_some_and(|l| l.starts_with(&place) && l != gone) {
+                let _ = crate::log::note(store, &mut t, &gone);
+            }
+        });
     }
 }
 
@@ -5973,6 +5981,35 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert_eq!(crate::cmd_task::unpark(&store, &args), 0);
         tick(&store, &Fake::empty(), &mut Pass::new());
         assert!(items(&store).is_empty(), "{:?}", items(&store));
+    }
+
+    /// `wsp-959`: a row that has left the group may be started by another list.
+    /// That start stays the last line of its log, which is what the run and the
+    /// room read as a start in flight, whether the tick that sees the row gone
+    /// comes before the start or after it.
+    #[test]
+    fn a_row_that_left_the_group_keeps_another_lists_start_as_its_last_line() {
+        for ticked_first in [true, false] {
+            let (_env, store) = scratch(&format!("leftstarted{ticked_first}"));
+            held_by_a_parked_member(&store, &[]);
+            tick(&store, &Fake::empty(), &mut Pass::new());
+            let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "other has it")]);
+            assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+            if ticked_first {
+                tick(&store, &Fake::empty(), &mut Pass::new());
+            }
+
+            let mut t = store.find_task("m-3").unwrap();
+            t.set_status(Status::Doing);
+            t.log(&format!("{} other group 1", crate::cycle::STARTED_BY));
+            store.save_task(&t).unwrap();
+            for _ in 0..2 {
+                tick(&store, &Fake::empty(), &mut Pass::new());
+            }
+            let log = store.find_task("m-3").unwrap().section("Log").unwrap();
+            assert!(log.lines().last().unwrap().contains(crate::cycle::STARTED_BY), "{ticked_first}: {log}");
+            assert_eq!(log.matches("no longer in the group").count(), usize::from(ticked_first), "{log}");
+        }
     }
 
     /// **A verifier that blocked is named as the block, not as a missing
