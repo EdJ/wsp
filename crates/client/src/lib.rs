@@ -18,6 +18,10 @@
 //!   [`Client::readings`] read what web-chrome's census draws (wsp-743): rows
 //!   and lists as heads, the asks, and the daemon's readings, each the input a
 //!   `wsp-view` projection takes, typed.
+//! - [`Client::knowledge_list`], [`Client::knowledge_read`],
+//!   [`Client::knowledge_load`] and [`Client::knowledge_grep`]: the
+//!   `knowledge.*` reads (wsp-664), over the scopes the server says this
+//!   connection may read.
 //! - [`Client::subscribe`] returns a [`Feed`]: the snapshot and events in
 //!   order, each event id once, reconnecting by itself from its last id.
 //!
@@ -31,10 +35,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use wsp_api::{
-    Answer, ApiToken, Call, ConnError, Connection, Failure, Frame, IdempotencyKey, NoArgs, Outcome, Reply, ReqId, WipArgs,
-    Request, Verb, PROTOCOL,
+    Answer, ApiToken, Call, ConnError, Connection, Failure, Frame, IdempotencyKey, KnowledgeDoc, KnowledgeHit, NoArgs,
+    Outcome, Reply, ReqId, WipArgs, Request, Verb, PROTOCOL,
 };
-use wsp_store_contract::{Ask, AskKind, AskState, List, ListFilter, Principal, Reading, Refusal, Row, RowFilter, State};
+use wsp_store_contract::{
+    Ask, AskKind, AskState, KnowledgeScope, List, ListFilter, Principal, Reading, Refusal, Row, RowFilter, State,
+};
 
 mod dial;
 mod orders;
@@ -223,6 +229,54 @@ impl Client {
         match reply.outcome {
             Outcome::Ok(Answer::Whoami { by, server }) => Ok((by, server)),
             Outcome::Ok(other) => Err(Error::Unexpected(format!("whoami was answered {other:?}"))),
+            Outcome::Err(f) => Err(orders::refused(f)),
+        }
+    }
+
+    /// The `knowledge.list` verb (wsp-664): the documents at the head of each
+    /// knowledge scope this connection may read, or of `scope` alone, each
+    /// with its metadata and without its text. A scope it may not read is
+    /// refused `not_found`.
+    pub fn knowledge_list(&mut self, scope: Option<KnowledgeScope>) -> Result<Vec<KnowledgeDoc>, Error> {
+        match self.knowledge(Verb::KnowledgeList { scope })? {
+            Answer::KnowledgeList(docs) => Ok(docs),
+            other => Err(Error::Unexpected(format!("knowledge.list was answered {other:?}"))),
+        }
+    }
+
+    /// The `knowledge.read` verb: one document whole, by path or id, at a
+    /// version or a commit (`at`; the head when `None`), found in the scopes
+    /// this connection may read or in `scope` alone.
+    pub fn knowledge_read(&mut self, doc: &str, at: Option<&str>, scope: Option<KnowledgeScope>) -> Result<KnowledgeDoc, Error> {
+        let verb = Verb::KnowledgeRead { doc: doc.to_string(), at: at.map(str::to_string), scope };
+        match self.knowledge(verb)? {
+            Answer::KnowledgeRead(doc) => Ok(doc),
+            other => Err(Error::Unexpected(format!("knowledge.read was answered {other:?}"))),
+        }
+    }
+
+    /// The `knowledge.load` verb: layer `layer` (1 or 2) of `scope` whole,
+    /// its documents with their text, the token estimate, and whether it fits.
+    pub fn knowledge_load(&mut self, scope: KnowledgeScope, layer: u8) -> Result<(Vec<KnowledgeDoc>, u64, bool), Error> {
+        match self.knowledge(Verb::KnowledgeLoad { scope, layer })? {
+            Answer::KnowledgeLoad { docs, tokens, fits } => Ok((docs, tokens, fits)),
+            other => Err(Error::Unexpected(format!("knowledge.load was answered {other:?}"))),
+        }
+    }
+
+    /// The `knowledge.grep` verb: the documents' lines matching `pattern`
+    /// (git's basic regex) in the scopes this connection may read, or in `scope`.
+    pub fn knowledge_grep(&mut self, pattern: &str, scope: Option<KnowledgeScope>) -> Result<Vec<KnowledgeHit>, Error> {
+        match self.knowledge(Verb::KnowledgeGrep { pattern: pattern.to_string(), scope })? {
+            Answer::KnowledgeGrep(hits) => Ok(hits),
+            other => Err(Error::Unexpected(format!("knowledge.grep was answered {other:?}"))),
+        }
+    }
+
+    fn knowledge(&mut self, verb: Verb) -> Result<Answer, Error> {
+        let reply = self.send_call(Call::Verb(verb), None)?;
+        match reply.outcome {
+            Outcome::Ok(a) => Ok(a),
             Outcome::Err(f) => Err(orders::refused(f)),
         }
     }

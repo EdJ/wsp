@@ -285,7 +285,7 @@ fn every_frame_type_round_trips() {
 // ---------------------------------------------------------------- verbs
 
 /// Read verbs, then the contract's commands, then the unknown verb.
-const VERBS: usize = 18;
+const VERBS: usize = 22;
 const COMMANDS: usize = 40;
 const CALLS: usize = VERBS + COMMANDS + 1;
 
@@ -309,6 +309,10 @@ fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
         Verb::Show { .. } => (15, "show"),
         Verb::Readings { .. } => (16, "readings"),
         Verb::Whoami(_) => (17, "whoami"),
+        Verb::KnowledgeList { .. } => (18, "knowledge.list"),
+        Verb::KnowledgeRead { .. } => (19, "knowledge.read"),
+        Verb::KnowledgeLoad { .. } => (20, "knowledge.load"),
+        Verb::KnowledgeGrep { .. } => (21, "knowledge.grep"),
     }
 }
 
@@ -422,6 +426,20 @@ fn requests() -> Vec<Frame> {
             names: vec!["throttle".into()],
         },
         Verb::Whoami(NoArgs {}),
+        Verb::KnowledgeList { scope: None },
+        Verb::KnowledgeRead {
+            doc: "branch-naming".into(),
+            at: Some("3".into()),
+            scope: Some(KnowledgeScope::Org),
+        },
+        Verb::KnowledgeLoad {
+            scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
+            layer: 1,
+        },
+        Verb::KnowledgeGrep {
+            pattern: "8080".into(),
+            scope: None,
+        },
     ];
     let commands = vec![
         Command::RowAdd {
@@ -623,7 +641,7 @@ fn the_verb_tables_are_the_variants() {
 
 // ---------------------------------------------------------------- replies
 
-const ANSWERS: usize = 19;
+const ANSWERS: usize = 23;
 
 fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
     let Frame::Reply(Reply {
@@ -653,6 +671,10 @@ fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
         Answer::Show(_) => (16, "show"),
         Answer::Readings(_) => (17, "readings"),
         Answer::Whoami { .. } => (18, "whoami"),
+        Answer::KnowledgeList(_) => (19, "knowledge.list"),
+        Answer::KnowledgeRead(_) => (20, "knowledge.read"),
+        Answer::KnowledgeLoad { .. } => (21, "knowledge.load"),
+        Answer::KnowledgeGrep(_) => (22, "knowledge.grep"),
     }
 }
 
@@ -719,7 +741,37 @@ fn answers() -> Vec<Frame> {
             vec![],
         ),
         ok(25, Answer::Whoami { by: Principal::Person("jesper".into()), server: "core".into() }, vec![]),
+        ok(26, Answer::KnowledgeList(vec![a_doc(false)]), vec![]),
+        ok(27, Answer::KnowledgeRead(a_doc(true)), vec![]),
+        ok(28, Answer::KnowledgeLoad { docs: vec![a_doc(true)], tokens: 12, fits: true }, vec![]),
+        ok(
+            29,
+            Answer::KnowledgeGrep(vec![KnowledgeHit {
+                path: "ports.md".into(),
+                line: 9,
+                text: "8080 is the API.".into(),
+                meta: a_doc(false).meta,
+            }]),
+            vec![],
+        ),
     ]
+}
+
+/// A knowledge document as a reply carries it, its text when `whole`.
+fn a_doc(whole: bool) -> KnowledgeDoc {
+    KnowledgeDoc {
+        path: "ports.md".into(),
+        id: Some("ports".into()),
+        meta: KnowledgeMeta {
+            scope: KnowledgeScope::Org,
+            layer: Some(2),
+            date: Some("2026-11-29".into()),
+            version: Some(3),
+            status: Some("draft".into()),
+            head: Some("ab".repeat(20)),
+        },
+        text: whole.then(|| "---\nid: ports\n---\n8080 is the API.\n".into()),
+    }
 }
 
 #[test]
@@ -974,8 +1026,8 @@ fn wire_spelling_is_pinned() {
         json!({
             "type": "request",
             "v": 1,
-            "id": 21,
-            "key": "k-21",
+            "id": 25,
+            "key": "k-25",
             "by": "seat:cpd-3698",
             "verb": "row.claim",
             "args": {

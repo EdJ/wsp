@@ -12,6 +12,9 @@
 //! - `throttle`, `spend` and `show` are the CLI's documents, from the
 //!   [`crate::Views`] the server was started with (wsp-307), `unsupported`
 //!   without one.
+//! - `knowledge.list`, `.read`, `.load` and `.grep` (wsp-664) read the
+//!   scopes the connection's principal may read ([`crate::knowledge::scopes_for`]),
+//!   over the store's state as it is when asked; another is `not_found`.
 //! - `subscribe` is answered `subscribed`, or `too_old`; then the
 //!   `subscribe` module's thread writes its feed beside the replies.
 //! - A command [`Orders::owns`] is applied through the store's `apply`, under
@@ -276,6 +279,13 @@ impl Client<'_> {
                 Ok((cut, part)) => return send_sized(&self.writer, id, &crate::wip::line(id, &cut.parts[part])),
                 Err(f) => Err(f),
             },
+            // Scoped by who this connection is, which `read` does not hold (wsp-664).
+            Call::Verb(
+                verb @ (Verb::KnowledgeList { .. }
+                | Verb::KnowledgeRead { .. }
+                | Verb::KnowledgeLoad { .. }
+                | Verb::KnowledgeGrep { .. }),
+            ) => self.knowledge(verb),
             Call::Verb(verb) => read(self.shared, verb),
             Call::Command(cmd) => return self.command(id, req.key, cmd),
             Call::Unknown { verb, .. } => {
@@ -287,6 +297,14 @@ impl Client<'_> {
             }
         };
         send_reply(&self.writer, id, &reply(id, outcome))
+    }
+
+    /// A `knowledge.*` read: the scopes from this connection's principal and
+    /// the store's state as it is now, the server's own record (wsp-664).
+    fn knowledge(&self, verb: Verb) -> Result<Answer, Failure> {
+        let (state, _) = self.shared.store.snapshot().map_err(store_failure)?;
+        let cfg = &self.shared.cfg;
+        crate::knowledge::answer(&state, cfg.person.as_deref(), &cfg.instance, &self.by, verb)
     }
 
     /// One command: the orders machine's, from a principal that may send it,
@@ -508,6 +526,9 @@ fn read(shared: &Shared, verb: Verb) -> Result<Answer, Failure> {
         Verb::Subscribe(_) => unreachable!("subscribe is answered by its own path"),
         Verb::Throttle(_) | Verb::Spend(_) | Verb::Show { .. } => return view(shared, verb),
         Verb::Whoami(_) => return Err(failure(Code::Backend, "whoami is answered by the connection".into())),
+        Verb::KnowledgeList { .. } | Verb::KnowledgeRead { .. } | Verb::KnowledgeLoad { .. } | Verb::KnowledgeGrep { .. } => {
+            return Err(failure(Code::Backend, "knowledge reads are answered by the connection".into()))
+        }
     };
     r.map_err(store_failure)
 }

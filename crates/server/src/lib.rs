@@ -25,7 +25,9 @@
 //!
 //! **Knowledge** ([`knowledge`], wsp-1093): `Repos`, the scopes' repos of
 //! record's reader, which runs `git` for a verb; the daemon's watch reads a
-//! head through its `head_of`.
+//! head through its `head_of`. The `knowledge.*` read verbs (wsp-664) read
+//! only the scopes the connection's principal may read: its private one
+//! (the store's [`Config::person`]), its groups', the org's.
 //!
 //! It goes through `Store` only, and links `wsp-api`, `wsp-store-contract`,
 //! `wsp-machines` and the pure `wsp-knowledge` and `wsp-base` alone of the
@@ -108,11 +110,15 @@ pub struct Config {
     pub beat: Duration,
     /// What answers the view verbs; none answers each `unsupported`.
     pub views: Option<Arc<dyn Views>>,
+    /// The person whose wsp this is: whose private knowledge scope the store
+    /// holds (wsp-664; the scope names no engineer). `None` reads the private
+    /// scope to nobody over the API: it fails closed.
+    pub person: Option<String>,
 }
 
 impl Config {
     /// Loopback alone, on [`DEFAULT_PORT`], instance `wsp`, a 10 s beat, no
-    /// [`Views`].
+    /// [`Views`], no person.
     pub fn new(state_dir: &Path) -> Config {
         Config {
             addrs: Vec::new(),
@@ -121,6 +127,7 @@ impl Config {
             instance: "wsp".into(),
             beat: Duration::from_secs(wsp_api::BEAT_SECS),
             views: None,
+            person: None,
         }
     }
 }

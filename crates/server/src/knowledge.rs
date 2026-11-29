@@ -13,12 +13,18 @@
 //! [`Repos::grep`]. These run `git` and are for a verb, never the timer;
 //! [`head_of`] reads a head from the refs with no child, for the daemon's
 //! watch (the root's `src/knowledge.rs`).
+//!
+//! **The read verbs** ([`answer`], wsp-664): `knowledge.list`, `.read`,
+//! `.load` and `.grep` read only the scopes [`scopes_for`] gives the
+//! connection's principal; a scope it may not read is `not_found`, and every
+//! item carries its [`KnowledgeMeta`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
-use wsp_store_contract::{KnowledgeRepo, KnowledgeScope, WorkspaceId};
+use wsp_api::{Answer, Code, Failure, KnowledgeDoc, KnowledgeHit, KnowledgeMeta, Verb};
+use wsp_store_contract::{AskState, KnowledgeRepo, KnowledgeScope, Principal, State, UserName, WorkspaceId};
 
 /// A layer [`fits`](Load::fits) a context when its estimate is under this many tokens.
 pub const FITS_UNDER: usize = 200_000;
@@ -133,6 +139,16 @@ pub struct Load {
     pub fits: bool,
 }
 
+/// A document [`Repos::find`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// Its path under the root.
+    pub path: String,
+    pub text: String,
+    /// The commit it was read at; `None` only at the head of a repo with no commit.
+    pub commit: Option<String>,
+}
+
 /// A line [`Repos::grep`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -148,7 +164,7 @@ pub struct Repos {
 }
 
 impl Repos {
-    /// Over the repos `knowledge` records (a [`State`](wsp_store_contract::State)'s).
+    /// Over the repos `knowledge` records (a [`State`]'s).
     pub fn new(knowledge: BTreeMap<KnowledgeScope, KnowledgeRepo>) -> Repos {
         Repos { recorded: knowledge }
     }
@@ -186,16 +202,32 @@ impl Repos {
     /// `doc`'s text in `scope` at `at`. `doc` is a path under the root, with
     /// or without its `.md`, or a document's id.
     pub fn read(&self, scope: &KnowledgeScope, doc: &str, at: &At) -> Result<String, String> {
+        self.find(scope, doc, at).map(|f| f.text)
+    }
+
+    /// [`Repos::read`], with the path the document is at and the commit it
+    /// was read at (wsp-664: a reply says the head it was read at).
+    pub fn find(&self, scope: &KnowledgeScope, doc: &str, at: &At) -> Result<Found, String> {
         let repo = self.open(scope)?;
+        let found = |commit: &str| show_doc(&repo.root, commit, doc);
         match at {
-            At::Head => show_doc(&repo.root, "HEAD", doc),
-            At::Commit(c) => show_doc(&repo.root, c, doc),
+            At::Head => {
+                let (path, text) = found("HEAD")?;
+                Ok(Found { path, text, commit: repo.head.clone() })
+            }
+            At::Commit(c) => {
+                let (path, text) = found(c)?;
+                let commit = git(&repo.root, &["rev-parse", "--verify", "--end-of-options", &format!("{c}^{{commit}}")])
+                    .map(|o| o.trim().to_string())
+                    .unwrap_or_else(|_| c.clone());
+                Ok(Found { path, text, commit: Some(commit) })
+            }
             At::Version(v) => {
                 let log = git(&repo.root, &["log", "--format=%H", "HEAD"])?;
-                for commit in log.lines().filter(|l| !l.trim().is_empty()) {
-                    if let Ok(text) = show_doc(&repo.root, commit.trim(), doc) {
+                for commit in log.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Ok((path, text)) = found(commit) {
                         if wsp_knowledge::Doc::parse(&text).version() == Some(*v) {
-                            return Ok(text);
+                            return Ok(Found { path, text, commit: Some(commit.to_string()) });
                         }
                     }
                 }
@@ -277,21 +309,22 @@ pub fn files_at(root: &Path, commit: &str) -> Result<Vec<(String, String)>, Stri
         .collect()
 }
 
-/// `doc` at `commit`: by path, then path + `.md`, then by its id.
-fn show_doc(root: &Path, commit: &str, doc: &str) -> Result<String, String> {
+/// `doc` at `commit`, with its path: by path, then path + `.md`, then by its id.
+fn show_doc(root: &Path, commit: &str, doc: &str) -> Result<(String, String), String> {
     let doc = doc.trim_start_matches("./");
     if let Ok(t) = git(root, &["show", &format!("{commit}:./{doc}")]) {
-        return Ok(t);
+        return Ok((doc.to_string(), t));
     }
     if !doc.ends_with(".md") {
-        if let Ok(t) = git(root, &["show", &format!("{commit}:./{doc}.md")]) {
-            return Ok(t);
+        let path = format!("{doc}.md");
+        if let Ok(t) = git(root, &["show", &format!("{commit}:./{path}")]) {
+            return Ok((path, t));
         }
     }
     let want = wsp_base::util::slugify(doc);
-    for (_, text) in files_at(root, commit)? {
+    for (path, text) in files_at(root, commit)? {
         if wsp_knowledge::Doc::parse(&text).id().is_some_and(|id| wsp_base::util::slugify(&id) == want) {
-            return Ok(text);
+            return Ok((path, text));
         }
     }
     Err(format!("no document {doc} at {commit}"))
@@ -304,3 +337,197 @@ pub fn lint_at(root: &Path, head: &str) -> Result<Vec<wsp_knowledge::Finding>, S
     Ok(wsp_knowledge::lint(&refs))
 }
 
+
+// ---- the read verbs: who reads which scope (wsp-664) -----------------------
+
+/// The scopes `by` may read, in the order a `knowledge.read` looks in them:
+/// private, the groups' by name, the org's. Picked from the connection's
+/// principal and the store's own records, never from a request
+/// (docs/knowledge-layers.md, Privacy: "the server picks the indexes from the
+/// token, not from the request").
+///
+/// mp2's workspace rule, as the store keeps it: `crates/machines/src/scope.rs`,
+/// which the row names, was never built, so this reads the membership mp2's
+/// reads go by, [`State::members`] (the hub's `hub.member.set`, as the spoke
+/// keeps it, which `wsp_machines::mandate::may_read` also reads for a shared
+/// record), and the private workspace's one owner.
+///
+/// - `person:<p>`: the private scope when `p` is `person`, the store's own
+///   person (one store holds one private scope, which names no engineer: the
+///   server is told whose it is, [`crate::Config::person`]); `shared:<n>` for
+///   each workspace `p` is a member of; `org`.
+/// - `agent:<p>`, a person's agent: what `p` reads, but **fail closed until
+///   kl4**: while a message from another principal to it or its person is
+///   open ([`answering`]), the private scope is not among them.
+/// - `seat:<s>`: what the store's person reads; a seat on this wsp works for
+///   them. None where the server was told no person.
+/// - Anyone else (a manager, an executor, `wsp:<instance>`): nothing.
+pub fn scopes_for(state: &State, person: Option<&str>, instance: &str, by: &Principal) -> Vec<KnowledgeScope> {
+    let of = |p: &str, private: bool| {
+        let mut out = Vec::new();
+        if private && person == Some(p) {
+            out.push(KnowledgeScope::Workspace(WorkspaceId::Private));
+        }
+        for (name, members) in &state.members {
+            if members.contains(&UserName(p.to_string())) {
+                out.push(KnowledgeScope::Workspace(WorkspaceId::Shared(name.clone())));
+            }
+        }
+        out.push(KnowledgeScope::Org);
+        out
+    };
+    match by {
+        Principal::Person(p) => of(p, true),
+        Principal::Agent(UserName(p)) => of(p, !answering(state, p, instance)),
+        Principal::Seat(_) => person.map(|p| of(p, true)).unwrap_or_default(),
+        Principal::Manager(_) | Principal::Executor(_) | Principal::Wsp(_) => Vec::new(),
+    }
+}
+
+/// Whether `agent:<person>` is answering a message from another principal:
+/// the store holds an open ask (raised or acked, not answered) to it, to its
+/// person or to everybody, from anyone but the person, their agent, this
+/// instance or a seat this store records. Read from the store's own asks,
+/// never from a request. A sender it cannot place counts as another, so the
+/// rule fails closed.
+pub fn answering(state: &State, person: &str, instance: &str) -> bool {
+    let me = [Principal::Person(person.to_string()), Principal::Agent(UserName(person.to_string()))];
+    let own = |from: &Principal| {
+        me.contains(from)
+            || matches!(from, Principal::Wsp(i) if i == instance)
+            || matches!(from, Principal::Seat(s) if state.seats.contains_key(s))
+    };
+    state.asks.values().any(|a| {
+        a.state != AskState::Answered && a.to.as_ref().is_none_or(|to| me.contains(to)) && !own(&a.from)
+    })
+}
+
+fn refused(code: Code, text: String) -> Failure {
+    Failure { code, text, refusal: None }
+}
+
+fn not_readable(scope: &KnowledgeScope) -> Failure {
+    // One text whether the scope has a repo or not, so a refusal says nothing of one.
+    refused(Code::NotFound, format!("no knowledge scope {scope} that you may read"))
+}
+
+/// The scopes a request reads: every readable one, or the one it names when
+/// that is readable; `not_found` when it is not.
+fn pick(readable: &[KnowledgeScope], asked: Option<&KnowledgeScope>) -> Result<Vec<KnowledgeScope>, Failure> {
+    match asked {
+        None => Ok(readable.to_vec()),
+        Some(s) if readable.contains(s) => Ok(vec![s.clone()]),
+        Some(s) => Err(not_readable(s)),
+    }
+}
+
+/// A document's metadata, read from its front matter.
+fn meta(scope: &KnowledgeScope, text: &str, head: Option<&str>) -> KnowledgeMeta {
+    let d = wsp_knowledge::Doc::parse(text);
+    KnowledgeMeta {
+        scope: scope.clone(),
+        layer: d.layer().map(|l| l.number()),
+        date: d.date(),
+        version: d.version(),
+        status: d.status().map(|s| s.as_str().to_string()),
+        head: head.map(str::to_string),
+    }
+}
+
+fn item(scope: &KnowledgeScope, path: String, text: String, head: Option<&str>, whole: bool) -> KnowledgeDoc {
+    let id = wsp_knowledge::Doc::parse(&text).id();
+    KnowledgeDoc { path, id, meta: meta(scope, &text, head), text: whole.then_some(text) }
+}
+
+/// A `doc` or `at` that would reach outside a scope's root, or that git would
+/// read as an option, is refused before git sees it.
+fn checked(doc: &str, at: Option<&str>) -> Result<(), Failure> {
+    if doc.is_empty() || doc.starts_with('/') || doc.starts_with('-') || doc.split('/').any(|seg| seg == "..") {
+        return Err(refused(Code::Invalid, format!("`{doc}` is no document: a path under a scope's root, or an id")));
+    }
+    if let Some(at) = at {
+        let ok = !at.is_empty() && !at.starts_with('-') && at.chars().all(|c| c.is_ascii_alphanumeric() || "._/~^-".contains(c));
+        if !ok {
+            return Err(refused(Code::Invalid, format!("`{at}` is no version or commit")));
+        }
+    }
+    Ok(())
+}
+
+/// Answer a `knowledge.*` read verb for `by`, over `state` (the store's, read
+/// for this request): its scopes from [`scopes_for`], its repos from
+/// `state.knowledge`. Out of scope is `not_found`, never `forbidden`.
+pub fn answer(state: &State, person: Option<&str>, instance: &str, by: &Principal, verb: Verb) -> Result<Answer, Failure> {
+    let readable = scopes_for(state, person, instance, by);
+    let repos = Repos::new(state.knowledge.clone());
+    // A scope with no repo here is passed over when the request named none, and `not_found` when it did.
+    let open = |scope: &KnowledgeScope, named: bool| match repos.open(scope) {
+        Ok(r) => Ok(Some(r)),
+        Err(_) if !named => Ok(None),
+        Err(e) => Err(refused(Code::NotFound, e)),
+    };
+    match verb {
+        Verb::KnowledgeList { scope } => {
+            let mut docs = Vec::new();
+            for s in pick(&readable, scope.as_ref())? {
+                let Some(repo) = open(&s, scope.is_some())? else { continue };
+                let Some(head) = repo.head.as_deref() else { continue };
+                for (path, text) in files_at(&repo.root, "HEAD").map_err(|e| refused(Code::Backend, e))? {
+                    docs.push(item(&s, path, text, Some(head), false));
+                }
+            }
+            Ok(Answer::KnowledgeList(docs))
+        }
+        Verb::KnowledgeRead { doc, at, scope } => {
+            checked(&doc, at.as_deref())?;
+            let at = match at.as_deref() {
+                None => At::Head,
+                Some(a) => match a.parse::<u64>() {
+                    // A commit spelled in digits alone is read as a version: a version is what a citation names.
+                    Ok(v) => At::Version(v),
+                    Err(_) => At::Commit(a.to_string()),
+                },
+            };
+            for s in pick(&readable, scope.as_ref())? {
+                let Some(repo) = open(&s, scope.is_some())? else { continue };
+                if repo.head.is_none() {
+                    continue;
+                }
+                if let Ok(f) = repos.find(&s, &doc, &at) {
+                    return Ok(Answer::KnowledgeRead(item(&s, f.path, f.text, f.commit.as_deref(), true)));
+                }
+            }
+            Err(refused(Code::NotFound, format!("no document {doc} in a knowledge scope you may read")))
+        }
+        Verb::KnowledgeLoad { scope, layer } => {
+            let Some(layer) = wsp_knowledge::Layer::parse(&layer.to_string()) else {
+                return Err(refused(Code::Invalid, format!("layer {layer} is stored by no document: layer 1 or 2")));
+            };
+            pick(&readable, Some(&scope))?;
+            let repo = open(&scope, true)?.expect("a named scope is opened or refused");
+            let load = match repo.head {
+                Some(_) => repos.load(&scope, layer).map_err(|e| refused(Code::Backend, e))?,
+                None => Load { docs: Vec::new(), tokens: 0, fits: true },
+            };
+            let head = repo.head.as_deref();
+            let docs = load.docs.into_iter().map(|(p, t)| item(&scope, p, t, head, true)).collect();
+            Ok(Answer::KnowledgeLoad { docs, tokens: load.tokens as u64, fits: load.fits })
+        }
+        Verb::KnowledgeGrep { pattern, scope } => {
+            let mut hits = Vec::new();
+            for s in pick(&readable, scope.as_ref())? {
+                let Some(repo) = open(&s, scope.is_some())? else { continue };
+                let Some(head) = repo.head.as_deref() else { continue };
+                let docs: BTreeMap<String, String> =
+                    files_at(&repo.root, "HEAD").map_err(|e| refused(Code::Backend, e))?.into_iter().collect();
+                for h in repos.grep(&s, &pattern).map_err(|e| refused(Code::Invalid, e))? {
+                    // Every item carries its document's metadata: a line of a file that is no document is left out.
+                    let Some(text) = docs.get(&h.path) else { continue };
+                    hits.push(KnowledgeHit { meta: meta(&s, text, Some(head)), path: h.path, line: h.line as u64, text: h.text });
+                }
+            }
+            Ok(Answer::KnowledgeGrep(hits))
+        }
+        _ => Err(refused(Code::Backend, "only a knowledge.* verb is answered here".into())),
+    }
+}

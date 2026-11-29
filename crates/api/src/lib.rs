@@ -48,8 +48,8 @@ pub use conn::{pair, Memory};
 pub use conn::{ConnError, Connection, MAX_LINE};
 
 pub use wsp_store_contract::{
-    Applied, Ask, AskKind, AskState, Command, Event, EventId, Feed, IdempotencyKey, List, ListFilter,
-    ListId, Machine, Order, OrderState, Principal, Reading, Refusal, Row, RowFilter, RowId, Seat,
+    Applied, Ask, AskKind, AskState, Command, Event, EventId, Feed, IdempotencyKey, KnowledgeScope, List,
+    ListFilter, ListId, Machine, Order, OrderState, Principal, Reading, Refusal, Row, RowFilter, RowId, Seat,
     SeatFilter, SeatId, State, Subscribe, BEAT_SECS, MISSED_BEATS,
 };
 
@@ -81,7 +81,9 @@ pub const MAX_EVENTS: u32 = 1000;
 /// where it stopped.
 pub const MAX_EVENTS_BYTES: usize = MAX_LINE / 2;
 
-/// The read verbs of 4.2 and `subscribe`, as [`Verb`] names them on the wire.
+/// The read verbs of 4.2 and `subscribe`, as [`Verb`] names them on the wire,
+/// and the knowledge reads (wsp-664: `knowledge.list`, `knowledge.read`,
+/// `knowledge.load`, `knowledge.grep`).
 pub const READ_VERBS: &[&str] = &[
     "state",
     "row",
@@ -101,6 +103,10 @@ pub const READ_VERBS: &[&str] = &[
     "show",
     "readings",
     "whoami",
+    "knowledge.list",
+    "knowledge.read",
+    "knowledge.load",
+    "knowledge.grep",
 ];
 
 /// The command verbs, as the contract's [`Command`] names them on the wire: the
@@ -370,6 +376,48 @@ pub enum Verb {
     /// and the instance it is on. On a hub the principal is what the hello's
     /// token names; groups and roles are not in v1. Answered [`Answer::Whoami`].
     Whoami(#[serde(default)] NoArgs),
+    /// `knowledge.list { scope? }` (wsp-664): the documents at the head of
+    /// each knowledge scope the connection's principal may read, or of the
+    /// one `scope` names. Which scopes it may read the server works out from
+    /// the connection, never from the request: `scope` narrows within them
+    /// and never widens, and a scope it may not read is `not_found`.
+    /// Answered [`Answer::KnowledgeList`], each document without its text.
+    #[serde(rename = "knowledge.list")]
+    KnowledgeList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<KnowledgeScope>,
+    },
+    /// `knowledge.read { doc, at?, scope? }`: one document whole, `doc` a
+    /// path under its scope's root (with or without `.md`) or its id, found
+    /// in the readable scopes in order (private, the groups', the org's) or in
+    /// `scope` alone. `at` is a version (a whole number) or a commit; absent,
+    /// the head. Answered [`Answer::KnowledgeRead`]; a document in no scope
+    /// the principal may read is `not_found`.
+    #[serde(rename = "knowledge.read")]
+    KnowledgeRead {
+        doc: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<KnowledgeScope>,
+    },
+    /// `knowledge.load { scope, layer }`: a layer (`1` or `2`) of one
+    /// readable scope whole, with its token estimate. Answered
+    /// [`Answer::KnowledgeLoad`].
+    #[serde(rename = "knowledge.load")]
+    KnowledgeLoad {
+        scope: KnowledgeScope,
+        layer: u8,
+    },
+    /// `knowledge.grep { pattern, scope? }`: the documents' lines at the head
+    /// that match `pattern` (git's basic regex), over the readable scopes or
+    /// the one `scope` names. Answered [`Answer::KnowledgeGrep`].
+    #[serde(rename = "knowledge.grep")]
+    KnowledgeGrep {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<KnowledgeScope>,
+    },
 }
 
 /// The `args` of a verb that takes none: written `{}`, and read from `{}`,
@@ -525,6 +573,67 @@ pub enum Answer {
         by: Principal,
         server: String,
     },
+    /// `knowledge.list`: each readable document, its text left out.
+    #[serde(rename = "knowledge.list")]
+    KnowledgeList(Vec<KnowledgeDoc>),
+    /// `knowledge.read`: the document, with its text.
+    #[serde(rename = "knowledge.read")]
+    KnowledgeRead(KnowledgeDoc),
+    /// `knowledge.load`: the layer's documents, each with its text; the
+    /// estimate (characters / 4, over every document) and whether it fits a
+    /// context (under the server's 200,000).
+    #[serde(rename = "knowledge.load")]
+    KnowledgeLoad {
+        docs: Vec<KnowledgeDoc>,
+        tokens: u64,
+        fits: bool,
+    },
+    /// `knowledge.grep`: each matching line of a document.
+    #[serde(rename = "knowledge.grep")]
+    KnowledgeGrep(Vec<KnowledgeHit>),
+}
+
+// ---------------------------------------------------------------- knowledge
+
+/// What every item of a `knowledge.*` reply carries (wsp-664,
+/// docs/knowledge-layers.md "Every hit carries its metadata"): the scope it
+/// was read in, its front matter's `layer`, `date`, `version` and `status`
+/// (so a `draft` and a `superseded` one are seen), and the commit it was
+/// read at. Each field is written, `null` where the document does not say it
+/// (or the repo has no commit yet, for `head`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeMeta {
+    pub scope: KnowledgeScope,
+    pub layer: Option<u8>,
+    pub date: Option<String>,
+    pub version: Option<u64>,
+    /// `draft`, `accepted` or `superseded`.
+    pub status: Option<String>,
+    pub head: Option<String>,
+}
+
+/// A document in a `knowledge.*` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeDoc {
+    /// Its path under its scope's root.
+    pub path: String,
+    /// Its front matter's `id`.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub meta: KnowledgeMeta,
+    /// Its whole text: in `knowledge.read` and `knowledge.load`, not in `knowledge.list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// A line `knowledge.grep` found, with its document's metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeHit {
+    pub path: String,
+    /// From 1.
+    pub line: u64,
+    pub text: String,
+    pub meta: KnowledgeMeta,
 }
 
 /// What `err` carries: `{ code, text }` (4.1), and the contract's refusal
