@@ -294,20 +294,73 @@ pub fn text(v: &Value) -> String {
     o
 }
 
-/// `wsp spend --json` as this binary prints it, or nothing where it cannot be
-/// had: the feed is still the feed, with its spend at zero.
-fn spend_report() -> Value {
+/// The spend report a read of the feed is answered from (wsp-856): the last
+/// `wsp spend --json --cache` left it in `<state>/spend-report.json`. A read
+/// never scans transcripts (that is what took 390s, a scan of the whole fleet's
+/// per read): where the report is older than [`FRESH`] or absent it starts one
+/// refresh, detached, and answers from what it has, marked `stale`.
+const CACHE: &str = "spend-report.json";
+const LOCK: &str = "spend-report.lock";
+/// How long a report is current.
+const FRESH: i64 = 300;
+/// How long a refresh may hold the lock before it is taken to have died.
+const LOCK_LIFE: i64 = 1800;
+
+/// Leave `report` as the cache, as of `at`.
+pub fn cache_write(store: &Store, at: i64, report: &Value) -> bool {
+    let doc = json!({ "at": at, "report": report });
+    crate::store::write_atomic(&store.state_file(CACHE), &doc.to_string()).is_ok()
+}
+
+/// A refresh is over: the next stale read may start another.
+pub fn cache_release(store: &Store) {
+    let _ = std::fs::remove_file(store.state_file(LOCK));
+}
+
+/// The cached report and when it was taken.
+fn cache_read(store: &Store) -> Option<(i64, Value)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(store.state_file(CACHE)).ok()?).ok()?;
+    Some((v["at"].as_i64()?, v["report"].clone()))
+}
+
+/// Take the one refresh slot: false where another refresh holds it.
+fn cache_claim(store: &Store, now: i64) -> bool {
+    let lock = store.state_file(LOCK);
+    let held_since = std::fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+    if held_since.is_some_and(|t| now - t > LOCK_LIFE) {
+        let _ = std::fs::remove_file(&lock);
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok()
+}
+
+/// The spend report to read the feed from, and when it is as of (`None` with no
+/// report yet). `refresh` starts the one detached refresh; it is called only by
+/// the read that took the slot.
+fn spend_cached(store: &Store, now: i64, refresh: impl FnOnce() -> bool) -> (Value, Option<i64>) {
+    let cached = cache_read(store);
+    if cached.as_ref().is_none_or(|(at, _)| now - at > FRESH) && cache_claim(store, now) && !refresh() {
+        cache_release(store);
+    }
+    match cached {
+        Some((at, r)) => (r, Some(at)),
+        None => (Value::Null, None),
+    }
+}
+
+/// Start `wsp spend --json --cache` and not wait for it.
+fn start_refresh() -> bool {
     // A test's binary is the harness: running it would run the suite again.
     if cfg!(test) {
-        return Value::Null;
+        return false;
     }
-    let Ok(exe) = wsp_base::util::self_exe() else { return Value::Null };
+    let Ok(exe) = wsp_base::util::self_exe() else { return false };
     std::process::Command::new(exe)
-        .args(["spend", "--json"])
-        .output()
-        .ok()
-        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
-        .unwrap_or(Value::Null)
+        .args(["spend", "--json", "--cache"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 /// `wsp initiative run <id> [--json]`.
@@ -325,7 +378,12 @@ pub fn run(store: &Store, args: &Args) -> i32 {
         eprintln!("wsp: {} is {} — only an initiative approved for build has a run", i.id, i.state);
         return 1;
     }
-    let v = feed(store, &i, &spend_report(), util::epoch_secs());
+    let now = util::epoch_secs();
+    let (report, as_of) = spend_cached(store, now, start_refresh);
+    let mut v = feed(store, &i, &report, now);
+    // Marked, never blocking: the figure is as of `as_of`, and stale past FRESH.
+    v["spend"]["stale"] = json!(as_of.is_none_or(|t| now - t > FRESH));
+    v["spend"]["as_of"] = as_of.map_or(Value::Null, |t| json!(util::iso_at(t)));
     if args.json() {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
@@ -475,5 +533,33 @@ mod tests {
         assert_eq!(go(&["run", "init-9"], &[]), 1);
         assert_eq!(go(&["set", "init-1", "state=planned"], &[]), 0);
         assert_eq!(go(&["run", "init-1"], &[]), 1, "a planned initiative has no run");
+    }
+
+    #[test]
+    fn a_read_answers_from_the_cache_and_starts_one_refresh_never_a_scan() {
+        let (store, _) = fixture("spend-cache");
+        let now = 1_000_000;
+        let started = std::cell::Cell::new(0);
+        let go = || {
+            started.set(started.get() + 1);
+            true
+        };
+        // No report yet: answered null, one refresh started.
+        let (r, at) = spend_cached(&store, now, go);
+        assert!(r.is_null() && at.is_none());
+        assert_eq!(started.get(), 1);
+        // A second read while that refresh holds the slot starts no other.
+        spend_cached(&store, now + 1, go);
+        assert_eq!(started.get(), 1, "at most one scan at a time");
+        // The refresh lands: a fresh report is answered with no refresh at all.
+        cache_write(&store, now + 2, &spend());
+        cache_release(&store);
+        let (r, at) = spend_cached(&store, now + 3, go);
+        assert_eq!((r["lists"].as_array().map(Vec::len), at), (Some(3), Some(now + 2)));
+        assert_eq!(started.get(), 1);
+        // Past FRESH it is still answered (stale) and one refresh starts.
+        let (r, _) = spend_cached(&store, now + 2 + FRESH + 1, go);
+        assert!(r["lists"].is_array());
+        assert_eq!(started.get(), 2);
     }
 }

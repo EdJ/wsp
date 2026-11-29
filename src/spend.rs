@@ -250,7 +250,15 @@ pub fn spend(store: &Store, args: &Args) -> i32 {
     if let Some(note) = unreadable_note(&store.state) {
         eprintln!("{note}");
     }
-    let r = report(store, util::epoch_secs());
+    let now = util::epoch_secs();
+    let r = report(store, now);
+    // `initiative run` asks for this, detached: its read is answered from the
+    // cache it leaves (wsp-856).
+    if args.has("cache") {
+        let ok = wsp_engine::initiative_run::cache_write(store, now, &r);
+        wsp_engine::initiative_run::cache_release(store);
+        return if ok { 0 } else { 1 };
+    }
     if args.json() {
         println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
         return 0;

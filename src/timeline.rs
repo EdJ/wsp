@@ -1583,18 +1583,26 @@ fn transcript_at(file: &std::path::Path) -> Option<String> {
 /// by an absolute path (a seat's `burn.json`) or a bare session id (the
 /// ledger's). `None` where neither is found.
 pub(crate) fn first_act(transcript_or_session: &str) -> Option<i64> {
-    let text = match transcript_or_session {
+    let file = match transcript_or_session {
         "" => return None,
-        t if t.starts_with('/') => transcript_at(std::path::Path::new(t))?,
-        s => transcript(s)?,
+        t if t.starts_with('/') => std::path::PathBuf::from(t),
+        s => crate::host::LOCAL.transcript_of(s, "")?,
     };
-    first_stamp(&text)
+    // Streamed to the first stamp: a transcript is as long as its session, and
+    // `wsp spend` asks this of every session it places (wsp-856).
+    use std::io::BufRead;
+    let lines = crate::host::LOCAL.read_transcript(&file)?;
+    first_stamp_of(lines.lines().map_while(Result::ok))
+}
+
+fn first_stamp(text: &str) -> Option<i64> {
+    first_stamp_of(text.lines().map(str::to_string))
 }
 
 /// The first line of a transcript that carries a time: the seat's first act.
-fn first_stamp(text: &str) -> Option<i64> {
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+fn first_stamp_of(lines: impl Iterator<Item = String>) -> Option<i64> {
+    lines
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
         .find_map(|v| v.get("timestamp").and_then(|t| t.as_str()).map(util::epoch_of).filter(|t| *t > 0))
 }
 

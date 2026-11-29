@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Flags that never consume the following token.
 pub const BOOL_FLAGS: &[&str] = &[
-    "for-run",
+    "for-run", "cache",
     "json", "all", "force", "top", "raw", "overview", "details", "decisions", "verbose", "quiet", "yes", "clear", "tree", "inbox", "open", "done",
     "help", "version", "no-commit", "closed", "here", "agent", "focus", "no-tree", "terse", "seen", "full", "no-packet", "regen",
     // `worklist show --all --json --include-closed`.
