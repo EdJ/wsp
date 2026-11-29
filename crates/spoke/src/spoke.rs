@@ -364,6 +364,43 @@ impl SharedWork for Spoke {
         hub_sync::dial(&home).and_then(|mut c| c.msg_send(hub_sync::msg_send(msg)).map_err(|e| e.to_string()))
     }
 
+    /// `msg.leg`, and the message as it now stands kept on the record here
+    /// ([`wsp_engine::cmd_message::note_leg`]). While the connection is off it
+    /// is refused with the switch's sentence: a leg move is not journaled
+    /// (phase 1), so it was not sent.
+    fn leg(&self, store: &Store, id: &str, leg: wsp_store_contract::Leg, text: Option<&str>) -> Result<wsp_engine::addon::Incoming, String> {
+        if !logged_in() {
+            return Err(wsp_engine::addon::NOT_LOGGED_IN.into());
+        }
+        if hub_switch::off(store) {
+            return Err(off_said(&format!("the leg of {id} is not moved, and nothing was sent")));
+        }
+        let home = home().ok_or("no HOME, so no hub login")?;
+        let ask = wsp_hub_protocol::MsgLeg { id: id.to_string(), leg, as_agent: false, text: text.map(str::to_string) };
+        let m = hub_sync::dial(&home).and_then(|mut c| c.msg_leg(ask).map_err(|e| e.to_string()))?;
+        let now = hub_sync::incoming(&m);
+        if let Err(e) = wsp_engine::cmd_message::note_leg(store, &now) {
+            log_line(store, &format!("hub: {id} moved to {leg:?} on the hub, and the record of it here was not written: {e}"));
+        }
+        Ok(now)
+    }
+
+    /// `msg.list` of both boxes, each kept on the record here
+    /// ([`hub_sync::list_boxes`]): sent first, then received. Refused while the
+    /// connection is off, as every dial is.
+    fn messages(&self, store: &Store) -> Result<Vec<wsp_engine::addon::Incoming>, String> {
+        if !logged_in() {
+            return Err(wsp_engine::addon::NOT_LOGGED_IN.into());
+        }
+        if hub_switch::off(store) {
+            return Err(off_said("this user's messages on the hub are not listed"));
+        }
+        let home = home().ok_or("no HOME, so no hub login")?;
+        let mut c = hub_sync::dial(&home)?;
+        let boxes = hub_sync::list_boxes(store, &mut c).map_err(|e| e.to_string())?;
+        Ok(boxes.iter().flat_map(|(_, all)| all.iter().map(hub_sync::incoming)).collect())
+    }
+
     fn health(
         &self,
         store: &Store,
@@ -633,5 +670,39 @@ mod tests {
         assert_eq!(spoke.refusal(&store, "m-2", "land"), None, "another row is not");
         std::fs::remove_file(store.state.join("hub").join("side.json")).unwrap();
         assert_eq!(spoke.refusal(&store, "m-1", "land"), None);
+    }
+
+    /// wsp-985: with the hub connection switched off, a leg move is refused in
+    /// the switch's words and nothing is sent (it is not journaled), and the
+    /// list is refused the same; with no login both say so.
+    #[test]
+    fn a_leg_move_and_the_list_are_refused_while_the_connection_is_off() {
+        let (env, store) = crate::testkit::isolated_store("spoke-leg-off");
+        let spoke = Spoke::new();
+        let home = env.home().join("hub-home");
+        let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
+        std::env::set_var(crate::hub_client::HUB_HOME_ENV, &home);
+        let not_in = spoke.leg(&store, "h-1", wsp_store_contract::Leg::Queued, Some("later"));
+        // A login whose hub nobody answers: the switch refuses before any dial.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let file = home.join(crate::hub_client::HUBS_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, json_login(&format!("tcp://{gone}"))).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        hub_switch::Switch::edit(&store, |s| s.off = true).unwrap();
+        let moved = spoke.leg(&store, "h-1", wsp_store_contract::Leg::Queued, Some("later"));
+        let listed = spoke.messages(&store);
+        match was {
+            Some(h) => std::env::set_var(crate::hub_client::HUB_HOME_ENV, h),
+            None => std::env::remove_var(crate::hub_client::HUB_HOME_ENV),
+        }
+        assert_eq!(not_in.unwrap_err(), wsp_engine::addon::NOT_LOGGED_IN);
+        let why = moved.unwrap_err();
+        assert!(why.starts_with("the leg of h-1 is not moved, and nothing was sent") && why.contains("`wsp hub enable`"), "{why}");
+        assert!(listed.unwrap_err().contains("the hub connection is disabled here"));
+    }
+
+    fn json_login(url: &str) -> String {
+        serde_json::json!({ "url": url, "token": "t", "user": "jesper", "at": "2026-11-23T00:00:00Z" }).to_string()
     }
 }

@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value;
 use wsp_hub_protocol::{
-    Answer, At, Blob, Call, HubMessage, IdsAlloc, LeaseHold, LeaseTake, Move, MsgSend, NoArgs, ObjectId, Outcome, RefMove,
-    Refs, RowId, Subject, SyncCall, Token, WorkspaceId,
+    Answer, At, Blob, Call, HubMessage, IdsAlloc, LeaseHold, LeaseTake, Move, MsgLeg, MsgList, MsgSend, NoArgs, ObjectId, Outcome,
+    RefMove, Refs, RowId, Subject, SyncCall, Token, WorkspaceId,
 };
 
 use super::{refused, Client, Error};
@@ -334,6 +334,27 @@ impl Client {
         match self.sync_call(SyncCall::MsgAck { ids: ids.to_vec() })? {
             Answer::Acked { acked } => Ok(acked),
             other => Err(Error::Unexpected(format!("msg.ack was answered {other:?}"))),
+        }
+    }
+
+    /// `msg.leg` (wsp-983): move the 1:1 message `id` to another leg, as the
+    /// leg table in docs/personal-agents.md allows the principal the hub
+    /// stamps. Answers the message as it now stands; a hub older than the verb
+    /// answers `unsupported`, and a caller who is neither end `not_found`.
+    pub fn msg_leg(&mut self, leg: MsgLeg) -> Result<HubMessage, Error> {
+        match self.sync_call(SyncCall::MsgLeg(leg))? {
+            Answer::Message(m) => Ok(m),
+            other => Err(Error::Unexpected(format!("msg.leg was answered {other:?}"))),
+        }
+    }
+
+    /// `msg.list` (wsp-983): this connection's user's 1:1 messages in one
+    /// box, oldest first, each at the leg it is at. Kept after `msg.ack`, so
+    /// it reads what `msg.take` no longer hands out.
+    pub fn msg_list(&mut self, list: MsgList) -> Result<Vec<HubMessage>, Error> {
+        match self.sync_call(SyncCall::MsgList(list))? {
+            Answer::Messages(m) => Ok(m),
+            other => Err(Error::Unexpected(format!("msg.list was answered {other:?}"))),
         }
     }
 

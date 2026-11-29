@@ -2861,6 +2861,52 @@ pub fn note_leg(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<Ve
     })
 }
 
+/// Keep message `m` in box `b` as the hub listed it (`msg.list`, wsp-985), so
+/// a message sent or received while this wsp was away is in its record after
+/// it comes back: where `b` holds it already, the hub's leg is written onto it
+/// as [`note_leg`] writes one; where not, it is kept with the hub's facts and
+/// `listed: true`, and no seat is told. A received record kept so is not yet
+/// told: [`receive`] still hands the message to its seat when one answers.
+/// Whether a record was added.
+pub fn note_listed(store: &Store, b: HubBox, m: &crate::addon::Incoming) -> std::io::Result<bool> {
+    store.locked(|| {
+        let mut all = hub_box(store, b);
+        if let Some(record) = all.get_mut(&m.id) {
+            let was = HubFacts::of(record);
+            let now = HubFacts {
+                by: was.by.or_else(|| m.by.clone()),
+                leg: m.leg,
+                answered_by: m.answered_by.clone().or(was.answered_by),
+                why: m.why.clone().or(was.why),
+                ..was
+            };
+            if now != HubFacts::of(record) {
+                now.put(record);
+                write_box(store, b, all)?;
+            }
+            return Ok(false);
+        }
+        let mut record = serde_json::json!({
+            "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user,
+            "text": m.text, "re": m.re, "listed": true, "at": crate::util::epoch_secs(),
+        });
+        if b == HubBox::Sent {
+            let as_agent = matches!(m.by, Some(wsp_store_contract::Principal::Agent(_)));
+            record["as_agent"] = serde_json::json!(as_agent);
+        }
+        HubFacts::of_message(m).put(&mut record);
+        all.insert(m.id.clone(), record);
+        write_box(store, b, all)?;
+        Ok(true)
+    })
+}
+
+/// Whether the hub's message `id` was handed to a seat here: a received record
+/// that [`receive`] wrote, not one [`note_listed`] kept.
+fn told_here(store: &Store, id: &str) -> bool {
+    received(store, id).is_some_and(|r| r.get("listed").and_then(|l| l.as_bool()) != Some(true))
+}
+
 /// Who a message from another user's spoke is from, as the receiving seat reads
 /// it: the sender's address named with its user (`seat:wsp-9@ed`).
 pub fn hub_speaker(m: &crate::addon::Incoming) -> String {
@@ -2996,9 +3042,10 @@ pub fn hub_sender(m: &crate::addon::Incoming) -> wsp_store_contract::Principal {
 /// Hand a message the hub delivered to the seat its address names here,
 /// through `hand`. `Ok(true)` when told now, `Ok(false)` when it was told
 /// before (so it is only acknowledged), `Err` when no one seat here answers to
-/// its address now (the hub keeps it queued).
+/// its address now (the hub keeps it queued). A record [`note_listed`] kept
+/// is not told before: it is replaced by the told one.
 pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::Hand) -> Result<bool, String> {
-    if received(store, &m.id).is_some() {
+    if told_here(store, &m.id) {
         return Ok(false);
     }
     let addr = crate::address::parse(&m.to).ok_or_else(|| format!("`{}` is no address", m.to))?;
@@ -4895,6 +4942,34 @@ mod hub_record_tests {
         assert_eq!(a.to, Some(Principal::Seat(SeatId("cpd-j1".into()))));
         assert_eq!(a.text, "lunch on friday?");
         assert_eq!(a.answered_by, None);
+    }
+
+    /// wsp-985: what the hub lists is kept in its box, a message not yet told
+    /// still told once its seat answers, and a later listing writes the leg.
+    #[test]
+    fn a_listed_message_is_kept_and_still_told_and_a_later_listing_writes_its_leg() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-listed");
+        // Listed while no seat here answers: kept, at the hub's facts, not told.
+        assert!(note_listed(&store, HubBox::Received, &asked()).unwrap());
+        let rec = received(&store, "h-1").expect("kept");
+        assert_eq!((rec["by"].as_str(), rec["leg"].as_str(), rec["listed"].as_bool()), (Some("agent:jesper"), Some("delivered"), Some(true)), "{rec}");
+        assert_eq!(ask_of(crate::mirror::read_attention(&store), "hub:h-1").leg, Leg::Delivered);
+        assert!(!note_listed(&store, HubBox::Received, &asked()).unwrap(), "held: nothing added");
+        // The seat answers now: told, and the record is receive's.
+        tests_govern(&store, "primary", "cpd-j1");
+        assert_eq!(receive(&store, &asked(), &hand_ok), Ok(true));
+        assert_eq!(receive(&store, &asked(), &hand_ok), Ok(false), "told once");
+        let rec = received(&store, "h-1").unwrap();
+        assert_eq!((rec["order"].as_str(), rec.get("listed")), (Some("o-1"), None), "{rec}");
+        // A later listing brings the leg up to the hub's.
+        let queued = Incoming { leg: Leg::Queued, why: Some("needs jesper".into()), ..asked() };
+        assert!(!note_listed(&store, HubBox::Received, &queued).unwrap());
+        let f = HubFacts::of(&received(&store, "h-1").unwrap());
+        assert_eq!((f.leg, f.why.as_deref(), f.kind), (Leg::Queued, Some("needs jesper"), AskKind::Ask));
+        // Sent from another machine: kept in the sent box, as_agent from the stamp.
+        let other = Incoming { id: "h-3".into(), ..asked() };
+        assert!(note_listed(&store, HubBox::Sent, &other).unwrap());
+        assert_eq!(sent(&store, "h-3").unwrap()["as_agent"], true);
     }
 
     #[test]
