@@ -523,9 +523,16 @@ fn follow(trunk: &Path, remote: &str, branch: &str) -> Option<String> {
     if own > 0 {
         return Some(format!("it has {} that {remote}/{branch} lacks, so it was not fast-forwarded", n_commits(own)));
     }
-    git_ok(trunk, &["merge", "--ff-only", "--quiet", &theirs])
-        .err()
-        .map(|e| format!("it would not fast-forward to {remote}/{branch}: {e}"))
+    // `--no-autostash` over a `merge.autostash` in the config: uncommitted work
+    // in the checkout is somebody's, and is never stashed (wsp-1012 d1).
+    let said = git_ok(trunk, &["merge", "--ff-only", "--no-autostash", "--quiet", &theirs]).err()?;
+    let incoming = git(trunk, &["diff", "--name-only", "--no-renames", branch, &theirs]).unwrap_or_default();
+    let uncommitted = dirty_files(trunk).iter().any(|(_, path)| incoming.lines().any(|f| f == path));
+    let why = match uncommitted {
+        true => "uncommitted changes in its checkout stop the fast-forward",
+        false => "it would not fast-forward",
+    };
+    Some(format!("{why} to {remote}/{branch}: {said}"))
 }
 
 /// The directory a workspace being opened on `task` should stand in.
@@ -4932,8 +4939,9 @@ mod tests {
     }
 
     /// compound-react-140 d1: a row's tree is cut from the remote's head where
-    /// the local trunk is behind it; a trunk with commits of its own, or no
-    /// remote to reach, is cut from as it is and the row's log says which.
+    /// the local trunk is behind it; a trunk with commits of its own,
+    /// uncommitted changes in the way, or no remote to reach, is cut from as it
+    /// is and the row's log says which.
     #[test]
     fn a_rows_tree_is_cut_from_the_fetched_trunk_and_the_log_says_why_when_it_is_not() {
         let (env, dir) = scratch("freshen");
@@ -4969,6 +4977,20 @@ mod tests {
         assert_eq!(head(&dir, "master"), at, "the local trunk was not fast-forwarded");
         assert!(dir.join("theirs.txt").exists(), "the trunk checkout did not follow");
         assert!(!log.contains("tree cut from local"), "{log}");
+
+        // d1: an uncommitted edit the fast-forward would overwrite stops it, and
+        // stays as it was, even where the config asks git to stash it.
+        run(&dir, &["config", "merge.autostash", "true"]);
+        commit(&other, "kept.txt");
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"]);
+        std::fs::write(dir.join("kept.txt"), "in progress\n").unwrap();
+        let before = head(&dir, "master");
+        let (at, log) = start("t-dirty");
+        assert_eq!((at, head(&dir, "master")), (before.clone(), before), "not cut from the local trunk");
+        assert_eq!(std::fs::read_to_string(dir.join("kept.txt")).unwrap(), "in progress\n", "the checkout was touched");
+        assert_eq!(git(&dir, &["stash", "list"]).unwrap(), "", "the work was stashed");
+        assert!(log.contains("uncommitted changes in its checkout stop the fast-forward to origin/master"), "{log}");
+        run(&dir, &["checkout", "--quiet", "kept.txt"]);
 
         commit(&other, "more.txt");
         run(&other, &["push", "--quiet", "origin", "HEAD:master"]);
