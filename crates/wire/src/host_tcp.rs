@@ -349,6 +349,19 @@ pub fn state_of(s: SeatState) -> State {
 /// Reaches no OS here: a seat's label, directory and agent are read from
 /// compound's record files, and its state, rss and shells are the manager's.
 pub fn census(state: &Path, version: &str) -> Reading {
+    // A loaded box can answer past the one second once and within it the next
+    // time: a manager that was silent is asked a second time before it is
+    // called unreachable (wsp-849). A refusal to connect answers at once, so a
+    // manager that is down costs no wait.
+    let first = census_once(state, version);
+    if first.census.unheard().next().is_none() {
+        return first;
+    }
+    let again = census_once(state, version);
+    if again.census.unheard().count() < first.census.unheard().count() { again } else { first }
+}
+
+fn census_once(state: &Path, version: &str) -> Reading {
     let hosts: Vec<(String, std::result::Result<Tcp, HostError>)> = vec![(String::new(), Tcp::from_record(state, Role::Cli, version))];
     let (tx, rx) = std::sync::mpsc::channel();
     let start = Instant::now();
