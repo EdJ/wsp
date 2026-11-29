@@ -2202,6 +2202,15 @@ pub(crate) fn undelivered_beside(t: &Task, carried: bool) -> Option<String> {
     (!owed.is_empty()).then(|| in_order(&owed))
 }
 
+/// [`undelivered_reason`] with how many send-backs down the `## Log` it
+/// reaches, for [`note_tell_delivered`]: a newest not marked undelivered is not
+/// in it (`wsp-1049`).
+fn undelivered_through(t: &Task) -> Option<(String, usize)> {
+    let reason = undelivered_reason(t)?;
+    let (_, _, pending) = send_backs_owed(t);
+    Some((reason, send_backs(t) - usize::from(!pending)))
+}
+
 /// Several reasons as the one sentence a pane is typed, so they arrive together
 /// and in order, or not at all.
 pub(crate) fn in_order(reasons: &[String]) -> String {
@@ -2258,8 +2267,8 @@ pub(crate) fn as_of_send_back(t: &Task, n: usize) -> Task {
 }
 
 /// Records that what was owed to the member's pane has been typed to it: all of
-/// it, or only as far as the `through`th send-back where the row has had another
-/// since what was typed was composed (`wsp-1048`).
+/// it, or only as far as the `through`th send-back where the row has one that
+/// what was typed does not carry (`wsp-1048`).
 pub(crate) fn note_tell_delivered(store: &Store, id: &str, through: Option<usize>) {
     store.locked(|| {
         let Some(mut t) = store.find_task(id) else { return };
@@ -2308,7 +2317,7 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         }
         // Read after that look: a first order may have been recorded since
         // this pass read the rows.
-        let Some(reason) = store.find_task(&t.id).as_ref().and_then(undelivered_reason) else { continue };
+        let Some((reason, through)) = store.find_task(&t.id).as_ref().and_then(undelivered_through) else { continue };
         let asks = asks.get_or_insert_with(|| crate::waiting::Asks::read(store));
         if crate::waiting::reading(Some(State::Idle), asks, &seats.shells(&[&seat]), &seat, &t.id).is_some() {
             continue;
@@ -2336,7 +2345,7 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
             continue;
         }
         if told == crate::cmd_task::Told::Yes {
-            note_tell_delivered(store, &t.id, None);
+            note_tell_delivered(store, &t.id, Some(through));
             stamp(store, &format!("{}: the send-back that did not reach {seat} was typed to it, now it reads idle", t.id));
         } else {
             // **An idle seat that has now refused the send-back twice is not
@@ -5952,6 +5961,53 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
         assert!(member_told().is_empty());
         assert_eq!(order(), None, "once");
+    }
+
+    /// `wsp-1049`: a send-back written while the idle retry types the older
+    /// ones is not in what it typed, so the retry's mark stops short of it.
+    /// So too one written before the retry read the row and marked undelivered
+    /// only after.
+    #[test]
+    fn a_send_back_written_while_the_idle_retry_types_the_older_one_stays_owed() {
+        /// Idle, and the second send-back's delivery fails at the look the
+        /// retry takes between reading what is owed and typing it.
+        struct FailsMidRetry<'a> {
+            store: &'a Store,
+            written: bool,
+        }
+        fn second(store: &Store) {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(store, &mut t, "sent back: the second thing owed").unwrap();
+        }
+        impl Seats for FailsMidRetry<'_> {
+            fn state(&self, _seat: &str) -> Option<State> {
+                Some(State::Idle)
+            }
+            fn shells(&self, _seats: &[&str]) -> crate::waiting::Shells {
+                if !self.written {
+                    second(self.store);
+                }
+                note_tell_pending(self.store, "m-1");
+                Default::default()
+            }
+        }
+        for written in [false, true] {
+            let (_env, store) = in_flight(if written { "midretrywritten" } else { "midretry" });
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut t, "sent back: the first thing owed").unwrap();
+            note_tell_pending(&store, "m-1");
+            if written {
+                second(&store);
+            }
+            let _ = member_told();
+
+            retry_undelivered_tells(&store, &FailsMidRetry { store: &store, written });
+            let told = member_told();
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].1.contains("the first thing owed") && !told[0].1.contains("second thing"), "{told:?}");
+            let owed = undelivered_reason(&store.find_task("m-1").unwrap());
+            assert_eq!(owed.as_deref(), Some("the second thing owed"), "written before the read: {written}");
+        }
     }
 
     /// `wsp-658`, fixed in `wsp-659`: compounding-695 and -671 sat idle at an
