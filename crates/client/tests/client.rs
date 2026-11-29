@@ -743,11 +743,33 @@ fn too_old_leads_to_a_fresh_state_and_the_events_after_it() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// The connections to `l` that are wsp's: those whose first line is a `hello`
+/// frame, each with the reader that read it. Other programs on the machine
+/// connect to a new loopback port too (a dev-server finder's `GET /`), and are
+/// closed here, so they take no place in a fake server's count.
+fn wsp_dials(l: TcpListener) -> std::sync::mpsc::Receiver<(TcpStream, BufReader<TcpStream>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let tx = tx.clone();
+            // A thread each: one that sends nothing holds up no other.
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                if matches!(serde_json::from_str(&line), Ok(wsp_api::Frame::Hello(_))) {
+                    let _ = tx.send((s, r));
+                }
+            });
+        }
+    });
+    rx
+}
+
 #[test]
 fn an_event_id_already_handed_out_is_dropped_and_a_silent_server_costs_the_connection() {
     // A server of our own that sends an id twice, then goes quiet.
-    use std::io::{BufRead, BufReader, Write};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let d = dir("dup");
     fs::create_dir_all(&d).unwrap();
     let listen = Listen { addrs: vec![l.local_addr().unwrap().to_string()] };
@@ -766,14 +788,11 @@ fn an_event_id_already_handed_out_is_dropped_and_a_silent_server_costs_the_conne
     let count = subscriptions.clone();
     let accepts = std::thread::spawn(move || {
         let mut threads = vec![];
-        for stream in l.incoming().take(3) {
-            let (mut s, evs, count) = (stream.unwrap(), evs.clone(), count.clone());
+        for (mut s, mut r) in wsp_dials(l).into_iter().take(3) {
+            let (evs, count) = (evs.clone(), count.clone());
             threads.push(std::thread::spawn(move || {
-                let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut text = String::new();
-                r.read_line(&mut text).unwrap();
                 writeln!(s, "{}", r#"{"type":"welcome","server":"fake","protocol":1,"head":3}"#).unwrap();
-                text.clear();
                 if r.read_line(&mut text).unwrap() == 0 {
                     return;
                 }
@@ -1160,8 +1179,7 @@ fn fake_feed(
     conns: usize,
     then: fn(usize, &mut std::net::TcpStream),
 ) -> (Arc<std::sync::Mutex<Vec<Instant>>>, std::thread::JoinHandle<()>) {
-    use std::io::{BufRead, BufReader, Write};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     fs::create_dir_all(d).unwrap();
     let listen = Listen { addrs: vec![l.local_addr().unwrap().to_string()] };
     fs::write(d.join(LISTEN_FILE), serde_json::to_string(&listen).unwrap()).unwrap();
@@ -1170,16 +1188,11 @@ fn fake_feed(
     let times = came.clone();
     let accepts = std::thread::spawn(move || {
         let mut threads = vec![];
-        for stream in l.incoming().take(conns) {
-            let (mut s, times) = (stream.unwrap(), times.clone());
+        for (mut s, mut r) in wsp_dials(l).into_iter().take(conns) {
+            let times = times.clone();
             threads.push(std::thread::spawn(move || {
-                let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut text = String::new();
-                if r.read_line(&mut text).unwrap_or(0) == 0 {
-                    return;
-                }
                 writeln!(s, r#"{{"type":"welcome","server":"fake","protocol":1,"head":3}}"#).unwrap();
-                text.clear();
                 if r.read_line(&mut text).unwrap_or(0) == 0 {
                     return;
                 }
