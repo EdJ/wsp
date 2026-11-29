@@ -9208,7 +9208,7 @@ mod tests {
             // A new id per seat, as a backend hands them out while the earlier
             // seats stand: one id twice is a seat that has gone (`wsp-960`).
             self.1.borrow_mut().push(order.clone());
-            Ok(Seat::new(&format!("w9:p{}", self.1.borrow().len())))
+            Ok(Seat::new(format!("w9:p{}", self.1.borrow().len())))
         }
         fn start(&self, _: &Seat, agent: &Agent) -> crate::place::Result<()> {
             self.0.borrow_mut().push(agent.clone());
