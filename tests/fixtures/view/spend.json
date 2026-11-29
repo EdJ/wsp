@@ -1280,5 +1280,10 @@
       "sessions": 2,
       "turns": 6
     }
+  },
+  "unplaced": {
+    "no_entry": 2,
+    "no_project": 0,
+    "sessions": 2
   }
 }
