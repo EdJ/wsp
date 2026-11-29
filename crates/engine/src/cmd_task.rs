@@ -844,7 +844,7 @@ pub fn show_json(store: &Store, needle: &str) -> Result<Value, String> {
         Ok(None) => {}
         Err(why) => return Err(format!("wsp: {why}")),
     }
-    let (t, archived) = match crate::agent_gate::lensed_found(store.resolve_task(needle)) {
+    let (t, archived) = match crate::agent_gate::lensed_found(store, needle, store.resolve_task(needle)) {
         crate::store::Found::One(t) => (*t, None),
         crate::store::Found::Archived(t, path) => (*t, Some(path)),
         other => return Err(other.why(needle).unwrap_or_default()),
@@ -944,8 +944,9 @@ pub fn show(store: &Store, args: &Args) -> i32 {
             return 1;
         }
     }
-    // The agent seat's lens (wsp-649): an ambiguous needle lists only the rows it may read.
-    let (mut t, archived) = match crate::agent_gate::lensed_found(store.resolve_task(&needle)) {
+    // The agent seat's lens (wsp-649): a search (a title or suffix, or an
+    // ambiguous needle) names only the rows it may read.
+    let (mut t, archived) = match crate::agent_gate::lensed_found(store, &needle, store.resolve_task(&needle)) {
         crate::store::Found::One(t) => (*t, None),
         crate::store::Found::Archived(t, path) => (*t, Some(path)),
         other => {
