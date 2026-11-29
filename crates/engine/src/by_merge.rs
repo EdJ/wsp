@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use wsp_base::calls::Command;
 
-use crate::cmd_checkout::{candidates, member_tree, open_pr_json, trunk, trunk_branch};
+use crate::cmd_checkout::{candidates, member_tree, open_pr_json, trunk, trunk_branch, BY_MERGE_ORDER};
 use crate::lands::MERGED;
 use crate::message::{self, About, Kind, Message, Party, Waiting};
 use crate::model::{project_of, Status, Task, Worklist};
@@ -52,13 +52,11 @@ const ASK: &str = "Merge the PRs of group ";
 
 /// A by-merge member's work order, with what the merge ask needs of it.
 pub fn member_order(store: &Store, task: &str, order: String) -> String {
-    if !crate::lands::by_merge(store, task) {
+    // A packet row's order says it already (`Flow::ByMerge`).
+    if !crate::lands::by_merge(store, task) || order.contains(BY_MERGE_ORDER) {
         return order;
     }
-    format!(
-        "{order} This row lands by merge: before you submit, push your branch and open its PR; \
-         after a send-back, push again before you submit again. Never merge it yourself."
-    )
+    format!("{order} {BY_MERGE_ORDER}")
 }
 
 /// Once every member of group `at` holds, one ask for the person naming each
@@ -613,6 +611,12 @@ mod tests {
         assert!(said.starts_with(&order), "{said}");
         assert!(said.contains("push your branch and open its PR") && said.contains("push again"), "{said}");
         assert!(said.is_ascii() && !said.contains('\n'), "{said}");
+
+        // The packet order of a by-merge row says it once (`wsp-1019`).
+        let flow = crate::cmd_checkout::Flow::of_task(&f.store, "m-1");
+        assert_eq!(flow, crate::cmd_checkout::Flow::ByMerge);
+        let own = crate::packet::order("m-1", flow);
+        assert_eq!(member_order(&f.store, "m-1", own.clone()), own);
 
         let mut p = f.store.project("p").unwrap();
         p.lands.clear();

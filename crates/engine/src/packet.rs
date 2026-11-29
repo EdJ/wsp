@@ -1317,6 +1317,29 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         assert!(verified.is_ascii() && plain.is_ascii());
     }
 
+    /// `wsp-1019`: a by-merge row's three texts name the PR's merge and no
+    /// verifier or `wsp land` of its own; a direct-landing row's are pinned
+    /// above.
+    #[test]
+    fn a_by_merge_row_is_told_its_prs_merge_lands_it() {
+        let flow = Flow::landing(true, true);
+        assert_eq!(flow, Flow::landing(true, false));
+        assert_eq!(Flow::landing(false, true), Flow::Verified);
+        assert_eq!(Flow::landing(false, false), Flow::Own);
+
+        let o = order("wsp-9", flow);
+        assert!(o.contains("end with `wsp submit wsp-9`") && o.contains(crate::cmd_checkout::BY_MERGE_ORDER), "{o}");
+        assert!(!o.contains("wsp land") && !o.contains("verifier"), "{o}");
+        assert!(o.is_ascii() && !o.contains('\n'), "{o}");
+
+        for said in [o.as_str(), flow.banner(), flow.tree()] {
+            assert!(said.contains("lands when its PR is merged"), "{said}");
+            assert!(said.contains("push your branch and open"), "{said}");
+            assert!(!said.contains("verifier") && !said.contains("puts it on the trunk"), "{said}");
+        }
+        assert_eq!(flow.banner(), crate::cmd_checkout::BY_MERGE_FLOW);
+    }
+
     // ---- a row with no packet, at spawn ------------------------------------
 
     /// A stand-in for the context pack builder: the same arguments, canned output.

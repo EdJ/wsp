@@ -206,11 +206,22 @@ pub const READY_FLOW: &str = "A row in a run wsp runs ends with `wsp submit`, wh
      (rebased on the trunk, checks rerun where the trunk moved). A block sends the row back with nothing on the \
      trunk. Never `wsp land` it yourself, and never land by hand.";
 
+/// What a by-merge row's member is told instead of [`LANDING`] or
+/// [`READY_FLOW`] (`wsp-1019`): neither verb puts it on the trunk.
+pub const BY_MERGE_FLOW: &str = "This row lands when its PR is merged: before you `wsp submit`, push your branch \
+     and open its PR; after a send-back, push again before you submit again. Never merge it yourself, never \
+     `wsp land` it, and never land by hand.";
+
+/// The by-merge sentence of a member's work order (`wsp-1013`).
+pub const BY_MERGE_ORDER: &str = "This row lands when its PR is merged: before you submit, push your branch \
+     and open its PR; after a send-back, push again before you submit again. Never merge it yourself.";
+
 /// Which way a row ends, the one fact every text about ending reads (`wsp-379`).
 ///
 /// A member of a group wsp runs a verifier for (`Placing::run`) ends with
 /// `wsp submit` and never lands: the verifier's `--holds` does. A row in no such
-/// run lands itself, then reviews. The banner, the packet's work order and the
+/// run lands itself, then reviews. A by-merge row, in a run or not, does
+/// neither: its PR's merge lands it (`wsp-1019`). The banner, the packet's work order and the
 /// sentences wsp says about a member that did not end properly all ask this,
 /// so no two of them can tell the same row opposite things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +230,9 @@ pub enum Flow {
     Verified,
     /// Any other row: its own `wsp land`, then `wsp submit`.
     Own,
+    /// A by-merge row ([`crate::lands`]): its member pushes, opens the PR and
+    /// ends with `wsp submit`; the merge lands it.
+    ByMerge,
 }
 
 impl Flow {
@@ -227,9 +241,15 @@ impl Flow {
         if run { Flow::Verified } else { Flow::Own }
     }
 
-    /// The flow of a row by id, read from the lists that are running.
+    /// [`Flow::of`], unless the row lands by merge.
+    pub fn landing(by_merge: bool, run: bool) -> Flow {
+        if by_merge { Flow::ByMerge } else { Flow::of(run) }
+    }
+
+    /// The flow of a row by id, read from where it lands and the lists that
+    /// are running.
     pub fn of_task(store: &Store, task: &str) -> Flow {
-        Flow::of((engine().runs)(store, task))
+        Flow::landing(crate::lands::by_merge(store, task), (engine().runs)(store, task))
     }
 
     /// The `land` row of the banner.
@@ -237,6 +257,7 @@ impl Flow {
         match self {
             Flow::Verified => READY_FLOW,
             Flow::Own => LANDING,
+            Flow::ByMerge => BY_MERGE_FLOW,
         }
     }
 
@@ -245,6 +266,7 @@ impl Flow {
         match self {
             Flow::Verified => "your own, and it is the whole project — commit freely; `wsp submit` marks it ready and a verifier lands it, and `git show master:<path>` reads the trunk",
             Flow::Own => "your own, and it is the whole project — commit freely; `wsp land` puts it on the trunk, and `git show master:<path>` reads it",
+            Flow::ByMerge => "your own, and it is the whole project — commit freely; the row lands when its PR is merged, so push your branch and open the PR, and `git show master:<path>` reads the trunk",
         }
     }
 
@@ -259,6 +281,10 @@ impl Flow {
                 "Then commit, run `wsp land {task}`, and end with `wsp submit {task}`, its exit written to `$WSP_EXIT` as \
                  the packet's `Your exit` says: the land alone leaves the row waiting."
             ),
+            Flow::ByMerge => format!(
+                "Then commit and end with `wsp submit {task}`, its exit written to `$WSP_EXIT` as the packet's `Your exit` says. \
+                 {BY_MERGE_ORDER}"
+            ),
         }
     }
 
@@ -271,6 +297,9 @@ impl Flow {
             ),
             Flow::Own => format!(
                 "Its land is its own agent's act, `wsp land {id}`, and wsp starts the verifier on the land."
+            ),
+            Flow::ByMerge => format!(
+                "It lands when its PR is merged: its member pushes its branch, opens the PR and ends with `wsp submit {id}`."
             ),
         }
     }
