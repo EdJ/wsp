@@ -1677,6 +1677,15 @@ pub(crate) fn read_row(store: &Store, needle: &str) -> Result<crate::model::Task
     }
 }
 
+/// Each retired id as the one its row answers to now. A rename rewrites the
+/// event log and the records, not `cycle.log`: whoever reads its lines reads
+/// them through this ([`crate::store::substitute_tokens`], `wsp-919`), and the
+/// log is left as written. A retired id a task is filed under again is that
+/// task's ([`Store::ids_had`]).
+pub(crate) fn retired_ids(store: &Store) -> std::collections::BTreeMap<String, String> {
+    store.renamed_ids().into_iter().filter(|(old, _)| store.task(old).is_none()).collect()
+}
+
 pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
     let mut i = Inputs { id: id.to_string(), ..Default::default() };
     let group = store.worklists().into_iter().find_map(|w| {
@@ -1704,12 +1713,8 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         }
     }
     let list = group.as_ref().map(|(l, _, _)| l.clone());
-    // A rename rewrites the event log and the records, not `cycle.log`: its
-    // lines are read with each retired id as the one the row answers to now
-    // (`wsp-919`), for this row and for the rows a cap line names. The log is
-    // left as written. A retired id a task is filed under again is that task's
-    // ([`Store::ids_had`]).
-    let retired: std::collections::BTreeMap<String, String> = store.renamed_ids().into_iter().filter(|(old, _)| store.task(old).is_none()).collect();
+    // For this row and for the rows a cap line names.
+    let retired = retired_ids(store);
     if let Ok(text) = std::fs::read_to_string(store.state_file("cycle.log")) {
         for line in text.lines() {
             if line.len() < 21 || line.as_bytes()[19] != b'Z' || !line.is_char_boundary(20) {

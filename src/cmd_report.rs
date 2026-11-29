@@ -659,7 +659,7 @@ struct GovWall {
     to_first: Option<crate::timeline::GovernorWindow>,
     to_last: Option<crate::timeline::GovernorWindow>,
     /// The first line the cycle log wrote in the window saying why a member of
-    /// the next group was waiting.
+    /// the next group was waiting, its rows under the ids they have now.
     held_by: Option<String>,
 }
 
@@ -779,6 +779,7 @@ fn governor_wall_with(
     let passes = passes_of(store, list);
     let sessions = governor_sources(store, list, group_starts.len());
     let cycle = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+    let retired = crate::timeline::retired_ids(store);
     (0..group_starts.len())
         .map(|gi| {
             let pass = *passes.get(&(gi as u64 + 1))?;
@@ -792,7 +793,7 @@ fn governor_wall_with(
                     let t = util::epoch_of(&l[..20]);
                     t >= pass && t <= last
                 })
-                .map(|l| l[20..].trim_start())
+                .map(|l| crate::store::substitute_tokens(l[20..].trim_start(), &retired).0)
                 .find(|r| r.starts_with(&head) && r.contains(" waits — "))
                 .map(|r| r[head.len()..].to_string());
             Some(GovWall {
@@ -1313,6 +1314,21 @@ mod tests {
         assert!(g.to_last.is_none(), "no governor transcript here: named as null, not zero");
         assert!(w[1].is_none(), "the last group has no next start");
         assert_eq!(g.json()["seconds_to_last_start"], 870);
+    }
+
+    /// `wsp-1031`: the line was written before the rows it names were renumbered.
+    #[test]
+    fn a_wait_line_naming_retired_ids_holds_the_window_under_the_current_ones() {
+        let (_e, store, _w) = list("gwren", &["r-1", "r-2"]);
+        let pass = 1_790_000_000;
+        std::fs::write(store.state_file("events.jsonl"), format!("{}\n", json!({"ts": util::iso_at(pass), "kind": "worklist-go", "data": {"id": "gwren", "passed": 1}}))).unwrap();
+        let log = format!("{} gwren group 2: r-2 waits \u{2014} the seat is at its cap of 1: r-1\n", util::iso_at(pass + 5));
+        std::fs::write(store.state_file("cycle.log"), log).unwrap();
+        store.rename_tasks(&[("r-1".to_string(), "n-1".to_string()), ("r-2".to_string(), "n-2".to_string())].into()).unwrap();
+
+        let w = governor_wall(&store, "gwren", &[(pass - 100, pass - 50), (pass + 1, pass + 870)]);
+        let g = w[0].as_ref().expect("a window after group 1");
+        assert_eq!(g.json()["held_by"], "n-2 waits \u{2014} the seat is at its cap of 1: n-1");
     }
 
     /// `wsp-398`, found by the verifier: a governor's pane never gets a
