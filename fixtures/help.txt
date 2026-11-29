@@ -877,6 +877,29 @@ WORKLISTS
                                     row is open or at review unless ROW names it, and
                                     from a verifier seat
 
+KNOWLEDGE
+  wsp knowledge init [me|<group>|org] [--root PATH] [--json]
+                                    make a scope's skeleton (layer1/premises.md,
+                                    layer1/routing.md with the four authority
+                                    rows, layer2/), commit it, and record its root
+  wsp knowledge ls [scope] [--json]
+                                    the documents you may read: scope, layer,
+                                    date, version, path, and draft or superseded
+  wsp knowledge read <doc> [--at VERSION] [--scope S] [--json]
+                                    one document whole, by path or id, at its
+                                    head or a version; one you may not read is
+                                    answered as one that does not exist
+  wsp knowledge load <scope> [--layer 1|2] [--json]
+                                    a scope's layer whole, with its token estimate
+  wsp knowledge grep <pattern> [scope] [--json]
+                                    the documents' lines that match, each with
+                                    its document's scope, layer, date and version
+  wsp knowledge lint [scope] [--root PATH] [--json]
+                                    the method's findings on a scope's files as
+                                    they are on disk, one a line; exits 1 on any.
+                                    over_budget names what to move to Layer 2.
+                                    A scope is me, <group>, shared:<group> or org
+
 PLUMBING
   wsp panel [--full]                the sidebar replacement (runs in a pane);
                                     --full is the whole tree at the width of the

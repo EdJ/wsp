@@ -19,6 +19,7 @@ pub const ALL: &[&[crate::verbs::Verb]] = &[
     crate::cmd_checkout::VERBS,
     crate::cmd_govern::VERBS,
     crate::cmd_install::VERBS,
+    crate::cmd_knowledge::VERBS,
     crate::cmd_login::VERBS,
     crate::hub_members::VERBS,
     crate::cmd_machine::VERBS,

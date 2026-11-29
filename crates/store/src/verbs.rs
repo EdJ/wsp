@@ -16,16 +16,18 @@ pub enum Section {
     Agents,
     Machines,
     Worklists,
+    Knowledge,
     Plumbing,
 }
 
 impl Section {
-    pub const EVERY: [Section; 6] = [
+    pub const EVERY: [Section; 7] = [
         Section::Projects,
         Section::Tasks,
         Section::Agents,
         Section::Machines,
         Section::Worklists,
+        Section::Knowledge,
         Section::Plumbing,
     ];
 
@@ -36,6 +38,7 @@ impl Section {
             Section::Agents => "AGENTS",
             Section::Machines => "MACHINES",
             Section::Worklists => "WORKLISTS",
+            Section::Knowledge => "KNOWLEDGE",
             Section::Plumbing => "PLUMBING",
         }
     }
