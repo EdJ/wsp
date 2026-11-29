@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 use wsp_api as api;
 use wsp_hub_protocol as p;
 use wsp_hub_protocol::{
-    Answer, ApiToken, Blob, Call, Code, Failure, Frame, Hello, HubMessage, IdentityCommand, IdsAlloc, LeaseHold,
-    LeaseRelease, LeaseTake, Login, LoginDone, LoginPrompt, Move, MsgBox, MsgLeg, MsgList, MsgSend, NoArgs, Outcome, RefMove, RefRetire, Refused, Reply, ReqId,
-    Request, SyncCall, Verb, Welcome,
+    AgentTurn, AgentUsage, Answer, ApiToken, Blob, Call, Code, Failure, Frame, Hello, HubMessage, HubReports, IdentityCommand, IdsAlloc, LeaseHold,
+    LeaseRelease, LeaseTake, Limit, Login, LoginDone, LoginPrompt, Move, MsgBlocks, MsgBox, MsgLeg, MsgList, MsgPeer, MsgReport, MsgSend, NoArgs, Outcome,
+    RateLimited, RefMove, RefRetire, Refused, Reply, Report, ReqId, Request, SyncCall, Verb, Welcome,
 };
 use wsp_objects::{ObjectId, Refs, WorkspaceId};
 use wsp_store_contract::{
@@ -214,7 +214,7 @@ fn ok(id: u64, answer: Answer, events: Vec<u64>) -> Frame {
 fn err(id: u64, code: Code, refusal: Option<Refusal>) -> Frame {
     Frame::Reply(Reply {
         id: ReqId(id),
-        outcome: Outcome::Err(Failure { code, text: format!("{code:?}"), refusal }),
+        outcome: Outcome::Err(Failure { code, text: format!("{code:?}"), refusal, rate_limited: None }),
         events: vec![],
     })
 }
@@ -267,9 +267,9 @@ fn every_frame_type_is_todays_bytes() {
 
 // ---------------------------------------------------------------- verbs
 
-const VERBS: usize = 5;
-const COMMANDS: usize = 7;
-const SYNCS: usize = 15;
+const VERBS: usize = 6;
+const COMMANDS: usize = 9;
+const SYNCS: usize = 21;
 const CALLS: usize = VERBS + COMMANDS + SYNCS + 1;
 
 fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
@@ -279,6 +279,7 @@ fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
         Verb::Subscribe(_) => (2, "subscribe"),
         Verb::Whoami(_) => (3, "whoami"),
         Verb::HubInfo(_) => (4, "hub.info"),
+        Verb::HubReports(_) => (5, "hub.reports"),
     }
 }
 
@@ -291,6 +292,8 @@ fn command_ordinal(c: &IdentityCommand) -> (usize, &'static str) {
         IdentityCommand::HubWorkspaceAdd { .. } => (4, "hub.workspace.add"),
         IdentityCommand::HubMemberSet { .. } => (5, "hub.member.set"),
         IdentityCommand::HubUserAdmin { .. } => (6, "hub.user.admin"),
+        IdentityCommand::HubUserMessaging { .. } => (7, "hub.user.messaging"),
+        IdentityCommand::HubMessagesPurge { .. } => (8, "hub.messages.purge"),
     }
 }
 
@@ -311,6 +314,12 @@ fn sync_ordinal(c: &SyncCall) -> (usize, &'static str) {
         SyncCall::Retire(_) => (12, "refs.retire"),
         SyncCall::MsgLeg(_) => (13, "msg.leg"),
         SyncCall::MsgList(_) => (14, "msg.list"),
+        SyncCall::MsgBlock(_) => (15, "msg.block"),
+        SyncCall::MsgMute(_) => (16, "msg.mute"),
+        SyncCall::MsgBlocks(_) => (17, "msg.blocks"),
+        SyncCall::MsgReport(_) => (18, "msg.report"),
+        SyncCall::AgentUsage(_) => (19, "agent.usage"),
+        SyncCall::AgentUsageRead(_) => (20, "agent.usage.read"),
     }
 }
 
@@ -407,6 +416,8 @@ fn requests() -> Vec<Frame> {
     // wsp-983's 1:1 message record, after the frames frozen before it: `msg.send`
     // to `agent:<user>` with its additive fields, `msg.leg` and `msg.list`.
     out.extend(msg_requests().into_iter().map(Call::Sync));
+    // wsp-995's safeguards, after the frames frozen before them.
+    out.extend(safeguard_requests());
     out.into_iter().enumerate().map(|(i, c)| request(i as u64 + 1, c)).collect()
 }
 
@@ -430,6 +441,28 @@ fn msg_requests() -> Vec<SyncCall> {
         SyncCall::MsgLeg(MsgLeg { id: "hm-1".into(), leg: Leg::Shown, as_agent: false, text: None }),
         SyncCall::MsgList(MsgList { mailbox: MsgBox::Sent, leg: Some(Leg::Answered), after: Some("hm-1".into()) }),
         SyncCall::MsgList(MsgList { mailbox: MsgBox::Received, leg: None, after: None }),
+    ]
+}
+
+/// wsp-995's requests: block, mute and their read, a report, an agent's
+/// usage and its read, an admin's reports, messaging suspend and purge, with
+/// their optional fields present and absent.
+fn safeguard_requests() -> Vec<Call> {
+    let bo = || UserName("bo".into());
+    vec![
+        Call::Sync(SyncCall::MsgBlock(MsgPeer { user: bo(), on: true })),
+        Call::Sync(SyncCall::MsgBlock(MsgPeer { user: bo(), on: false })),
+        Call::Sync(SyncCall::MsgMute(MsgPeer { user: bo(), on: true })),
+        Call::Sync(SyncCall::MsgBlocks(NoArgs {})),
+        Call::Sync(SyncCall::MsgReport(MsgReport { id: "hm-1".into(), why: "keeps asking after I said no".into() })),
+        Call::Sync(SyncCall::AgentUsage(AgentTurn { turns: 1, spend_micros: 41_250 })),
+        Call::Sync(SyncCall::AgentUsageRead(NoArgs {})),
+        Call::Verb(Verb::HubReports(HubReports { after: None })),
+        Call::Verb(Verb::HubReports(HubReports { after: Some("hr-3".into()) })),
+        Call::Command(IdentityCommand::HubUserMessaging { user: bo(), suspended: true, until: Some(At(1_800_086_400_000)) }),
+        Call::Command(IdentityCommand::HubUserMessaging { user: bo(), suspended: true, until: None }),
+        Call::Command(IdentityCommand::HubUserMessaging { user: bo(), suspended: false, until: None }),
+        Call::Command(IdentityCommand::HubMessagesPurge { user: bo() }),
     ]
 }
 
@@ -474,21 +507,28 @@ fn the_verb_tables_are_the_variants_and_todays() {
     assert_eq!(commands, p::COMMAND_VERBS);
     assert_eq!(syncs, p::SYNC_VERBS);
     assert_eq!((p::READ_VERBS.len(), p::COMMAND_VERBS.len(), p::SYNC_VERBS.len()), (VERBS, COMMANDS, SYNCS));
-    // Of the reads and commands, all but the hub's own later additions (`hub.info`,
-    // `hub.user.admin`, which the state core's API never had) are the state core's.
-    assert!(p::READ_VERBS.iter().filter(|v| **v != "hub.info").all(|v| api::READ_VERBS.contains(v)));
-    assert!(p::COMMAND_VERBS.iter().filter(|v| **v != "hub.user.admin").all(|v| api::COMMAND_VERBS.contains(v)));
+    // Of the reads and commands, all but the hub's own later additions are the state
+    // core's: `hub.info`, and wsp-995's `hub.reports`, `hub.user.messaging` and
+    // `hub.messages.purge`, which the state core's API never had (its table names
+    // `hub.user.admin`, the other later one).
+    let hubs_own = ["hub.info", "hub.reports", "hub.user.messaging", "hub.messages.purge"];
+    assert!(p::READ_VERBS.iter().filter(|v| !hubs_own.contains(v)).all(|v| api::READ_VERBS.contains(v)));
+    assert!(p::COMMAND_VERBS.iter().filter(|v| !hubs_own.contains(v)).all(|v| api::COMMAND_VERBS.contains(v)));
+    assert!(hubs_own.iter().all(|v| !api::READ_VERBS.contains(v) && !api::COMMAND_VERBS.contains(v)));
     // The state core's API has no sync verb: they are the hub's alone, spelled as the hub serves them.
     assert!(p::SYNC_VERBS.iter().all(|v| !api::READ_VERBS.contains(v) && !api::COMMAND_VERBS.contains(v)));
     assert_eq!(
         p::SYNC_VERBS,
-        ["sync.heads", "sync.have", "sync.put", "sync.get", "refs.move", "ids.alloc", "lease.take", "lease.renew", "lease.release", "msg.send", "msg.take", "msg.ack", "refs.retire", "msg.leg", "msg.list"]
+        [
+            "sync.heads", "sync.have", "sync.put", "sync.get", "refs.move", "ids.alloc", "lease.take", "lease.renew", "lease.release", "msg.send", "msg.take", "msg.ack",
+            "refs.retire", "msg.leg", "msg.list", "msg.block", "msg.mute", "msg.blocks", "msg.report", "agent.usage", "agent.usage.read"
+        ]
     );
 }
 
 // ---------------------------------------------------------------- replies
 
-const ANSWERS: usize = 19;
+const ANSWERS: usize = 23;
 
 fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
     let Frame::Reply(Reply { outcome: Outcome::Ok(a), .. }) = f else { panic!("not an ok reply: {f:?}") };
@@ -512,6 +552,10 @@ fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
         Answer::Retired { .. } => (16, "retired"),
         Answer::Info(_) => (17, "info"),
         Answer::Message(_) => (18, "message"),
+        Answer::Blocks(_) => (19, "blocks"),
+        Answer::Reported(_) => (20, "reported"),
+        Answer::Reports(_) => (21, "reports"),
+        Answer::Usage(_) => (22, "usage"),
     }
 }
 
@@ -541,6 +585,7 @@ fn a_message(seat: Option<&str>, re: Option<&str>) -> HubMessage {
         leg: Leg::Delivered,
         answered_by: None,
         why: None,
+        muted: false,
     }
 }
 
@@ -602,35 +647,89 @@ fn answers() -> Vec<Frame> {
         ok(29, Answer::Whoami { by: ann(), server: "wsp-hub".into(), admin: Some(true) }, vec![]),
         ok(
             30,
-            Answer::Info(p::HubInfo {
-                version: "0.1.0".into(),
-                protocol: 1,
-                server: "wsp-hub".into(),
-                quotas: p::HubQuotas {
-                    max_object_bytes: 1,
-                    max_objects_per_put: 2,
-                    max_workspace_bytes: 3,
-                    max_message_bytes: 4,
-                    max_queue: 5,
-                    max_login_tokens: 6,
-                    max_refs_per_workspace: 7,
-                    max_id_advance: 8,
-                },
-                event_days: 90,
-                lease_secs: 600,
-                sweep_secs: 30,
-                max_connections: 256,
-                max_connections_per_peer: 16,
-                login: Some(p::HubLogin { method: "github".into(), token_days: 30 }),
-                usage: vec![p::WorkspaceUsage { workspace: ws(), bytes: 1024, refs: 3 }],
-            }),
+            Answer::Info(older_info()),
             vec![],
         ),
         // wsp-983: `msg.leg`'s answer, and `msg.list`'s (`messages`) with the record's fields.
         ok(31, Answer::Message(an_agent_message(Leg::Answered)), vec![414, 415]),
         ok(32, Answer::Message(HubMessage { by: Some(ann()), leg: Leg::Shown, ..a_message(None, None) }), vec![416]),
         ok(33, Answer::Messages(vec![an_agent_message(Leg::Queued), an_agent_message(Leg::Withdrawn), an_agent_message(Leg::Expired)]), vec![]),
+        // wsp-995's safeguards: block and mute, a report and the reports, an agent's usage,
+        // `hub.info` with the new quotas, and a muted message.
+        ok(34, Answer::Blocks(MsgBlocks { blocked: vec![UserName("bo".into())], muted: vec![UserName("cy".into()), UserName("di".into())] }), vec![]),
+        ok(35, Answer::Blocks(MsgBlocks::default()), vec![]),
+        ok(36, Answer::Reported(a_report()), vec![417]),
+        ok(37, Answer::Reports(vec![a_report(), Report { id: "hr-2".into(), message: a_message(None, None), ..a_report() }]), vec![]),
+        ok(38, Answer::Reports(vec![]), vec![]),
+        ok(
+            39,
+            Answer::Usage(AgentUsage {
+                since: At(1_800_057_600_000),
+                turns: 12,
+                spend_micros: 1_250_000,
+                max_agent_turns_day: Some(200),
+                max_agent_spend_day: Some(5_000_000),
+            }),
+            vec![],
+        ),
+        ok(40, Answer::Usage(AgentUsage { since: At(1_800_057_600_000), turns: 0, spend_micros: 0, max_agent_turns_day: None, max_agent_spend_day: None }), vec![]),
+        ok(41, Answer::Info(p::HubInfo { quotas: safeguard_quotas(), ..older_info() }), vec![]),
+        ok(42, Answer::Messages(vec![HubMessage { muted: true, ..an_agent_message(Leg::Delivered) }]), vec![]),
     ]
+}
+
+/// The `hub.info` frozen before wsp-995, whose quotas say none of the new ones.
+fn older_info() -> p::HubInfo {
+    p::HubInfo {
+        version: "0.1.0".into(),
+        protocol: 1,
+        server: "wsp-hub".into(),
+        quotas: p::HubQuotas {
+            max_object_bytes: 1,
+            max_objects_per_put: 2,
+            max_workspace_bytes: 3,
+            max_message_bytes: 4,
+            max_queue: 5,
+            max_login_tokens: 6,
+            max_refs_per_workspace: 7,
+            max_id_advance: 8,
+            max_per_sender_hour: None,
+            max_per_sender_day: None,
+            max_queue_share: None,
+            max_agent_turns_day: None,
+            max_agent_spend_day: None,
+        },
+        event_days: 90,
+        lease_secs: 600,
+        sweep_secs: 30,
+        max_connections: 256,
+        max_connections_per_peer: 16,
+        login: Some(p::HubLogin { method: "github".into(), token_days: 30 }),
+        usage: vec![p::WorkspaceUsage { workspace: ws(), bytes: 1024, refs: 3 }],
+    }
+}
+
+/// [`older_info`]'s quotas with every quota wsp-995 added said.
+fn safeguard_quotas() -> p::HubQuotas {
+    p::HubQuotas {
+        max_per_sender_hour: Some(20),
+        max_per_sender_day: Some(100),
+        max_queue_share: Some(10),
+        max_agent_turns_day: Some(200),
+        max_agent_spend_day: Some(5_000_000),
+        ..older_info().quotas
+    }
+}
+
+/// A report of a message to `agent:ann`, kept with its envelope.
+fn a_report() -> Report {
+    Report {
+        id: "hr-1".into(),
+        reporter: UserName("ann".into()),
+        why: "keeps asking after I said no".into(),
+        at: At(1_800_000_900_000),
+        message: HubMessage { to: "agent:ann".into(), user: "ann".into(), from_user: "bo".into(), by: Some(Principal::Person("bo".into())), ..an_agent_message(Leg::Withdrawn) },
+    }
 }
 
 #[test]
@@ -640,7 +739,7 @@ fn every_answer_is_todays_bytes() {
 
 // ---------------------------------------------------------------- codes
 
-const CODES: usize = 16;
+const CODES: usize = 17;
 
 fn code_ordinal(c: Code) -> (usize, &'static str) {
     match c {
@@ -660,6 +759,7 @@ fn code_ordinal(c: Code) -> (usize, &'static str) {
         Code::Fenced => (13, "fenced"),
         Code::TooLarge => (14, "too_large"),
         Code::Unknown => (15, "unknown"),
+        Code::RateLimited => (16, "rate_limited"),
     }
 }
 
@@ -716,7 +816,25 @@ fn errors() -> Vec<Frame> {
         err(18, Code::TooLarge, None),
         err(19, Code::Unknown, None),
         Frame::Refused(Refused { code: Code::Forbidden, text: "ann is not on this hub's list".into() }),
+        // wsp-995: a send past each per-sender limit, and one past a limit this build does not know.
+        rate_limited(20, 1_740, Limit::PerSenderHour, 20),
+        rate_limited(21, 43_200, Limit::PerSenderDay, 100),
+        rate_limited(22, 0, Limit::QueueShare, 10),
+        rate_limited(23, 60, Limit::Unknown, 3),
     ]
+}
+
+fn rate_limited(id: u64, retry_after: u64, limit: Limit, max: u64) -> Frame {
+    Frame::Reply(Reply {
+        id: ReqId(id),
+        outcome: Outcome::Err(Failure {
+            code: Code::RateLimited,
+            text: format!("past {max} to bo; try again in {retry_after}s"),
+            refusal: None,
+            rate_limited: Some(RateLimited { retry_after, limit, max }),
+        }),
+        events: vec![],
+    })
 }
 
 #[test]
@@ -894,7 +1012,7 @@ fn peers_of_other_versions_decode() {
     let events = decode(r#"{"type":"reply","id":2,"ok":{"events":{"events":[],"head":9}}}"#);
     assert_eq!(events, ok(2, Answer::Events { events: vec![], head: EventId(9), through: EventId(0) }, vec![]));
     let failure = decode(r#"{"type":"reply","id":2,"err":{"code":"fenced"}}"#);
-    assert_eq!(failure, Frame::Reply(Reply { id: ReqId(2), outcome: Outcome::Err(Failure { code: Code::Fenced, text: String::new(), refusal: None }), events: vec![] }));
+    assert_eq!(failure, Frame::Reply(Reply { id: ReqId(2), outcome: Outcome::Err(Failure::new(Code::Fenced, "")), events: vec![] }));
 }
 
 /// A `msg.send` and a message written before wsp-983 (the frozen lines
@@ -951,6 +1069,120 @@ fn the_message_record_spelling_is_pinned() {
     // A sync verb this build does not know still keeps its id.
     let (id, verb, _) = unknown(r#"{"type":"request","v":1,"id":7,"by":"person:ann","verb":"msg.forward","args":{"id":"hm-1"}}"#);
     assert_eq!((id, verb.as_str()), (7, "msg.forward"));
+}
+
+/// An older hub's `hub.info` (the frozen line, from before wsp-995) decodes
+/// with every new quota absent, which reads as the hub does not say; and an
+/// older hub's usage answer and a failure say no cap and no limit.
+#[test]
+fn an_older_hub_info_says_none_of_the_new_quotas() {
+    let line = r#"{"type":"reply","id":30,"ok":{"info":{"version":"0.1.0","protocol":1,"server":"wsp-hub","quotas":{"max_object_bytes":1,"max_objects_per_put":2,"max_workspace_bytes":3,"max_message_bytes":4,"max_queue":5,"max_login_tokens":6,"max_refs_per_workspace":7,"max_id_advance":8},"event_days":90,"lease_secs":600,"sweep_secs":30,"max_connections":256,"max_connections_per_peer":16,"login":{"method":"github","token_days":30},"usage":[{"workspace":"shared:team","bytes":1024,"refs":3}]}},"events":[]}"#;
+    let Frame::Reply(Reply { outcome: Outcome::Ok(Answer::Info(info)), .. }) = decode(line) else { panic!("{line}") };
+    let q = &info.quotas;
+    assert_eq!((q.max_per_sender_hour, q.max_per_sender_day, q.max_queue_share), (None, None, None));
+    assert_eq!((q.max_agent_turns_day, q.max_agent_spend_day), (None, None));
+    assert_eq!(info, older_info());
+    // Written again, it is the same bytes: a quota not said is left out.
+    assert_eq!(serde_json::to_string(&decode(line)).unwrap(), line);
+    // A hub that says them writes each beside the first eight.
+    let v = serde_json::to_value(safeguard_quotas()).unwrap();
+    for (k, n) in [("max_per_sender_hour", 20), ("max_per_sender_day", 100), ("max_queue_share", 10), ("max_agent_turns_day", 200), ("max_agent_spend_day", 5_000_000)] {
+        assert_eq!(v[k], json!(n), "{k}");
+    }
+    let usage = decode(r#"{"type":"reply","id":4,"ok":{"usage":{"since":1800057600000,"turns":3,"spend_micros":9}},"events":[]}"#);
+    let Frame::Reply(Reply { outcome: Outcome::Ok(Answer::Usage(u)), .. }) = usage else { panic!() };
+    assert_eq!((u.max_agent_turns_day, u.max_agent_spend_day), (None, None));
+    let blocks = decode(r#"{"type":"reply","id":5,"ok":{"blocks":{}},"events":[]}"#);
+    assert_eq!(blocks, ok(5, Answer::Blocks(MsgBlocks::default()), vec![]));
+}
+
+/// The safeguards' spelling, pinned: `msg.block`/`msg.mute` with `user` and
+/// `on`, `msg.blocks`, `msg.report` with `id` and `why`, `agent.usage` with
+/// `turns` and `spend_micros`, `agent.usage.read`, `hub.reports`,
+/// `hub.user.messaging` with `suspended` and `until`, `hub.messages.purge`;
+/// the answers `blocks`, `reported`, `reports` and `usage`; a message's
+/// `muted`; `rate_limited` with `retry_after`, `limit` and `max`; and the
+/// event kinds.
+#[test]
+fn the_safeguard_spelling_is_pinned() {
+    let bo = || UserName("bo".into());
+    let lines = [
+        (request(1, Call::Sync(SyncCall::MsgBlock(MsgPeer { user: bo(), on: true }))), r#"{"type":"request","v":1,"id":1,"by":"person:ann","verb":"msg.block","args":{"user":"bo","on":true}}"#),
+        (request(2, Call::Sync(SyncCall::MsgMute(MsgPeer { user: bo(), on: false }))), r#"{"type":"request","v":1,"id":2,"by":"person:ann","verb":"msg.mute","args":{"user":"bo","on":false}}"#),
+        (request(3, Call::Sync(SyncCall::MsgBlocks(NoArgs {}))), r#"{"type":"request","v":1,"id":3,"by":"person:ann","verb":"msg.blocks","args":{}}"#),
+        (
+            request(4, Call::Sync(SyncCall::MsgReport(MsgReport { id: "hm-1".into(), why: "spam".into() }))),
+            r#"{"type":"request","v":1,"id":4,"by":"person:ann","verb":"msg.report","args":{"id":"hm-1","why":"spam"}}"#,
+        ),
+        (
+            request(5, Call::Sync(SyncCall::AgentUsage(AgentTurn { turns: 1, spend_micros: 41_250 }))),
+            r#"{"type":"request","v":1,"id":5,"by":"person:ann","verb":"agent.usage","args":{"turns":1,"spend_micros":41250}}"#,
+        ),
+        (request(6, Call::Sync(SyncCall::AgentUsageRead(NoArgs {}))), r#"{"type":"request","v":1,"id":6,"by":"person:ann","verb":"agent.usage.read","args":{}}"#),
+        (request(7, Call::Verb(Verb::HubReports(HubReports { after: Some("hr-3".into()) }))), r#"{"type":"request","v":1,"id":7,"by":"person:ann","verb":"hub.reports","args":{"after":"hr-3"}}"#),
+        (
+            request(8, Call::Command(IdentityCommand::HubUserMessaging { user: bo(), suspended: true, until: Some(At(1_800_086_400_000)) })),
+            r#"{"type":"request","v":1,"id":8,"key":"k-8","by":"person:ann","verb":"hub.user.messaging","args":{"user":"bo","suspended":true,"until":1800086400000}}"#,
+        ),
+        (
+            request(9, Call::Command(IdentityCommand::HubUserMessaging { user: bo(), suspended: false, until: None })),
+            r#"{"type":"request","v":1,"id":9,"key":"k-9","by":"person:ann","verb":"hub.user.messaging","args":{"user":"bo","suspended":false}}"#,
+        ),
+        (
+            request(10, Call::Command(IdentityCommand::HubMessagesPurge { user: bo() })),
+            r#"{"type":"request","v":1,"id":10,"key":"k-10","by":"person:ann","verb":"hub.messages.purge","args":{"user":"bo"}}"#,
+        ),
+        (
+            ok(1, Answer::Blocks(MsgBlocks { blocked: vec![bo()], muted: vec![] }), vec![]),
+            r#"{"type":"reply","id":1,"ok":{"blocks":{"blocked":["bo"],"muted":[]}},"events":[]}"#,
+        ),
+        (
+            ok(4, Answer::Reported(Report { message: a_message(None, None), ..a_report() }), vec![417]),
+            r#"{"type":"reply","id":4,"ok":{"reported":{"id":"hr-1","reporter":"ann","why":"keeps asking after I said no","at":1800000900000,"message":{"id":"hm-1","to":"seat:wsp-071","user":"bo","from_user":"ann","from":"seat:wsp-470","text":"is it landed?","at":1800000000000}}},"events":[417]}"#,
+        ),
+        (ok(7, Answer::Reports(vec![]), vec![]), r#"{"type":"reply","id":7,"ok":{"reports":[]},"events":[]}"#),
+        (
+            ok(5, Answer::Usage(AgentUsage { since: At(1_800_057_600_000), turns: 3, spend_micros: 9, max_agent_turns_day: Some(200), max_agent_spend_day: None }), vec![]),
+            r#"{"type":"reply","id":5,"ok":{"usage":{"since":1800057600000,"turns":3,"spend_micros":9,"max_agent_turns_day":200}},"events":[]}"#,
+        ),
+        (
+            ok(2, Answer::Messages(vec![HubMessage { muted: true, ..a_message(None, None) }]), vec![]),
+            r#"{"type":"reply","id":2,"ok":{"messages":[{"id":"hm-1","to":"seat:wsp-071","user":"bo","from_user":"ann","from":"seat:wsp-470","text":"is it landed?","at":1800000000000,"muted":true}]},"events":[]}"#,
+        ),
+        (
+            rate_limited(3, 1_740, Limit::PerSenderHour, 20),
+            r#"{"type":"reply","id":3,"err":{"code":"rate_limited","text":"past 20 to bo; try again in 1740s","rate_limited":{"retry_after":1740,"limit":"per_sender_hour","max":20}},"events":[]}"#,
+        ),
+    ];
+    for (frame, line) in lines {
+        assert_eq!(serde_json::to_string(&frame).unwrap(), line);
+        assert_eq!(decode(line), frame);
+    }
+    for (limit, name) in [(Limit::PerSenderHour, "per_sender_hour"), (Limit::PerSenderDay, "per_sender_day"), (Limit::QueueShare, "queue_share")] {
+        assert_eq!(serde_json::to_value(limit).unwrap(), json!(name));
+    }
+    // A limit a newer hub adds reads as unknown.
+    assert_eq!(serde_json::from_value::<Limit>(json!("per_sender_week")).unwrap(), Limit::Unknown);
+    for (kind, name) in [(EventKind::MsgReported, "msg.reported"), (EventKind::HubUserMessagingSet, "hub.user.messaging_set"), (EventKind::HubMessagesPurged, "hub.messages.purged")] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
+    }
+}
+
+/// The safeguards' verbs without arguments read `args` left out, `null` or
+/// `{}` (with fields a newer peer added), as `msg.take` does, and so does
+/// `hub.reports`, whose only field is optional.
+#[test]
+fn the_safeguard_reads_decode_without_arguments() {
+    for args in [r#""#, r#","args":null"#, r#","args":{}"#, r#","args":{"newer":1}"#] {
+        for (verb, want) in [("msg.blocks", Call::Sync(SyncCall::MsgBlocks(NoArgs {}))), ("agent.usage.read", Call::Sync(SyncCall::AgentUsageRead(NoArgs {})))] {
+            let line = format!(r#"{{"type":"request","v":1,"id":3,"by":"person:ann","verb":"{verb}"{args}}}"#);
+            assert_eq!(call_of(&decode(&line)), &want, "{line}");
+        }
+    }
+    for args in [r#""#, r#","args":null"#, r#","args":{}"#, r#","args":{"newer":1}"#] {
+        let line = format!(r#"{{"type":"request","v":1,"id":3,"by":"person:ann","verb":"hub.reports"{args}}}"#);
+        assert_eq!(call_of(&decode(&line)), &Call::Verb(Verb::HubReports(HubReports::default())), "{line}");
+    }
 }
 
 /// `refs.retire`, its answer and `sync.heads`' `retired`, spelled as the hub

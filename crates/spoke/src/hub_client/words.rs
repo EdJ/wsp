@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_failure_with_no_refusal_is_its_code_in_words_and_the_hubs_text() {
-        let f = Failure { code: Code::Unsupported, text: "hub.lease.drop".into(), refusal: None };
+        let f = Failure::new(Code::Unsupported, "hub.lease.drop");
         assert_eq!(failure(&f), "the hub does not run this verb: hub.lease.drop");
         assert_eq!(code(Code::TooOld), "too_old");
         assert_eq!(refused(&Refused { code: Code::Unauthorised, text: "the token names nobody".into() }), "the hub does not take this login: the token names nobody");
