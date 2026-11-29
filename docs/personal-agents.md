@@ -279,7 +279,7 @@ A tree, a transcript or a secret is never shareable. No mark and no topic names 
 
 **Not `wsp mandate`.** `wsp mandate` is a seat's standing direction: which project an agent may take work in without being asked. It is set by whoever directs that seat. The agent's mandate is a person's rules for their own personal agent, and its verb is `wsp agent mandate`. The first lets a seat do more unasked. The second only narrows what the agent may do.
 
-**Assumed, for the person to confirm:** that `availability` and `working_on` are the first two topics and are derived, and that the verb is `wsp agent mandate`.
+**Confirmed by the person on 2026-11-29:** `availability` and `working_on` are the first two topics and are derived, and the verb is `wsp agent mandate`.
 
 ## Open questions
 
