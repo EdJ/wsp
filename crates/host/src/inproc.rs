@@ -48,8 +48,8 @@ pub const HOOKS_FILE: &str = "hooks.jsonl";
 /// What the session has cost so far, tallied from its transcript.
 pub const BURN_FILE: &str = "burn.json";
 
-/// How long `spawn_session` waits for `compound-sup`'s handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `spawn_session` waits for `compound-sup`'s handshake. A sup that dies closes the pipe and ends the wait at once; this bounds only a hung one, wide enough for a loaded box (wsp-855).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a dial to a session's socket waits for it to accept.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 

@@ -2580,6 +2580,15 @@ mod tests {
         let sup = dir.join("bin/compound-sup");
         wsp_testkit::script(&sup, &format!("#!/bin/sh\ncat > '{}'/$$\n", dir.join("sup").display()));
         fs::create_dir_all(dir.join("sup")).unwrap();
+        // The first run of a script just written can take seconds on a loaded
+        // box, and the extension kills a child that has not finished in 5s: run
+        // each once here, outside that clock, so the extension's runs are warm.
+        for fake in [&wsp, &sup] {
+            let _ = Command::new(fake).stdin(std::process::Stdio::null()).output();
+        }
+        let _ = fs::remove_dir_all(dir.join("sup"));
+        let _ = fs::remove_file(&log);
+        fs::create_dir_all(dir.join("sup")).unwrap();
         fs::create_dir_all(dir.join("state/compound-seats/t:1")).unwrap();
         fs::write(dir.join("state/compound-seats/t:1/seat.json"), r#"{"socket":"/s"}"#).unwrap();
         fs::write(dir.join("ext.ts"), PI_EXTENSION).unwrap();
@@ -2592,7 +2601,12 @@ mod tests {
                  const ctx = {{ isIdle: () => idle.v }};\n\
                  const fire = (n, e = {{}}) => h[n]?.(e, ctx);\n\
                  const sleep = (t) => new Promise((r) => setTimeout(r, t));\n\
-                 ext(pi);\n{script}\nawait sleep(300);\n"
+                 ext(pi);\n{script}\nawait sleep(300);\n\
+                 import {{ readdirSync, statSync }} from 'node:fs';\n\
+                 const until = Date.now() + 20000;\n\
+                 const told = () => readdirSync({sup:?}).filter((f) => statSync({sup:?} + '/' + f).size > 0).length;\n\
+                 while (told() < {acks} && Date.now() < until) await sleep(20);\n",
+                sup = dir.join("sup").display().to_string(),
             ),
         )
         .unwrap();
