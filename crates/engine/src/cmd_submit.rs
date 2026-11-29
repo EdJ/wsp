@@ -2150,6 +2150,31 @@ mod tests {
         assert!(told[0].0 == "wsp-101" && told[0].1.contains("accept them"), "{told:?}");
     }
 
+    /// `wsp-1040`: a first reason the pane refused is typed with the later
+    /// answer, ahead of it, and then nothing is owed.
+    #[test]
+    fn a_later_answer_that_types_carries_the_reason_that_did_not_reach_the_pane() {
+        let (env, store, _tree) = member("submit-later-owed", ARTEFACTS);
+        let q = blocked_on(&env, &store, &["Drop the old panel?", "Accept the in-tree runs?", "Keep the flag?"]);
+        store.set_binding("seat-next", serde_json::json!({ "task_id": "wsp-101" }));
+        let told = || crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().drain(..).map(|(_, l)| l).collect::<Vec<_>>());
+        let owed = || crate::repair::undelivered_reason(&store.find_task("wsp-101").unwrap());
+        told();
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(true));
+        answered(&store, &q[0], "yes, drop it");
+        answered(&store, &q[1], "accept them");
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(false));
+        let both = owed().expect("both are owed");
+        assert!(both.find("yes, drop it").unwrap() < both.find("accept them").expect("the second too"), "{both}");
+
+        answered(&store, &q[2], "keep it");
+        let lines = told();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let at = |words: &str| lines[0].find(words).unwrap_or_else(|| panic!("{words}: {lines:?}"));
+        assert!(at("yes, drop it") < at("accept them") && at("accept them") < at("keep it"), "{lines:?}");
+        assert!(owed().is_none(), "{}", log(&store));
+    }
+
     /// `wsp-1010`: an ask of an earlier exit, answered after the row blocked
     /// again, is a decision; the newer block stands, for this call and for the
     /// run, which reopens on a decision made since a block.

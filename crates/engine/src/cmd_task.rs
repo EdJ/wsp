@@ -1869,9 +1869,18 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 
 /// The delivery itself, by id: `wsp verified --blocks` sends a member back the
 /// way `reopen` does and says it through the same one path.
+///
+/// A reason that did not reach the pane earlier is typed ahead of this one, in
+/// the same sentence (`wsp-1040`).
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
-    if matches!(deliver_as(store, id, &format!("wsp sent {id} back: {reason}")), Told::Pending | Told::No) {
-        crate::repair::note_tell_pending(store, id);
+    let mut reasons = store.find_task(id).map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
+    let carried = !reasons.is_empty();
+    reasons.push(reason.to_string());
+    match deliver_as(store, id, &format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons))) {
+        Told::Pending | Told::No => crate::repair::note_tell_pending(store, id),
+        // With no pane nothing was typed, and what was owed still is.
+        Told::Yes if carried && !store.panes_for_task(id).is_empty() => crate::repair::note_tell_delivered(store, id),
+        Told::Yes | Told::Unsayable => {}
     }
 }
 

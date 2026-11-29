@@ -2098,22 +2098,58 @@ pub fn note_tell_pending(store: &Store, id: &str) {
     });
 }
 
-/// What the newest send-back said, when no delivery has been recorded since.
+/// What the send-backs still owed to the pane said, oldest first, when no
+/// delivery has been recorded since.
 pub fn undelivered_reason(t: &Task) -> Option<String> {
-    let log = t.section("Log")?;
-    let mut owed = None;
-    let mut pending = false;
+    let (mut owed, newest, pending) = send_backs_owed(t);
+    if pending {
+        owed.extend(newest);
+    }
+    (!owed.is_empty()).then(|| in_order(&owed))
+}
+
+/// The reasons that did not reach the pane before the newest send-back was
+/// written (`wsp-1040`): what its delivery types ahead of it.
+pub(crate) fn undelivered_before_newest(t: &Task) -> Vec<String> {
+    send_backs_owed(t).0
+}
+
+/// Several reasons as the one sentence a pane is typed, so they arrive together
+/// and in order, or not at all.
+pub(crate) fn in_order(reasons: &[String]) -> String {
+    reasons.join("; then: ")
+}
+
+/// The row's `## Log` read for delivery: the superseded reasons still owed, the
+/// newest `sent back:` one, and whether that one is marked undelivered. A
+/// review ends the round, and nothing from before it is owed.
+fn send_backs_owed(t: &Task) -> (Vec<String>, Option<String>, bool) {
+    let (mut owed, mut newest, mut pending) = (Vec::new(), None, false);
+    let log = t.section("Log").unwrap_or_default();
     for l in log.lines() {
-        if let Some(rest) = l.split(crate::cycle::SENT_BACK).nth(1).filter(|_| l.contains(crate::cycle::SENT_BACK)) {
-            owed = Some(rest.trim().to_string());
+        let said = l.trim().strip_prefix("- ").and_then(|r| r.split_once(' ')).map_or("", |(_, said)| said);
+        if let Some(rest) = l.split(crate::cycle::SENT_BACK).nth(1) {
+            if pending {
+                owed.extend(newest.take());
+            }
+            newest = Some(rest.trim().to_string());
             pending = false;
         } else if l.contains(TELL_PENDING) {
             pending = true;
-        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) {
+        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) || said.starts_with("review:") || said == "→ review" {
+            owed.clear();
             pending = false;
         }
     }
-    owed.filter(|_| pending)
+    (owed, newest, pending)
+}
+
+/// Records that what was owed to the member's pane has been typed to it.
+pub(crate) fn note_tell_delivered(store: &Store, id: &str) {
+    store.locked(|| {
+        let Some(mut t) = store.find_task(id) else { return };
+        let _ = crate::log::note(store, &mut t, TELL_DELIVERED);
+    });
 }
 
 /// Every row at `doing` whose send-back did not reach its pane, typed to the
@@ -2153,10 +2189,7 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
             continue;
         }
         if told == crate::cmd_task::Told::Yes {
-            store.locked(|| {
-                let Some(mut t) = store.find_task(&t.id) else { return };
-                let _ = crate::log::note(store, &mut t, TELL_DELIVERED);
-            });
+            note_tell_delivered(store, &t.id);
             stamp(store, &format!("{}: the send-back that did not reach {seat} was typed to it, now it reads idle", t.id));
         } else {
             // **An idle seat that has now refused the send-back twice is not
