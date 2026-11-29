@@ -608,7 +608,20 @@ fn wip_reads_the_same_through_the_api_and_the_files() {
     // 3. With the daemon stopped: the files, within the dial's budget, said
     // once, and the same json.
     sb.stop_daemon();
-    let (files, files_took, _) = sb.wip("files");
+    // Killing the daemon winds its seat's manager down a moment later, and the
+    // seat's agent leaves the census with it; so read the files until two reads
+    // in a row agree, and only then compare the fallback against them.
+    let settle = Instant::now() + Duration::from_secs(30);
+    let (mut files, mut files_took, _) = sb.wip("files");
+    loop {
+        let (again, took, _) = sb.wip("files");
+        let same = masked(&again) == masked(&files);
+        (files, files_took) = (again, took);
+        if same || Instant::now() > settle {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let (fell, fell_took, children) = sb.wip("api");
     let said = String::from_utf8_lossy(&fell.stderr);
     assert_eq!(said.matches("wsp: wip reads the files").count(), 1, "the fallback is said once: {said}");
