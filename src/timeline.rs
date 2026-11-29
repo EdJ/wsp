@@ -2091,12 +2091,7 @@ fn seat_sessions(i: &Inputs, windows: &[(i64, i64)]) -> Vec<String> {
         // is the seat's where it began inside one of the row's own seated spans,
         // a claim (less a spawn's start) to the review or release after it, and
         // not inside a leg.
-        let ends: Vec<i64> = i.events.iter().filter(|(_, k, d)| d["id"] == i.id.as_str() && (k == "task-review" || k == "task-released")).map(|(t, _, _)| *t).collect();
-        let spans: Vec<(i64, i64)> = i
-            .kind("task-claimed", &i.id)
-            .into_iter()
-            .map(|(c, _)| (c - FOUND_SLACK, ends.iter().copied().filter(|e| *e >= c).min().unwrap_or(i64::MAX)))
-            .collect();
+        let spans: Vec<(i64, i64)> = i.kind("task-claimed", &i.id).into_iter().map(|(c, _)| (c - FOUND_SLACK, claim_end(i, c).unwrap_or(i64::MAX))).collect();
         for (first, r) in &i.found {
             let seated = spans.iter().any(|(a, b)| first >= a && first < b);
             let in_leg = windows.iter().any(|(a, b)| first >= a && first <= b);
@@ -2108,14 +2103,20 @@ fn seat_sessions(i: &Inputs, windows: &[(i64, i64)]) -> Vec<String> {
     out
 }
 
+/// The first review or release of the row at or after its claim at `claimed`.
+fn claim_end(i: &Inputs, claimed: i64) -> Option<i64> {
+    i.events.iter().filter(|(t, k, d)| *t >= claimed && d["id"] == i.id.as_str() && (k == "task-review" || k == "task-released")).map(|(t, _, _)| *t).min()
+}
+
 /// How long before its claim a found transcript may begin and still be the
 /// seat's: the spawn's start, which is before the seat claims.
 const FOUND_SLACK: i64 = 120;
 
 /// The transcripts that may be the row's own seat's where no `session-learned`
 /// names one (`wsp-313`), each with its first stamp: the burn ledger's and live
-/// record's for every pane that claimed the row (a path, else a session id), and
-/// every transcript in Claude Code's directory for the row's tree, which keeps
+/// record's for every pane that claimed the row (a path, else a session id; for
+/// a claim with no [`claim_end`], only that claim's own session, since the id is
+/// handed out again, `wsp-962`), and every transcript in Claude Code's directory for the row's tree, which keeps
 /// its name after the tree is gone, under each id the row has had (`wsp-900`: a
 /// renamed row's tree was named for the old one). [`seat_sessions`] keeps those that began
 /// inside the seat's own span; a verifier reading the same tree began after the
@@ -2127,10 +2128,16 @@ fn found_transcripts(store: &Store, i: &Inputs) -> Vec<(i64, String)> {
             refs.push(r);
         }
     };
-    for (_, d) in i.kind("task-claimed", &i.id) {
+    let mut sessions = None;
+    for (claimed, d) in i.kind("task-claimed", &i.id) {
         let Some(pane) = d["pane"].as_str().filter(|p| !p.is_empty()) else { continue };
-        let mut lines = crate::cmd_burn::ledger_lines(&store.state, pane);
-        lines.extend(crate::cmd_burn::reading_in(&store.state, pane));
+        let lines: Vec<Value> = if claim_end(i, claimed).is_some() {
+            let mut all = crate::cmd_burn::ledger_lines(&store.state, pane);
+            all.extend(crate::cmd_burn::reading_in(&store.state, pane));
+            all
+        } else {
+            sessions.get_or_insert_with(|| crate::cmd_cost::Sessions::of(store)).reading(pane, claimed).into_iter().collect()
+        };
         for l in lines {
             let path = l["transcript"].as_str().filter(|t| t.starts_with('/')).map(String::from);
             let by_id = || l["session_id"].as_str().and_then(|s| crate::host::LOCAL.transcript_of(s, "")).map(|p| p.to_string_lossy().to_string());
@@ -2956,6 +2963,34 @@ mod tests {
 
     fn ev(t: i64, kind: &str, d: Value) -> (i64, String, Value) {
         (t, kind.into(), d)
+    }
+
+    /// `wsp-962`: a claim with no review or release has no end to its span, so
+    /// a later seat on its reused pane id began inside it.
+    #[test]
+    fn a_claim_never_ended_keeps_its_own_session_not_a_later_one_of_its_pane() {
+        let env = util::isolated("timeline-open-claim");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, at) in [("r-1", "2026-11-17T10:00:00Z"), ("r-2", "2026-11-23T10:00:00Z")] {
+            let mut t = crate::model::Task::new(id, id);
+            t.body = format!("## Log\n- {at} claimed by pane cpd-7\n");
+            store.save_task(&t).unwrap();
+        }
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "task-claimed", "ts": "2026-11-17T10:00:00Z", "data": { "id": "r-1", "pane": "cpd-7" } }).to_string() + "\n").unwrap();
+        let session = |name: &str, first: &str, ended: &str| {
+            let path = env.state().join(name);
+            std::fs::write(&path, json!({ "type": "user", "timestamp": first }).to_string() + "\n").unwrap();
+            let path = path.to_string_lossy().to_string();
+            (json!({ "seat": "cpd-7", "ended": ended, "transcript": path, "turns": 3 }).to_string() + "\n", path)
+        };
+        let (own_line, own) = session("own.jsonl", "2026-11-17T10:01:00Z", "2026-11-17T10:30:00Z");
+        let (later_line, _) = session("later.jsonl", "2026-11-23T10:01:00Z", "2026-11-23T10:30:00Z");
+        let ledger = env.state().join(crate::place_super::SPENT_FILE);
+        std::fs::write(&ledger, own_line + &later_line).unwrap();
+        assert_eq!(seat_sessions(&gather(&store, "r-1"), &[]), [own]);
+        std::fs::write(&ledger, later_line).unwrap();
+        assert!(seat_sessions(&gather(&store, "r-1"), &[]).is_empty());
     }
 
     /// `wsp-932`: a barrier check's seat id handed out again, days later, to
