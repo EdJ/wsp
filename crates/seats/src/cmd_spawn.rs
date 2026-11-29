@@ -2952,7 +2952,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     let tree_name = work.task.clone().or_else(|| checking.as_ref().map(|(l, at)| crate::barrier::subject(l, *at)));
     let cwd = match (&tree_name, &cwd) {
         (Some(task), Some(root)) if !no_tree => {
-            Some(crate::cmd_checkout::tree_for(root, task).unwrap_or_else(|| {
+            Some(crate::cmd_checkout::tree_for(store, root, task).unwrap_or_else(|| {
                 eprintln!("wsp: no tree of its own for {task} — opening in {root}");
                 root.clone()
             }))
@@ -7298,7 +7298,7 @@ mod tests {
         );
         // And the tree is made there.
         let root = index.root_for("compounding", &t.named_paths()).unwrap();
-        let tree = crate::cmd_checkout::tree_for(&root, "compounding-125");
+        let tree = crate::cmd_checkout::tree_for(&Store::open(), &root, "compounding-125");
         assert!(tree.as_deref().is_some_and(|d| d.contains("compounding/.worktrees/compounding-125")), "{tree:?}");
 
         // A row naming nothing keeps the first root; one naming files no root holds has none.

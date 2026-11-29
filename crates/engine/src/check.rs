@@ -4971,7 +4971,7 @@ mod tests {
     /// A row's own tree, made by wsp, with one commit of the member's on it.
     fn member_world(name: &str) -> (util::Isolated, Store, PathBuf) {
         let (env, store, _) = world(name, "- x: true", "exit 0\n");
-        let tree = PathBuf::from(crate::cmd_checkout::tree_for(&env.path("repo").display().to_string(), "pj-001").unwrap());
+        let tree = PathBuf::from(crate::cmd_checkout::tree_for(&store, &env.path("repo").display().to_string(), "pj-001").unwrap());
         std::fs::write(tree.join("mine"), "1\n").unwrap();
         git_run(&tree, &["add", "mine"]);
         git_run(&tree, &["commit", "--quiet", "-m", "pj-001: mine"]);
