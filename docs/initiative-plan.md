@@ -97,9 +97,12 @@ goes through `wsp`; read `wsp help` for a verb you are not sure of.
 
 - `wsp initiative set <id> state=planned`.
 - Start nothing: no `wsp run`, no spawn, no `worklist start`.
-- End your row with `wsp review <your row> -`, a summary on stdin: the
-  increments, the lists and row counts, the assumptions ranked by effect, and
-  any blocking question.
+- End as your packet's `## Your exit` says, as every row does: write the exit
+  to `$WSP_EXIT` with a heredoc (`cat > "$WSP_EXIT" <<'EOF'` … `EOF`), then
+  `wsp submit <your row> --dry-run` once, then `wsp submit <your row>` alone.
+  The exit's account holds the increments, the lists and row counts, the
+  assumptions ranked by effect, and any blocking question (as a `person:` ask).
+  Do not end with `wsp review`.
 
 ### Replanning
 

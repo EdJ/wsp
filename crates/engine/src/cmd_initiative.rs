@@ -2387,6 +2387,9 @@ mod tests {
             assert!(doc.contains(want), "the order lacks {want}");
         }
         assert!(!doc.contains("## The order") && !doc.contains("Plan `wsp-733`"), "only the section, not the preamble");
+        let finish = doc.split("### 5. Finish").nth(1).and_then(|f| f.split("### Replanning").next()).unwrap_or("");
+        assert!(finish.contains("$WSP_EXIT") && finish.contains("wsp submit"), "the order ends as the packet's exit does: {finish}");
+        assert!(!finish.contains("`wsp review <"), "no wsp review ending in the order: {finish}");
 
         let i = find(&store, "init-1").unwrap();
         let o = plan_order(&store, &i, None);
