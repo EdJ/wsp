@@ -220,3 +220,27 @@ then tells the governor to install at once (the standing approval of
 2026-11-24) and to have the barrier checked again: `wsp worklist park <list>
 "…"`, then `wsp worklist resume <list>`. The fresh check re-reads the figure.
 `go` is not used for it, since it passes the barrier unchecked.
+
+## A figure that needs a day (wsp-617)
+
+A figure taken over a span of time (a day of calls on the installed trunk, a
+week of incidents, a fortnight) is not waited out by a stop or a hold.
+m1-agent-manager stood 61 minutes, 46 % of its wall, at a stop for the install
+and a day, and then went on without the day; m3-agent-manager did the same.
+Jesper's pick (2026-11-20): an interim read plus a follow-up row.
+
+**At planning.**
+
+- No stop before the measure asks for the span. It asks at most for what can be
+  read as soon as the trunk is installed.
+- The measure row reads the window there is since the install and calls the
+  result interim: the window's start and length beside each figure, each one met,
+  missed or owed for want of window.
+- The figures over the whole span are a follow-up row, filed with the plan and in
+  no list that waits for it. Its overview names the install the span counts from
+  and the earliest time it is due, and it is parked until then (`wsp park <row>
+  "due <when>, a day after <the install>"`).
+
+This stands until `wsp measure` (wsp-778) is built. A measure is then declared,
+sampled while no seat is held, and `wsp measure report` is the interim read.
+
