@@ -107,10 +107,20 @@ Run on Ed's store on 2026-11-01: **44 lists, 239 barriers with a check recorded,
 198 that passed, 29 that held** (a hold, or a hold pending follow-ups) and **32
 that passed with follow-ups**.
 
-A barrier already on record cannot be re-run, since only `wsp` declares checks at
-all (`build`, `module`, and `full at barrier`; compound declares none), so the
+A barrier already on record cannot be re-run, since only `wsp` declared checks at
+all then (`build`, `module`, and `full at barrier`; compound declares none), so the
 replay asks what the record does hold: the stop's prose, and the reason each hold
 gave.
+
+**wsp now declares no `at barrier` suite**, and its last barrier runs no whole
+suite (the person's d1, 2026-11-27, `wsp-860`: not on this shared machine). A
+barrier runs the members' own recorded steps, filtered to what each changed, and
+the stop's checks. Where a run holds no whole-suite step its packet reads
+`Scope: members' steps only, no whole-suite step in the run` and its `cycle.log`
+line ends ` · scope: members' steps only, …`: never "full". Such a run is no full
+run for the safety net either: it leaves the count of scoped barriers, and the
+seconds a full run took, as they were. A project that declares an `at barrier`
+suite runs it there, and its words keep `full — <why>`.
 
 | the 29 holds | |
 |---|---|

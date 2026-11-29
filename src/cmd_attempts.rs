@@ -511,7 +511,8 @@ pub struct CostLine {
     pub turns: usize,
     pub peak: u64,
     pub micros: Option<u64>,
-    pub seconds: i64,
+    /// `None` where not read: a pass with no verdict and no recorded end.
+    pub seconds: Option<i64>,
 }
 
 impl CostLine {
@@ -568,7 +569,7 @@ impl RowCost {
 /// `## Legs` record for what waits on what and which tier needed a reason, and
 /// the `## Verification` passes' spend clauses. A pass whose seat has not been
 /// ended carries none and has no line.
-pub fn row_cost(t: &Task) -> RowCost {
+pub(crate) fn row_cost(sessions: &crate::cmd_cost::Sessions, t: &Task) -> RowCost {
     let legs = crate::legs::legs(t);
     let waits = crate::legs::waits(&legs);
     let mut out = RowCost { task: t.id.clone(), title: t.title.clone(), ..RowCost::default() };
@@ -595,12 +596,12 @@ pub fn row_cost(t: &Task) -> RowCost {
             turns: a.turns,
             peak: a.peak,
             micros: priced(&a.ran, &a.spend),
-            seconds: a.seconds(),
+            seconds: Some(a.seconds()),
         });
     }
     for p in crate::verification::passes(t) {
+        let seconds = sessions.pass_seconds(&p);
         let Some(s) = p.spent else { continue };
-        let seconds = p.decided.as_deref().map_or(0, |d| (util::epoch_of(d) - util::epoch_of(&p.at)).max(0));
         out.lines.push(CostLine {
             kind: "verifier",
             leg: None,
@@ -683,7 +684,7 @@ fn cost_table(p: &Paint, rc: &RowCost) -> String {
             p.dim(&util::pad(&turns, 5)),
             p.dim(&util::pad(&num(l.peak), 6)),
             util::pad(&money(l.micros), 8),
-            p.dim(&util::pad(&util::duration_human(l.seconds), 6)),
+            p.dim(&util::pad(&l.seconds.map_or("—".to_string(), util::duration_human), 6)),
         ));
     }
     let mut tail = vec![format!("{} turns", rc.turns())];
@@ -721,7 +722,8 @@ fn cost_report(store: &Store, args: &Args, tasks: Vec<Task>) -> i32 {
             ids.iter().filter_map(|id| store.find_task(id)).collect()
         }
     };
-    let rows: Vec<RowCost> = tasks.iter().map(row_cost).filter(|r| !r.lines.is_empty()).collect();
+    let sessions = crate::cmd_cost::Sessions::of(store);
+    let rows: Vec<RowCost> = tasks.iter().map(|t| row_cost(&sessions, t)).filter(|r| !r.lines.is_empty()).collect();
     let total = rows.iter().filter_map(RowCost::total).reduce(|a, b| a + b);
     if args.json() {
         println!("{}", json!({ "rows": rows.iter().map(cost_json).collect::<Vec<_>>(), "usd_micros": total }));
@@ -805,6 +807,12 @@ mod tests {
     use super::*;
     use crate::attempt::agrees;
 
+    /// [`row_cost`] against a store that has recorded no seat.
+    fn cost_of_row(t: &Task) -> RowCost {
+        let env = util::isolated("row-cost");
+        row_cost(&crate::cmd_cost::Sessions::of(&Store::at(env.home(), env.state())), t)
+    }
+
     fn task(log: &[&str]) -> Task {
         let mut t = Task::new("a task", "t-1");
         t.body = format!("## Log\n{}\n", log.join("\n"));
@@ -829,6 +837,27 @@ mod tests {
         assert_eq!(json[0]["packet_bytes"], serde_json::Value::Null, "a claim from before sizes were written");
         assert_eq!((json[1]["packet_bytes"].clone(), json[2]["packet_bytes"].clone()), (serde_json::json!(4210), serde_json::Value::Null));
         assert_eq!(a[1].packet_bytes, Some(4210));
+    }
+
+    /// `wsp-1030`: one seat releases a row and claims a second, and banks one
+    /// line that names no transcript. Each row keeps its own claim's window.
+    #[test]
+    fn two_rows_on_one_seat_each_give_only_their_own_window() {
+        let env = util::isolated("attempts-two-rows");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        for (id, hour, tokens) in [("t-1", 1, "1k"), ("t-2", 2, "2k")] {
+            let mut t = Task::new(id, id);
+            t.body = format!("## Log\n- 2026-10-18T0{hour}:00:00Z claimed by pane cpd-7\n- 2026-10-18T0{hour}:30:00Z released after 30m · ran opus-5-5/high · 3 turns · 1M cache {tokens} in {tokens} out\n");
+            store.save_task(&t).unwrap();
+        }
+        let line = serde_json::json!({ "seat": "cpd-7", "ended": "2026-10-18T03:00:00Z", "session_id": "", "transcript": "", "turns": 6, "input": 1, "output": 2, "cache_read": 3, "cache_write": 4, "cost": 900 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        let rows: Vec<Attempt> = ["t-1", "t-2"].iter().flat_map(|id| attempts_of(&store.find_task(id).unwrap())).collect();
+        let sessions = crate::cmd_cost::Sessions::of(&store);
+        let json = attempts_json_with(&rows, &|pane, opened| sessions.reading(pane, opened));
+        let own: Vec<_> = json.iter().map(|o| (o["output_tokens"].as_u64(), o["exact"].as_bool())).collect();
+        assert_eq!(own, [(Some(1_000), Some(false)), (Some(2_000), Some(false))], "{json:?}");
     }
 
     /// wsp-316: `--task` and `--list` name rows outright, and what they print
@@ -1252,7 +1281,7 @@ mod tests {
             "- 2026-10-18T09:05:00Z leg plan started by pane cpd-2 · spawned at sonnet/high",
             "- 2026-10-18T09:20:00Z leg plan ended after 15m · ran sonnet-5-5/high · 9 turns · 1M cache 1k in 1k out",
         ]);
-        let rc = row_cost(&t);
+        let rc = cost_of_row(&t);
         assert_eq!(rc.lines.iter().filter(|l| l.leg.as_deref() == Some("plan")).count(), 1, "{:?}", rc.lines);
         assert_eq!(rc.unmeasured(), 0, "{:?}", rc.lines);
         assert_eq!((rc.legs_sum, rc.wall), (15 * 60, Some(15 * 60)));
@@ -1289,7 +1318,7 @@ mod tests {
         assert_eq!((one.turns, two.turns), (40, 20), "each end line closed its own piece's start");
         assert_eq!((one.pane.as_str(), two.pane.as_str()), ("cpd-1", "cpd-2"));
         assert_eq!(two.why.as_deref(), Some("the layout is subtle"));
-        let rc = row_cost(&t);
+        let rc = cost_of_row(&t);
         let what: Vec<String> = rc.lines.iter().map(CostLine::what).collect();
         assert_eq!(what, ["piece 1", "piece 2"], "{:?}", rc.lines);
         assert!(rc.lines.iter().all(|l| l.kind == "piece"));
@@ -1364,7 +1393,7 @@ mod tests {
         pass.spent = Some(crate::verification::Spent { ran: "sonnet-5-5/high".into(), turns: 7, peak: 70_000, spend: Spend { cache: 4_000_000, input: 200_000, output: 10_000, micros: None }, ..Default::default() });
         crate::verification::write(&mut t, &[pass]);
 
-        let rc = row_cost(&t);
+        let rc = cost_of_row(&t);
         let what: Vec<String> = rc.lines.iter().map(CostLine::what).collect();
         assert_eq!(what, ["leg scout", "leg build-a", "leg build-b", "leg join (join)", "verifier"]);
         assert_eq!(rc.turns(), 12 + 63 + 40 + 9 + 7);
@@ -1376,7 +1405,7 @@ mod tests {
         let b = rc.lines.iter().find(|l| l.leg.as_deref() == Some("build-b")).unwrap();
         assert_eq!(b.micros, Some(18_000_000 + 16_000_000 + 4_000_000), "90M at $0.20, 4M at $4, 200k at $20");
         let v = rc.lines.last().unwrap();
-        assert_eq!((v.kind, v.seconds), ("verifier", 600));
+        assert_eq!((v.kind, v.seconds), ("verifier", Some(600)));
         assert!(rc.total().is_some() && rc.unmeasured() == 0);
         let shown = cost_table(&Paint::new(), &rc);
         for want in ["leg build-b", "verifier", "wall 1h beside legs summed 1h16m", "join legs 9 of 131 turns", "leg build-b on opus-5-5/high — the parser is subtle"] {
@@ -1395,7 +1424,7 @@ mod tests {
             "- 2026-10-18T09:00:00Z claimed by pane w1:p2 · spawned at opus/high",
             "- 2026-10-18T09:20:00Z released after 20m · ran opus-5-5/high · 10 turns · peak 95k · 20M cache 1M in 40k out",
         ]);
-        let rc = row_cost(&t);
+        let rc = cost_of_row(&t);
         assert_eq!(rc.lines.iter().map(|l| l.kind).collect::<Vec<_>>(), ["worker", "rework"]);
         assert_eq!(rc.wall, None);
         assert_eq!(rc.lines[0].micros, Some(10_000_000 + 8_000_000 + 2_000_000));

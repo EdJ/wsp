@@ -26,7 +26,8 @@
 //! - **between groups** — the previous group's pass to this group's first start.
 //!
 //! A group is the window from the previous group's pass (the list's start for
-//! the first, or its first member's start where no start is recorded) to its
+//! the first and for one behind a group finished when the list started, or its
+//! first member's start where no start is recorded) to its
 //! own pass, so the windows tile the wall.
 
 use std::collections::BTreeMap;

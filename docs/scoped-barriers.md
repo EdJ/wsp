@@ -87,9 +87,12 @@ as before.
 
 The graph can miss (a runtime path, a generated file, a test that reads another crate's output). So:
 
-- the full suite runs at the batch's in-situ step and a list's last group (always), whenever a global path changed, and
+- the full suite runs, where the project declares one at its barrier, at the batch's in-situ step and a list's last
+  group (never narrowed), whenever a global path changed, and
   **every `full-every` scoped barriers** on the project (`barrier/<project>-scope.json` holds the count and the
-  seconds the last full run took);
+  seconds the last full run took). A project with no `at barrier` suite (wsp, by the person's d1 of 2026-11-27)
+  has no full run to fall back on: an unnarrowed barrier there runs the members' steps only, says
+  `scope: members' steps only, no whole-suite step in the run`, and moves neither figure (`wsp-860`);
 - a **full run that is red with scoped barriers behind it** is a *safety-net red*: the log line says
   `SAFETY-NET RED behind scoped <list>/<n> …` and the group's scope note keeps the list. The suite's own blame (by the
   files the output names) files it against a landing; the scoped barriers it stood behind are what scoping let through.

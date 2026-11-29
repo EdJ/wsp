@@ -13,14 +13,15 @@
 //! row's attempts (claims and legs), first one wins. Seat ids are handed out
 //! again, so an entry holds the session [`Sessions::reading`] reads for it, not
 //! every line of its id (`wsp-932`). A row is in the first list that holds it;
-//! its project is its own, else its list's home. A line no entry reads is
-//! `unplaced`. Only the passes and attempts of rows written since the window
-//! opened are asked after.
+//! its project is its own, else its list's home. Rows are read live and
+//! archived. A session is `unplaced` when no entry reads its line, or the one
+//! that does names no project; the report counts each. Only the passes and
+//! attempts of rows written since the window opened are asked after.
 //!
 //! **A landed row** is one with a verifier's `holds` decided in the 30 days;
 //! the cost per landed row is the 30 days' cost over them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -90,9 +91,13 @@ impl Placer {
 /// after `since`.
 fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>, usize) {
     let heads = store.task_heads();
+    // A row filed away since its seat ran is placed as it was when live.
+    let archived = store.archived_tasks();
     let lists = store.worklists();
     let index = crate::resolve::Index::new(store.projects());
-    let project_of: HashMap<&str, &Option<String>> = heads.iter().map(|h| (h.id.as_str(), &h.project)).collect();
+    // Live last: a live row answers for its id before an archived one.
+    let project_of: HashMap<&str, &Option<String>> =
+        archived.iter().map(|t| (t.id.as_str(), &t.project)).chain(heads.iter().map(|h| (h.id.as_str(), &h.project))).collect();
     let home: HashMap<String, Option<String>> = lists
         .iter()
         .map(|w| (w.id.clone(), crate::worklist::home_with(w, &index, |id| project_of.get(id).map(|p| (*p).clone())).map(|h| h.project)))
@@ -130,20 +135,26 @@ fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>,
     // Rows written since the window opened: a seat that ended in it wrote its
     // row when it did (a release line, a pass's spend). A day of slack for a
     // clock that is not the ledger's.
-    let tasks: Vec<crate::model::Task> =
-        heads.iter().filter(|h| util::epoch_of(&h.updated) >= since - DAY).filter_map(|h| store.task(&h.id)).collect();
+    let written = |updated: &str| util::epoch_of(updated) >= since - DAY;
+    let tasks: Vec<crate::model::Task> = heads
+        .iter()
+        .filter(|h| written(&h.updated))
+        .filter_map(|h| store.task(&h.id))
+        .chain(archived.iter().filter(|t| written(&t.updated)).cloned())
+        .collect();
     let row = |t: &crate::model::Task| {
         let list = list_of.get(&t.id).cloned();
         let project = t.project.clone().or_else(|| list.as_ref().and_then(|l| home.get(l).cloned().flatten()));
         Place { list, project }
     };
-    let mut landed = 0;
+    // By id: a row can be filed under one name twice.
+    let mut landed: HashSet<&str> = HashSet::new();
     for t in &tasks {
         let passes = crate::verification::passes(t);
         if passes.iter().any(|p| {
             p.state == crate::verification::State::Holds && p.decided.as_deref().is_some_and(|d| util::epoch_of(d) >= since)
         }) {
-            landed += 1;
+            landed.insert(&t.id);
         }
         for pass in passes {
             if let Some(pane) = pass.pane.as_deref() {
@@ -156,7 +167,7 @@ fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>,
             placer.put(&a.pane, &a.at, || row(t));
         }
     }
-    (placer.out, landed)
+    (placer.out, landed.len())
 }
 
 /// The report as of `now`, in the shape compound draws.
@@ -222,6 +233,13 @@ pub fn spend(store: &Store, args: &Args) -> i32 {
         for pr in &projects {
             println!("{:<24} {:>10} {:>9}", pr["id"].as_str().unwrap_or(""), money(&pr["cost"]), pr["sessions"]);
         }
+    }
+    let u = &r["unplaced"];
+    if u["sessions"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "unplaced: {} sessions · {} read by no row, check or governor seat · {} by one with no project",
+            u["sessions"], u["no_entry"], u["no_project"]
+        );
     }
     println!();
     println!("{}", p.dim(&format!("list prices read {}, from the stop ledger — ended seats only; wsp burn has the live ones · --json by day and model", crate::place_super::PRICES_READ)));
@@ -336,6 +354,30 @@ mod tests {
         assert_eq!(r["projects"][1]["id"], "unplaced");
         assert_eq!(r["lists"][0], json!({ "slug": "pass-9", "project": "compounding", "cost": 6.5, "today": 0.0, "output": 650, "sessions": 4 }));
         assert_eq!(r["rows"], json!({ "landed_30d": 1, "cost_per_landed_row": 6.75 }));
+    }
+
+    /// `wsp-961`: a row archived after its seat ran keeps that session on its
+    /// list and project, and what stays unplaced is counted by why.
+    #[test]
+    fn a_row_archived_after_its_seat_ran_is_placed_as_when_it_was_live() {
+        let (_env, store) = fixture("spend-archived");
+        let before = report(&store, util::epoch_of(NOW));
+        for id in ["m-1", "m-2"] {
+            store.archive_task(&store.task(id).unwrap()).unwrap();
+            assert!(store.task(id).is_none(), "archived");
+        }
+        let after = report(&store, util::epoch_of(NOW));
+        assert_eq!(after["lists"][0], json!({ "slug": "pass-9", "project": "compounding", "cost": 6.5, "today": 0.0, "output": 650, "sessions": 4 }));
+        assert_eq!(after["unplaced"], json!({ "sessions": 1, "no_entry": 1, "no_project": 0 }));
+        assert_eq!(after, before);
+
+        // A row in no project, in no list: read, and still unplaced.
+        let mut t = Task::new("m-3", "m-3");
+        t.body = "## Log\n- 2026-11-17T08:00:00Z claimed by pane cpd-9\n".into();
+        store.save_task(&t).unwrap();
+        store.archive_task(&t).unwrap();
+        let r = report(&store, util::epoch_of(NOW));
+        assert_eq!(r["unplaced"], json!({ "sessions": 1, "no_entry": 0, "no_project": 1 }));
     }
 
     #[test]

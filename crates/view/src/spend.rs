@@ -107,7 +107,15 @@ pub fn report(lines: &[Line], places: &HashMap<String, Place>, landed: usize, no
     let mut by_project: BTreeMap<String, Sum> = BTreeMap::new();
     let mut by_list: BTreeMap<String, (Option<String>, Sum)> = BTreeMap::new();
     let mut list_today: BTreeMap<String, u64> = BTreeMap::new();
+    // Why a session is under no project: no place for it, or a place that
+    // names none.
+    let (mut no_entry, mut no_project) = (0u64, 0u64);
     for l in lines {
+        match places.get(&l.seat) {
+            None => no_entry += 1,
+            Some(p) if p.project.is_none() => no_project += 1,
+            Some(_) => {}
+        }
         let p = places.get(&l.seat).cloned().unwrap_or_default();
         by_project.entry(p.project.clone().unwrap_or_else(|| "unplaced".into())).or_default().add(l);
         if let Some(list) = p.list {
@@ -128,6 +136,7 @@ pub fn report(lines: &[Line], places: &HashMap<String, Place>, landed: usize, no
         "totals": { "today": from(today).json(), "7d": from(today - 6 * DAY).json(), "30d": all.json() },
         "projects": projects.iter().map(|(id, s)| json!({ "id": id, "cost": usd(s.micros), "output": s.output, "sessions": s.sessions })).collect::<Vec<_>>(),
         "lists": lists.iter().map(|(slug, (p, s))| json!({ "slug": slug, "project": p, "cost": usd(s.micros), "today": usd(list_today.get(slug).copied().unwrap_or(0)), "output": s.output, "sessions": s.sessions })).collect::<Vec<_>>(),
+        "unplaced": { "sessions": no_entry + no_project, "no_entry": no_entry, "no_project": no_project },
         "rows": { "landed_30d": landed, "cost_per_landed_row": (landed > 0).then(|| (usd(all.micros) / landed as f64 * 100.0).round() / 100.0) },
     })
 }

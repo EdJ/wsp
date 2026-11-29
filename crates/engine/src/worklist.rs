@@ -557,6 +557,10 @@ fn floor(groups: &[Group]) -> usize {
     crate::model::crossed(groups)
 }
 
+/// What `go` writes after the date in the verdict of a group that was finished
+/// before the list started: nobody passes it, so no `worklist-go` names it.
+pub const FINISHED_AT_START: &str = "already finished when the list started";
+
 /// How many barriers the run has passed — [`floor`], for the ask that was
 /// raised at one: it is over when its ordinal is at or below this.
 pub fn crossed(groups: &[Group]) -> usize {
