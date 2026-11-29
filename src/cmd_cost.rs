@@ -19,7 +19,8 @@
 //! (`wsp-956`): where nothing says when the session started, and an earlier row
 //! on the seat has only its release line's window, the later row is not given
 //! the whole session. It counts its own release line's window, and is
-//! unmeasured until it has one.
+//! unmeasured until it has one. A claim a spawn wrote (`spawned at` or
+//! `packet` on its line) opened a new session, whatever its id held before.
 //!
 //! **A governor counts in full toward the group the run stood at when it was
 //! seated** (wsp-264): one plus the highest `passed` of the list's earlier
@@ -140,6 +141,8 @@ pub(crate) struct Sessions {
     seated: Vec<(i64, String, String)>,
     /// The attempts that logged what their own window spent, as `(pane, epoch)`.
     windowed: Vec<(String, i64)>,
+    /// The claims a spawn wrote, as `(pane, epoch)`.
+    spawned: Vec<(String, i64)>,
 }
 
 impl Sessions {
@@ -147,6 +150,7 @@ impl Sessions {
         let mut uses: Vec<Use> = Vec::new();
         let mut seated = Vec::new();
         let mut windowed = Vec::new();
+        let mut spawned = Vec::new();
         let mut put = |at: &str, pane: &str, holder: Option<String>| uses.push(Use { at: util::epoch_of(at), pane: pane.to_string(), holder });
         for c in store.worklists().iter().flat_map(|w| w.groups()).flat_map(|g| g.checks) {
             if let Some(pane) = c.pane.as_deref() {
@@ -160,6 +164,9 @@ impl Sessions {
                 put(&a.at, &a.pane, Some(format!("row:{}", t.id)));
                 if !a.spend.nothing() {
                     windowed.push((a.pane.clone(), util::epoch_of(&a.at)));
+                }
+                if !a.spawned.is_empty() || a.packet {
+                    spawned.push((a.pane.clone(), util::epoch_of(&a.at)));
                 }
             }
             for p in crate::verification::passes(&t) {
@@ -183,7 +190,7 @@ impl Sessions {
                 put(at, pane, None);
             }
         }
-        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed };
+        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned };
         // What a governor's seat claims or verifies while it lives is the
         // governor's own use of its id, not a reuse.
         let theirs: Vec<(usize, String)> = s
@@ -221,8 +228,13 @@ impl Sessions {
 
     /// Whether the session on `pane` at `opened` may be one that already held
     /// another row: the last use of the id by another holder was an attempt
-    /// with a window of its own, and no session of the id ended since.
+    /// with a window of its own, and no session of the id ended since. Never
+    /// where a spawn wrote the claim at `opened`: an earlier line that is
+    /// missing was lost, and the session found is this row's.
     fn took_an_earlier_row(&self, pane: &str, opened: i64) -> bool {
+        if self.spawned.iter().any(|c| c.0 == pane && c.1 == opened) {
+            return false;
+        }
         let own: Vec<&Option<String>> = self.uses.iter().filter(|u| u.pane == pane && u.at == opened).map(|u| &u.holder).collect();
         let earlier = self.uses.iter().filter(|u| u.pane == pane && u.at < opened && !own.contains(&&u.holder)).map(|u| u.at).max();
         earlier.is_some_and(|at| {
@@ -1206,6 +1218,25 @@ mod tests {
         // The id swept between them: the line is the second row's own session.
         std::fs::write(env.state().join("cycle.log"), "2026-10-18T01:45:00Z sweep: forgot 1 gone seat(s) with nothing to say: cpd-7\n").unwrap();
         assert_eq!(Sum::of(entries(&store, "run").unwrap().iter()).output, 1_000 + 2);
+    }
+
+    /// `wsp-956`: the first row's ledger line is lost and nothing swept the id;
+    /// days later a spawn hands it to a second row, whose line is its own.
+    #[test]
+    fn a_spawned_claim_on_a_reused_id_keeps_its_own_session() {
+        let (env, store) = fixture("cost-spawned-reuse");
+        let row = |id: &str, log: &str| {
+            let mut t = store.find_task(id).unwrap();
+            t.body = format!("## Log\n{log}");
+            store.save_task(&t).unwrap();
+        };
+        row("m-1", "- 2026-11-17T19:11:56Z claimed by pane cpd-7 · spawned at opus/high\n- 2026-11-17T19:15:43Z released after 3m · ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out\n");
+        ledger(&env.state(), &[spent("cpd-7", "2026-11-20T12:27:50Z", 6, 900)]);
+        for clause in ["spawned at opus/high", "packet 14007"] {
+            row("m-2", &format!("- 2026-11-20T12:25:31Z claimed by pane cpd-7 · {clause}\n- 2026-11-20T12:27:50Z released after 2m\n"));
+            let es = entries(&store, "run").unwrap();
+            assert_eq!((es[1].fig.measured, es[1].fig.exact, es[1].fig.usd), (true, true, Some(900)), "{clause}: {es:?}");
+        }
     }
 
     /// One session that took its row twice is counted once.
