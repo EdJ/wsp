@@ -34,7 +34,8 @@ through the engine's installed `cycle::seats()`). Neither `wsp-engine` nor `wsp-
 - `hub_admin` — what a hub admin reads, as fields: people with their token records (login method from the id's
   prefix) and workspaces, workspaces and members, the leases the hub shows, the `events` trail a page at a time with
   its filters and the `too_old` horizon as data, the lease's machine (`lease_machines`) and the hub's own facts
-  (`hub.info`) (`wsp hub state`, `user ls`, `workspace ls`, `lease ls`, `events`)
+  (`hub.info`) (`wsp hub state`, `user ls`, `workspace ls`, `lease ls`, `events`), and how the hub is doing
+  (`hub.stats`, `wsp hub stats`) as a short table
 - `testhub` (behind `test-support`, and in this crate's tests) — a real hub for tests, run as an external program:
   `WSP_HUB_BIN` (the `wsp-hub` binary of the hub's repository) or `WSP_HUB_IMAGE` (its container image, over TLS with
   a throwaway CA, removed on drop). Seeded over the wire through `hub_client`; URL, CA, tokens, restart and stop, the
@@ -54,6 +55,7 @@ never name it.
 ```text
 WSP_HUB_BIN=<path to wsp-hub> cargo test -p wsp-spoke        # the binary, a child process on loopback
 WSP_HUB_IMAGE=wsp-hub:test cargo test -p wsp-spoke           # the container image, over TLS
+WSP_HUB_OLDER_BIN=<path to an older wsp-hub> …               # and a hub built before a verb, for what wsp says of it
 ```
 
 Without either they are skipped, said once per test binary. Leases run out in real time (`Setup::lease_secs`); what a
