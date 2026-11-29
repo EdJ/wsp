@@ -78,8 +78,13 @@ wsp passes the barrier, through `wsp worklist go`, when **nothing needs judgment
 - every member's newest verdict holds, and every item it `checked:` was held;
 - at least one check was declared, every one ran, and every one passed;
 - the group's stop has **no prose**;
-- the group is **not the last of its list**: a list never ends on an automatic
-  pass, and the last group always gets its check agent (Ed, 2026-11-05).
+- **the list's last group** asks two things more (the person, 2026-11-27,
+  `wsp-1011`): no two members of that group touched one file (their diffs against
+  the trunk share no path), and every member's commits are ancestors of the
+  trunk, both a branch still there and each land the trunk's reflog records. A
+  member whose change cannot be read off the trunk gets the agent. Earlier
+  groups' files do not count. Before this the last group always got its check
+  agent (Ed, 2026-11-05).
 
 The verdict names what ran and where the results are; the group's entry reads
 `passes … suite:green by:wsp`, and `cycle.log` has a line saying why. Anything
@@ -143,7 +148,8 @@ gave.
 **Decision.** The replay found no hold the rule would have let through, so the
 automatic pass is allowed. It first shipped off. On 2026-11-05 Ed approved it on
 one condition, the list's last group always gets its check agent, and asked for
-it on by default (`wsp-396`). To keep a project's barriers on an agent:
+it on by default (`wsp-396`). On 2026-11-27 the condition was narrowed to
+overlap between that group's members (`wsp-1011`, above). To keep a project's barriers on an agent:
 
 ```text
 ## Barrier

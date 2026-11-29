@@ -1617,6 +1617,13 @@ impl Landings {
         Landings { values }
     }
 
+    /// The trunk value each of `branch`'s lands left, newest first: what a
+    /// list's last barrier asks is still on the trunk (`wsp-1011`).
+    pub fn tips<'a>(&'a self, branch: &str) -> impl Iterator<Item = &'a str> + 'a {
+        let named = format!("merge {branch}:");
+        self.values.iter().filter(move |(_, why)| why.starts_with(&named)).map(|(tip, _)| tip.as_str())
+    }
+
     /// What `branch` put on the trunk, or `None` where the reflog does not
     /// place it. See the type's docs for why those are two different answers.
     ///

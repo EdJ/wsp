@@ -4889,7 +4889,8 @@ output names. The entry on the group says `suite:running`, then `green` or `red`
 
 wsp **passes the barrier itself** only when nothing needs judgment: every
 member's verdict holds, at least one check was declared and all passed, and the
-stop has no prose and the group is not the last of its list. The entry reads `passes … by:wsp`. Any other barrier starts its
+stop has no prose; the list's last group also needs no file two of its members
+touched and every member's commits on the trunk. The entry reads `passes … by:wsp`. Any other barrier starts its
 agent as before, handed a **packet** — members, verdicts, the stop's items and
 what wsp ran and whose fault each failure reads as — and told not to run it
 again. **The automatic pass is on by default**; a project turns it off with

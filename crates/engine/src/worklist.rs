@@ -1412,6 +1412,37 @@ pub fn holds_unlanded(store: &Store, id: &str) -> bool {
     matches!(landing(&mut repos, &t), Landing::Ahead { .. })
 }
 
+/// The members with a commit that is not an ancestor of its trunk, each with
+/// what is off it: a branch still ahead, or a land the trunk no longer holds
+/// (`wsp-1011`). A member with no repository or no commit of its own has none;
+/// one the reflog cannot place is [`Overlap::unread`]'s to say.
+pub fn off_trunk(store: &Store, members: &[String]) -> Vec<(String, String)> {
+    let mut repos = Repos::new(store);
+    let mut logs: HashMap<PathBuf, cmd_checkout::Landings> = HashMap::new();
+    let mut out = Vec::new();
+    for id in members {
+        let Some(task) = store.task_now(&repos.renamed, id) else { continue };
+        if let Landing::Ahead { commits, trunk } = landing(&mut repos, &task) {
+            out.push((id.clone(), format!("{commits} commit(s) not on {trunk}")));
+            continue;
+        }
+        let trunks = task.project.as_deref().map(|p| repos.of(p)).unwrap_or_default();
+        let gone = trunks.iter().find_map(|trunk| {
+            let log = logs.entry(trunk.dir.clone()).or_insert_with(|| cmd_checkout::Landings::read(&trunk.dir, &trunk.branch));
+            repos
+                .branches(&task.id)
+                .iter()
+                .flat_map(|b| log.tips(b))
+                .find(|tip| git(&trunk.dir, &["merge-base", "--is-ancestor", tip, &trunk.branch]).is_none())
+                .map(|tip| format!("landed {}, which {} no longer holds", &tip[..tip.len().min(12)], trunk.branch))
+        });
+        if let Some(why) = gone {
+            out.push((id.clone(), why));
+        }
+    }
+    out
+}
+
 /// Whether a member's work is on the trunk.
 fn landing(repos: &mut Repos, t: &Task) -> Landing {
     landing_and_tip(repos, t).0

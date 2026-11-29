@@ -24,8 +24,10 @@
 //!
 //! The barrier is passed by wsp when nothing needs judgment: every member's
 //! newest verdict holds, every check was run and passed, and the stop has no
-//! prose, **and the group is not the list's last** (Ed, 2026-11-05: a list never
-//! ends on an automatic pass). The verdict says why, and the entry on the group
+//! prose. **The list's last group** asks two things more (the person,
+//! 2026-11-27, `wsp-1011`): no two of its members touched one file, and every
+//! member's commits are ancestors of the trunk. A member whose change cannot be
+//! read off the trunk leaves both unanswered, so the agent is asked. The verdict says why, and the entry on the group
 //! says `by:wsp`. The pass is on unless a project says `auto-pass: off` under
 //! `## Barrier` in its body (`wsp-396`). Any
 //! other barrier gets its agent as before, with the **packet** — members,
@@ -238,11 +240,23 @@ pub struct Decision {
     pub needs: Vec<String>,
 }
 
+/// What the list's last group is passed on beyond any other's (`wsp-1011`).
+#[derive(Default)]
+pub struct OnTrunk {
+    /// Each file two of the group's members changed, and who.
+    pub shared: Vec<(String, Vec<String>)>,
+    /// Members whose change could not be read off the trunk.
+    pub unread: Vec<String>,
+    /// Members with a commit off the trunk, and which.
+    pub off: Vec<(String, String)>,
+}
+
 /// What a barrier's agent-free pass is read from.
 pub struct Facts<'a> {
     pub enabled: bool,
-    /// The group is the last of its list, which always gets its check agent.
-    pub last: bool,
+    /// What was read of the trunk for the list's last group; `None` for any
+    /// other group, which is asked neither.
+    pub last: Option<OnTrunk>,
     pub stop: &'a str,
     /// Each member and whether its newest verdict holds with every item it
     /// checked held.
@@ -255,8 +269,17 @@ pub struct Facts<'a> {
 
 pub fn decide(f: &Facts) -> Decision {
     let mut needs = Vec::new();
-    if f.last {
-        needs.push("the list's last group always gets its check agent".to_string());
+    if let Some(last) = &f.last {
+        if !last.shared.is_empty() {
+            let files: Vec<String> = last.shared.iter().map(|(file, who)| format!("{file} ({})", who.join(", "))).collect();
+            needs.push(format!("members of the list's last group share a file: {}", files.join("; ")));
+        }
+        if !last.unread.is_empty() {
+            needs.push(format!("the list's last group: what {} changed could not be read off the trunk", last.unread.join(", ")));
+        }
+        for (member, why) in &last.off {
+            needs.push(format!("{member} is not all on the trunk: {why}"));
+        }
     }
     if !f.stop.trim().is_empty() {
         needs.push("the stop condition has prose to read".to_string());
@@ -418,7 +441,7 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     let mut waited = std::time::Duration::ZERO;
     // What the group touched decides how much of the suite the barrier runs
     // (`wsp-431`): observed from the landed commits, never declared.
-    let landed = crate::worklist::touched(store, &g.members).landed;
+    let crate::worklist::Touched { landed, overlap } = crate::worklist::touched(store, &g.members);
     let mut changed: Vec<String> = landed.iter().flat_map(|l| l.files.iter().cloned()).collect();
     changed.sort();
     changed.dedup();
@@ -499,7 +522,8 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     let on = enabled(store, &plan);
     let decision = decide(&Facts {
         enabled: on,
-        last: at == groups.len(),
+        last: (at == groups.len())
+            .then(|| OnTrunk { shared: overlap.shared, unread: overlap.unread, off: crate::worklist::off_trunk(store, &g.members) }),
         stop: &g.stop,
         members,
         ran: count,
@@ -797,6 +821,10 @@ fn pass(store: &Store, list: &str, at: usize, g: &Group, plan: &Plan, count: usi
         if g.stop_checks.is_empty() { String::new() } else { format!(", only {} stop check(s), which passed", g.stop_checks.len()) },
         util::contract(packet),
     );
+    let sentence = match store.worklist(list).is_some_and(|w| at == w.groups().len()) {
+        true => format!("{sentence} The list's last group: no two members touched one file, and every member's commits are on the trunk."),
+        false => sentence,
+    };
     let changed = checks_changed_in(&store.tasks(), g);
     let sentence = match changed.is_empty() {
         true => sentence,
@@ -1058,7 +1086,7 @@ mod tests {
     fn facts<'a>(stop: &'a str) -> Facts<'a> {
         Facts {
             enabled: true,
-            last: false,
+            last: None,
             stop,
             members: vec![("a-1".into(), true), ("a-2".into(), true)],
             ran: 3,
@@ -1104,15 +1132,86 @@ mod tests {
     }
 
     #[test]
-    fn a_lists_last_group_is_never_passed_by_wsp_and_an_intermediate_one_still_is() {
+    fn a_lists_last_group_asks_an_agent_only_for_a_shared_file_or_what_is_not_on_the_trunk() {
         let mut last = facts("");
-        last.last = true;
+        last.last = Some(OnTrunk::default());
         let d = decide(&last);
-        assert!(!d.pass && !d.would_pass, "everything else would pass");
-        assert!(d.needs.iter().any(|n| n.contains("last group always gets its check agent")));
+        assert!(d.pass && d.needs.is_empty(), "{:?}", d.needs);
 
-        let mid = decide(&facts(""));
-        assert!(mid.pass && mid.would_pass && mid.needs.is_empty());
+        let both = vec!["a-1".to_string(), "a-2".to_string()];
+        last.last = Some(OnTrunk { shared: vec![("src/x.rs".into(), both)], ..Default::default() });
+        let d = decide(&last);
+        assert!(!d.would_pass && d.needs[0].contains("share a file: src/x.rs (a-1, a-2)"), "{:?}", d.needs);
+
+        last.last = Some(OnTrunk { unread: vec!["a-2".into()], ..Default::default() });
+        let d = decide(&last);
+        assert!(!d.would_pass && d.needs[0].contains("a-2 changed could not be read"), "{:?}", d.needs);
+
+        last.last = Some(OnTrunk { off: vec![("a-1".into(), "1 commit(s) not on master".into())], ..Default::default() });
+        let d = decide(&last);
+        assert!(!d.would_pass && d.needs[0].contains("a-1 is not all on the trunk"), "{:?}", d.needs);
+    }
+
+    /// Commit `file` on `member`'s branch and fast-forward the trunk onto it,
+    /// which is the reflog entry a land leaves.
+    fn land_a_file(env: &util::Isolated, member: &str, file: &str) {
+        let repo = env.path("repo");
+        let trunk = crate::cmd_checkout::trunk_branch(&repo).unwrap();
+        git_run(&repo, &["checkout", "--quiet", "-b", member]);
+        std::fs::write(repo.join(file), format!("{member}\n")).unwrap();
+        git_run(&repo, &["add", "."]);
+        git_run(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", member]);
+        git_run(&repo, &["checkout", "--quiet", &trunk]);
+        git_run(&repo, &["merge", "--ff-only", "--quiet", member]);
+    }
+
+    /// Runs the barrier of the world's only group, its list's last, over two
+    /// members that hold and landed `files`; the verdicts `go` was given, and
+    /// the packet.
+    fn run_the_last_group(name: &str, files: [&str; 2]) -> (Vec<String>, String) {
+        let (env, store) = world(name, "exit 0\n", "");
+        for (member, file) in ["pj-001", "pj-002"].into_iter().zip(files) {
+            land_a_file(&env, member, file);
+            crate::verification::record(&store, member, crate::verification::State::Holds, "holds", None, None).unwrap();
+        }
+        let w = store.worklist("run").unwrap();
+        assert!(barrier::open_within(&store, &w, 1, Some("abc".into()), None, barrier::Mechanical::Yes, &|_: &str| false, &|| true).is_some());
+        GO.set(Some(Vec::new()));
+        assert_eq!(run(&store, "run", 1), 0);
+        (GO.take().unwrap(), packet_for(&store, "run", 1, None).expect("written"))
+    }
+
+    #[test]
+    fn a_lists_last_barrier_with_no_shared_file_is_passed_by_wsp() {
+        let (asked, packet) = run_the_last_group("last-apart", ["one.txt", "two.txt"]);
+        assert_eq!(asked.len(), 1, "{packet}");
+        assert!(asked[0].contains("no two members touched one file"), "{}", asked[0]);
+    }
+
+    #[test]
+    fn a_lists_last_barrier_with_a_shared_file_gets_its_agent() {
+        let (asked, packet) = run_the_last_group("last-shared", ["one.txt", "one.txt"]);
+        // The second land overwrites the first's line, so both diffs name it.
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(packet.contains("share a file: one.txt (pj-001, pj-002)"), "{packet}");
+    }
+
+    #[test]
+    fn a_land_the_trunk_no_longer_holds_and_a_branch_still_ahead_are_off_the_trunk() {
+        let (env, store) = world("off-trunk", "exit 0\n", "");
+        let repo = env.path("repo");
+        let members = ["pj-001".to_string(), "pj-002".to_string()];
+        land_a_file(&env, "pj-001", "one.txt");
+        land_a_file(&env, "pj-002", "two.txt");
+        assert!(crate::worklist::off_trunk(&store, &members).is_empty());
+
+        git_run(&repo, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        let off = crate::worklist::off_trunk(&store, &members);
+        assert!(off.len() == 1 && off[0].0 == "pj-002" && off[0].1.contains("1 commit(s) not on"), "{off:?}");
+
+        git_run(&repo, &["branch", "--quiet", "-D", "pj-002"]);
+        let off = crate::worklist::off_trunk(&store, &members);
+        assert!(off.len() == 1 && off[0].0 == "pj-002" && off[0].1.contains("no longer holds"), "{off:?}");
     }
 
     #[test]
