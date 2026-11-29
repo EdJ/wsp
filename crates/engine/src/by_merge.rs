@@ -242,7 +242,7 @@ fn land_one(store: &Store, w: &Worklist, at: usize, t: &Task, ready: &str) {
 
     // Only the clean fast-forward: a trunk with commits or edits of its own is
     // left as it is, and said once, with the landing.
-    let behind = match crate::cmd_verify::git_ok(&trunk_dir, &["merge", "--ff-only", "--quiet", &upstream]) {
+    let behind = match crate::cmd_verify::git_ok(&trunk_dir, &["merge", "--ff-only", "--no-autostash", "--quiet", &upstream]) {
         Ok(()) => String::new(),
         Err(e) => format!(
             "; {} was not fast-forwarded to {remote}/{on}: {}",
@@ -759,6 +759,26 @@ mod tests {
         assert!(log.contains(&format!("{LANDED} {sha} on master · since ")), "{log}");
         assert_eq!(crate::repair::ready(&f.store.find_task("m-1").unwrap()), None);
         assert_eq!(git(&f.repo, &["rev-parse", "master"]).trim(), local);
+        let said = crate::cycle::tests::SAID.with(|s| s.borrow().join("\n"));
+        assert!(said.contains("was not fast-forwarded to origin/master"), "{said}");
+    }
+
+    #[test]
+    fn a_recorded_landing_leaves_uncommitted_work_in_the_trunk_unstashed() {
+        let f = fix("autostash", true, &["work"], "m-1");
+        git(&f.repo, &["config", "merge.autostash", "true"]);
+        std::fs::write(f.reviewer.join("first"), "theirs").unwrap();
+        git(&f.reviewer, &["commit", "--quiet", "-am", "theirs"]);
+        let sha = f.merge("m-1", false);
+        std::fs::write(f.repo.join("first"), "in progress").unwrap();
+        let before = git(&f.repo, &["rev-parse", "master"]);
+        crate::cycle::tests::SAID.with(|s| s.borrow_mut().clear());
+        f.pass();
+        let log = f.log();
+        assert!(log.contains(&format!("{LANDED} {sha} on master · since ")), "{log}");
+        assert_eq!(std::fs::read_to_string(f.repo.join("first")).unwrap(), "in progress");
+        assert_eq!(git(&f.repo, &["stash", "list"]), "", "the work was stashed");
+        assert_eq!(git(&f.repo, &["rev-parse", "master"]), before, "the trunk moved");
         let said = crate::cycle::tests::SAID.with(|s| s.borrow().join("\n"));
         assert!(said.contains("was not fast-forwarded to origin/master"), "{said}");
     }
