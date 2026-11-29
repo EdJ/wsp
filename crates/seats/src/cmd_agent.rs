@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::cmd_govern;
-use crate::cmd_task::{self, HELD_IN_SPOOL};
+use crate::cmd_task::{self, HELD_IN_SPOOL, SEND_BACK_THROUGH};
 use crate::message::{self, About, Ask, Hand, Kind, Message, Party, Shape, Waiting};
 use crate::model::{Status, Task};
 use crate::place::{Delivery, Place, Refusal, State};
@@ -1355,10 +1355,19 @@ fn tell_seat(
     // waiting; see `place_compound::Compound::insist`.
     // Under `WSP_HOST=manager` the host is the manager's; one that is silent
     // holds the tell, for a seat this machine's records say exists.
-    let in_full = args.has("anyway").then(|| crate::wake::held_send_back_in_full(store, &seat, text)).flatten();
-    let text = in_full.as_deref().unwrap_or(text);
     let said = dressed(from, &message_id(&seat, text), text, !args.has("no-reply"));
+    // A send-back wsp is typing: a copy held of it carries how far it reaches.
+    let send_back = std::env::var(SEND_BACK_THROUGH).ok().and_then(|n| n.parse::<usize>().ok()).and_then(|through| {
+        let row = store.find_task(needle)?.id;
+        text.starts_with(&format!("wsp sent {row} back: ")).then_some((row, through))
+    });
+    let note_held = || {
+        if let Some((row, through)) = &send_back {
+            crate::repair::note_held_send_back(store, &seat, row, crate::cmd_agent::undressed(&said), *through);
+        }
+    };
     let held = |why: &str| -> i32 {
+        note_held();
         let n = crate::wake::hold_tell(store, &seat, &said);
         // Written as held, so the log shows it before the link returns and
         // `flush_held_tells` settles it after (`wsp-522`).
@@ -1444,6 +1453,7 @@ fn tell_seat(
         // queued would otherwise land twice. `--again` queues it anyway, as it
         // sends anyway below.
         if !args.has("again") && queue.iter().any(|(_, h)| *h == said) {
+            note_held();
             match args.json() {
                 true => println!(
                     "{}",
@@ -1462,6 +1472,7 @@ fn tell_seat(
             .and_then(|b| b.get("task_id").and_then(Value::as_str).map(str::to_string))
             .filter(|t| !t.is_empty())
             .or_else(|| store.find_task(needle).filter(|_| !addressed).map(|t| t.id));
+        note_held();
         let n = crate::wake::hold_tell_for(store, &seat, &said, row_id.as_deref());
         store.log_event(
             "agent-told",

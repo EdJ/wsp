@@ -9,9 +9,9 @@
 //!   under `files`; the store holds one order for the tell, `acknowledged`, and
 //!   the files tell writes none.
 //!
-//! - `a_send_back_held_in_the_spool_…` and `an_anyway_tell_types_all_of_…`
-//!   (`wsp-1056`): a send-back held in a busy seat's spool, then the `--anyway`
-//!   tell the idle retry runs.
+//! - `a_send_back_held_in_the_spool_…` (`wsp-1056`): a send-back held in a
+//!   busy seat's spool, then typed once, by the `--anyway` tell the idle retry
+//!   runs or by the daemon's flush, and recorded on the row as delivered.
 //!
 //! The answer's half (an answer to a busy asker is one order, its `Sent` hop
 //! written once the order is acknowledged) is `cmd_message::tests`, against
@@ -329,11 +329,12 @@ fn a_tell_under_store_says_what_files_says_and_is_one_acknowledged_order() {
 }
 
 /// `wsp-1056`, through the real `wsp tell` receipt: a row is sent back while its
-/// seat is mid-turn, so the reason is only held in the seat's spool, and a
-/// `wsp reopen` that did it leaves it owed. The `--anyway` tell the idle retry then runs, worded
-/// from the row's log (a reason's first line), types what the spool holds,
-/// whole and once, though holding it is on the event log under the same id.
-fn a_held_send_back_is_typed_by_anyway(tag: &str, reason: &str) {
+/// seat is mid-turn, so the reason is only held in the seat's spool, and the
+/// `wsp reopen` that did it leaves it owed. It is then typed once, whole: by the
+/// `--anyway` tell of the held sentence the idle retry runs, though holding it
+/// is on the event log under the same id, or (`flushed`) by the daemon from the
+/// spool. Either records it on the row as delivered.
+fn a_held_send_back_is_typed_once(tag: &str, reason: &str, flushed: bool) {
     let mut rig = Rig::up(tag, Some("files"));
     let mut ed = rig.client(Principal::Person("ed".into()));
     let (_tcp, seat) = idle_seat(&rig, &mut ed);
@@ -374,10 +375,12 @@ fn a_held_send_back_is_typed_by_anyway(tag: &str, reason: &str) {
         assert!(Instant::now() < end, "the seat never read working: {}", rig.cycle_log());
         std::thread::sleep(Duration::from_millis(50));
     }
-    // No daemon from here: nothing but the tells below types or flushes.
-    if let Some(mut d) = rig.daemon.take() {
-        let _ = d.kill();
-        let _ = d.wait();
+    // Without the daemon nothing but the tells below types.
+    if !flushed {
+        if let Some(mut d) = rig.daemon.take() {
+            let _ = d.kill();
+            let _ = d.wait();
+        }
     }
     let typed = || {
         let run = rig.dir.join("exec").join(wsp_manager::seats::RUN_DIR);
@@ -390,31 +393,37 @@ fn a_held_send_back_is_typed_by_anyway(tag: &str, reason: &str) {
     };
 
     let full = format!("wsp sent {row} back: {reason}");
-    if reason.contains('\n') {
-        // A verdict's or a check's reason, which `wsp tell` is given whole.
-        let held: serde_json::Value = serde_json::from_str(piped(&["tell", &row, "-", "--json"], &full).trim()).unwrap();
-        assert_eq!(held["spool"].as_bool(), Some(true), "{held}");
-    } else {
-        piped(&["reopen", &row, "-"], reason);
-        assert!(rig.cycle_log().contains("held in its spool"), "{}", rig.cycle_log());
-        assert!(run(&["show", &row]).contains("did not reach its pane"), "owed on the row");
-    }
+    piped(&["reopen", &row, "-"], reason);
+    assert!(rig.cycle_log().contains("held in its spool"), "{}", rig.cycle_log());
+    assert!(run(&["show", &row]).contains("did not reach its pane"), "owed on the row");
     assert!(!typed().contains("the check is red"), "{}", typed());
 
     turn_ended(&rig, &seat);
-    let first = reason.lines().next().unwrap();
-    let retry = format!("wsp sent {row} back: {first}");
-    let receipt: serde_json::Value =
-        serde_json::from_str(run(&["tell", &row, &retry, "--json", "--anyway"]).trim()).unwrap();
-    assert_eq!(receipt["told"].as_bool(), Some(true), "{receipt}\n{}", rig.cycle_log());
+    if flushed {
+        let end = Instant::now() + BUDGET;
+        while !run(&["show", &row]).contains("reason reached its pane") {
+            assert!(Instant::now() < end, "never flushed: {}", rig.cycle_log());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        // On stdin, as the retry gives it.
+        let receipt: serde_json::Value =
+            serde_json::from_str(piped(&["tell", &row, "-", "--json", "--anyway"], &full).trim()).unwrap();
+        assert_eq!(receipt["told"].as_bool(), Some(true), "{receipt}\n{}", rig.cycle_log());
+    }
+    assert!(run(&["show", &row]).contains("reason reached its pane"), "owed no longer");
     let got = typed();
-    assert!(got.contains(&format!("back: {reason}")), "typed whole: {got}");
+    // The flush types a sentence on one line, `--anyway` as it was written.
+    let one_line = |s: &str| s.replace('\n', " ");
+    assert!(one_line(&got).contains(&one_line(&format!("back: {reason}"))), "typed whole: {got}");
     assert_eq!(got.matches("the check is red").count(), 1, "{got}");
 
-    // The held copy went with it, so this is a repeat of a sentence typed.
-    let again: serde_json::Value =
-        serde_json::from_str(run(&["tell", &row, &full, "--json", "--anyway"]).trim()).unwrap();
-    assert_eq!(again["told"].as_bool(), Some(false), "{again}");
+    if !flushed {
+        // The held copy went with it, so this is a repeat of a sentence typed.
+        let again: serde_json::Value =
+            serde_json::from_str(piped(&["tell", &row, "-", "--json", "--anyway"], &full).trim()).unwrap();
+        assert_eq!(again["told"].as_bool(), Some(false), "{again}");
+    }
 }
 
 /// The seat takes a turn: the hook's word in it, and the manager's `turn`.
@@ -429,10 +438,10 @@ fn turn_started(rig: &Rig, seat: &wsp_wire::place::Seat) {
 
 #[test]
 fn a_send_back_held_in_the_spool_is_not_a_repeat_to_an_anyway_tell() {
-    a_held_send_back_is_typed_by_anyway("held", "the check is red");
+    a_held_send_back_is_typed_once("held", "the check is red", false);
 }
 
 #[test]
-fn an_anyway_tell_types_all_of_a_held_send_back_not_only_its_first_line() {
-    a_held_send_back_is_typed_by_anyway("heldfull", "the check is red\nand the whole of its output");
+fn a_send_back_held_in_the_spool_and_flushed_is_owed_no_longer() {
+    a_held_send_back_is_typed_once("heldflush", "the check is red\nand the whole of its output", true);
 }

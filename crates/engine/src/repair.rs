@@ -2280,36 +2280,104 @@ pub(crate) fn note_tell_delivered(store: &Store, id: &str, through: Option<usize
     });
 }
 
-/// The row whose send-back `said` is, worded as
-/// [`crate::cmd_task::deliver_reason`] and the idle retry type it.
-pub fn send_back_row(store: &Store, said: &str) -> Option<Task> {
-    let (id, _) = said.strip_prefix("wsp sent ")?.split_once(" back: ")?;
-    store.find_task(id)
+/// A send-back `wsp tell` holds in `seat`'s spool: the sentence, and how far
+/// down the row's send-backs it reaches. Kept as a number because the row's
+/// `## Log` is not worded as the sentence typed (`wsp-1056`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSendBack {
+    pub row: String,
+    pub said: String,
+    pub through: usize,
 }
 
-/// Whether the send-back sentence `said` has all of `reason` in it, from where
-/// a reason starts to where a line or a reason ends.
-pub fn send_back_carries(said: &str, reason: &str) -> bool {
-    [" back: ", "; then: "].iter().any(|lead| {
-        let part = format!("{lead}{reason}");
-        said.match_indices(&part).any(|(at, _)| {
-            let after = &said[at + part.len()..];
-            after.is_empty() || after.starts_with('\n') || after.starts_with("; then: ")
+/// The watch record [`HeldSendBack`]s are kept in, one per seat.
+const HELD_SEND_BACK: &str = "held-sendback:";
+
+/// Records that `seat` holds `said`, which carries `row`'s send-backs as far as
+/// the `through`th. Written before the spool's copy, so whatever types that
+/// finds it. The same sentence held again keeps the furthest reach.
+pub fn note_held_send_back(store: &Store, seat: &str, row: &str, said: &str, through: usize) {
+    let said = said.trim_end();
+    store.update_watch(&format!("{HELD_SEND_BACK}{seat}"), |rec| {
+        let mut held = held_send_backs_of(rec);
+        match held.iter_mut().find(|h| h.row == row && h.said == said) {
+            Some(h) => h.through = h.through.max(through),
+            None => held.push(HeldSendBack { row: row.into(), said: said.into(), through }),
+        }
+        keep_held_send_backs(rec, &held);
+    });
+}
+
+/// The send-backs `seat` holds, oldest first.
+pub fn held_send_backs(store: &Store, seat: &str) -> Vec<HeldSendBack> {
+    store.watch(&format!("{HELD_SEND_BACK}{seat}")).map(|rec| held_send_backs_of(&rec)).unwrap_or_default()
+}
+
+fn held_send_backs_of(rec: &serde_json::Value) -> Vec<HeldSendBack> {
+    let read = |h: &serde_json::Value| {
+        Some(HeldSendBack {
+            row: h["row"].as_str()?.to_string(),
+            said: h["said"].as_str()?.to_string(),
+            through: usize::try_from(h["through"].as_u64()?).ok()?,
         })
-    })
+    };
+    rec["held"].as_array().map(|a| a.iter().filter_map(read).collect()).unwrap_or_default()
 }
 
-/// A send-back held in a seat's spool has now been typed to it: delivered as
-/// far down the row's send-backs as `said` carries (`wsp-1056`).
-pub fn held_send_back_typed(store: &Store, said: &str) {
-    let Some(t) = send_back_row(store, said) else { return };
-    let log = t.section("Log").unwrap_or_default();
-    // The log has a reason's first line, and `said` all of it.
-    let carried = |reason: &str| send_back_carries(said, &util::said_plainly(reason.trim()));
-    let reasons: Vec<&str> = log.lines().filter_map(|l| l.split(crate::cycle::SENT_BACK).nth(1)).collect();
-    if let Some(n) = reasons.iter().rposition(|r| carried(r)) {
-        note_tell_delivered(store, &t.id, Some(n + 1));
+fn keep_held_send_backs(rec: &mut serde_json::Value, held: &[HeldSendBack]) {
+    let held: Vec<_> = held.iter().map(|h| serde_json::json!({ "row": h.row, "said": h.said, "through": h.through })).collect();
+    *rec = serde_json::json!({ "held": held });
+}
+
+/// `seat` has been typed `said`, from its spool or past it: where that is a
+/// send-back it held, delivered as far down the row's send-backs as it reaches.
+pub fn held_send_back_typed(store: &Store, seat: &str, said: &str) {
+    let said = said.trim_end();
+    if !held_send_backs(store, seat).iter().any(|h| h.said == said) {
+        return;
     }
+    store.locked(|| {
+        let key = format!("{HELD_SEND_BACK}{seat}");
+        let (typed, left) = store.update_watch(&key, |rec| {
+            let (typed, kept): (Vec<_>, Vec<_>) = held_send_backs_of(rec).into_iter().partition(|h| h.said == said);
+            keep_held_send_backs(rec, &kept);
+            (typed, kept.len())
+        });
+        if left == 0 {
+            store.clear_watch(&key);
+        }
+        for h in typed {
+            note_tell_delivered(store, &h.row, Some(h.through));
+        }
+    });
+}
+
+/// `seat` ended with these unread: they stay owed on their rows, and nothing
+/// is left to type them from here. Returns what there was.
+pub fn forget_held_send_backs(store: &Store, seat: &str) -> Vec<HeldSendBack> {
+    let held = held_send_backs(store, seat);
+    if !held.is_empty() {
+        store.clear_watch(&format!("{HELD_SEND_BACK}{seat}"));
+    }
+    held
+}
+
+/// Marks `row` owed for a send-back [`crate::cmd_task::deliver_reason`] was
+/// told is held, unless the log already has it delivered, the spool having
+/// typed it since: one lock with [`held_send_back_typed`], so the mark is never
+/// written after the delivery.
+pub(crate) fn note_tell_held(store: &Store, row: &str, through: usize) {
+    store.locked(|| {
+        let Some(t) = store.find_task(row) else { return };
+        let mut nth = 0;
+        let typed = t.section("Log").unwrap_or_default().lines().any(|l| {
+            nth += usize::from(l.contains(crate::cycle::SENT_BACK));
+            l.contains(TELL_DELIVERED) && nth >= through && delivered_through(l).unwrap_or(nth) >= through
+        });
+        if !typed {
+            note_tell_pending(store, row);
+        }
+    });
 }
 
 /// Held by `wsp spawn` from before it puts a new seat on a row until that
@@ -2357,7 +2425,14 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         // `--anyway`, because this pass has read the seat idle with nobody
         // waiting on it — the look `wsp tell` asks for before it types at a seat
         // that cannot vouch for itself (`wsp-658`).
-        let told = crate::cmd_task::deliver_insisting(store, &t.id, &format!("wsp sent {} back: {reason}", t.id));
+        // What the seat's spool holds says more than the log's wording of it
+        // (a verdict whole), so that is typed first, as it is held.
+        let held = held_send_backs(store, &seat).into_iter().find(|h| h.row == t.id);
+        let (line, through) = match &held {
+            Some(h) => (h.said.clone(), h.through),
+            None => (format!("wsp sent {} back: {reason}", t.id), through),
+        };
+        let told = crate::cmd_task::deliver_insisting(store, &t.id, &line, through);
         // **A pending delivery is asked again, not counted as a refusal**
         // (`wsp-469`): the backend's "still pending after 30s, asked again next
         // tick under the same id" is a seat busy past the wait, not a seat that
@@ -2386,7 +2461,11 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
             continue;
         }
         if told == crate::cmd_task::Told::Yes {
-            note_tell_delivered(store, &t.id, Some(through));
+            match held {
+                // Recorded already where `wsp tell` dropped the spool's copy.
+                Some(h) => held_send_back_typed(store, &seat, &h.said),
+                None => note_tell_delivered(store, &t.id, Some(through)),
+            }
             stamp(store, &format!("{}: the send-back that did not reach {seat} was typed to it, now it reads idle", t.id));
         } else {
             // **An idle seat that has now refused the send-back twice is not
@@ -6112,6 +6191,68 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert_eq!(owed(), None);
     }
 
+    /// `wsp-1056`: a send-back wsp writes itself has a `## Log` line worded
+    /// otherwise than the sentence typed (a verdict, a block answered by a
+    /// decision). Held, then typed from the spool, nothing is owed, and the
+    /// idle retry types nothing.
+    #[test]
+    fn a_held_verdict_or_answer_once_typed_is_not_typed_again() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("heldverdict");
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        let typed_from_the_spool = || {
+            let held = held_send_backs(&store, "cpd-1");
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert!(owed().is_some());
+            let _ = (member_told(), ended());
+            held_send_back_typed(&store, "cpd-1", &held[0].said);
+            assert_eq!(owed(), None);
+            retry_undelivered_tells(&store, &idle);
+            assert!(member_told().is_empty() && ended().is_empty());
+        };
+
+        let verdict = "Checked at abc1234: the diff.\n\nWhat does not hold: it is typed twice.";
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", Some("abc1234"), verdict, None);
+        store.save_task(&t).unwrap();
+        TELL_HELD.with(|r| r.set(true));
+        crate::verification::deliver_unless_reworked(&store, "m-1", verdict);
+        TELL_HELD.with(|r| r.set(false));
+        typed_from_the_spool();
+
+        let mut t = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut t, "sent back: answered by d2 to its block (which one?): the second").unwrap();
+        TELL_HELD.with(|r| r.set(true));
+        crate::cmd_task::deliver_reason(&store, "m-1", "answered by d2: the second (`wsp show m-1` has it whole)");
+        TELL_HELD.with(|r| r.set(false));
+        typed_from_the_spool();
+    }
+
+    /// `wsp-1056`: the idle retry that finds the send-back still in the seat's
+    /// spool types that, a verdict whole, not the log's line about it, once.
+    #[test]
+    fn the_idle_retry_types_a_held_send_back_as_the_spool_has_it() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("retryheld");
+        let verdict = "Checked at abc1234: the diff.\n\nWhat does not hold: the tail.";
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", Some("abc1234"), verdict, None);
+        store.save_task(&t).unwrap();
+        TELL_HELD.with(|r| r.set(true));
+        crate::verification::deliver_unless_reworked(&store, "m-1", verdict);
+        TELL_HELD.with(|r| r.set(false));
+        let _ = (member_told(), ended());
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+
+        retry_undelivered_tells(&store, &idle);
+        retry_undelivered_tells(&store, &idle);
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1 == format!("wsp sent m-1 back: {verdict}"), "{told:?}");
+        assert_eq!(undelivered_reason(&store.find_task("m-1").unwrap()), None);
+        assert!(held_send_backs(&store, "cpd-1").is_empty() && ended().is_empty());
+    }
+
     /// `wsp-1056`: the spool typing a held send-back is what delivers it, as far
     /// as the sentence carries: one sent since stays owed.
     #[test]
@@ -6123,11 +6264,14 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
             note_tell_pending(&store, "m-1");
         };
         let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
-        back("the check is red\nthe whole output");
+        back("the check is red");
+        note_held_send_back(&store, "cpd-1", "m-1", "wsp sent m-1 back: the check is red", 1);
         back("red");
-        held_send_back_typed(&store, "wsp sent m-1 back: the check is red\nthe whole output");
+        held_send_back_typed(&store, "cpd-1", "wsp sent m-1 back: the check is red");
         assert_eq!(owed().as_deref(), Some("red"));
-        held_send_back_typed(&store, "wsp sent m-1 back: red");
+        // Typed before `deliver_reason` came to mark it: not marked after.
+        crate::repair::note_tell_delivered(&store, "m-1", None);
+        note_tell_held(&store, "m-1", 2);
         assert_eq!(owed(), None);
     }
 

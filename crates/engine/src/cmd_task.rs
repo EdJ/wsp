@@ -1882,7 +1882,9 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 /// the order was already composed. A starting seat may be another piece's, so
 /// there only a rework leg counts as carrying it.
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
-    let mut reasons = store.find_task(id).map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
+    let t = store.find_task(id);
+    let through = t.as_ref().map(crate::repair::send_backs).unwrap_or_default();
+    let mut reasons = t.map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
     let carried = !reasons.is_empty();
     let starting = crate::repair::first_order_pending(store, id);
     if starting || store.panes_for_task(id).is_empty() {
@@ -1895,8 +1897,10 @@ pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
         return;
     }
     reasons.push(reason.to_string());
-    match deliver_as(store, id, &format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons))) {
-        Told::Pending | Told::No | Told::NoPane | Told::Held => crate::repair::note_tell_pending(store, id),
+    let line = format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons));
+    match deliver_with(store, id, &line, false, Some(through)) {
+        Told::Pending | Told::No | Told::NoPane => crate::repair::note_tell_pending(store, id),
+        Told::Held => crate::repair::note_tell_held(store, id, through),
         Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
         Told::Yes | Told::Unsayable => {}
     }
@@ -1941,7 +1945,7 @@ pub enum Told {
 /// ends a seat that was never asked twice (the verdict path of the same
 /// mistake `cmd_message`'s held answers made, `wsp-469`).
 pub fn deliver_as(store: &Store, id: &str, line: &str) -> Told {
-    deliver_with(store, id, line, false)
+    deliver_with(store, id, line, false, None)
 }
 
 /// [`deliver_as`] for a caller that has itself read the seat as idle at a
@@ -1950,15 +1954,19 @@ pub fn deliver_as(store: &Store, id: &str, line: &str) -> Told {
 /// reads idle and `wsp tell` reads as unable to vouch for itself (a compound
 /// seat whose last hook is stale and whose screen did not answer) was refused
 /// every idle tick and sat at an empty prompt until somebody typed `--anyway`.
-pub fn deliver_insisting(store: &Store, id: &str, line: &str) -> Told {
-    deliver_with(store, id, line, true)
+pub fn deliver_insisting(store: &Store, id: &str, line: &str, through: usize) -> Told {
+    deliver_with(store, id, line, true, Some(through))
 }
 
 /// The key `wsp tell --json` sets true on the receipt of a tell it only holds
 /// in the seat's spool (`wsp-1056`).
 pub const HELD_IN_SPOOL: &str = "spool";
 
-fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
+/// Set on the `wsp tell` that types a send-back: how far down the row's
+/// send-backs its sentence reaches, kept with a copy it holds (`wsp-1056`).
+pub const SEND_BACK_THROUGH: &str = "WSP_SEND_BACK_THROUGH";
+
+fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool, through: Option<usize>) -> Told {
     // Nothing to tell: a row nobody is holding has no pane, and saying so
     // would be noise on every reopen of finished work.
     if store.panes_for_task(id).is_empty() {
@@ -1975,6 +1983,10 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
                 return Told::Pending;
             }
             if !anyway && crate::cycle::tests::TELL_HELD.with(|r| r.get()) {
+                // What `wsp tell` records beside the copy it holds.
+                if let (Some(through), Some(seat)) = (through, store.panes_for_task(id).first()) {
+                    crate::repair::note_held_send_back(store, seat, id, line, through);
+                }
                 return Told::Held;
             }
             if crate::cycle::tests::TELL_REFUSED.with(|r| r.get()) {
@@ -1999,7 +2011,12 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
     if anyway {
         argv.push("--anyway");
     }
-    let mut child = match wsp_base::calls::Command::new(exe)
+    let mut tell = wsp_base::calls::Command::new(exe);
+    match through {
+        Some(n) => tell.env(SEND_BACK_THROUGH, n.to_string()),
+        None => tell.env_remove(SEND_BACK_THROUGH),
+    };
+    let mut child = match tell
         .args(&argv)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
