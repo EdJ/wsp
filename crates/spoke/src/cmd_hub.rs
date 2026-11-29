@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! wsp hub state                         the admin's snapshot: the hub, people, workspaces, leases
+//! wsp hub stats                         how the hub itself is doing: connections, requests, refusals, disk
 //! wsp hub user add <name> [--admin]     add a user, issue its token, print it once
 //!          [--no-token]                  … or issue none (they log in with GitHub)
 //! wsp hub user ls                       the hub's people, their token records and workspaces
@@ -465,6 +466,16 @@ fn hub_state(client: &mut Client, url: &str) -> Result<Done, Said> {
     Ok(read(lines, json!({ "hub": hub, "users": users, "workspaces": workspaces, "leases": leases, "not_shown": not_shown })))
 }
 
+/// `hub.stats`: how the hub itself is doing. `--json` is the hub's answer
+/// whole, as it spells it; the text a short table ([`hub_admin::stats_lines`]).
+/// A hub older than `hub.stats` answers `unsupported`, said as any admin
+/// verb's refusal is (`{"error":{"code":"unsupported",…}}`).
+fn hub_stats(client: &mut Client) -> Result<Done, Said> {
+    let stats = client.hub_stats().map_err(say)?;
+    let doc = serde_json::to_value(&stats).map_err(|e| Said::new("unexpected", format!("the hub's stats did not write as JSON: {e}")))?;
+    Ok(read(hub_admin::stats_lines(&stats), doc))
+}
+
 /// What `wsp hub events` asks: after which id, how many the hub reads at
 /// most, and which of them to keep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -527,7 +538,7 @@ fn read(lines: Vec<String>, doc: Value) -> Done {
     Done { lines, fields, read: true, ..Done::default() }
 }
 
-const USAGE: &str = "usage: wsp hub state | user add <name> [--admin] [--no-token] | user ls | user revoke <name> | user admin <name> [--remove] | token <name> | token revoke <id> | workspace add <name> | workspace ls | member add|rm <workspace> <user> | lease ls | lease release <row> [--workspace W] | events [--from N] [--limit N] [--kind K] [--workspace W] [--person U] [--row R] [--since T]";
+const USAGE: &str = "usage: wsp hub state | stats | user add <name> [--admin] [--no-token] | user ls | user revoke <name> | user admin <name> [--remove] | token <name> | token revoke <id> | workspace add <name> | workspace ls | member add|rm <workspace> <user> | lease ls | lease release <row> [--workspace W] | events [--from N] [--limit N] [--kind K] [--workspace W] [--person U] [--row R] [--since T]";
 
 /// The flags a verb reads beside its words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -548,6 +559,7 @@ pub struct Opts {
 pub fn run_words(client: &mut Client, words: &[&str], opts: &Opts) -> Result<Done, Said> {
     match words {
         ["state"] => hub_state(client, &opts.url),
+        ["stats"] => hub_stats(client),
         ["user", "add", name] => user_add(client, name, opts.admin, opts.no_token),
         ["user", "ls"] => user_ls(client),
         ["user", "revoke", name] => user_revoke(client, name),
@@ -571,7 +583,7 @@ pub fn run_words(client: &mut Client, words: &[&str], opts: &Opts) -> Result<Don
 /// before it offers them, instead of finding a missing one by its usage line
 /// (exit 2). Every one is [`known`] with its operands.
 pub const ADMIN_VERBS: &[&str] = &[
-    "state", "events", "user add", "user ls", "user revoke", "user admin", "token", "token revoke", "workspace add", "workspace ls", "member add", "member rm",
+    "state", "stats", "events", "user add", "user ls", "user revoke", "user admin", "token", "token revoke", "workspace add", "workspace ls", "member add", "member rm",
     "lease ls", "lease release",
 ];
 
@@ -603,7 +615,7 @@ fn known(words: &[&str]) -> bool {
     match words {
         // `wsp hub token revoke` with no id is a slip, not a new token for a user named `revoke`.
         ["token", "revoke"] => false,
-        ["state"] | ["user", "add", _] | ["user", "ls"] | ["user", "revoke", _] | ["user", "admin", _] | ["token", _] | ["token", "revoke", _] => true,
+        ["state"] | ["stats"] | ["user", "add", _] | ["user", "ls"] | ["user", "revoke", _] | ["user", "admin", _] | ["token", _] | ["token", "revoke", _] => true,
         ["workspace", "add", _] | ["workspace", "ls"] | ["member", "add" | "rm", _, _] | ["lease", "ls"] | ["lease", "release", _] | ["events"] => true,
         _ => false,
     }
@@ -855,6 +867,9 @@ fn enabled_text(e: &crate::hub_switch::Enabled, json: bool) -> String {
 /// (the one verb `hub`, whose `status` is the login's).
 pub const HELP: &str = r##"  wsp hub state [--json]               the admin's snapshot: the hub's name, who asks,
                                        where its trail starts; people, workspaces, leases
+  wsp hub stats [--json]               how the hub itself is doing (admin): connections,
+                                       uptime, requests and refusals of the last hour,
+                                       its database and disk, its last sweep
   wsp hub user add <name> [--admin]    a hub user and its token, printed once (admin, logged in);
                 [--no-token]           with --no-token none: they log in with GitHub
   wsp hub user ls [--json]             the hub's people: role, state, token records
@@ -1125,6 +1140,56 @@ mod tests {
         assert!(none.as_object().unwrap().values().all(Value::is_null) && none.as_object().unwrap().contains_key("event_days"), "{none}");
     }
 
+    /// `wsp hub stats` (`hub.stats`): an admin gets the hub's figures, its
+    /// answer whole as the `--json` document; anyone else is `forbidden`, in
+    /// the words every admin verb's refusal is.
+    #[test]
+    fn an_admin_gets_the_hubs_figures_and_anyone_else_is_forbidden() {
+        let Some(hub) = Hub::start("stats") else { return };
+        let mut root = hub.dial(&hub.root).unwrap();
+        let bo = token_of(&w(&mut root, &["user", "add", "bo"]).unwrap());
+        let mut as_bo = hub.dial(&bo).unwrap();
+        let why = w(&mut as_bo, &["stats"]).unwrap_err();
+        assert_eq!((why.code.as_str(), why.message.as_str()), ("forbidden", "forbidden: person:bo is not an admin of this hub"));
+        assert_eq!(why.json()["error"]["by"], json!("person:bo"));
+
+        let done = w(&mut root, &["stats"]).unwrap();
+        let v = doc(&done);
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&v), ["connections", "database", "now", "refusals", "requests", "started_at", "sweep"], "{v}");
+        assert_eq!(keys(&v["connections"]), ["max", "max_per_peer", "peers", "total"]);
+        assert_eq!(keys(&v["requests"]), ["last_hour", "per_minute"]);
+        assert_eq!(keys(&v["refusals"]), ["by_code", "last_hour"]);
+        assert_eq!(keys(&v["database"]), ["bytes", "disk_bytes", "disk_free_bytes"]);
+        assert_eq!(v["requests"]["per_minute"].as_array().unwrap().len(), 30);
+        assert!(v["now"].as_str().unwrap().ends_with('Z') && v["started_at"].as_str().unwrap().ends_with('Z'), "{v}");
+        let peers = v["connections"]["peers"].as_array().unwrap();
+        assert!(peers.iter().any(|p| p["principal"] == "bo" && p["count"] == 1), "bo's open connection: {v}");
+        assert!(peers.iter().any(|p| p["principal"] == "root"), "{v}");
+        assert!(peers.iter().all(|p| p["machine"].is_string()), "the spoke's hello names its machine: {v}");
+        assert!(v["refusals"]["by_code"].as_array().unwrap().iter().any(|c| c["code"] == "forbidden"), "bo's refusal is counted: {v}");
+        assert!(v["database"]["bytes"].as_u64().unwrap() > 0);
+        let text = done.lines.join("\n");
+        assert!(text.starts_with("hub         up since ") && text.contains("\nrequests    ") && text.contains("\nrefusals    ") && text.contains("forbidden "), "{text}");
+    }
+
+    /// A hub older than `hub.stats` (a `wsp-hub` built before it,
+    /// `WSP_HUB_OLDER_BIN`) answers it `unsupported`: said as every admin
+    /// verb says a verb the hub does not run, with a code an app tells from a
+    /// refusal, never as a failure of wsp's own.
+    #[test]
+    fn a_hub_older_than_stats_says_it_does_not_know_it() {
+        let Some(older) = TestHub::start_older(Setup::default()) else { return };
+        let mut root = older.try_client(older.admin_token(), Duration::from_secs(5)).unwrap();
+        let why = w(&mut root, &["stats"]).unwrap_err();
+        assert_eq!(why.code, "unsupported", "{why:?}");
+        assert!(why.message.starts_with("the hub does not run this verb"), "{}", why.message);
+        assert_eq!(why.json()["error"]["code"], json!("unsupported"));
+        assert!(why.json()["error"]["text"].as_str().is_some_and(|t| t.contains("hub.stats")), "{}", why.json());
+        // The same hub answers the admin verbs it has.
+        assert!(w(&mut root, &["user", "ls"]).is_ok());
+    }
+
     /// `wsp hub user admin <name> [--remove]` (`hub.user.admin`): set, repeat,
     /// clear, and every refusal in words; the last admin's tells the person to
     /// make another first. `whoami` says the flag now, on a connection that
@@ -1310,9 +1375,9 @@ mod tests {
     #[test]
     fn the_words_are_checked_before_anything_is_dialled() {
         assert!(known(&["user", "add", "ed"]) && known(&["member", "rm", "core", "ed"]) && known(&["token", "ed"]));
-        assert!(known(&["state"]) && known(&["events"]) && known(&["lease", "ls"]) && known(&["workspace", "ls"]) && known(&["token", "revoke", "t-ed-1"]));
+        assert!(known(&["state"]) && known(&["stats"]) && known(&["events"]) && known(&["lease", "ls"]) && known(&["workspace", "ls"]) && known(&["token", "revoke", "t-ed-1"]));
         assert!(!known(&["user"]) && !known(&["member", "set", "a", "b"]) && !known(&[]) && !known(&["user", "add"]));
-        assert!(!known(&["token", "revoke"]) && !known(&["workspace", "ls", "x"]) && !known(&["events", "x"]));
+        assert!(!known(&["token", "revoke"]) && !known(&["workspace", "ls", "x"]) && !known(&["events", "x"]) && !known(&["stats", "x"]));
     }
 
     /// `admin_verbs` names only verbs this wsp runs: each, with an operand where it takes one, is `known`.
@@ -1330,7 +1395,7 @@ mod tests {
         for v in ADMIN_VERBS {
             assert!(known(&operands(v)), "{v}");
         }
-        for words in [&["state"][..], &["events"], &["user", "ls"], &["lease", "ls"], &["workspace", "ls"]] {
+        for words in [&["state"][..], &["stats"], &["events"], &["user", "ls"], &["lease", "ls"], &["workspace", "ls"]] {
             assert!(ADMIN_VERBS.contains(&words.join(" ").as_str()), "{words:?}");
         }
     }

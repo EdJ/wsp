@@ -601,3 +601,42 @@ fn hub_admin_acts_on_yourself_and_the_words_wsp_reads_as_flags() {
     unauthorised(&run(&["hub", "state", "--json"]));
     unauthorised(&run(&["hub", "token", "ann", "--json"]));
 }
+
+/// `wsp hub stats --json` as a process against a real hub: an admin gets the hub's `hub.stats` answer as the top-level
+/// object, in the shape the hub spells it; a user who is no admin gets the admin verbs' `forbidden`; and `stats` is in
+/// `admin_verbs`. `--nocapture` prints each command and its output.
+#[test]
+fn hub_stats_through_the_cli() {
+    use wsp_spoke::testhub::protocol::IdentityCommand;
+    use wsp_spoke::testhub::user;
+    let Some(rig) = Rig::new("stats", &["bo"]) else { return };
+    let run = |args: &[&str]| {
+        let out = rig.command(args).output().unwrap();
+        eprintln!("$ wsp {}\n[exit {}]\n{}{}", args.join(" "), out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let json = |o: &Output| -> serde_json::Value { serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {}", said(o))) };
+    let verbs = json(&run(&["hub", "status", "--json"]))["admin_verbs"].clone();
+    assert!(verbs.as_array().unwrap().contains(&serde_json::json!("stats")), "{verbs}");
+
+    let ca = rig.ca.display().to_string();
+    let login = |token: &str| assert!(rig.run(&["login", &rig.url, "--ca", &ca], &format!("{token}\n")).0.status.success());
+    login(&rig.tokens["bo"]);
+    let out = run(&["hub", "stats", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    let e = json(&out)["error"].clone();
+    assert_eq!((e["code"].clone(), e["message"].clone(), e["by"].clone()), (serde_json::json!("forbidden"), serde_json::json!("forbidden: person:bo is not an admin of this hub"), serde_json::json!("person:bo")));
+
+    rig._hub.apply(IdentityCommand::HubUserAdd { name: user("ann"), admin: true });
+    login(&rig._hub.issue("ann"));
+    let out = run(&["hub", "stats", "--json"]);
+    assert!(out.status.success(), "{}", said(&out));
+    let v = json(&out);
+    let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&v), ["connections", "database", "now", "refusals", "requests", "started_at", "sweep"], "{v}");
+    assert_eq!(v["requests"]["per_minute"].as_array().unwrap().len(), 30);
+    assert!(v["refusals"]["by_code"].as_array().unwrap().iter().any(|c| c["code"] == "forbidden" && c["count"].as_u64() >= Some(1)), "bo's refusal: {v}");
+    assert!(v["connections"]["total"].as_u64() >= Some(1) && v["connections"]["peers"].as_array().unwrap().iter().any(|p| p["principal"] == "ann"), "{v}");
+    let text = run(&["hub", "stats"]);
+    assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).starts_with("hub         up since "), "{}", said(&text));
+}

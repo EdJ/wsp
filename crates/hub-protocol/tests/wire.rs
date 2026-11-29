@@ -267,7 +267,7 @@ fn every_frame_type_is_todays_bytes() {
 
 // ---------------------------------------------------------------- verbs
 
-const VERBS: usize = 6;
+const VERBS: usize = 7;
 const COMMANDS: usize = 9;
 const SYNCS: usize = 21;
 const CALLS: usize = VERBS + COMMANDS + SYNCS + 1;
@@ -280,6 +280,7 @@ fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
         Verb::Whoami(_) => (3, "whoami"),
         Verb::HubInfo(_) => (4, "hub.info"),
         Verb::HubReports(_) => (5, "hub.reports"),
+        Verb::HubStats(_) => (6, "hub.stats"),
     }
 }
 
@@ -418,6 +419,8 @@ fn requests() -> Vec<Frame> {
     out.extend(msg_requests().into_iter().map(Call::Sync));
     // wsp-995's safeguards, after the frames frozen before them.
     out.extend(safeguard_requests());
+    // `hub.stats`, after the frames frozen before it.
+    out.push(Call::Verb(Verb::HubStats(NoArgs {})));
     out.into_iter().enumerate().map(|(i, c)| request(i as u64 + 1, c)).collect()
 }
 
@@ -509,9 +512,9 @@ fn the_verb_tables_are_the_variants_and_todays() {
     assert_eq!((p::READ_VERBS.len(), p::COMMAND_VERBS.len(), p::SYNC_VERBS.len()), (VERBS, COMMANDS, SYNCS));
     // Of the reads and commands, all but the hub's own later additions are the state
     // core's: `hub.info`, and wsp-995's `hub.reports`, `hub.user.messaging` and
-    // `hub.messages.purge`, which the state core's API never had (its table names
-    // `hub.user.admin`, the other later one).
-    let hubs_own = ["hub.info", "hub.reports", "hub.user.messaging", "hub.messages.purge"];
+    // `hub.messages.purge`, and `hub.stats`, which the state core's API never had (its
+    // table names `hub.user.admin`, the other later one).
+    let hubs_own = ["hub.info", "hub.reports", "hub.user.messaging", "hub.messages.purge", "hub.stats"];
     assert!(p::READ_VERBS.iter().filter(|v| !hubs_own.contains(v)).all(|v| api::READ_VERBS.contains(v)));
     assert!(p::COMMAND_VERBS.iter().filter(|v| !hubs_own.contains(v)).all(|v| api::COMMAND_VERBS.contains(v)));
     assert!(hubs_own.iter().all(|v| !api::READ_VERBS.contains(v) && !api::COMMAND_VERBS.contains(v)));
@@ -528,7 +531,7 @@ fn the_verb_tables_are_the_variants_and_todays() {
 
 // ---------------------------------------------------------------- replies
 
-const ANSWERS: usize = 23;
+const ANSWERS: usize = 24;
 
 fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
     let Frame::Reply(Reply { outcome: Outcome::Ok(a), .. }) = f else { panic!("not an ok reply: {f:?}") };
@@ -556,6 +559,7 @@ fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
         Answer::Reported(_) => (20, "reported"),
         Answer::Reports(_) => (21, "reports"),
         Answer::Usage(_) => (22, "usage"),
+        Answer::Stats(_) => (23, "stats"),
     }
 }
 
@@ -675,7 +679,54 @@ fn answers() -> Vec<Frame> {
         ok(40, Answer::Usage(AgentUsage { since: At(1_800_057_600_000), turns: 0, spend_micros: 0, max_agent_turns_day: None, max_agent_spend_day: None }), vec![]),
         ok(41, Answer::Info(p::HubInfo { quotas: safeguard_quotas(), ..older_info() }), vec![]),
         ok(42, Answer::Messages(vec![HubMessage { muted: true, ..an_agent_message(Leg::Delivered) }]), vec![]),
+        // `hub.stats`: with peers, minutes, refusals, a disk and a sweep, and a hub just started that can tell no disk.
+        ok(43, Answer::Stats(a_hub_stats()), vec![]),
+        ok(44, Answer::Stats(a_fresh_hub_stats()), vec![]),
     ]
+}
+
+/// `hub.stats` as the contract's example has it, its series cut to three minutes.
+fn a_hub_stats() -> p::HubStats {
+    p::HubStats {
+        now: "2026-11-29T10:15:30Z".into(),
+        started_at: "2026-11-27T08:00:00Z".into(),
+        connections: p::StatsConnections {
+            total: 3,
+            max: 256,
+            max_per_peer: 16,
+            peers: vec![
+                p::PeerConnections { principal: "alice".into(), machine: Some("box-a".into()), count: 2 },
+                p::PeerConnections { principal: "bob".into(), machine: None, count: 1 },
+            ],
+        },
+        requests: p::StatsRequests {
+            last_hour: 1240,
+            per_minute: vec![
+                p::MinuteCount { at: "2026-11-29T10:13:00Z".into(), count: 12 },
+                p::MinuteCount { at: "2026-11-29T10:14:00Z".into(), count: 0 },
+                p::MinuteCount { at: "2026-11-29T10:15:00Z".into(), count: 3 },
+            ],
+        },
+        refusals: p::StatsRefusals {
+            last_hour: 7,
+            by_code: vec![p::CodeCount { code: Code::Forbidden, count: 5 }, p::CodeCount { code: Code::Conflict, count: 2 }],
+        },
+        database: p::StatsDatabase { bytes: 52_428_800, disk_bytes: Some(40_000_000_000), disk_free_bytes: Some(31_000_000_000) },
+        sweep: Some(p::StatsSweep { at: "2026-11-29T10:15:00Z".into(), leases_ended: 0, events_dropped: 12 }),
+    }
+}
+
+/// `hub.stats` of a hub just started: nothing counted, no sweep yet, no disk it can tell.
+fn a_fresh_hub_stats() -> p::HubStats {
+    p::HubStats {
+        now: "2026-11-29T10:15:30Z".into(),
+        started_at: "2026-11-29T10:15:29Z".into(),
+        connections: p::StatsConnections { total: 1, max: 512, max_per_peer: 64, peers: vec![] },
+        requests: p::StatsRequests { last_hour: 0, per_minute: vec![] },
+        refusals: p::StatsRefusals { last_hour: 0, by_code: vec![] },
+        database: p::StatsDatabase { bytes: 4096, disk_bytes: None, disk_free_bytes: None },
+        sweep: None,
+    }
 }
 
 /// The `hub.info` frozen before wsp-995, whose quotas say none of the new ones.
@@ -1183,6 +1234,34 @@ fn the_safeguard_reads_decode_without_arguments() {
         let line = format!(r#"{{"type":"request","v":1,"id":3,"by":"person:ann","verb":"hub.reports"{args}}}"#);
         assert_eq!(call_of(&decode(&line)), &Call::Verb(Verb::HubReports(HubReports::default())), "{line}");
     }
+}
+
+/// `hub.stats` is the contract's shape: its example decodes, and is written
+/// again key for key; what may be unknown is `null`, never left out; and a
+/// hub older than it answers it as any verb it does not know.
+#[test]
+fn hub_stats_is_the_contracts_shape() {
+    let example = json!({
+        "now": "2026-11-29T10:15:30Z",
+        "started_at": "2026-11-27T08:00:00Z",
+        "connections": {
+            "total": 3, "max": 256, "max_per_peer": 16,
+            "peers": [{ "principal": "alice", "machine": "box-a", "count": 2 }, { "principal": "bob", "machine": null, "count": 1 }]
+        },
+        "requests": { "last_hour": 1240, "per_minute": [{ "at": "2026-11-29T09:46:00Z", "count": 12 }] },
+        "refusals": { "last_hour": 7, "by_code": [{ "code": "forbidden", "count": 5 }, { "code": "conflict", "count": 2 }] },
+        "database": { "bytes": 52_428_800u64, "disk_bytes": 40_000_000_000u64, "disk_free_bytes": 31_000_000_000u64 },
+        "sweep": { "at": "2026-11-29T10:15:00Z", "leases_ended": 0, "events_dropped": 12 }
+    });
+    let stats: p::HubStats = serde_json::from_value(example.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&stats).unwrap(), example);
+    let fresh = serde_json::to_value(a_fresh_hub_stats()).unwrap();
+    assert_eq!((fresh["sweep"].clone(), fresh["database"]["disk_bytes"].clone(), fresh["database"]["disk_free_bytes"].clone()), (Value::Null, Value::Null, Value::Null));
+    assert_eq!(fresh["refusals"]["by_code"], json!([]));
+    let line = r#"{"type":"request","v":1,"id":9,"by":"person:root","verb":"hub.stats","args":{}}"#;
+    assert_eq!(call_of(&decode(line)), &Call::Verb(Verb::HubStats(NoArgs {})));
+    let older = decode(r#"{"type":"reply","id":9,"err":{"code":"unsupported","text":"hub.stats is no verb this hub serves"}}"#);
+    assert_eq!(older, Frame::Reply(Reply { id: ReqId(9), outcome: Outcome::Err(Failure::new(Code::Unsupported, "hub.stats is no verb this hub serves")), events: vec![] }));
 }
 
 /// `refs.retire`, its answer and `sync.heads`' `retired`, spelled as the hub
