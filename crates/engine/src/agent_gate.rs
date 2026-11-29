@@ -244,9 +244,9 @@ fn read(_: &Store, _: &Args) -> Act {
 /// reveals only an id, but it is judged as a search all the same: the agent
 /// learns no private row's id it did not already write out whole.
 ///
-/// A piece's row half is judged the same way: `utf-8-1` or `1-1`, whose row
-/// half finds a private row only by title or suffix, passes as a read of
-/// nothing, and `pieces::addressed` resolves that half through the same lens,
+/// A piece's row half is judged the same way: `utf-8-1` (a title word) or
+/// `web-7-1` (a suffix of `acme-web-7`), whose row half finds a private row
+/// only by title or suffix, passes as a read of nothing, and `pieces::addressed` resolves that half through the same lens,
 /// so it names no row and `show` says "no such task `utf-8-1`".
 fn show(store: &Store, args: &Args) -> Act {
     let id = nth(args, 0);
@@ -750,7 +750,8 @@ mod tests {
     /// A piece needle whose row half finds a private row only by title is a
     /// search too (the fifth block): `show utf-8-1`, as text and as `--json`,
     /// is "no such task" with neither the row's id nor its title, and no
-    /// refusal is recorded; so is a suffix half (`show 1-1`). The person, with
+    /// refusal is recorded; so is a suffix half (`show web-7-1`, row
+    /// `acme-web-7`). The person, with
     /// no lens, is told the row has no such piece; `show wsp-1-1` from the
     /// agent is still refused with the why.
     #[test]
@@ -760,17 +761,22 @@ mod tests {
         t.workspace = WorkspaceId::Private;
         s.save_task(&t).unwrap();
         assert!(matches!(s.resolve_task("utf-8"), crate::store::Found::One(..)), "one row's title holds the word");
+        let mut t = Task::new("the payroll export", "acme-web-7");
+        t.workspace = WorkspaceId::Private;
+        s.save_task(&t).unwrap();
+        assert!(matches!(s.resolve_task("web-7"), crate::store::Found::One(..)), "the half is a suffix of one id");
+        assert!(crate::store::split_piece_id("web-7-1").is_some(), "and the needle is a piece id");
 
         Lens::clear();
         assert_eq!(crate::cmd_task::show_json(&s, "utf-8-1").unwrap_err(), "wsp: wsp-1 has no piece 1", "the person's answer");
 
-        for needle in ["utf-8-1", "1-1"] {
+        for needle in ["utf-8-1", "web-7-1"] {
             for argv in [vec!["show", needle], vec!["show", needle, "--json"]] {
                 let a = args(&argv);
                 assert_eq!(gate(&s, &a, "show", &ed()), Ok(()), "{argv:?} is a search");
                 let why = crate::cmd_task::show_json(&s, needle).unwrap_err();
                 assert_eq!(why, format!("wsp: no such task `{needle}`"), "{argv:?}");
-                assert!(!why.contains("decoding") && !why.contains("wsp-1"), "{why}");
+                assert!(!["decoding", "payroll", "wsp-1", "acme-web-7"].iter().any(|w| why.contains(w)), "{why}");
                 assert_eq!(crate::cmd_task::show(&s, &a), 1, "{argv:?}: `show` prints nothing of the row");
                 Lens::clear();
             }
