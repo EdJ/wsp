@@ -3188,6 +3188,31 @@ fn answer_within(mut command: wsp_base::calls::Command, limit: Duration) -> Opti
     None
 }
 
+/// Why the main checkout's files are not at what was just landed, or `None`
+/// when they are. The land moves them itself, in this process, by the
+/// `merge --ff-only` in [`land_task`], so this waits for nothing: it reads back
+/// what that merge left (`wsp-976`). A later land on top is not a difference,
+/// and neither is an edit to a file this one did not change.
+fn checkout_behind(w: &Where, landed: &Landed) -> Option<String> {
+    let on = trunk_branch(&w.trunk);
+    if on.as_deref() != Some(w.branch.as_str()) {
+        let now = on.map_or_else(|| "a detached HEAD".to_string(), |b| format!("branch {b}"));
+        return Some(format!("it is on {now}, not {}", w.branch));
+    }
+    if git(&w.trunk, &["merge-base", "--is-ancestor", &landed.sha, "HEAD"]).is_none() {
+        return Some(format!("its HEAD does not hold {}", landed.sha));
+    }
+    let names = |range: &[&str]| git(&w.trunk, &[&["diff", "--name-only", "--no-renames"], range].concat());
+    let (Some(base), Some(differs)) = (landed.base.as_deref(), names(&["HEAD"])) else {
+        return Some("its files could not be compared with the landed commit".to_string());
+    };
+    let Some(changed) = names(&[base, &landed.sha]) else {
+        return Some("the paths this landing changed could not be read".to_string());
+    };
+    let stale: Vec<&str> = differs.lines().filter(|f| changed.lines().any(|c| c == *f)).collect();
+    (!stale.is_empty()).then(|| format!("these landed files differ from its HEAD: {}", stale.join(", ")))
+}
+
 pub fn land(store: &Store, args: &Args) -> i32 {
     let p = util::Paint::new();
     let w = match locate(store, args) {
@@ -3230,6 +3255,12 @@ pub fn land(store: &Store, args: &Args) -> i32 {
         }
     };
 
+    // Read before anything that follows a land can run in that checkout.
+    let behind = checkout_behind(&w, &landed);
+    if let Some(why) = &behind {
+        eprintln!("wsp: landed, but the files in {} are not at the landed commit: {why}", util::contract(&w.trunk));
+    }
+
     // `wsp-134`: a member reviewed before it landed is verified once it has.
     (engine().poke_task)(store, &w.task, "land");
     (engine().after_land)(store, &w.task);
@@ -3242,6 +3273,7 @@ pub fn land(store: &Store, args: &Args) -> i32 {
                 "into": w.branch,
                 "commits": landed.commits,
                 "files": landed.files,
+                "checkout_behind": behind,
             })
         );
         return 0;
@@ -3729,6 +3761,36 @@ mod tests {
         commit(&dir, "shared.txt", "theirs again");
         let Prepared::Refused(said) = rebase_ready(&store, "p-001") else { panic!("not sent back") };
         assert!(said.contains("`git rebase master`") && !said.contains("git merge"), "{said}");
+    }
+
+    /// `wsp-976`: the main checkout is read the moment `land` returns, and
+    /// holds the landed change; where it does not, the reason is named.
+    #[test]
+    fn the_main_checkout_holds_the_landed_change_as_soon_as_land_returns() {
+        let env = util::isolated("co-landread");
+        let dir = lane(&env, "p", "p-001");
+        let store = Store::open();
+        let tree = checkout_dir(&dir, "p-001");
+        ensure(&dir, &tree, "p-001", "master").unwrap();
+        std::fs::write(tree.join("kept.txt"), "landed\n").unwrap();
+        run(&tree, &["commit", "--quiet", "-am", "mine"]);
+
+        assert_eq!(land(&store, &Args::synth("land", &["p-001"], &[])), 0);
+        assert_eq!(std::fs::read_to_string(dir.join("kept.txt")).unwrap(), "landed\n");
+
+        let w = pick(vec![dir.clone()], "p-001").unwrap();
+        let head = |r: &str| git(&dir, &["rev-parse", r]).unwrap().trim().to_string();
+        let landed = Landed { commits: Vec::new(), files: Vec::new(), base: Some(head("HEAD~1")), sha: head("HEAD") };
+        assert_eq!(checkout_behind(&w, &landed), None);
+
+        std::fs::write(dir.join("kept.txt"), "one\n").unwrap();
+        let why = checkout_behind(&w, &landed).expect("a stale file was not named");
+        assert!(why.contains("differ from its HEAD: kept.txt"), "{why}");
+
+        run(&dir, &["checkout", "--quiet", "kept.txt"]);
+        run(&dir, &["checkout", "--quiet", "-b", "aside", "HEAD~1"]);
+        let why = checkout_behind(&w, &landed).expect("another branch was not named");
+        assert!(why.contains("on branch aside, not master"), "{why}");
     }
 
     /// A row whose only merges joined its own legs and pieces is rebased as a
