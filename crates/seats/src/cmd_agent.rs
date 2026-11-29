@@ -1355,6 +1355,8 @@ fn tell_seat(
     // waiting; see `place_compound::Compound::insist`.
     // Under `WSP_HOST=manager` the host is the manager's; one that is silent
     // holds the tell, for a seat this machine's records say exists.
+    let in_full = args.has("anyway").then(|| crate::wake::held_send_back_in_full(store, &seat, text)).flatten();
+    let text = in_full.as_deref().unwrap_or(text);
     let said = dressed(from, &message_id(&seat, text), text, !args.has("no-reply"));
     let held = |why: &str| -> i32 {
         let n = crate::wake::hold_tell(store, &seat, &said);
@@ -1499,7 +1501,10 @@ fn tell_seat(
     };
     let sent = Sent::new(&addressee, &what, &seat, &peek, text, args).by(from, re, !args.has("no-reply")).in_fan(fan);
     if let Some(ago) = sent.already_sent(store) {
-        if !args.has("again") {
+        // A copy still in the spool was never typed, so holding it is no send
+        // for `--anyway` to repeat (`wsp-1056`).
+        let unsent = args.has("anyway") && queue.iter().any(|(_, held)| undressed(held) == text.trim_end());
+        if !args.has("again") && !unsent {
             return twice(&sent, ago, p);
         }
     }
@@ -1519,7 +1524,7 @@ fn tell_seat(
         outcome => {
             let code = delivered(store, outcome, &sent);
             if code == 0 && args.has("anyway") {
-                crate::wake::drop_held_send_back(store, &seat, text);
+                crate::wake::drop_held_typed(store, &seat, text);
             }
             code
         }

@@ -812,14 +812,36 @@ pub fn flush_held_tells(
     (sent, dropped)
 }
 
-/// `said`, a row's send-back, has just been typed to `seat` past its held tells
-/// (`--anyway`): the copies held there go, so it is not typed twice.
-pub fn drop_held_send_back(store: &Store, seat: &str, said: &str) {
-    let Some(t) = crate::repair::send_back_row(store, said) else { return };
-    let lead = format!("wsp sent {} back: ", t.id);
+/// The send-back held for `seat` that `said` is only the start of (`wsp-1056`):
+/// the idle retry words one from the row's log, which keeps a reason's first
+/// line, so the spool's copy is what `--anyway` types.
+pub fn held_send_back_in_full(store: &Store, seat: &str, said: &str) -> Option<String> {
+    let said = said.trim_end();
+    crate::repair::send_back_row(store, said)?;
+    held_tells(store, seat)
+        .iter()
+        .map(|(_, held)| crate::cmd_agent::undressed(held))
+        .filter(|held| held.strip_prefix(said).is_some_and(|more| more.starts_with('\n')))
+        .max_by_key(|held| held.len())
+        .map(str::to_string)
+}
+
+/// `said` has just been typed to `seat` past its held tells (`--anyway`): the
+/// copies it carries go, so none is typed twice. A copy that says more than
+/// `said` stays for the flush.
+pub fn drop_held_typed(store: &Store, seat: &str, said: &str) {
+    let said = said.trim_end();
+    let lead = crate::repair::send_back_row(store, said).map(|t| format!("wsp sent {} back: ", t.id));
+    let carries = |held: &str| {
+        held == said
+            || lead
+                .as_deref()
+                .and_then(|lead| held.strip_prefix(lead))
+                .is_some_and(|reason| crate::repair::send_back_carries(said, reason))
+    };
     let seqs: Vec<u64> = held_tells(store, seat)
         .into_iter()
-        .filter(|(_, held)| crate::cmd_agent::undressed(held).starts_with(&lead))
+        .filter(|(_, held)| carries(crate::cmd_agent::undressed(held)))
         .map(|(seq, _)| seq)
         .collect();
     if seqs.is_empty() {
@@ -2897,11 +2919,22 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
 
         hold_tell(&store, "cpd-2", &held);
         hold_tell(&store, "cpd-2", "something else");
-        drop_held_send_back(&store, "cpd-2", said);
+        drop_held_typed(&store, "cpd-2", said);
         assert_eq!(held_tells(&store, "cpd-2").len(), 1, "the other tell is kept");
 
+        // A copy that says more than what was typed is not dropped with it: it
+        // is what `--anyway` types in its place.
+        let whole = format!("{said}\nand its output");
+        hold_tell(&store, "cpd-3", &crate::cmd_agent::dressed("person", "m-2", &whole, true));
+        hold_tell(&store, "cpd-3", "something else");
+        drop_held_typed(&store, "cpd-3", said);
+        assert_eq!(held_tells(&store, "cpd-3").len(), 2);
+        assert_eq!(held_send_back_in_full(&store, "cpd-3", said).as_deref(), Some(whole.as_str()));
+        drop_held_typed(&store, "cpd-3", "wsp sent wsp-702 back: an earlier one; then: the check is red\nand its output");
+        assert_eq!(held_tells(&store, "cpd-3").len(), 1, "a sentence that has all of it takes it");
+
         hold_tell(&store, "cpd-2", &held);
-        assert_eq!(flush_held_tells(&store, &|_| Seen::Is(State::Idle), &mut send), (2, 0));
+        assert_eq!(flush_held_tells(&store, &|_| Seen::Is(State::Idle), &mut send), (3, 0), "two on cpd-2, one on cpd-3");
         assert_eq!(owed(), None);
     }
 

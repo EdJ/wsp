@@ -2287,22 +2287,25 @@ pub fn send_back_row(store: &Store, said: &str) -> Option<Task> {
     store.find_task(id)
 }
 
+/// Whether the send-back sentence `said` has all of `reason` in it, from where
+/// a reason starts to where a line or a reason ends.
+pub fn send_back_carries(said: &str, reason: &str) -> bool {
+    [" back: ", "; then: "].iter().any(|lead| {
+        let part = format!("{lead}{reason}");
+        said.match_indices(&part).any(|(at, _)| {
+            let after = &said[at + part.len()..];
+            after.is_empty() || after.starts_with('\n') || after.starts_with("; then: ")
+        })
+    })
+}
+
 /// A send-back held in a seat's spool has now been typed to it: delivered as
 /// far down the row's send-backs as `said` carries (`wsp-1056`).
 pub fn held_send_back_typed(store: &Store, said: &str) {
     let Some(t) = send_back_row(store, said) else { return };
     let log = t.section("Log").unwrap_or_default();
     // The log has a reason's first line, and `said` all of it.
-    let carried = |reason: &str| {
-        let reason = util::said_plainly(reason.trim());
-        [" back: ", "; then: "].iter().any(|lead| {
-            let part = format!("{lead}{reason}");
-            said.match_indices(&part).any(|(at, _)| {
-                let after = &said[at + part.len()..];
-                after.is_empty() || after.starts_with('\n') || after.starts_with("; then: ")
-            })
-        })
-    };
+    let carried = |reason: &str| send_back_carries(said, &util::said_plainly(reason.trim()));
     let reasons: Vec<&str> = log.lines().filter_map(|l| l.split(crate::cycle::SENT_BACK).nth(1)).collect();
     if let Some(n) = reasons.iter().rposition(|r| carried(r)) {
         note_tell_delivered(store, &t.id, Some(n + 1));
