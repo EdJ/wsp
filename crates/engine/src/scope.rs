@@ -151,7 +151,7 @@ pub struct Ask<'a> {
 /// it; a narrow one needs the kind to say so and nothing in the files to object.
 pub fn decide(a: &Ask) -> Scope {
     if a.last {
-        return Scope::Full("the list's last group always runs the full suite".into());
+        return Scope::Full("the list's last group is never narrowed".into());
     }
     match a.kind {
         None => return Scope::Full("the group has no kind, so nothing says its barrier may be narrower".into()),
@@ -390,6 +390,10 @@ pub struct Note {
     /// A full run that was red after scoped barriers: what scoping missed, and
     /// the scoped barriers it ran behind.
     pub net_red: Vec<String>,
+    /// Whether the run held a whole-suite step: a project's `at barrier` step
+    /// or an unfiltered suite command. Without one a run that was not scoped
+    /// ran the members' steps only, and says so rather than "full" (`wsp-860`).
+    pub suite: bool,
 }
 
 impl Note {
@@ -414,6 +418,12 @@ impl Note {
 
     pub fn read(store: &Store, list: &str, at: usize) -> Option<Note> {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(Note::file(store, list, at)).ok()?).ok()?;
+        Note::read_json(&v)
+    }
+
+    /// A note from its [`Note::json`]; one written before `suite` was kept
+    /// held a run that was taken as full.
+    pub fn read_json(v: &Value) -> Option<Note> {
         let strs = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>();
         Some(Note {
             scoped: v["scoped"].as_bool()?,
@@ -423,6 +433,7 @@ impl Note {
             seconds: v["seconds"].as_u64().unwrap_or(0),
             full_seconds: v["full_seconds"].as_u64(),
             net_red: strs("net_red"),
+            suite: v["suite"].as_bool().unwrap_or(true),
         })
     }
 
@@ -431,7 +442,7 @@ impl Note {
         json!({
             "scoped": self.scoped, "why": self.why, "targets": self.targets, "widened": self.widened,
             "seconds": self.seconds, "full_seconds": self.full_seconds, "seconds_saved": self.saved(),
-            "net_red": self.net_red,
+            "net_red": self.net_red, "suite": self.suite,
         })
     }
 
@@ -441,6 +452,11 @@ impl Note {
             let saved = if self.full_seconds.is_some() { format!(", ~{}s under a full run", self.saved()) } else { String::new() };
             let widened = if self.widened.is_empty() { String::new() } else { format!(", widened by shared {}", self.widened.join(" ")) };
             format!("scoped to {}{widened}{saved}", if self.targets.is_empty() { "no tests (prose only)".to_string() } else { self.targets.join(" ") })
+        } else if !self.suite {
+            // Nothing in the run was a whole suite (wsp declares none at its
+            // barrier, the person's d1 of 2026-11-27): what ran was the
+            // members' own steps and the stop's, and the words say no more.
+            "members' steps only, no whole-suite step in the run".to_string()
         } else {
             let red = if self.net_red.is_empty() { String::new() } else { format!(" · SAFETY-NET RED behind scoped {}", self.net_red.join(" ")) };
             format!("full — {}{red}", self.why)
@@ -513,12 +529,17 @@ mod tests {
 
     #[test]
     fn a_note_round_trips_and_says_what_scoping_saved() {
-        let n = Note { scoped: true, why: String::new(), targets: vec!["crate:a".into()], widened: vec![], seconds: 40, full_seconds: Some(400), net_red: vec![] };
+        let n = Note { scoped: true, why: String::new(), targets: vec!["crate:a".into()], widened: vec![], seconds: 40, full_seconds: Some(400), net_red: vec![], suite: true };
         assert_eq!(n.saved(), 360);
         assert!(n.line().contains("scoped to crate:a") && n.line().contains("360s"));
         let f = Note { scoped: false, why: "safety net".into(), net_red: vec!["l/1".into()], ..n.clone() };
         assert_eq!(f.saved(), 0);
         assert!(f.line().contains("SAFETY-NET RED behind scoped l/1"));
+        let members = Note { scoped: false, why: "the list's last group is never narrowed".into(), suite: false, ..n.clone() };
+        assert_eq!(members.line(), "members' steps only, no whole-suite step in the run", "no whole suite ran, so no word of full");
+        assert_eq!(Note::read_json(&members.json()), Some(members.clone()));
+        let old = json!({ "scoped": false, "why": "last" });
+        assert!(Note::read_json(&old).unwrap().suite, "a note from before wsp-860 was written by a run that took it as full");
     }
 
     /// A workspace of units: `ui` depends on `core`, and `cart` stands alone.

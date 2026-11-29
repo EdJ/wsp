@@ -534,7 +534,8 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     let reads: Vec<String> = plan.units.iter().map(|u| u.sha.clone()).collect();
     let results = results_text(&plan, &ranged, &blames, &decision);
     let secs = started.elapsed().saturating_sub(waited).as_secs();
-    let note = scope_note(store, &project, &mut net, list, at, &applied, &targets, &scope, secs, failed.is_empty(), reused, !could_not_any(&ranged) && !nothing_narrowed(&scope, &applied));
+    let suite = effective.iter().flatten().any(whole_suite);
+    let note = scope_note(store, &project, &mut net, list, at, &applied, &targets, &scope, secs, failed.is_empty(), reused, !could_not_any(&ranged) && !nothing_narrowed(&scope, &applied), suite);
     note.write(store, list, at);
     let results = format!("Scope: {}\n{results}", note.line());
     let file = packet_file(store, list, at);
@@ -695,6 +696,12 @@ fn could_not_any(ranged: &[Ranged]) -> bool {
     ranged.iter().any(|r| matches!(r, Ranged::Could(_)))
 }
 
+/// Whether a step runs a whole suite: the project's `at barrier` step, or a
+/// member's or stop's command that is a stack's suite with no filter.
+fn whole_suite(i: &Item) -> bool {
+    i.kind == Kind::Suite || scope::full_suite_command(&i.step.command) || scope::react_suite_command(&i.step.command).is_some()
+}
+
 /// The scope a barrier ran under: a narrow scope that removed no whole-suite
 /// step from any unit narrowed nothing, so it reads as no scope (`wsp-439`).
 fn applied_scope(applied: scope::Scope, any_narrowed: bool) -> scope::Scope {
@@ -719,6 +726,11 @@ fn nothing_narrowed(decided: &scope::Scope, applied: &scope::Scope) -> bool {
 /// them, because the graph missed something they let through. A full run that
 /// reused nothing is a figure for what a full run costs, kept to price what the
 /// scoped ones saved.
+///
+/// A run that was not scoped and held no whole-suite step (`suite` false: the
+/// project declares no `at barrier` step and no member an unfiltered suite) ran
+/// the members' steps only. It is no full run: its note says so, and it leaves
+/// the count and the price of a full run as they were (`wsp-860`).
 #[allow(clippy::too_many_arguments)]
 fn scope_note(
     store: &Store,
@@ -733,6 +745,7 @@ fn scope_note(
     green: bool,
     reused: usize,
     ran_all: bool,
+    suite: bool,
 ) -> scope::Note {
     let label = format!("{list}/{at}");
     let mut note = scope::Note {
@@ -749,8 +762,9 @@ fn scope_note(
         seconds: secs,
         full_seconds: net.full_secs,
         net_red: Vec::new(),
+        suite,
     };
-    if ran_all && !project.is_empty() {
+    if ran_all && !project.is_empty() && (note.scoped || suite) {
         if note.scoped {
             if !net.since_full.contains(&label) {
                 net.since_full.push(label);
@@ -1382,6 +1396,58 @@ mod tests {
         assert!(head.contains("pj-001") && head.contains("no verdict"), "{head}");
     }
 
+    /// The packet's `Scope:` line and the cycle line's ` · scope:` tail of the
+    /// one run of group 1 (the list's last).
+    fn scope_words(store: &Store) -> (String, String) {
+        let w = store.worklist("run").unwrap();
+        assert!(barrier::open_within(store, &w, 1, Some("abc".into()), None, barrier::Mechanical::Yes, &|_: &str| false, &|| true).is_some());
+        let _ = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        assert_eq!(run(store, "run", 1), 0);
+        let said = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        let line = said.iter().find(|l| l.contains("barrier run —")).unwrap_or_else(|| panic!("{said:?}"));
+        let tail = line.split(" · scope: ").nth(1).unwrap_or_else(|| panic!("{line}")).to_string();
+        (packet_for(store, "run", 1, None).expect("written"), tail)
+    }
+
+    /// `wsp-860`, the person's d1 (2026-11-27): a project like wsp declares no
+    /// `at barrier` suite, and its last group's members only filtered steps.
+    /// Its barrier runs those and nothing whole, so neither the packet nor the
+    /// cycle line says "full", and the safety net is not told a full run went by.
+    #[test]
+    fn a_last_barrier_with_no_whole_suite_step_says_the_members_steps_and_not_full() {
+        let (_env, store) = world("members-only", "exit 0\n", "");
+        let mut p = store.project("pj").unwrap();
+        p.body = "## Checks\n- build on src/**: true\n".into();
+        store.save_project(&p).unwrap();
+        let mut t = store.find_task("pj-002").unwrap();
+        t.body = "## Checks\n- theirs: sh gate.sh\n".into();
+        store.save_task(&t).unwrap();
+        let net_before = scope::Net { full_secs: Some(400), since_full: vec!["run/0".into()] };
+        net_before.write(&store, "pj");
+        let w = store.worklist("run").unwrap();
+        assert!(!plan(&store, &w, 1).units[0].items.iter().any(whole_suite), "no step in the run is a whole suite");
+        let (packet, tail) = scope_words(&store);
+        let scope_line = packet.lines().find(|l| l.starts_with("Scope: ")).unwrap_or_else(|| panic!("{packet}"));
+        assert_eq!(scope_line, "Scope: members' steps only, no whole-suite step in the run", "{packet}");
+        assert!(!packet.to_lowercase().contains("full"), "{packet}");
+        assert_eq!(tail, "members' steps only, no whole-suite step in the run");
+        assert!(packet.contains("✓ mine") && packet.contains("✓ theirs"), "{packet}");
+        assert_eq!(scope::Net::read(&store, "pj"), net_before, "no full run went by, so the net is as it was");
+        assert!(!scope::Note::read(&store, "run", 1).unwrap().suite);
+    }
+
+    /// `wsp-860`: a project that declares an `at barrier` suite still runs it at
+    /// its last barrier, and the words say full.
+    #[test]
+    fn a_last_barrier_with_an_at_barrier_suite_still_reads_full_with_that_step_in_the_run() {
+        let (_env, store) = world("suite-full", "exit 0\n", "");
+        let (packet, tail) = scope_words(&store);
+        assert!(packet.contains("Scope: full — the list's last group is never narrowed"), "{packet}");
+        assert!(packet.contains("✓ full"), "the suite step ran: {packet}");
+        assert!(tail.starts_with("full — "), "{tail}");
+        assert!(scope::Note::read(&store, "run", 1).unwrap().suite);
+    }
+
     fn ran_of(r: Ranged) -> Vec<Ran> {
         match r {
             Ranged::Ran(ran) => ran,
@@ -1496,7 +1562,7 @@ mod tests {
         let narrow = scope::Scope::Narrow { widened: vec![] };
         let full = scope::Scope::Full("safety net".into());
         let note = |net: &mut scope::Net, at: usize, applied: &scope::Scope, secs: u64, green: bool| {
-            scope_note(&store, "pj", net, "run", at, applied, &["crate:a".to_string()], &narrow, secs, green, 0, true)
+            scope_note(&store, "pj", net, "run", at, applied, &["crate:a".to_string()], &narrow, secs, green, 0, true, true)
         };
         let full_first = note(&mut net, 1, &full, 400, true);
         assert!(!full_first.scoped && net.full_secs == Some(400) && net.since_full.is_empty());
@@ -1524,7 +1590,7 @@ mod tests {
         let full = scope::Scope::Full("last".into());
         assert!(!nothing_narrowed(&full, &applied_scope(full.clone(), false)), "a full scope is a full run");
         let mut net = scope::Net { full_secs: Some(400), since_full: vec!["run/1".into()] };
-        let note = scope_note(&store, "pj", &mut net, "run", 2, &applied, &[], &narrow, 5, true, 0, !nothing_narrowed(&narrow, &applied));
+        let note = scope_note(&store, "pj", &mut net, "run", 2, &applied, &[], &narrow, 5, true, 0, !nothing_narrowed(&narrow, &applied), true);
         assert!(!note.scoped && note.saved() == 0, "{note:?}");
         assert_eq!(net.since_full, vec!["run/1"], "neither counted as scoped nor taken for a full run");
         assert_eq!(net.full_secs, Some(400));

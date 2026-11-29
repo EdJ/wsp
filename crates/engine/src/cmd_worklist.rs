@@ -5098,7 +5098,7 @@ fn pickup(store: &Store) -> i32 {
 }
 
 /// The ordinals of the groups a start leaves with no kind, past the `already`
-/// finished ones. The last group is left out: it runs the full suite whatever
+/// finished ones. The last group is left out: it is never narrowed whatever
 /// its kind (`docs/scoped-barriers.md`), so a kind would change nothing there.
 fn unkinded_groups(groups: &[Group], already: usize) -> Vec<usize> {
     let last = groups.len();
