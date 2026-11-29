@@ -9205,8 +9205,10 @@ mod tests {
 
     impl Place for Told {
         fn open(&self, order: &Order) -> crate::place::Result<Seat> {
+            // A new id per seat, as a backend hands them out while the earlier
+            // seats stand: one id twice is a seat that has gone (`wsp-960`).
             self.1.borrow_mut().push(order.clone());
-            Ok(Seat::new("w9:p1"))
+            Ok(Seat::new(&format!("w9:p{}", self.1.borrow().len())))
         }
         fn start(&self, _: &Seat, agent: &Agent) -> crate::place::Result<()> {
             self.0.borrow_mut().push(agent.clone());
@@ -9614,7 +9616,7 @@ mod tests {
         let r = crate::pieces::record(&store.find_task("t-1").unwrap());
         assert!(r.pieces[..2].iter().all(|p| p.state == crate::pieces::State::Running));
         let log = store.find_task("t-1").unwrap().section("Log").unwrap();
-        assert!(log.contains("piece 2 started by pane w9:p1"), "{log}");
+        assert!(log.contains("piece 2 started by pane w9:p2"), "{log}");
         assert_eq!(store.find_task("t-1").unwrap().status(), crate::model::Status::Doing);
     }
 
