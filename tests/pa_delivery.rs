@@ -10,6 +10,9 @@
 //! agent seat is fake: its pane is alive where this test says so (an installed
 //! `Seats`), and what is typed into it is kept by the hand, under the order's
 //! key, which is the hub's id.
+//!
+//! The hub's wire types are the spoke's alone (tests/layering.rs), so this
+//! file reaches them only through `wsp_spoke::hub_sync`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -19,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use wsp_engine::address::Book;
 use wsp_engine::place::State;
 use wsp_engine::store::Store;
-use wsp_hub_protocol::{HubMessage, MsgBox, MsgList, MsgSend};
 use wsp_spoke::hub_sync::{hub_tell, Worker};
 use wsp_spoke::testhub::{Setup, TestHub};
 use wsp_store::agent_seat;
@@ -66,10 +68,13 @@ fn spoke(dir: &Path, pane: &str) -> Store {
     store
 }
 
-/// What the hub says of the messages `token`'s user sent, by id.
-fn sent_box(hub: &TestHub, token: &str) -> BTreeMap<String, HubMessage> {
-    let list = MsgList { mailbox: MsgBox::Sent, leg: None, after: None };
-    hub.client(token).msg_list(list).expect("msg.list").into_iter().map(|m| (m.id.clone(), m)).collect()
+/// What the hub says of the messages `user` sent, by id: the leg each is at
+/// and the agent's line on why.
+fn sent_box(w: &World, user: &str) -> BTreeMap<String, (Leg, Option<String>)> {
+    let mut client = w.hub.client(&w.tokens[user]);
+    let boxes = wsp_spoke::hub_sync::list_boxes(&w.stores[user], &mut client).expect("msg.list");
+    // Sent first, then received.
+    boxes.into_iter().next().expect("the sent box").1.into_iter().map(|m| (m.id.clone(), (m.leg, m.why.clone()))).collect()
 }
 
 struct World {
@@ -107,9 +112,10 @@ impl World {
 
     /// Jesper's ask to Ed's agent, handed over as `deliver` says: the hub's id.
     fn ask(&self, text: &str, deliver: Deliver) -> String {
-        let mut send = MsgSend::tell("agent:ed".into(), "primary:jesper".into(), None, text.into(), None);
-        send.kind = AskKind::Ask;
-        send.deliver = deliver;
+        let mut out = wsp_engine::addon::Outgoing::tell("agent:ed".into(), "primary:jesper".into(), None, text.into(), None);
+        out.kind = AskKind::Ask;
+        out.deliver = deliver;
+        let send = wsp_spoke::hub_sync::msg_send(out);
         let (id, user) = self.hub.client(&self.tokens["jesper"]).msg_send(send).expect("the hub takes it");
         assert_eq!(user, "ed");
         id
@@ -219,16 +225,16 @@ fn an_unanswered_ask_is_queued_for_ed_on_the_hub_at_the_bound_and_an_agent_only_
 
     // Short of the bound nothing moves.
     assert!(wsp_engine::repair::queue_unanswered_asks(w.ed(), at(&ask) + 599).is_empty());
-    assert!(sent_box(&w.hub, &w.tokens["jesper"]).values().all(|m| m.leg == Leg::Delivered));
+    assert!(sent_box(&w, "jesper").values().all(|(leg, _)| *leg == Leg::Delivered));
 
     // At the bound the ask is queued for Ed, by Ed's own login; the
     // agent-only ask and the tell are left in the agent's inbox.
     assert_eq!(wsp_engine::repair::queue_unanswered_asks(w.ed(), latest + 600), vec![ask.clone()]);
-    let on_hub = sent_box(&w.hub, &w.tokens["jesper"]);
-    assert_eq!(on_hub[&ask].leg, Leg::Queued, "{:?}", on_hub[&ask]);
-    assert!(on_hub[&ask].why.as_deref().is_some_and(|w| w.contains("600s")), "{:?}", on_hub[&ask].why);
-    assert_eq!(on_hub[&filed].leg, Leg::Delivered, "agent_only is never queued for the person");
-    assert_eq!(on_hub[&tell].leg, Leg::Delivered, "a tell is not an ask");
+    let on_hub = sent_box(&w, "jesper");
+    assert_eq!(on_hub[&ask].0, Leg::Queued, "{:?}", on_hub[&ask]);
+    assert!(on_hub[&ask].1.as_deref().is_some_and(|w| w.contains("600s")), "{:?}", on_hub[&ask].1);
+    assert_eq!(on_hub[&filed].0, Leg::Delivered, "agent_only is never queued for the person");
+    assert_eq!(on_hub[&tell].0, Leg::Delivered, "a tell is not an ask");
     let here = wsp_engine::cmd_message::received(w.ed(), &ask).unwrap();
     assert_eq!(here["leg"], "queued", "the record here follows: {here}");
 
