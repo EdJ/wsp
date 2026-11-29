@@ -16,7 +16,10 @@
 //!   re-read this half on a stat of `claims.json` and `machines-live` too, or
 //!   accept that a claim shows at the next task or list write.
 //! - [`Half::Attention`] is what `attention_stamp` covers, `Store::attention_files`
-//!   (`flags.json`, `messages.json`): asks, notes and flags.
+//!   (`flags.json`, `messages.json`): asks, notes and flags. Its re-read also
+//!   projects the hub's 1:1 messages this wsp keeps ([`hub_asks`], from
+//!   `$WSP_STATE/hub/inbox.json` and `sent.json`), **which `attention_stamp`
+//!   does not cover**: one that moves alone shows at the next re-read.
 //!
 //! Seats and orders are the managers' (the fold leg), so neither half owns them
 //! and [`diff`] never names one in `gone`.
@@ -703,6 +706,86 @@ pub fn asks(messages: &BTreeMap<String, Message>, flags: &BTreeMap<String, serde
     out
 }
 
+/// The id prefix of an ask projected from a message the hub delivered here.
+pub const HUB_RECEIVED_PREFIX: &str = "hub:";
+/// The id prefix of an ask projected from a message this wsp sent through the
+/// hub: its own prefix, since a wsp can be both ends of one message (a person
+/// telling their own agent).
+pub const HUB_SENT_PREFIX: &str = "hub-sent:";
+/// An ask's `fields` key holding the hub record it was projected from.
+pub const HUB_RECORD: &str = "hub_record";
+
+/// The hub's 1:1 messages as this wsp keeps them (`cmd_message`'s received and
+/// sent boxes, by the hub's id) → `Entity::Ask`, with the kind, `deliver`,
+/// `leg` and `answered_by` the record carries ([`crate::cmd_message::HubFacts`]),
+/// so the local API's asks show where each message is on its two legs. A
+/// record from before those reads as a tell at leg `delivered`. From: the
+/// hub's stamp, else the sending seat named with its user, else the user (a
+/// received one), or this wsp's sending seat (a sent one). State: raised at
+/// `delivered`, acked while queued or shown, answered once it has ended.
+/// `fields`: `box`, `hub_id`, `address` (the address it was sent to), `at`,
+/// `why`, and the record under [`HUB_RECORD`].
+pub fn hub_asks(
+    received: &serde_json::Map<String, serde_json::Value>,
+    sent: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<Entity> {
+    use crate::cmd_message::HubFacts;
+    use c::Leg;
+    let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::trim).unwrap_or("").to_string();
+    let one = |id: &str, v: &serde_json::Value, sent_here: bool| {
+        let facts = HubFacts::of(v);
+        let seat = s(v, "seat");
+        let from = match (&facts.by, sent_here) {
+            (Some(by), _) => by.clone(),
+            (None, false) if !seat.is_empty() => Principal::Seat(SeatId(format!("{seat}@{}", s(v, "from_user")))),
+            (None, false) => Principal::Person(s(v, "from_user")),
+            (None, true) if !seat.is_empty() => Principal::Seat(SeatId(seat.clone())),
+            (None, true) => Principal::Person("person".into()),
+        };
+        let to = match (sent_here, s(v, "pane"), s(v, "user")) {
+            (false, pane, _) if !pane.is_empty() => Some(Principal::Seat(SeatId(pane))),
+            (true, _, user) if !user.is_empty() => Some(Principal::Person(user)),
+            _ => None,
+        };
+        let state = match facts.leg {
+            Leg::Delivered => AskState::Raised,
+            Leg::Queued | Leg::Shown => AskState::Acked,
+            Leg::Answered | Leg::Withdrawn | Leg::Expired => AskState::Answered,
+        };
+        let prefix = if sent_here { HUB_SENT_PREFIX } else { HUB_RECEIVED_PREFIX };
+        let mut f = BTreeMap::new();
+        put(&mut f, "box", if sent_here { "sent" } else { "received" });
+        put(&mut f, "hub_id", id);
+        put(&mut f, "address", &s(v, "to"));
+        put(&mut f, "at", &v.get("at").map(|a| a.to_string()).unwrap_or_default());
+        put(&mut f, "why", facts.why.as_deref().unwrap_or(""));
+        f.insert(HUB_RECORD.into(), v.to_string());
+        // A reply names a message the other box holds: one received here
+        // answers what this wsp sent, and the other way round.
+        let re_prefix = if sent_here { HUB_RECEIVED_PREFIX } else { HUB_SENT_PREFIX };
+        let re = Some(s(v, "re")).filter(|r| !r.is_empty());
+        Entity::Ask(c::Ask {
+            workspace: Default::default(),
+            id: AskId(format!("{prefix}{id}")),
+            kind: facts.kind,
+            from,
+            to,
+            about: None,
+            text: s(v, "text"),
+            state,
+            answer: None,
+            deliver: facts.deliver,
+            leg: facts.leg,
+            answered_by: facts.answered_by,
+            re: re.map(|r| AskId(format!("{re_prefix}{r}"))),
+            fields: f,
+        })
+    };
+    let mut out: Vec<Entity> = received.iter().map(|(id, v)| one(id, v, false)).collect();
+    out.extend(sent.iter().map(|(id, v)| one(id, v, true)));
+    out
+}
+
 /// An ask's `fields` key holding its record: a message as `messages.json`
 /// keeps it (`Message::to_json`), a flag as `flags.json` does.
 pub const RECORD: &str = "record";
@@ -1202,8 +1285,10 @@ pub fn state_of(store: &Store, local: &str) -> c::State {
 
 /// Reads the attention half: messages and flags.
 pub fn read_attention(store: &Store) -> Vec<Entity> {
+    use crate::cmd_message::{hub_box, HubBox};
     let mut out = asks(&store.messages(), &store.flags());
     ask_facts(store, &mut out);
+    out.extend(hub_asks(&hub_box(store, HubBox::Received), &hub_box(store, HubBox::Sent)));
     out
 }
 

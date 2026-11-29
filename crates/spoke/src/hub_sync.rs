@@ -268,6 +268,12 @@ pub fn incoming(m: &HubMessage) -> wsp_engine::addon::Incoming {
         seat: m.seat.clone(),
         text: m.text.clone(),
         re: m.re.clone(),
+        by: m.by.clone(),
+        kind: m.kind,
+        deliver: m.deliver,
+        leg: m.leg,
+        answered_by: m.answered_by.clone(),
+        why: m.why.clone(),
     }
 }
 

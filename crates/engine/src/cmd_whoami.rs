@@ -125,7 +125,7 @@ pub fn speaks_as(record: Option<&AgentSeat>, pane: Option<&str>, user: Option<&s
 
 /// Whether the backend has an agent running in `pane`. A pane it cannot read,
 /// or one whose agent has gone, is not alive: an identity fails closed.
-fn pane_alive(pane: &str) -> bool {
+pub(crate) fn pane_alive(pane: &str) -> bool {
     use crate::place::State;
     matches!(
         crate::cycle::seats().state(pane),

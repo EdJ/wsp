@@ -2691,18 +2691,45 @@ pub fn say_to_governor(store: &Store, scope: &str, q: &Message) {
 // the sending seat named with its user (`seat:wsp-9@ed`), or `person:<user>`
 // from a shell, through the orders machine. What was received is kept in
 // `$WSP_STATE/hub/inbox.json` by the hub's id, so a message taken again after
-// a lost ack is not told twice, and a reply's `--re` is known.
+// a lost ack is not told twice, and a reply's `--re` is known. What this spoke
+// sent through the hub is kept beside it in `sent.json`, by the hub's id too, so
+// the sender reads the leg its message is at here. Each record carries the
+// hub's facts of the message ([`HubFacts`]), and [`note_leg`] writes a leg the
+// hub reports onto whichever of the two holds it.
 
-fn inbox_path(store: &Store) -> std::path::PathBuf {
-    store.state.join("hub").join("inbox.json")
+/// The two boxes a hub message is kept in here, by the hub's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubBox {
+    /// What the hub delivered here: `$WSP_STATE/hub/inbox.json`.
+    Received,
+    /// What this spoke sent through the hub: `$WSP_STATE/hub/sent.json`.
+    Sent,
 }
 
-fn inbox(store: &Store) -> serde_json::Map<String, serde_json::Value> {
-    let text = std::fs::read_to_string(inbox_path(store)).unwrap_or_default();
+impl HubBox {
+    fn file(self) -> &'static str {
+        match self {
+            HubBox::Received => "inbox.json",
+            HubBox::Sent => "sent.json",
+        }
+    }
+}
+
+fn box_path(store: &Store, b: HubBox) -> std::path::PathBuf {
+    store.state.join("hub").join(b.file())
+}
+
+/// Every record in box `b`, by the hub's id.
+pub fn hub_box(store: &Store, b: HubBox) -> serde_json::Map<String, serde_json::Value> {
+    let text = std::fs::read_to_string(box_path(store, b)).unwrap_or_default();
     match serde_json::from_str(&text) {
         Ok(serde_json::Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     }
+}
+
+fn inbox(store: &Store) -> serde_json::Map<String, serde_json::Value> {
+    hub_box(store, HubBox::Received)
 }
 
 /// The record of a message the hub delivered here, by the hub's id.
@@ -2710,16 +2737,127 @@ pub fn received(store: &Store, id: &str) -> Option<serde_json::Value> {
     inbox(store).remove(id)
 }
 
-fn note_received(store: &Store, id: &str, record: serde_json::Value) -> std::io::Result<()> {
+/// The record of a message this spoke sent through the hub, by the hub's id.
+pub fn sent(store: &Store, id: &str) -> Option<serde_json::Value> {
+    hub_box(store, HubBox::Sent).remove(id)
+}
+
+fn write_box(store: &Store, b: HubBox, all: serde_json::Map<String, serde_json::Value>) -> std::io::Result<()> {
+    let path = box_path(store, b);
+    let dir = path.parent().expect("under the state dir");
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.{}.tmp", b.file(), std::process::id()));
+    std::fs::write(&tmp, serde_json::Value::Object(all).to_string())?;
+    std::fs::rename(&tmp, &path)
+}
+
+fn note_in(store: &Store, b: HubBox, id: &str, record: serde_json::Value) -> std::io::Result<()> {
     store.locked(|| {
-        let mut all = inbox(store);
+        let mut all = hub_box(store, b);
         all.insert(id.to_string(), record);
-        let path = inbox_path(store);
-        let dir = path.parent().expect("under the state dir");
-        std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(".inbox.json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::Value::Object(all).to_string())?;
-        std::fs::rename(&tmp, &path)
+        write_box(store, b, all)
+    })
+}
+
+fn note_received(store: &Store, id: &str, record: serde_json::Value) -> std::io::Result<()> {
+    note_in(store, HubBox::Received, id, record)
+}
+
+/// What the hub says of a 1:1 message beyond its envelope, as a record here
+/// keeps it: the principal it stamped (`by`), what the message is, how it is
+/// handed to its person, the leg it is at, who answered it and the agent's
+/// line on why it queued it. A record written before these reads as a tell at
+/// leg `delivered`, handed over when the person is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubFacts {
+    pub by: Option<wsp_store_contract::Principal>,
+    pub kind: wsp_store_contract::AskKind,
+    pub deliver: wsp_store_contract::Deliver,
+    pub leg: wsp_store_contract::Leg,
+    pub answered_by: Option<wsp_store_contract::Principal>,
+    pub why: Option<String>,
+}
+
+impl HubFacts {
+    /// The facts an add-on's message carries.
+    pub fn of_message(m: &crate::addon::Incoming) -> HubFacts {
+        HubFacts { by: m.by.clone(), kind: m.kind, deliver: m.deliver, leg: m.leg, answered_by: m.answered_by.clone(), why: m.why.clone() }
+    }
+
+    /// The facts a record keeps; each one missing or unreadable is its default.
+    pub fn of(record: &serde_json::Value) -> HubFacts {
+        let raw = |k: &str| record.get(k).filter(|v| !v.is_null()).cloned();
+        let principal = |k: &str| record.get(k).and_then(|v| v.as_str()).and_then(|s| wsp_api::principal::parse(s).ok());
+        HubFacts {
+            by: principal("by"),
+            kind: raw("kind").and_then(|v| serde_json::from_value(v).ok()).unwrap_or(wsp_store_contract::AskKind::Tell),
+            deliver: raw("deliver").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+            leg: raw("leg").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+            answered_by: principal("answered_by"),
+            why: record.get("why").and_then(|v| v.as_str()).map(str::to_string),
+        }
+    }
+
+    /// Write these facts onto `record`, every key present (`null` for none).
+    pub fn put(&self, record: &mut serde_json::Value) {
+        let Some(o) = record.as_object_mut() else { return };
+        let text = |p: &Option<wsp_store_contract::Principal>| match p {
+            Some(p) => serde_json::Value::String(wsp_api::principal::text(p)),
+            None => serde_json::Value::Null,
+        };
+        o.insert("by".into(), text(&self.by));
+        o.insert("kind".into(), serde_json::to_value(self.kind).unwrap_or_default());
+        o.insert("deliver".into(), serde_json::to_value(self.deliver).unwrap_or_default());
+        o.insert("leg".into(), serde_json::to_value(self.leg).unwrap_or_default());
+        o.insert("answered_by".into(), text(&self.answered_by));
+        o.insert("why".into(), self.why.clone().map(serde_json::Value::String).unwrap_or_default());
+    }
+}
+
+/// Keep what this spoke sent through the hub, under the hub's id for it and
+/// the user it was routed to, at leg `delivered`.
+pub fn note_sent(store: &Store, id: &str, user: &str, m: &crate::addon::Outgoing) -> std::io::Result<()> {
+    let mut record = serde_json::json!({
+        "to": m.to, "from": m.from, "seat": m.seat, "text": m.text, "re": m.re, "user": user,
+        "as_agent": m.as_agent, "at": crate::util::epoch_secs(),
+    });
+    let facts = HubFacts {
+        by: None,
+        kind: m.kind,
+        deliver: m.deliver,
+        leg: wsp_store_contract::Leg::Delivered,
+        answered_by: None,
+        why: None,
+    };
+    facts.put(&mut record);
+    note_in(store, HubBox::Sent, id, record)
+}
+
+/// Write the leg the hub reports for message `m` (what the add-on's
+/// [`crate::addon::SharedWork::leg`] or [`crate::addon::SharedWork::messages`]
+/// answered) onto the record here that holds it, received or sent, or both
+/// where this wsp is both ends: the leg, who answered it and why it was
+/// queued, and the stamp where the record had none. The boxes written, none
+/// where neither holds it.
+pub fn note_leg(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<Vec<HubBox>> {
+    store.locked(|| {
+        let mut wrote = Vec::new();
+        for b in [HubBox::Received, HubBox::Sent] {
+            let mut all = hub_box(store, b);
+            let Some(record) = all.get_mut(&m.id) else { continue };
+            let was = HubFacts::of(record);
+            let now = HubFacts {
+                by: was.by.or_else(|| m.by.clone()),
+                leg: m.leg,
+                answered_by: m.answered_by.clone().or(was.answered_by),
+                why: m.why.clone().or(was.why),
+                ..was
+            };
+            now.put(record);
+            write_box(store, b, all)?;
+            wrote.push(b);
+        }
+        Ok(wrote)
     })
 }
 
@@ -2779,10 +2917,11 @@ pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::H
     let text = hub_dressed(m);
     let order = hand(&wsp_store_contract::SeatId(n.pane.clone()), &text, &hub_sender(m), &format!("hub:{}", m.id))?;
     let who = hub_speaker(m);
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "pane": n.pane,
-        "order": order, "re": m.re, "at": crate::util::epoch_secs(),
+        "order": order, "re": m.re, "text": m.text, "at": crate::util::epoch_secs(),
     });
+    HubFacts::of_message(m).put(&mut record);
     note_received(store, &m.id, record).map_err(|e| format!("the inbox was not written: {e}"))?;
     store.log_event(
         "agent-told",
@@ -2811,7 +2950,9 @@ pub fn hub_bound(book: &crate::address::Book, needle: &str, re: Option<&str>, re
 }
 
 /// [`hub_bound`]'s message, ready to leave this machine: `None` for a tell
-/// delivered here (nothing is sent).
+/// delivered here (nothing is sent). It speaks as the login's agent where
+/// `seat` is the recorded agent seat and its pane is alive
+/// ([`crate::cmd_whoami::speaks_as`]), and from any other pane it does not.
 pub fn off_machine(
     store: &Store,
     book: &crate::address::Book,
@@ -2821,8 +2962,28 @@ pub fn off_machine(
     from: &str,
     seat: Option<String>,
 ) -> Option<crate::addon::Outgoing> {
+    off_machine_with(store, book, needle, text, re, from, seat, &crate::cmd_whoami::pane_alive)
+}
+
+/// [`off_machine`] with whether a pane is alive passed in, so a test can be
+/// the backend.
+#[allow(clippy::too_many_arguments)]
+pub fn off_machine_with(
+    store: &Store,
+    book: &crate::address::Book,
+    needle: &str,
+    text: &str,
+    re: Option<&str>,
+    from: &str,
+    seat: Option<String>,
+    alive: &dyn Fn(&str) -> bool,
+) -> Option<crate::addon::Outgoing> {
     let to = hub_bound(book, needle, re, &|id| received(store, id).is_some())?;
-    Some(crate::addon::Outgoing { to, from: from.to_string(), seat, text: text.to_string(), re: re.map(str::to_string) })
+    let record = wsp_store::agent_seat::read(store);
+    let as_agent = crate::cmd_whoami::speaks_as(record.as_ref(), seat.as_deref(), book.login.as_deref().map(str::trim), alive).is_some();
+    let mut msg = crate::addon::Outgoing::tell(to, from.to_string(), seat, text.to_string(), re.map(str::to_string));
+    msg.as_agent = as_agent;
+    Some(msg)
 }
 
 /// `wsp tell <address>` through the shared-work add-on, when the address is
@@ -2839,8 +3000,11 @@ pub fn tell_via_hub(store: &Store, args: &Args, needle: &str, text: &str, re: Op
     let book = crate::address::Book::read(store);
     let msg = off_machine(store, &book, needle, text, re, from, seat)?;
     let to = msg.to.clone();
-    match shared.send(store, msg) {
+    match shared.send(store, msg.clone()) {
         Ok((id, user)) => {
+            if let Err(e) = note_sent(store, &id, &user, &msg) {
+                eprintln!("wsp: the hub took it ({id}), and the record of it here was not written: {e}");
+            }
             store.log_event(
                 "agent-told",
                 serde_json::json!({
@@ -4546,5 +4710,161 @@ pub mod tests {
         let done = store.message(&id).unwrap();
         assert!(!done.is_open());
         assert!(told(&done).contains("3 of 3 answered"));
+    }
+}
+
+/// wsp-876: the hub's facts of a 1:1 message on the records this wsp keeps,
+/// through a fake add-on.
+#[cfg(test)]
+mod hub_record_tests {
+    use super::*;
+    use crate::addon::{Incoming, SharedWork};
+    use wsp_store_contract::{AskKind, AskState, Deliver, Entity, Leg, Principal, SeatId, UserName};
+
+    fn agent(user: &str) -> Principal {
+        Principal::Agent(UserName(user.into()))
+    }
+
+    /// Jesper's agent asks Jesper's primary, as the hub hands it over.
+    fn asked() -> Incoming {
+        Incoming {
+            id: "h-1".into(),
+            to: "primary".into(),
+            user: "jesper".into(),
+            from_user: "jesper".into(),
+            from: "primary:jesper".into(),
+            seat: Some("cpd-a1".into()),
+            text: "lunch on friday?".into(),
+            re: None,
+            by: Some(agent("jesper")),
+            kind: AskKind::Ask,
+            deliver: Deliver::Urgent,
+            leg: Leg::Delivered,
+            answered_by: None,
+            why: None,
+        }
+    }
+
+    /// A hub that took a message as `h-2` for ed, and reports `h-1` and `h-2`
+    /// answered by ed.
+    struct FakeHub;
+
+    impl SharedWork for FakeHub {
+        fn active(&self, _: &Store) -> bool {
+            true
+        }
+        fn send(&self, _: &Store, _: crate::addon::Outgoing) -> Result<(String, String), String> {
+            Ok(("h-2".into(), "ed".into()))
+        }
+        fn leg(&self, _: &Store, id: &str, leg: Leg, text: Option<&str>) -> Result<Incoming, String> {
+            Ok(Incoming {
+                id: id.into(),
+                leg,
+                answered_by: Some(Principal::Person("ed".into())),
+                why: text.map(str::to_string),
+                ..asked()
+            })
+        }
+    }
+
+    fn hand_ok(_: &SeatId, _: &str, _: &Principal, _: &str) -> Result<String, String> {
+        Ok("o-1".into())
+    }
+
+    fn ask_of(es: Vec<Entity>, id: &str) -> wsp_store_contract::Ask {
+        es.into_iter()
+            .find_map(|e| match e {
+                Entity::Ask(a) if a.id.0 == id => Some(a),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no ask {id}"))
+    }
+
+    #[test]
+    fn an_incoming_ask_from_an_agent_is_recorded_with_its_facts_and_mirrored_at_its_leg() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-in");
+        tests_govern(&store, "primary", "cpd-j1");
+        let _hub = crate::addon::scoped(std::sync::Arc::new(FakeHub));
+        assert_eq!(receive(&store, &asked(), &hand_ok), Ok(true));
+        let rec = received(&store, "h-1").expect("recorded");
+        assert_eq!(rec["by"], "agent:jesper");
+        assert_eq!((rec["kind"].as_str(), rec["leg"].as_str(), rec["deliver"].as_str()), (Some("ask"), Some("delivered"), Some("urgent")));
+        assert!(rec["answered_by"].is_null() && rec["why"].is_null(), "{rec}");
+        assert_eq!(HubFacts::of(&rec), HubFacts::of_message(&asked()));
+
+        let a = ask_of(crate::mirror::read_attention(&store), "hub:h-1");
+        assert_eq!((a.kind, a.leg, a.deliver, a.state), (AskKind::Ask, Leg::Delivered, Deliver::Urgent, AskState::Raised));
+        assert_eq!(a.from, agent("jesper"), "the hub's stamp, not the seat");
+        assert_eq!(a.to, Some(Principal::Seat(SeatId("cpd-j1".into()))));
+        assert_eq!(a.text, "lunch on friday?");
+        assert_eq!(a.answered_by, None);
+    }
+
+    #[test]
+    fn a_leg_reported_later_is_written_on_the_received_and_the_sent_record_alike() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-leg");
+        tests_govern(&store, "primary", "cpd-j1");
+        let hub: std::sync::Arc<dyn SharedWork> = std::sync::Arc::new(FakeHub);
+        let _hub = crate::addon::scoped(hub.clone());
+        assert_eq!(receive(&store, &asked(), &hand_ok), Ok(true));
+        // What this wsp sent through the hub, kept under the hub's id.
+        let book = crate::address::Book { login: Some("jesper".into()), ..Default::default() };
+        let out = off_machine_with(&store, &book, "primary:ed", "see you then", None, "person:jesper", None, &|_| true).expect("ed's");
+        let (id, user) = crate::addon::get().send(&store, out.clone()).unwrap();
+        note_sent(&store, &id, &user, &out).unwrap();
+        let rec = sent(&store, "h-2").expect("recorded");
+        assert_eq!((rec["leg"].as_str(), rec["kind"].as_str(), rec["user"].as_str()), (Some("delivered"), Some("tell"), Some("ed")));
+
+        for id in ["h-1", "h-2"] {
+            let now = crate::addon::get().leg(&store, id, Leg::Answered, Some("yes")).unwrap();
+            assert_eq!(note_leg(&store, &now).unwrap().len(), 1, "{id} is in one box");
+        }
+        for rec in [received(&store, "h-1").unwrap(), sent(&store, "h-2").unwrap()] {
+            let f = HubFacts::of(&rec);
+            assert_eq!((f.leg, f.answered_by, f.why.as_deref()), (Leg::Answered, Some(Principal::Person("ed".into())), Some("yes")), "{rec}");
+        }
+        assert_eq!(HubFacts::of(&sent(&store, "h-2").unwrap()).kind, AskKind::Tell, "what it is stays as sent");
+        let es = crate::mirror::read_attention(&store);
+        for id in ["hub:h-1", "hub-sent:h-2"] {
+            let a = ask_of(es.clone(), id);
+            assert_eq!((a.leg, a.state, a.answered_by.clone()), (Leg::Answered, AskState::Answered, Some(Principal::Person("ed".into()))), "{id}");
+        }
+        // A leg for a message neither box holds writes nothing.
+        let stray = Incoming { id: "h-9".into(), ..asked() };
+        assert!(note_leg(&store, &stray).unwrap().is_empty());
+    }
+
+    #[test]
+    fn outgoing_speaks_as_the_agent_from_the_recorded_live_pane_alone() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-agent");
+        wsp_store::agent_seat::seat(&store, "cpd-a1");
+        let book = crate::address::Book { login: Some("jesper".into()), ..Default::default() };
+        let from = |seat: Option<&str>, alive: &dyn Fn(&str) -> bool| {
+            off_machine_with(&store, &book, "primary:ed", "hi", None, "person:jesper", seat.map(str::to_string), alive).expect("ed's")
+        };
+        let agent = from(Some("cpd-a1"), &|_| true);
+        assert!(agent.as_agent, "the recorded agent pane");
+        assert_eq!((agent.kind, agent.deliver), (AskKind::Tell, Deliver::WhenActive));
+        assert!(!from(Some("cpd-x9"), &|_| true).as_agent, "any other pane");
+        assert!(!from(None, &|_| true).as_agent, "a shell");
+        assert!(!from(Some("cpd-a1"), &|_| false).as_agent, "the recorded pane, gone");
+    }
+
+    #[test]
+    fn a_message_received_before_these_facts_reads_as_a_tell_at_delivered() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-old");
+        let old = serde_json::json!({
+            "from_user": "ed", "from": "primary:ed", "seat": null, "to": "primary", "pane": "cpd-j1",
+            "order": "o-1", "re": null, "at": 1_764_000_000,
+        });
+        note_received(&store, "h-0", old.clone()).unwrap();
+        let f = HubFacts::of(&received(&store, "h-0").unwrap());
+        assert_eq!(
+            f,
+            HubFacts { by: None, kind: AskKind::Tell, deliver: Deliver::WhenActive, leg: Leg::Delivered, answered_by: None, why: None }
+        );
+        let a = ask_of(crate::mirror::read_attention(&store), "hub:h-0");
+        assert_eq!((a.kind, a.leg, a.deliver, a.state), (AskKind::Tell, Leg::Delivered, Deliver::WhenActive, AskState::Raised));
+        assert_eq!(a.from, Principal::Person("ed".into()), "from a shell: the user");
     }
 }
