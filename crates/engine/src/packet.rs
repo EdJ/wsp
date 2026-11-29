@@ -156,9 +156,14 @@ pub fn at_spawn(store: &Store, task: Option<&str>, member: bool, full: bool, no_
         return None;
     }
     let mut t = store.find_task(task?)?;
+    let cut = cut_at(store, &t.id);
+    if let Some(cut) = &cut {
+        renew(store, &t, cut);
+        t = store.find_task(&t.id)?;
+    }
     if t.section(SECTION).is_none_or(|s| s.trim().is_empty()) && crate::packet_gen::eligible(&t).is_ok() {
         let root = tree_root(store, &t);
-        let made = crate::packet_gen::generate(store, &t, &root);
+        let made = crate::packet_gen::generate_at(store, &t, &root, cut.as_deref());
         match &made.pack {
             // A pack that names no file still leaves the overview, which is the
             // brief: the row is given a packet of the overview alone rather than
@@ -181,6 +186,45 @@ pub fn at_spawn(store: &Store, task: Option<&str>, member: bool, full: bool, no_
             eprintln!("wsp: {} is not started short: {why}", t.id);
             None
         }
+    }
+}
+
+/// The commit the row's tree was cut from, while the tree holds no commit of the
+/// row's own: its HEAD is then a commit of the trunk's. `None` with no tree.
+fn cut_at(store: &Store, task: &str) -> Option<String> {
+    let tree = crate::cmd_checkout::member_tree(store, task)?;
+    let trunk = crate::cmd_checkout::trunk(&tree)?;
+    let on = crate::cmd_checkout::trunk_branch(&trunk)?;
+    crate::cmd_verify::git_ok(&tree, &["merge-base", "--is-ancestor", "HEAD", &on]).ok()?;
+    crate::cmd_verify::git(&tree, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string())
+}
+
+/// The commit a section's context pack says it was built at.
+fn pack_commit(section: &str) -> Option<&str> {
+    let head = section.lines().find_map(|l| l.strip_prefix("CONTEXT PACK  "))?;
+    head.split_whitespace().next()?.split_once('@').map(|(_, at)| at)
+}
+
+/// A generated packet written before the spawn names the commit the trunk was at
+/// then (wsp-1012). Where that is not `cut`, it is built again at `cut`. A
+/// hand-written one is its author's, as is one that declines or opts in by a
+/// directive. A build that fails keeps the old packet and says so.
+fn renew(store: &Store, t: &Task, cut: &str) {
+    let Some(section) = t.section(SECTION) else { return };
+    if !section.lines().any(|l| l.trim() == GENERATED) || of(t).is_none_or(|p| p.off || p.attention_cents.is_some()) {
+        return;
+    }
+    let Some(named) = pack_commit(&section).filter(|named| !cut.starts_with(named)) else { return };
+    let made = crate::packet_gen::generate_at(store, t, &tree_root(store, t), Some(cut));
+    let Some(mut t) = store.find_task(&t.id) else { return };
+    let short = cut.get(..8).unwrap_or(cut);
+    match made.pack.and_then(|_| {
+        t.log(&format!("wsp: packet built again at {short}, the commit its tree is cut from: it named {named}"));
+        t.touch();
+        crate::packet_gen::write(store, &mut t, &made.section)
+    }) {
+        Ok(()) => {}
+        Err(why) => eprintln!("wsp: {}: its packet still names {named}, not {short}: {why}", t.id),
     }
 }
 
@@ -1355,6 +1399,47 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
         let printed = build(&t, &tree_root(&store, &t)).unwrap();
         assert_eq!(bytes as usize, printed.len(), "the size recorded is the size the agent is handed");
         assert!(printed.contains("pub fn a() {}") && printed.len() <= CAP);
+    }
+
+    /// wsp-1012: a row whose trunk is behind origin starts on a packet naming the
+    /// commit its tree was cut from, even one written before the spawn.
+    #[test]
+    fn a_row_behind_origin_starts_on_a_packet_naming_the_commit_its_tree_was_cut_from() {
+        let (env, store, repo) = world("behind", "Show the packet size", None);
+        // The builder names the commit it was asked to build at, as the real one does.
+        let builder = FakePack::with(&env.path(""), "\"src/a.rs\"");
+        let echo = "#!/bin/sh\ncat >/dev/null\nwhile [ $# -gt 0 ]; do case \"$1\" in --rev) rev=$2;; --depth) depth=$2;; esac; shift; done\n\
+                    if [ \"$depth\" = meta ]; then echo '{\"likely\":[\"src/a.rs\"]}'; else printf 'CONTEXT PACK  compound@%.8s  built\\n' \"$rev\"; fi\n";
+        std::fs::write(&builder.0, echo).unwrap();
+        let head = |d: &Path| crate::cmd_verify::git(d, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let named = || pack_commit(&store.find_task("pj-001").unwrap().section(SECTION).unwrap()).unwrap().to_string();
+        let commit = |d: &Path, file: &str| {
+            std::fs::write(d.join(file), "x\n").unwrap();
+            git(d, &["add", file]);
+            git(d, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", file]);
+        };
+        let (origin, other) = (env.path("origin.git"), env.path("other"));
+        git(&repo, &["clone", "--quiet", "--bare", ".", &origin.display().to_string()]);
+        git(&repo, &["remote", "add", "origin", &origin.display().to_string()]);
+        git(&repo, &["clone", "--quiet", &origin.display().to_string(), &other.display().to_string()]);
+        commit(&other, "theirs.txt");
+        git(&other, &["push", "--quiet", "origin", "HEAD"]);
+
+        spawn(&store, false, false).expect("a packet written before any tree");
+        let stale = head(&repo);
+        assert!(stale.starts_with(&named()), "{}", named());
+
+        let tree = PathBuf::from(crate::cmd_checkout::tree_for(&store, &repo.display().to_string(), "pj-001").unwrap());
+        let tree = util::expand(&tree.display().to_string());
+        assert_eq!(head(&tree), head(&other), "cut from origin's head");
+        spawn(&store, false, false).expect("a packet row");
+        assert!(head(&tree).starts_with(&named()), "still names {} (was cut at {stale})", named());
+
+        // Once the row has commits of its own the packet is left as it is.
+        let cut = named();
+        commit(&tree, "mine.txt");
+        spawn(&store, false, false).expect("a packet row");
+        assert_eq!(named(), cut);
     }
 
     #[test]

@@ -418,15 +418,19 @@ fn with_verify(text: String, likely: &[String], repo: &Path) -> String {
     }
 }
 
-/// Build the pack for a row from the project's trunk. `Err` says why there is none.
-pub fn build_pack(store: &Store, t: &Task, kind: Kind, depth: &str) -> Result<Pack, String> {
+/// Build the pack for a row at `at`, else at the project's trunk. `Err` says why
+/// there is none.
+pub fn build_pack(store: &Store, t: &Task, kind: Kind, depth: &str, at: Option<&str>) -> Result<Pack, String> {
     let bin = pack_bin()?;
     let project = t.project.clone().ok_or("the row has no project")?;
     let root = crate::resolve::Index::new(store.projects())
         .root_for(&project, &t.named_paths())
         .ok_or_else(|| format!("{project} has no root"))?;
     let repo = crate::cmd_verify::toplevel(&util::expand(&root)).ok_or_else(|| format!("{root} is not a repository"))?;
-    let rev = crate::cmd_checkout::trunk_tip(&root).ok_or("the trunk has no tip")?;
+    let rev = match at {
+        Some(at) => at.to_string(),
+        None => crate::cmd_checkout::trunk_tip(&root).ok_or("the trunk has no tip")?,
+    };
     let dir = store.state_file(&format!("packet/{project}"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (index, table) = (dir.join("index.tsv"), dir.join("precedent.tsv"));
@@ -480,14 +484,19 @@ pub struct Generated {
 
 /// The section for `t` read from the tree at `root`. Never writes.
 pub fn generate(store: &Store, t: &Task, root: &Path) -> Generated {
-    generate_led(store, t, root, "")
+    generate_led(store, t, root, "", None)
+}
+
+/// [`generate`], with the pack built at the commit `at` where one is given.
+pub fn generate_at(store: &Store, t: &Task, root: &Path, at: Option<&str>) -> Generated {
+    generate_led(store, t, root, "", at)
 }
 
 /// [`generate`], with the files `lead` names (a leg's order) inlined before the
 /// ones the pack expects.
-pub fn generate_led(store: &Store, t: &Task, root: &Path, lead: &str) -> Generated {
+pub fn generate_led(store: &Store, t: &Task, root: &Path, lead: &str, at: Option<&str>) -> Generated {
     let (kind, _) = kind_of(&t.title, &overview_of(t));
-    let mut pack = build_pack(store, t, kind, "full");
+    let mut pack = build_pack(store, t, kind, "full", at);
     let compose = |overview: &str, pack: Option<&Pack>| -> String {
         let mut s = format!("{}\n", as_words(overview));
         if let Some(p) = pack {
@@ -499,7 +508,7 @@ pub fn generate_led(store: &Store, t: &Task, root: &Path, lead: &str) -> Generat
     let mut text = compose(&overview, pack.as_ref().ok());
     // Over the cap with room for no file: the thin pack, then a cut overview.
     if text.len() + 200 > CAP {
-        if let Ok(p) = build_pack(store, t, kind, "thin") {
+        if let Ok(p) = build_pack(store, t, kind, "thin", at) {
             pack = Ok(p);
             text = compose(&overview, pack.as_ref().ok());
         }
@@ -625,7 +634,7 @@ pub fn leg_eligible(leg: &crate::legs::Leg) -> Result<Kind, String> {
 /// The section for one leg of `t`, read from the tree at `root`. Never writes.
 pub fn generate_leg(store: &Store, t: &Task, leg: &crate::legs::Leg, root: &Path) -> Generated {
     let all = crate::legs::legs(t);
-    generate_led(store, &leg_task(t, leg, &all), root, &leg.order)
+    generate_led(store, &leg_task(t, leg, &all), root, &leg.order, None)
 }
 
 /// Write a generated packet into the row. Returns what was written.
