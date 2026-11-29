@@ -69,7 +69,7 @@ fn sender_of(id: &AskId) -> Option<Principal> {
     }
 }
 
-const COMMANDS: usize = 38;
+const COMMANDS: usize = 40;
 
 /// Each command's place in the table below. Exhaustive, so a verb the
 /// contract gains does not compile here until the table has a line for it.
@@ -113,6 +113,8 @@ fn index(c: &Command) -> usize {
         Command::AskExpire { .. } => 35,
         Command::MandateSet { .. } => 36,
         Command::ShareMark { .. } => 37,
+        Command::KnowledgeRepoSet { .. } => 38,
+        Command::KnowledgeMoved { .. } => 39,
     }
 }
 
@@ -212,6 +214,17 @@ fn table() -> Vec<(Command, Option<String>)> {
         (
             Command::ShareMark { subject: Subject::Row(row()), on: true },
             Some("an agent may not mark a record shareable: only its person does".into()),
+        ),
+        (
+            Command::KnowledgeRepoSet {
+                scope: KnowledgeScope::Workspace(WorkspaceId::Shared(ws())),
+                root: "/k".into(),
+            },
+            Some(no_line("knowledge.repo.set")),
+        ),
+        (
+            Command::KnowledgeMoved { scope: KnowledgeScope::Org, head: "abc".into() },
+            Some(no_line("knowledge.moved")),
         ),
     ]
 }
