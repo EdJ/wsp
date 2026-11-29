@@ -63,8 +63,18 @@
 //! Another person's private workspace is on their machine and never reaches
 //! this one (d7), so it is not [`may_read`]'s question. An absent mandate is
 //! [`AgentMandate::empty`] (wsp-646), which turns no topic on.
+//!
+//! # Urgent (wsp-650)
+//!
+//! [`urgent_allowed`] decides whether a message marked urgent may interrupt
+//! the person: its sender listed in `urgent.from` (by principal, or by user
+//! as either their person or their agent), its kind in `urgent.kinds`, and
+//! fewer than `urgent.per_hour` of that sender's urgent messages allowed in
+//! the hour before. Anything else is downgraded to `when_active`, with a
+//! line for the sender that does not tell them what the list names.
 
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::result::Result;
 use wsp_store_contract::*;
 
@@ -355,4 +365,73 @@ fn principal(p: &Principal) -> String {
 /// A topic as the refusal's words name it (`working_on`).
 fn topic(t: ShareTopic) -> String {
     serde_json::to_value(t).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+// ── Urgent (wsp-650) ─────────────────────────────────────────────────────────
+//
+// "Urgent: delivered now, as a notification. Allowed only for senders and kinds
+// the receiver's mandate lists, and rate-limited per sender." The receiver's
+// wsp decides it when the message arrives, against the mandate it holds (d7).
+
+/// How long the per-sender limit ([`Urgent::per_hour`]) counts back.
+pub const URGENT_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// What [`urgent_allowed`] decides of a message marked [`Deliver::Urgent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrgentDecision {
+    /// It may interrupt the person now.
+    Allowed,
+    /// It is handed over as `when_active`, and `why` is the line its sender
+    /// is told: "not on Ed's urgent list" or "over Ed's limit for you this
+    /// hour", which says nothing of who or what the list names.
+    Downgraded { why: String },
+}
+
+/// Whether `sender`'s urgent message of `kind` may interrupt `mandate`'s
+/// person at `now`. `recent` is when each of that sender's earlier urgent
+/// messages to this person was allowed (the receiver's records, not memory);
+/// only those less than [`URGENT_WINDOW_MS`] before `now` count, so one
+/// allowed exactly an hour ago no longer does.
+///
+/// A sender is listed by principal ([`Sender::Principal`], that principal
+/// only) or by user ([`Sender::User`], as `person:<user>` or as
+/// `agent:<user>`, who speak with the same standing). A sender or kind not
+/// listed is "not on <person>'s urgent list", either way alike; a listed one
+/// with `per_hour` or more in the hour is "over <person>'s limit for you this
+/// hour". The empty mandate lists nobody, so it downgrades every message.
+pub fn urgent_allowed(mandate: &AgentMandate, sender: &Principal, kind: AskKind, recent: &[At], now: At) -> UrgentDecision {
+    let urgent = &mandate.urgent;
+    let person = display(&mandate.user);
+    if !listed(&urgent.from, sender) || !urgent.kinds.contains(&kind) {
+        return UrgentDecision::Downgraded { why: format!("not on {person}'s urgent list") };
+    }
+    let in_hour = recent.iter().filter(|t| t.0 <= now.0 && now.0 - t.0 < URGENT_WINDOW_MS).count();
+    if in_hour >= urgent.per_hour as usize {
+        return UrgentDecision::Downgraded { why: format!("over {person}'s limit for you this hour") };
+    }
+    UrgentDecision::Allowed
+}
+
+/// Whether `sender` is in `from`: by its own principal, or by its user where
+/// it is that user's person or agent.
+fn listed(from: &BTreeSet<Sender>, sender: &Principal) -> bool {
+    if from.contains(&Sender::Principal(sender.clone())) {
+        return true;
+    }
+    let user = match sender {
+        Principal::Person(u) => UserName(u.clone()),
+        Principal::Agent(u) => u.clone(),
+        _ => return false,
+    };
+    from.contains(&Sender::User(user))
+}
+
+/// A person's name as a downgrade's line says it: their user, its first
+/// letter upper case (`ed` is "Ed").
+fn display(user: &UserName) -> String {
+    let mut c = user.0.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }

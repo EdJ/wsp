@@ -3104,9 +3104,24 @@ pub fn hub_sender(m: &crate::addon::Incoming) -> wsp_store_contract::Principal {
 /// before (so it is only acknowledged), `Err` when no one seat here answers to
 /// its address now (the hub keeps it queued). A record [`note_listed`] kept
 /// is not told before: it is replaced by the told one.
+///
+/// A message marked urgent to this person's agent is decided first, once by
+/// the hub's id ([`urgent_on_arrival`], wsp-650): queued for the person at
+/// once, or kept as `when_active` with a note to its sender.
 pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::Hand) -> Result<bool, String> {
-    // Told already, or kept muted (wsp-988): a muted message is never told.
-    if told_here(store, &m.id) || received(store, &m.id).is_some_and(|r| is_muted(&r)) {
+    receive_at(store, m, hand, wsp_store_contract::At(crate::util::epoch_nanos() / 1_000_000))
+}
+
+/// [`receive`] at `now`, the clock the urgent limit counts back from.
+pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::Hand, now: wsp_store_contract::At) -> Result<bool, String> {
+    // Kept muted (wsp-988): a muted message is never told, nor its sender noted.
+    if received(store, &m.id).is_some_and(|r| is_muted(&r)) {
+        return Ok(false);
+    }
+    let decided = urgent_on_arrival(store, m, now);
+    let m = &decided;
+    // Told already: only acknowledged.
+    if told_here(store, &m.id) {
         return Ok(false);
     }
     if for_the_person(m) {
@@ -3130,6 +3145,9 @@ pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::H
         "order": order, "re": m.re, "text": m.text, "at": crate::util::epoch_secs(),
     });
     HubFacts::of_message(m).put(&mut record);
+    if let Some(u) = received(store, &m.id).and_then(|r| r.get(URGENT).cloned()) {
+        record[URGENT] = u;
+    }
     note_received(store, &m.id, record).map_err(|e| format!("the inbox was not written: {e}"))?;
     store.log_event(
         "agent-told",
@@ -3140,6 +3158,170 @@ pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::H
     );
     crate::store::log_line(store, &format!("told {}: from {who} through the hub ({}), {order}", n.what, m.id));
     Ok(true)
+}
+
+// ── Urgent on arrival (wsp-650) ─────────────────────────────────────────────
+//
+// The receiver's mandate stays on the receiver's machine (d7), so this wsp
+// decides whether a message marked urgent may interrupt its person, when the
+// message arrives. The decision is kept on the received record, under
+// [`URGENT`]: `{"allowed", "why", "sender", "at", "queued", "noted"}`, `at` in
+// milliseconds and `sender` whom the limit counts ([`urgent_sender`]). Kept there, a second arrival of the same id reads it rather
+// than deciding again, and the per-sender count of the hour is read back from
+// the records, so a restart forgets nothing.
+
+/// The key of a received record the urgent decision is kept under.
+pub const URGENT: &str = "urgent";
+
+/// The agent's line on an urgent message it queued for its person at once.
+pub const URGENT_WHY: &str = "urgent from a listed sender";
+
+/// Whom the per-sender limit counts `p` as: a person and their agent speak
+/// with the same standing, so both are `user:<user>`; any other principal is
+/// itself.
+fn urgent_sender(p: &wsp_store_contract::Principal) -> String {
+    match p {
+        wsp_store_contract::Principal::Person(u) => format!("user:{}", u.trim()),
+        wsp_store_contract::Principal::Agent(u) => format!("user:{}", u.0.trim()),
+        other => wsp_api::principal::text(other),
+    }
+}
+
+/// When each urgent message `sender` ([`urgent_sender`]) sent and this wsp
+/// allowed, as kept on the received records: what the limit counts.
+fn urgent_allowed_at(store: &Store, sender: &str) -> Vec<wsp_store_contract::At> {
+    inbox(store)
+        .values()
+        .filter_map(|r| r.get(URGENT))
+        .filter(|u| u["allowed"].as_bool() == Some(true) && u["sender"].as_str() == Some(sender))
+        .filter_map(|u| u["at"].as_u64().map(wsp_store_contract::At))
+        .collect()
+}
+
+/// Write `f` onto the urgent decision of received record `id`.
+fn note_urgent(store: &Store, id: &str, f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
+    let wrote = store.locked(|| {
+        let mut all = inbox(store);
+        if let Some(u) = all.get_mut(id).and_then(|r| r.get_mut(URGENT)).and_then(|u| u.as_object_mut()) {
+            f(u);
+        }
+        write_box(store, HubBox::Received, all)
+    });
+    if let Err(e) = wrote {
+        crate::store::log_line(store, &format!("the urgent decision on {id} was not written: {e}"));
+    }
+}
+
+/// Decide `m` once, when it is marked [`Deliver::Urgent`](wsp_store_contract::Deliver::Urgent)
+/// and is to this person's agent (`agent:<user>`, `user` the one this spoke
+/// is), against the person's mandate (`wsp_machines::mandate::urgent_allowed`);
+/// any other message is `m` as it came. The decision is kept on its received
+/// record (a record kept as [`note_listed`] keeps one, where none is yet), and
+/// a later arrival of the same id reads it.
+///
+/// Allowed: this wsp moves it to `queued` for the person at once, as the
+/// person's login, with [`URGENT_WHY`]; `m` comes back at that leg.
+/// Downgraded: `m` comes back as `when_active`, never dropped or refused, and
+/// its sender is sent one note `re` it from `agent:<user>`, whose words are
+/// the decision's line. A queue or a note the hub did not take is tried again
+/// at the next arrival; neither is done twice.
+pub fn urgent_on_arrival(store: &Store, m: &crate::addon::Incoming, now: wsp_store_contract::At) -> crate::addon::Incoming {
+    use wsp_machines::mandate::{urgent_allowed, UrgentDecision};
+    use wsp_store_contract::{Deliver, Leg, UserName};
+    let mut out = m.clone();
+    let to_the_agent = matches!(crate::address::parse(&m.to), Some(crate::address::Address::Agent(u)) if u.trim() == m.user.trim());
+    if m.deliver != Deliver::Urgent || !to_the_agent {
+        return out;
+    }
+    let sender = urgent_sender(&hub_stamp(m));
+    let decided = store.locked(|| -> std::io::Result<serde_json::Value> {
+        let mut all = inbox(store);
+        if let Some(u) = all.get(&m.id).and_then(|r| r.get(URGENT)) {
+            return Ok(u.clone());
+        }
+        let mandate = crate::agent_mandate::mandate(store, &UserName(m.user.trim().to_string()));
+        let recent = urgent_allowed_at(store, &sender);
+        let (allowed, why) = match urgent_allowed(&mandate, &hub_stamp(m), m.kind, &recent, now) {
+            UrgentDecision::Allowed => (true, None),
+            UrgentDecision::Downgraded { why } => (false, Some(why)),
+        };
+        let u = serde_json::json!({
+            "allowed": allowed, "why": why, "sender": sender, "at": now.0, "queued": false, "noted": false,
+        });
+        let record = all.entry(m.id.clone()).or_insert_with(|| {
+            let mut r = serde_json::json!({
+                "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user,
+                "text": m.text, "re": m.re, "listed": true, "at": crate::util::epoch_secs(),
+            });
+            HubFacts::of_message(m).put(&mut r);
+            r
+        });
+        if let Some(o) = record.as_object_mut() {
+            o.insert(URGENT.into(), u.clone());
+            if !allowed {
+                o.insert("deliver".into(), serde_json::to_value(Deliver::WhenActive).unwrap_or_default());
+            }
+        }
+        write_box(store, HubBox::Received, all)?;
+        let said = match &why {
+            None => "allowed: queued for the person".to_string(),
+            Some(why) => format!("downgraded to when active: {why}"),
+        };
+        crate::store::log_line(store, &format!("{} marked urgent by {sender}: {said}", m.id));
+        Ok(u)
+    });
+    let u = match decided {
+        Ok(u) => u,
+        Err(e) => {
+            // Not kept, so not decided: handed over as when_active, never as urgent.
+            crate::store::log_line(store, &format!("{} marked urgent was not decided, the inbox was not written ({e}): kept as when active", m.id));
+            out.deliver = Deliver::WhenActive;
+            return out;
+        }
+    };
+    let flag = |k: &str| u[k].as_bool() == Some(true);
+    if flag("allowed") {
+        if flag("queued") {
+            return match received(store, &m.id) {
+                Some(r) => {
+                    let f = HubFacts::of(&r);
+                    crate::addon::Incoming { leg: f.leg, why: f.why, answered_by: f.answered_by.or(out.answered_by.clone()), ..out }
+                }
+                None => out,
+            };
+        }
+        match crate::addon::get().leg(store, &m.id, Leg::Queued, Some(URGENT_WHY)) {
+            Ok(q) => {
+                if let Err(e) = note_leg(store, &q) {
+                    crate::store::log_line(store, &format!("{} is queued for its person on the hub, and the record of it here was not written: {e}", m.id));
+                }
+                note_urgent(store, &m.id, |u| {
+                    u.insert("queued".into(), serde_json::json!(true));
+                });
+                crate::store::log_line(store, &format!("{} queued for its person at once: {URGENT_WHY}", m.id));
+                out.leg = q.leg;
+                out.why = q.why.or_else(|| Some(URGENT_WHY.into()));
+                out.answered_by = q.answered_by.or(out.answered_by);
+            }
+            Err(why) => crate::store::log_line(store, &format!("{} is urgent from a listed sender and was not queued for its person: {why} — tried again when it comes again", m.id)),
+        }
+        return out;
+    }
+    out.deliver = Deliver::WhenActive;
+    if flag("noted") {
+        return out;
+    }
+    let why = u["why"].as_str().unwrap_or_default().to_string();
+    let user = m.user.trim();
+    let mut note = crate::addon::Outgoing::tell(reply_address(m), format!("agent:{user}"), None, why.clone(), Some(m.id.clone()));
+    note.as_agent = true;
+    match send_hub(store, &note.to.clone(), &note) {
+        Ok(_) => note_urgent(store, &m.id, |u| {
+            u.insert("noted".into(), serde_json::json!(true));
+        }),
+        Err(e) => crate::store::log_line(store, &format!("{}'s sender was not told it is not urgent ({why}): {e} — tried again when it comes again", m.id)),
+    }
+    out
 }
 
 /// How the pass below moves a message on the hub: its id and the agent's line
@@ -6762,6 +6944,121 @@ mod agent_guard_tests {
         assert_eq!(d, (1, 200), "a new start's cost is all new");
         let (d, _) = crate::repair::usage_delta("cpd-a2", &burn(3, 50, 1), &kept);
         assert_eq!(d, (0, 0), "a new pane is first seen");
+    }
+
+    // ── Urgent on arrival (wsp-650) ──
+
+    /// An urgent ask to Ed's agent from `by` (Jesper's side), hub id `id`.
+    fn urgent(id: &str, by: Principal) -> Incoming {
+        Incoming {
+            id: id.into(),
+            to: "agent:ed".into(),
+            user: "ed".into(),
+            from_user: "jesper".into(),
+            from: "person:jesper".into(),
+            seat: None,
+            text: "the build is on fire".into(),
+            re: None,
+            by: Some(by),
+            kind: AskKind::Ask,
+            deliver: Deliver::Urgent,
+            leg: Leg::Delivered,
+            answered_by: None,
+            why: None,
+        }
+    }
+
+    /// Ed's mandate lets Jesper (by user) interrupt him with an ask, `per_hour` an hour.
+    fn ed_lists_jesper(store: &Store, per_hour: u32) {
+        let mut m = wsp_store_contract::AgentMandate::empty(UserName("ed".into()));
+        m.urgent = wsp_store_contract::Urgent {
+            from: [wsp_store_contract::Sender::User(UserName("jesper".into()))].into(),
+            kinds: [AskKind::Ask].into(),
+            per_hour,
+        };
+        let seen = crate::agent_mandate::mandate(store, &UserName("ed".into())).rev;
+        crate::agent_mandate::set(store, &UserName("ed".into()), &person("ed"), m, seen).unwrap();
+    }
+
+    fn no_seat(_: &wsp_store_contract::SeatId, _: &str, _: &Principal, _: &str) -> Result<String, String> {
+        Err("not handed".into())
+    }
+
+    const T0: wsp_store_contract::At = wsp_store_contract::At(1_800_000_000_000);
+
+    fn arrive(store: &Store, m: &Incoming, now: wsp_store_contract::At) {
+        // No agent seat answers in a test: the decision is made either way, before the hand.
+        let _ = receive_at(store, m, &no_seat, now);
+    }
+
+    #[test]
+    fn an_allowed_urgent_message_is_queued_for_the_person_at_once_and_only_once() {
+        let (_env, store) = crate::testkit::isolated_store("urgent-allowed");
+        ed_lists_jesper(&store, 3);
+        let hub = Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        arrive(&store, &urgent("h-u1", agent("jesper")), T0);
+        assert_eq!(*hub.legs.lock().unwrap(), vec![("h-u1".to_string(), Leg::Queued, Some(URGENT_WHY.to_string()))]);
+        assert!(hub.sent.lock().unwrap().is_empty(), "no note to a listed sender");
+        let rec = received(&store, "h-u1").expect("kept");
+        let f = HubFacts::of(&rec);
+        assert_eq!((f.leg, f.deliver, f.why.as_deref()), (Leg::Queued, Deliver::Urgent, Some(URGENT_WHY)), "{rec}");
+        assert_eq!((rec[URGENT]["allowed"].as_bool(), rec[URGENT]["queued"].as_bool()), (Some(true), Some(true)), "{rec}");
+        assert!(waits_on_reading(&rec), "in the person's Needs you");
+        assert_eq!(crate::attention::needs_you(&store).len(), 1);
+
+        // It comes again (no seat took it): decided already, not queued twice.
+        arrive(&store, &urgent("h-u1", agent("jesper")), T0);
+        assert_eq!(hub.legs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_downgraded_urgent_message_stays_when_active_and_its_sender_is_noted_once() {
+        let (_env, store) = crate::testkit::isolated_store("urgent-downgraded");
+        // The empty mandate lists nobody.
+        let hub = Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        let m = urgent("h-u2", person("jesper"));
+        arrive(&store, &m, T0);
+        arrive(&store, &m, T0);
+        assert!(hub.legs.lock().unwrap().is_empty(), "never queued");
+        let notes = hub.sent.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "one note under two arrivals: {notes:?}");
+        let n = &notes[0];
+        assert_eq!(
+            (n.to.as_str(), n.from.as_str(), n.text.as_str(), n.re.as_deref(), n.as_agent, n.kind, n.deliver),
+            ("primary:jesper", "agent:ed", "not on Ed's urgent list", Some("h-u2"), true, AskKind::Tell, Deliver::WhenActive)
+        );
+        let rec = received(&store, "h-u2").expect("kept, not dropped");
+        let f = HubFacts::of(&rec);
+        assert_eq!((f.deliver, f.leg), (Deliver::WhenActive, Leg::Delivered), "{rec}");
+        assert_eq!((rec[URGENT]["allowed"].as_bool(), rec[URGENT]["noted"].as_bool()), (Some(false), Some(true)), "{rec}");
+        assert_eq!(sent(&store, "h-r1").expect("the note is in the sent box")["re"], "h-u2");
+    }
+
+    #[test]
+    fn the_hours_urgent_count_is_read_from_the_records_and_survives_a_restart() {
+        let (_env, store) = crate::testkit::isolated_store("urgent-restart");
+        ed_lists_jesper(&store, 1);
+        let hub = Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        arrive(&store, &urgent("h-a", agent("jesper")), T0);
+        assert_eq!(received(&store, "h-a").unwrap()[URGENT]["allowed"], true);
+
+        // A restart: a new handle on the same state, nothing carried in memory.
+        let again = Store::at(store.root.clone(), store.state.clone());
+        drop(store);
+        arrive(&again, &urgent("h-b", agent("jesper")), wsp_store_contract::At(T0.0 + 60_000));
+        let b = received(&again, "h-b").unwrap();
+        assert_eq!((b[URGENT]["allowed"].as_bool(), b[URGENT]["why"].as_str()), (Some(false), Some("over Ed's limit for you this hour")), "{b}");
+        assert_eq!(HubFacts::of(&b).deliver, Deliver::WhenActive);
+        assert_eq!(hub.sent.lock().unwrap().last().map(|n| n.text.clone()).as_deref(), Some("over Ed's limit for you this hour"));
+        // Jesper as himself is the same sender as his agent: over too.
+        arrive(&again, &urgent("h-p", person("jesper")), wsp_store_contract::At(T0.0 + 120_000));
+        assert_eq!(received(&again, "h-p").unwrap()[URGENT]["allowed"], false);
+        // An hour after the first, Jesper's count is spent again.
+        arrive(&again, &urgent("h-c", person("jesper")), wsp_store_contract::At(T0.0 + 3_600_000));
+        assert_eq!(received(&again, "h-c").unwrap()[URGENT]["allowed"], true, "h-a has left the hour");
     }
 
     /// Standalone the day's count is this machine's, and a new UTC day starts it at 0.
