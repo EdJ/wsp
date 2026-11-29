@@ -894,6 +894,7 @@ dependencies = [
  "wsp-client",
  "wsp-host",
  "wsp-host-api",
+ "wsp-machines",
  "wsp-manager",
  "wsp-objects",
  "wsp-server",

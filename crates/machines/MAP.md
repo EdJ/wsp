@@ -4,12 +4,19 @@ The state core's machines (`docs/state-core.md` section 3), each a pure `Domain`
 contract's types: section 6's crate. Depends on `wsp-store-contract` and `serde_json` (an event's payload), nothing
 else, and does no IO and reads no clock (`tests/layering.rs`). The hub's identity machine and its tokens left with
 the old in-tree hub: they are the hub's, in its own repository. Step 2 brings the orders machine (wsp-118); seats,
-rows and lists come with steps 3 and 4. Nothing outside this crate names it yet: wsp-server composes `Orders` with
-its `Mirror` at group 3 (wsp-121).
+rows and lists come with steps 3 and 4. wsp-server composes `Orders` with its `Mirror` (wsp-121); wsp-engine's
+`agent_mandate` calls `mandate::decide` (wsp-654).
 
 ## Holds
 
 - `src/lib.rs` — the modules, and the re-exports `Orders`, `ATTEMPTS`
+- `src/mandate.rs` — the agent mandate's own guards (wsp-654): `mandate::decide(held, workspace_of, cmd, by)` for
+  `mandate.set` (only `person:<user>`, for their own; a `seen` that is not the held `rev` is `conflict { current }`;
+  the next `rev` minted by `next_rev`) and `share.mark` (only that person, on a row or note of the private
+  workspace; a shared record `invalid` with why, an absent one `not_found`), and `mandate::owns`. Pure functions,
+  not a `Domain`: the mandate lives on its person's wsp, in no `State`, so the held mandate and the workspace
+  lookup are handed in (wsp-engine's `agent_mandate` keeps them). wsp-647 adds the agent's rule here
+- `tests/mandate.rs` — what each verb drafts, and every refusal in one table, each exact and drafting nothing
 - `src/orders.rs` — `Orders`, 3.1's machine: `Orders::owns(&Command)` (the seven `order.*` verbs, so a server
   routes them), `decide` with the table in its module docs, and `evolve`, which folds the `order.*` events and
   `lease.taken`/`lease.released` (`order.deliver`'s guard reads the lease). `ATTEMPTS` (3), the counted refusals

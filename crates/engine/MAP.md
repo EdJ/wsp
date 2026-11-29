@@ -2,7 +2,7 @@
 
 The engine, the phase 2 cut (`docs/components.md` §5, wsp-440; the seats left for `wsp-seats` at wsp-441, the hub's
 spoke side for `wsp-spoke`). Depends on `wsp-base`, `wsp-store`, `wsp-wire`, `wsp-trees` and the state core's crates
-(`wsp-store-contract`, `wsp-api`, `wsp-client`, `wsp-server`, `wsp-view`, `wsp-objects`, `wsp-host-api`). The root
+(`wsp-store-contract`, `wsp-api`, `wsp-client`, `wsp-server`, `wsp-machines`, `wsp-view`, `wsp-objects`, `wsp-host-api`). The root
 re-exports each module at its old path (`crate::cycle`, `crate::cmd_task`, …), so no caller changed.
 
 ## Holds
@@ -12,6 +12,9 @@ The `engine` row of the layering map, 80 modules: the run (`worklist`, `cycle`, 
 `cmd_worklist`, `cmd_message`, `cmd_submit`, …), orders, `fold`, `mirror`, `deliver`, the import door (`door`), the
 shared-work add-on interface (`addon`), which the add-on fills (it is in `wsp-spoke`, which depends on this crate and
 is never named here), `room` (cycle and waits use `room::Gate`), `watch_levels`, `sent`, `claims`, `prose`, `disk`.
+`agent_mandate` (wsp-654) keeps the person's agent mandate and share marks in the state file `agent_mandate.json`
+(never synced), writes only what `wsp_machines::mandate::decide` drafts, and records each accepted `mandate.set` and
+`share.marked` with its principal and time (`said`).
 
 ## Does not hold
 

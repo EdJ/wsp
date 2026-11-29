@@ -19,6 +19,8 @@ wsp-host-api = { path = "../host-api" }
 wsp-store-contract = { path = "../store-contract" }
 wsp-objects = { path = "../objects" }
 wsp-server = { path = "../server" }
+# The agent mandate's guards (wsp-654): `agent_mandate` writes only what `wsp_machines::mandate::decide` drafts.
+wsp-machines = { path = "../machines" }
 wsp-api = { path = "../api" }
 wsp-client = { path = "../client" }
 wsp-view = { path = "../view" }

@@ -7,7 +7,12 @@
 //! Step 2 brings the orders machine ([`orders::Orders`], 3.1). The seats, rows
 //! and lists machines come with steps 3 and 4. The hub's identity machine and
 //! its tokens are the hub's own, in its own repository.
+//!
+//! [`mandate`] holds the agent's mandate's own guards (wsp-654): pure
+//! functions rather than a `Domain`, since the mandate lives on its person's
+//! wsp and in no `State`.
 
+pub mod mandate;
 pub mod orders;
 
 pub use orders::{Orders, ATTEMPTS};

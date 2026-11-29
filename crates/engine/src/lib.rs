@@ -19,6 +19,7 @@ pub mod testkit {
 }
 
 pub mod addon;
+pub mod agent_mandate;
 pub mod address;
 pub mod affected;
 pub mod after;
