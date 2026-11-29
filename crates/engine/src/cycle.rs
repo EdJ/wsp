@@ -1648,6 +1648,7 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
         // row's silence (wsp-524).
         name_silent(store, &w);
         escalate_the_blocked(store, &w, at, &pos);
+        raise_the_governors_stop_on_a_block(store, &w, at, &pos, seats);
     }
 
     // 3a. And the one `wsp-164`'s gate cannot reach: **a barrier that already
@@ -2417,6 +2418,75 @@ fn escalate_the_blocked(store: &Store, w: &Worklist, at: usize, pos: &worklist::
              It is waiting on: {question} — `wsp decide {} \"…\"` (the run reopens the row), an answer to that (`wsp tell {}`) or `wsp reopen {} \"what is owed\"` is what unblocks it. If you cannot answer it, do not end your turn on it: `wsp ask {} --person \"needs the person: <why>\"` hands it on.{}",
             t.id, util::truncate(&t.title, 60), w.id, t.id, t.id, t.id, t.id, cut_line(&w.id, &t.id)
         ));
+    }
+}
+
+/// What the run writes on a block once the governor's turn ended on it with no
+/// decide since.
+const GOVERNOR_STOPPED: &str = "wsp: the governor's turn ended on this block with no decide";
+
+/// **A governor that ends its turn on a block without answering it hands it on**
+/// (`wsp-842`). `compounding-890` sat blocked 73 min: the governor was told,
+/// looked, wrote "it needs you" on its own screen and stopped, and nobody else
+/// heard. A member blocked and escalated (so the governor was told), its
+/// governor's seat stopped since that tell, and no decision on the row since the
+/// block: the block goes to the person as an ask carrying the governor's last
+/// words. Once per block.
+fn raise_the_governors_stop_on_a_block(store: &Store, w: &Worklist, at: usize, pos: &worklist::Position, seats: &dyn Seats) {
+    use crate::message::{self, About, Kind, Message, Party, Waiting};
+    let governors = store.governors();
+    let Some(seat) = governing_scope(store, w).and_then(|s| crate::governors::seat_of_scope(&s, &governors)) else { return };
+    let Some(end) = seats.turn_end(&seat.pane) else { return };
+    for s in &pos.members {
+        let Some(t) = store.find_task(&s.id) else { continue };
+        if blocked_since(&t).is_none() || answer_since_block(&t).is_some() {
+            continue;
+        }
+        let log = t.section("Log").unwrap_or_default().to_string();
+        let lines: Vec<&str> = log.lines().collect();
+        let blocked_at = lines.iter().rposition(|l| l.contains(" blocked:")).unwrap_or(0);
+        let since = &lines[blocked_at..];
+        if since.iter().any(|l| l.contains(GOVERNOR_STOPPED)) {
+            continue;
+        }
+        // The governor was told this block, and its turn ended after the tell.
+        let told_at = since
+            .iter()
+            .find(|l| l.contains(ESCALATED))
+            .and_then(|l| l.trim().strip_prefix("- ")?.split_once(' ').map(|(stamp, _)| util::epoch_of(stamp)));
+        if !told_at.is_some_and(|t0| t0 > 0 && end.at >= t0) {
+            continue;
+        }
+        let id = s.id.clone();
+        let wrote = store.locked(|| {
+            let Some(mut t) = store.find_task(&id) else { return false };
+            if t.section("Log").is_some_and(|l| l.lines().rev().take_while(|x| !x.contains(" blocked:")).any(|x| x.contains(GOVERNOR_STOPPED))) {
+                return false;
+            }
+            t.log(&format!("{GOVERNOR_STOPPED} — raised to the person"));
+            t.touch();
+            store.save_task(&t).is_ok()
+        });
+        if !wrote {
+            continue;
+        }
+        let question = t.blocked_question().unwrap_or_else(|| "a decision is owed".to_string());
+        let said = match &end.words {
+            Some(words) => format!("\"{}\"", words.text),
+            None => "(no text in its last turn)".to_string(),
+        };
+        let text = format!(
+            "{id} is blocked on: {question}. The {} governor ended its turn on it with no `wsp decide {id}` since; its last words: {said}. \
+             Needs the person: `wsp decide {id} \"…\"` answers it (the run reopens the row).",
+            w.id
+        );
+        log_line(store, &format!("{} group {at}: {id}: the governor's turn ended on its block with no decide — raised to the person", w.id));
+        let q = Message::question(Party::wsp(), Kind::Note, &text, Waiting::new(&seat.pane, &id))
+            .about(About::Task(id.clone()))
+            .for_the_person();
+        if let Err(e) = message::raise(store, &q) {
+            log_line(store, &format!("{} group {at}: {id}'s block could not be raised to the person: {e}", w.id));
+        }
     }
 }
 
@@ -10671,6 +10741,70 @@ fn only_a_working_screen_is_ever_overruled() {
         step(&store, &w, &Blind);
         assert_eq!(flags_on(&store, "m-1").len(), 1, "once per block");
         assert!(drained(&TOLD).is_empty());
+    }
+
+    /// A seat double whose governor (any seat) last ended its turn at `.0`, on `.1`.
+    struct GovernorStopped(i64, &'static str);
+
+    impl Seats for GovernorStopped {
+        fn state(&self, _seat: &str) -> Option<State> {
+            None
+        }
+        fn turn_end(&self, _seat: &str) -> Option<crate::waiting::TurnEnd> {
+            Some(crate::waiting::TurnEnd { at: self.0, words: crate::waiting::last_words(self.1), denied: false })
+        }
+    }
+
+    /// `wsp-842` (compounding-890): a blocked member's governor is told, looks,
+    /// and ends its turn on "it needs you" with no decide. The block goes to the
+    /// person with the governor's last words, once; a governor that decides
+    /// instead reopens the row and raises nothing.
+    #[test]
+    fn a_governor_that_ends_its_turn_on_a_block_with_no_decide_hands_it_to_the_person_once() {
+        let (_env, store) = scratch("governor-stops-on-block");
+        task(&store, "m-1", Status::Blocked);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        seated(&store, "run", "w1");
+        let mut t = store.find_task("m-1").unwrap();
+        t.body = format!("## Log\n- {} blocked: which check?\n", util::iso_at(util::epoch_secs() - 25 * 60));
+        store.save_task(&t).unwrap();
+        let _ = drained(&TOLD);
+        // The tell goes to the governor; its seat has not stopped since.
+        step(&store, &w, &GovernorStopped(util::epoch_secs() - 3600, "⏺ Looked at it."));
+        let raised = |store: &Store| flags_on(store, "m-1").into_iter().filter(|m| m.text.contains("governor ended its turn")).count();
+        assert_eq!(raised(&store), 0, "an old stop is not the governor's answer to this tell");
+        // It stops on its own screen, deciding nothing.
+        let stop = GovernorStopped(util::epoch_secs() + 1, "⏺ It needs you: no verb edits the row's checks.");
+        step(&store, &w, &stop);
+        let text = flags_on(&store, "m-1").into_iter().map(|m| m.text).find(|t| t.contains("governor ended its turn")).expect("raised");
+        assert!(text.contains("It needs you: no verb edits") && text.contains("wsp decide m-1"), "{text}");
+        assert!(store.find_task("m-1").unwrap().section("Log").unwrap().contains(GOVERNOR_STOPPED));
+        step(&store, &w, &stop);
+        assert_eq!(raised(&store), 1, "once per block");
+    }
+
+    /// The other half: the governor answers with `wsp decide`, the run reopens
+    /// the row, and its stop raises nothing.
+    #[test]
+    fn a_governor_that_decides_on_a_block_reopens_the_member_and_is_not_raised() {
+        let (_env, store) = scratch("governor-decides-on-block");
+        task(&store, "m-1", Status::Blocked);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        seated(&store, "run", "w1");
+        let mut t = store.find_task("m-1").unwrap();
+        t.body = format!("## Log\n- {} blocked: which check?\n", util::iso_at(util::epoch_secs() - 25 * 60));
+        store.save_task(&t).unwrap();
+        let _ = drained(&TOLD);
+        step(&store, &w, &Blind);
+        assert!(!drained(&TOLD).is_empty(), "the governor is told the block");
+        let mut t = store.find_task("m-1").unwrap();
+        crate::decisions::decide_task(&mut t, "submit again with the corrected check lines", &[]);
+        store.save_task(&t).unwrap();
+        step(&store, &w, &GovernorStopped(util::epoch_secs() + 1, "⏺ Decided."));
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(t.status(), Status::Doing, "decide reopens the row");
+        assert!(!t.section("Log").unwrap().contains(GOVERNOR_STOPPED));
+        assert!(flags_on(&store, "m-1").iter().all(|m| !m.text.contains("governor ended its turn")), "nothing raised");
     }
 
     /// `wsp-635` (react-pass-7-plan, 2026-11-14): a member blocked, its seat
