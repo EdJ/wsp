@@ -1392,6 +1392,11 @@ fn yours_reading(store: &Store, project: Option<&str>, index: &crate::resolve::I
             .filter(|(m, _)| project.is_none() || yours_scope(store, m, project, index))
             .map(|(m, closed)| wsp_view::flag::Closed { item: item_of(store, &m), closed })
             .collect(),
+        // What the person's agent handed over through the hub (wsp-880).
+        messages: match project {
+            None => crate::attention::needs_you(store),
+            Some(_) => Vec::new(),
+        },
     }
 }
 
@@ -1600,10 +1605,7 @@ pub fn yours(store: &Store, args: &Args) -> i32 {
 
     if args.json() {
         let state = crate::mirror::state_of(store, crate::mirror::LOCAL);
-        let mut v = wsp_view::asks::yours(&state, util::epoch_secs(), project.as_deref());
-        if let Some(o) = v.as_object_mut() {
-            o.insert("messages".into(), json!(handed));
-        }
+        let v = wsp_view::asks::yours(&state, util::epoch_secs(), project.as_deref());
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return 0;
     }
@@ -6201,6 +6203,20 @@ mod hub_record_tests {
         assert_eq!((act["verb"].as_str(), act["args"][0].as_str(), act["buttons"][0]["label"].as_str()), (Some("reply"), Some("h-q"), Some("Reply")), "{act}");
         assert_eq!(ask_of(asks.clone(), "hub:h-d").fields.get("for"), None);
         assert_eq!(ask_of(asks, "hub-sent:h-s").fields.get("for"), None);
+
+        // `yours --json`'s `messages`, drawn from State and from the daemon's reading.
+        let drawn = |project| {
+            let mut state = wsp_store_contract::State::default();
+            for e in crate::mirror::read_attention(&store) {
+                if let wsp_store_contract::Entity::Ask(a) = e {
+                    state.asks.insert(a.id.clone(), a);
+                }
+            }
+            wsp_view::asks::yours(&state, util::epoch_secs(), project)["messages"].clone()
+        };
+        assert_eq!(drawn(None), serde_json::json!(n));
+        assert_eq!(drawn(Some("alpha")), serde_json::json!([]), "no project's");
+        assert_eq!(wsp_view::flag::yours_json(&flags_reading(&store))["messages"], serde_json::json!(n));
 
         // Shown: still his to answer, and the agent's line is kept.
         note_listed(&store, HubBox::Received, &to_ed("h-q", Leg::Shown, None)).unwrap();

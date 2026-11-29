@@ -726,7 +726,8 @@ pub const HUB_RECORD: &str = "hub_record";
 /// `fields`: `box`, `hub_id`, `address` (the address it was sent to), `at`,
 /// `why`, and the record under [`HUB_RECORD`]. One received here that its
 /// agent handed to its person (queued or shown) is to `person:<user>` and
-/// carries `for` and the Needs you fields ([`crate::attention::needs_you_fields`]).
+/// carries `for`, the Needs you fields ([`crate::attention::needs_you_fields`])
+/// and its `yours --json` entry ([`wsp_view::asks::key::HANDED`]).
 pub fn hub_asks(
     received: &serde_json::Map<String, serde_json::Value>,
     sent: &serde_json::Map<String, serde_json::Value>,
@@ -773,6 +774,7 @@ pub fn hub_asks(
             for (k, val) in crate::attention::needs_you_fields(&entry) {
                 put(&mut f, k, &val);
             }
+            put(&mut f, wsp_view::asks::key::HANDED, &entry.to_string());
         }
         f.insert(HUB_RECORD.into(), v.to_string());
         // A reply names a message the other box holds: one received here

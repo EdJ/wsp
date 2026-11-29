@@ -811,7 +811,9 @@ pub fn help_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> O
 
 /// The test that holds the `--json` projections to `tests/fixtures/view/`.
 pub const VIEW_TEST_FILE: &str = "tests/view_golden.rs";
-pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden";
+/// The test that holds `wsp-view` over `State` to the same bytes (`wsp-1050`).
+pub const VIEW_STATE_FILE: &str = "tests/view_state.rs";
+pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden --test view_state";
 
 /// The paths that can move what [`VIEW_TEST_FILE`] records. Coarse on purpose:
 /// whole source directories, not the files that read for a projection. A list
@@ -831,6 +833,7 @@ pub const VIEW_GLOBS: &[&str] = &[
     "tests/fixtures/view/**",
     "tests/view_seed/**",
     VIEW_TEST_FILE,
+    VIEW_STATE_FILE,
 ];
 
 /// The one source left out (`wsp-1047`): most rows of the engine touch it. It
@@ -838,9 +841,9 @@ pub const VIEW_GLOBS: &[&str] = &[
 /// their bytes is not caught by this rule.
 pub const VIEW_UNWATCHED: &str = "crates/engine/src/cmd_task.rs";
 
-/// The view snapshot test, when a path the landing changed is under
+/// The two view snapshot tests, when a path the landing changed is under
 /// [`VIEW_GLOBS`], other than [`VIEW_UNWATCHED`], and the repository keeps the
-/// test (`wsp-1047`). Two rows added a `--json` key and landed with the recorded
+/// first (`wsp-1047`). Two rows added a `--json` key and landed with the recorded
 /// bytes stale: their checks ran their own modules' tests, and nothing ran this
 /// one until an install's full verify.
 ///
@@ -5946,7 +5949,7 @@ exit 101
             plan(&store, &t, &tg, Some(sha)).steps.into_iter().map(|s| s.command).collect::<Vec<_>>()
         };
         let mut at = kept;
-        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/after.rs", true), ("crates/engine/src/history.rs", true), ("crates/seats/src/cmd_machine.rs", true), ("crates/store/src/model.rs", true), ("crates/trees/src/throttle.rs", true), ("tests/fixtures/view/yours.json", true), ("docs/notes.md", false), ("crates/engine/src/cmd_task.rs", false)] {
+        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/after.rs", true), ("crates/engine/src/history.rs", true), ("crates/seats/src/cmd_machine.rs", true), ("crates/store/src/model.rs", true), ("crates/trees/src/throttle.rs", true), ("tests/fixtures/view/yours.json", true), (VIEW_STATE_FILE, true), ("docs/notes.md", false), ("crates/engine/src/cmd_task.rs", false)] {
             let sha = commit_files(&repo, &[(path, "// changed\n")]);
             let steps = commands(&at, &sha);
             assert_eq!(steps.iter().any(|c| c == VIEW_COMMAND), runs, "{path}: {steps:?}");
