@@ -6899,6 +6899,7 @@ exit 101
         assert_eq!(set_by(&store, &env, &Setter::Person, "pj-001", raised, Some("budget")), 0);
 
         assert!(store.messages_shared().is_empty(), "no tell");
+        crate::cycle::tests::MEMBER_TOLD.with(|t| assert!(t.borrow().is_empty(), "the seat was told: {:?}", t.borrow()));
         let t = store.find_task("pj-001").unwrap();
         assert_eq!(t.status(), Status::Doing);
         assert_eq!(task_steps(&t)[0].limit, Duration::from_secs(180), "the next run reads it off the row");
