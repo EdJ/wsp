@@ -2,6 +2,11 @@
 //! EdJ/wsp#6). Nobody runs a verb for a reviewer's merge, so the daemon's pass
 //! fetches the remote's trunk and reads the row's ready commit against it, and
 //! writes the landing `wsp land` would have written.
+//!
+//! The reviewer is told once for a group, not once for a row (`wsp-1013`):
+//! when every member holds, one ask for the person names the PRs to merge
+//! ([`ask_to_merge`]). The member's order says to open its PR before then
+//! ([`member_order`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +18,8 @@ use wsp_base::calls::Command;
 
 use crate::cmd_checkout::{candidates, member_tree, open_pr_json, trunk, trunk_branch};
 use crate::lands::MERGED;
-use crate::model::{project_of, Task, Worklist};
+use crate::message::{self, About, Kind, Message, Party, Waiting};
+use crate::model::{project_of, Status, Task, Worklist};
 use crate::repair::LANDED;
 use crate::store::Store;
 use crate::util;
@@ -39,6 +45,105 @@ pub fn land_merged(store: &Store, w: &Worklist, at: usize, pos: &Position) {
         let Some(ready) = crate::repair::ready(&t) else { continue };
         land_one(store, w, at, &t, &ready);
     }
+}
+
+/// How a merge ask opens, which is what it is known again by.
+const ASK: &str = "Merge the PRs of group ";
+
+/// A by-merge member's work order, with what the merge ask needs of it.
+pub fn member_order(store: &Store, task: &str, order: String) -> String {
+    if !crate::lands::by_merge(store, task) {
+        return order;
+    }
+    format!(
+        "{order} This row lands by merge: before you submit, push your branch and open its PR; \
+         after a send-back, push again before you submit again. Never merge it yourself."
+    )
+}
+
+/// Once every member of group `at` holds, one ask for the person naming each
+/// by-merge row and its PR.
+///
+/// No second ask while one is open, whatever was sent back and held again
+/// since. A closed one still covers the commits it named, unless wsp lapsed it
+/// (a parked list). An open one is lapsed once every row it is about is merged.
+pub fn ask_to_merge(store: &Store, w: &Worklist, at: usize, pos: &Position) {
+    let rows: Vec<_> = pos.members.iter().filter(|s| crate::lands::by_merge(store, &s.id)).collect();
+    if rows.is_empty() {
+        return;
+    }
+    let ours = |m: &Message| {
+        m.from == Party::wsp()
+            && matches!(&m.about, About::Group { scope, group } if *scope == w.id && *group == at)
+            && m.text.starts_with(ASK)
+    };
+    let asked: Vec<Message> = store.messages().into_values().filter(|m| ours(m)).collect();
+    if rows.iter().all(|s| s.finished()) {
+        for m in asked.iter().filter(|m| m.is_open()) {
+            let _ = message::lapse(store, &m.id, &Party::lapsed(), "the group's PRs are merged");
+        }
+        return;
+    }
+    if asked.iter().any(Message::is_open) {
+        return;
+    }
+    let tasks = store.tasks_shared();
+    let holds = pos.members.iter().all(|s| {
+        s.finished() && !s.owes_a_verifier()
+            || crate::cycle::verified(&tasks, &s.id) && store.find_task(&s.id).is_some_and(|t| t.status() == Status::Review)
+    });
+    if !holds {
+        return;
+    }
+    // Each waiting row, and the words its line of the ask starts with.
+    let waiting: Vec<(Task, String, String)> = rows
+        .iter()
+        .filter_map(|s| {
+            let t = store.find_task(&s.id)?;
+            let ready = crate::repair::ready(&t)?;
+            let key = format!("- {} at {}:", t.id, ready.chars().take(12).collect::<String>());
+            Some((t, ready, key))
+        })
+        .collect();
+    let covered = |key: &str| {
+        asked.iter().any(|m| !m.closing().is_some_and(|h| h.by.is_lapsed()) && m.text.contains(key))
+    };
+    if waiting.iter().all(|(_, _, key)| covered(key)) {
+        return;
+    }
+    let mut text = format!(
+        "{ASK}{at} of the {} run: every row holds, and wsp lands each when its merge is on the remote's trunk.",
+        w.id
+    );
+    for (t, ready, key) in &waiting {
+        let pr = pr_url(store, t, ready).unwrap_or_else(|| "no open PR was found: push the branch and open one".into());
+        text.push_str(&format!("\n{key} {pr}"));
+    }
+    let q = Message::question(Party::wsp(), Kind::Note, &text, Waiting::new("", &w.id))
+        .about(About::Group { scope: w.id.clone(), group: at })
+        .for_the_person();
+    // Looked again under the lock: two steps may have come this far.
+    let raised = store.locked(|| {
+        if store.messages().values().any(|m| ours(m) && m.is_open()) {
+            return false;
+        }
+        message::raise(store, &q).is_ok()
+    });
+    if raised {
+        crate::cmd_message::asked_of_the_person(store, &q, &w.id);
+    }
+}
+
+/// The row's open PR: the one its holding pass read, else asked of `gh` now.
+fn pr_url(store: &Store, t: &Task, ready: &str) -> Option<String> {
+    let read = crate::verification::passes(t).pop().and_then(|p| p.from).filter(|f| f.starts_with("http"));
+    read.or_else(|| {
+        let b = base(store, t, ready)?;
+        let dir = member_tree(store, &t.id).unwrap_or_else(|| b.repo.clone());
+        let branch = run(&dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).filter(|x| *x != b.on).unwrap_or_else(|| t.id.clone());
+        let pr = open_pr_json(store, &t.id, &dir, &branch, "url")?;
+        pr.get("url")?.as_str().filter(|u| u.starts_with("http")).map(str::to_string)
+    })
 }
 
 /// What the remote's trunk holds of a row.
@@ -389,6 +494,89 @@ mod tests {
             let head = git(&self.repo, &["rev-parse", "master"]);
             assert_eq!(head, git(&self.reviewer, &["rev-parse", "master"]), "the local trunk follows");
         }
+    }
+
+    /// The row's newest verdict, as `wsp verified` leaves it.
+    fn verdict(store: &Store, id: &str, state: crate::verification::State, pr: Option<&str>) {
+        let mut t = store.find_task(id).unwrap();
+        let mut own = crate::verification::passes(&t);
+        let mut pass = crate::verification::Pass::opened(crate::repair::ready(&t), None);
+        pass.state = state;
+        pass.from = pr.map(str::to_string);
+        own.push(pass);
+        crate::verification::write(&mut t, &own);
+        store.save_task(&t).unwrap();
+    }
+
+    /// `wsp-1013`: one ask for the group, after the last hold.
+    #[test]
+    fn a_group_of_two_is_asked_about_once_when_both_hold() {
+        use crate::verification::State;
+        let f = fix("ask", true, &["work"], "m-1");
+        let mut t = Task::new("m-2", "m-2");
+        t.project = Some("p".into());
+        t.set_status(Status::Review);
+        t.log(&format!("{} {} on m-2", crate::repair::READY, f.ready));
+        f.store.save_task(&t).unwrap();
+        let mut list = f.list.clone();
+        list.set_groups(&[Group { members: vec!["m-1".into(), "m-2".into()], agent: "claude".into(), ..Group::default() }]);
+        f.store.save_worklist(&list).unwrap();
+        let step = || {
+            crate::cycle::step(&f.store, &list, &crate::cycle::tests::Blind);
+        };
+        let asks = || f.store.messages().into_values().filter(|m| m.text.starts_with(ASK)).collect::<Vec<_>>();
+        let (one, two) = ("https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2");
+
+        verdict(&f.store, "m-1", State::Holds, Some(one));
+        step();
+        assert!(asks().is_empty(), "one of two holds: {:?}", asks());
+
+        verdict(&f.store, "m-2", State::Holds, Some(two));
+        step();
+        step();
+        let said = asks();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let q = &said[0];
+        assert!(q.for_person && q.is_open(), "{q:?}");
+        assert!(q.text.contains("- m-1 at ") && q.text.contains(one) && q.text.contains("- m-2 at ") && q.text.contains(two), "{}", q.text);
+
+        // Sent back and held again while it is open.
+        verdict(&f.store, "m-2", State::Blocks, None);
+        step();
+        verdict(&f.store, "m-2", State::Holds, None);
+        step();
+        assert_eq!(asks().len(), 1, "no second while the first is open");
+        assert!(asks()[0].is_open(), "and the first stands");
+
+        // Answered, and nothing new to merge: not asked again.
+        message::lapse(&f.store, &q.id, &Party::wsp(), "seen").unwrap();
+        step();
+        assert_eq!(asks().len(), 1, "the closed ask covers these commits");
+
+        // A new commit that holds is asked about, and a row with no PR says so.
+        let mut t = f.store.find_task("m-2").unwrap();
+        t.log(&format!("{} 0123456789abcdef on m-2", crate::repair::READY));
+        f.store.save_task(&t).unwrap();
+        verdict(&f.store, "m-2", State::Holds, None);
+        step();
+        let open: Vec<_> = asks().into_iter().filter(Message::is_open).collect();
+        assert_eq!(open.len(), 1);
+        assert!(open[0].text.contains("- m-2 at 0123456789ab: no open PR was found"), "{}", open[0].text);
+    }
+
+    #[test]
+    fn a_by_merge_members_order_says_to_push_and_open_the_pr() {
+        let f = fix("order", true, &["work"], "m-1");
+        let order = crate::packet::order("m-1", crate::cmd_checkout::Flow::of(true));
+        let said = member_order(&f.store, "m-1", order.clone());
+        assert!(said.starts_with(&order), "{said}");
+        assert!(said.contains("push your branch and open its PR") && said.contains("push again"), "{said}");
+        assert!(said.is_ascii() && !said.contains('\n'), "{said}");
+
+        let mut p = f.store.project("p").unwrap();
+        p.lands.clear();
+        f.store.save_project(&p).unwrap();
+        assert_eq!(member_order(&f.store, "m-1", order.clone()), order);
     }
 
     #[test]

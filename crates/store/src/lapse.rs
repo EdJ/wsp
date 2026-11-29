@@ -173,8 +173,9 @@ pub fn standing_notice(list: &str, text: &str) -> Message {
 /// Whether `m` is a [`standing_notice`]: [`list_moved`] leaves it, and nothing
 /// reads it as the list waiting or held.
 pub fn is_standing_notice(m: &Message) -> bool {
-    let Some(list) = m.about.scope() else { return false };
-    m.from == Party::wsp() && m.waiting.as_ref().is_some_and(|w| w.pane.is_empty() && w.task == list)
+    // About the list itself: what wsp asks about a group of it is an ask.
+    let About::Scope(list) = &m.about else { return false };
+    m.from == Party::wsp() && m.waiting.as_ref().is_some_and(|w| w.pane.is_empty() && w.task == *list)
 }
 
 /// The reason every seat-shaped ending gives.

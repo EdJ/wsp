@@ -1403,6 +1403,11 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
         return started;
     }
 
+    // By merge, the person is asked once for the whole group (`wsp-1013`).
+    if all && !barrier_only {
+        crate::by_merge::ask_to_merge(store, &w, at, &pos);
+    }
+
     // 2a. And one that is reviewed and *not* landed gets nothing, which the
     // log has to say: tokenhub-003 went to review with its commit still on
     // its branch, this started nothing and wrote nothing, and its governor

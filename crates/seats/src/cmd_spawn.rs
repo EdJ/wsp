@@ -3515,6 +3515,13 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
             (None, Some(p)) => Some(handover(p, Handover::of_seat(p), route(how, laid))),
             (None, None) => None,
         };
+        // A by-merge member opens its own PR (`wsp-1013`): the seat that
+        // submits the row, so no verifier, check, piece or earlier leg.
+        let submits = !verifying && checking.is_none() && piece_rec.is_none() && (leg_name.is_none() || leg_last);
+        let order = match &work.task {
+            Some(t) if submits => order.map(|o| crate::by_merge::member_order(store, t, o)),
+            _ => order,
+        };
         // Only for a kind that takes it that way. Handing it to a kind that is
         // told instead would put the whole work order on a command line where
         // nothing reads it and every byte of it is visible in `ps`.

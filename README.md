@@ -1745,6 +1745,8 @@ wsp verified wsp-148 --blocks --from verdict.md   # back to doing, verdict owed,
 
 - `wsp land` refuses and names the open PR, or the branch to open one from. A `holds` verdict lands nothing, and the idle-seat repair leaves the row alone.
 - The notice says the row is `waiting for the PR to merge` and orders no land.
+- The member's order says to push its branch and open its PR before it submits, and to push again after a send-back.
+- Once every member of a run's group holds, you get one ask (`wsp yours`) listing each by-merge row and its PR URL, or saying it has none. No second is raised while it is open, and wsp closes it once those rows are merged.
 - A verifier reads the head of the row's PR (found by `gh`, else the remote branch of the same name, else the ready commit), compared against the remote's trunk. The branch is not rebased on the local trunk. A new push to the PR opens no new pass until the row is ready again.
 - The daemon fetches the remote's trunk and records the landing once the ready commit's work is there: merged, rebased or squashed, from any branch. The local trunk is fast-forwarded when that is clean, and otherwise left, with the reason in the message. A squash is matched by patch, so one whose content was changed while merging is not recognised.
 
