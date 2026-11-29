@@ -176,7 +176,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     let mut fixed_tests = 0i64;
     let mut group_starts: Vec<(i64, i64)> = Vec::new();
     let passes = passes_of(store, &w.id);
-    // Group 1 has no pass before it: its window opens at the list's start.
+    // A group with no pass before it opens at the list's start.
     let started = crate::timeline::start_in(&crate::timeline::list_events(store, &["worklist-go"]), &w.id);
     // The stretches a person parked the whole list: every second in one is
     // `parked` in the wall buckets and in no other (`compounding-464`).
@@ -201,7 +201,8 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         // it out of the members and put it back once per group (`wsp-390`).
         let mut shared: Option<crate::timeline::RowFigures> = None;
         let (mut gstart, mut glast, mut gend) = (0i64, 0i64, 0i64);
-        let open = if gi == 0 { started } else { passes.get(&(gi as u64)).copied() };
+        let passed = (gi > 0).then(|| passes.get(&(gi as u64)).copied()).flatten();
+        let open = crate::timeline::window_open(&groups, gi + 1, passed, started);
         for m in &g.members {
             let mut f = figures(m);
             // A member that started before its window opened is read from the
@@ -374,8 +375,9 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     // The buckets tile the windows from the first group's open to the last
     // pass, which runs past the last member's verdict where a pass is given
     // late (a manual group's, by a person). The list's wall is that stretch:
-    // `wall_seconds` here and in the buckets is one figure, first spawn (the
-    // list's start, where one is recorded) to the last pass; `last_verdict_wall_seconds` is the stretch to the last verdict.
+    // `wall_seconds` here and in the buckets is one figure, the list's start
+    // (the first spawn, where none is recorded) to the last pass;
+    // `last_verdict_wall_seconds` is the stretch to the last verdict.
     // A window with no buckets is still in the wall, as seconds in no bucket.
     let reach = {
         let spans = walls.iter().flatten().map(|g| (g.open, g.close)).chain(unbuilt.iter().filter_map(|(_, open, pass)| window_seconds(*open, *pass).and(open.zip(*pass))));
@@ -436,8 +438,8 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             "barrier_scope": "groups[].barrier_scope: the barrier's run scoped to what the group touched (wsp-431) — scoped or full and why, the targets it ran, shared paths that widened it, its seconds against the last full run's, and net_red: scoped barriers a red full run stood behind, which is what scoping let through",
             "governor_wall": "groups[].governor_wall: between a group's barrier pass and the next group's first and last member start (wsp-398) — the seconds to each, the cycle-log line saying why a member waited (held_by), and the governor's turns, model and tool seconds and idle in each window, with the turns that only looked (a watch, a listing) and the model seconds they held, which is what a governor that skips a turn when nothing needs judgement would give back. Totals are over the windows to the last start: governor_wall_windows is how many there were and governor_wall_windows_unread how many had no governor transcript read; the governor_* sums are over the windows read, and null (not measured, never 0) where none was. A window is null where no group follows or no pass is found; the governor figures are null where its transcript is not found; its transcript is the one the seat's burn.json names, for each pane `governor-set` seated, clipped to the stretch it held the slot; burn.json holds only a seat's latest session and goes when the seat stops, and then the session ids the ledger (spent.jsonl) banked at each stop are read, so the figures are a floor",
             "standing_seats": "totals.standing_seats (wsp-066): each governor and barrier check seat — what a seat costs while it waits on the run — with its group, seated seconds (a governor's: the stretches it held the slot; a check's: its transcript's first stamp, else the check's opening, to its stop), turns and cost as the cost block reads them, and memory: its resident memory over its seated time from the daemon's samples (seat-memory.json, one per minute): MB-minutes, mean and peak MB, the seconds and number of samples; a check seat opened with no check to go on and ended (wsp-089) is one too, with \"orphaned\": true, its seconds from its opening to its ending and no turns. Any figure not read is null and not 0 — seconds or turns where the seat was never read (counted in unmeasured_seats), memory where the seat was never sampled (it ran before the daemon sampled, or on a machine it does not). governor_seconds, check_seconds and their mb_minutes are the sums over the seats read, null where none was",
-            "wall_buckets": "totals.wall_buckets and groups[].wall_buckets (wsp-470): every second of the list's wall in one bucket, by what the run as a whole was doing at that second — working (some member's seat in a model call or a tool, or one of its legs running, or a check or a verifier running; legs_running_seconds is the part of working where only legs were — a member whose legs run has no call of its own then, and wsp-218 stopped calling that its seat idle), waiting (nobody working, some member started and not moving: blocked from the moment it blocks, an unclaimed or slow start, a named gap, a seat idle), serialised (nobody started, a member behind the cap or an `after`), barrier_run (the barrier's runs and the hand-off or daemon tick before a step; a longer stretch with no run and no seat in it is waiting, under what the log says held it or 'nothing the logs name', wsp-852), check_seat (less any stretch the list stood held inside it, from worklist-held, or from the check seat's stop where the seat that wrote the hold stayed open past it, to the go or resume that took it back: that is a person's step, waiting, named 'the barrier waits: held for a person's step — barrier <n> of <list> …' with the hold's reason, wsp-090), between_groups (a pass to the group's first start, where the run starts the group; a manual group's is a person's wait for a hand to start it, so it is waiting, named 'waiting for a hand to start'), parked (a person parked the whole list, worklist-parked to worklist-resumed: every second inside it is parked and in no other bucket, the barrier's wait and its run included, so barrier_run is the run and its own waits and never a park; parked_by names who, when and why; wall_without_parked_seconds is the wall less it, the working wall a retro attributes). A group's window runs from the previous group's pass to its own (the first group's from the list's start, the worklist-go that says started, or from its first member's start where none is recorded), so they tile the wall: a member that started before its window opened (a row cut from the previous group and started again) is read from the pass on, and attributed_seconds equals wall_seconds. between_attempts_seconds (totals, and per member) is the stretch between a row's attempts (compounding-217): a row released and started again is two seats, each with its own spawn → release or review span, and what lay between them is named for what it was — the row parked or waiting to be restarted (with the row it waited on when its `after` names one), or reviewed, sent back and reopened (rework; the row's attempt is booked in rework.attempts), or, from where a decision in force on the row says it holds for the person (to the next seat) or a question its seat put to the person stood unanswered (to the answer), a person's step and not rework, named 'the row waits for a person's step — <the decision or the question>' (wsp-311) — and is neither the seat finishing nor the seat idle, nor in idle_seconds. gap_seconds and idle_seconds above are member-seconds read per row, kept beside it: a stall inside a seat is not a gap there. seat_idle_seconds and seat_idle_by_reason (wsp-559), beside waiting_by in each group's wall_buckets and in the totals: the waiting that was a seat idle, split by what the row's log says it waited on from the moment it was written — sent back (the verdict given, the tell not delivered or delivered, the verdict with the governor), reopened, a rebase refused, a hand-off to another row, owed to another (an after), a block, waiting on the governor's or a person's answer to a question it asked (named with the question's id, from the question to its answer), the seat's own shells, the check and the verifier's hand-off, the verdict read — and 'none recorded' where no line precedes the second; where the seat's calls were not timed, 'no call timing: …' says why in its place (no transcript found for the seat, its tokens the cost table's, or a transcript with no timestamps on its calls, wsp-313)",
-            "notes": "notes: what the figures say of themselves (wsp-857) — where more than 1 % of the list's wall is in no bucket (totals.wall_buckets.unattributed_seconds), a line saying how much and that the buckets and waits do not add up to the wall. A group that ran and whose wall buckets cannot be built (wsp-919) has a line with its window; where both ends are recorded the window is in the wall and in groups[].wall_seconds, counted in unattributed_seconds and named in totals.wall_buckets.unbuilt_groups and unbuilt_seconds, so attributed_seconds is then less than wall_seconds. A member's phases are read from its group window's start (the previous group's pass; for the first group the list's start), as the buckets read it, so a row spawned or given legs days before its window books those days to no gap of this one",
+            "wall_buckets": "totals.wall_buckets and groups[].wall_buckets (wsp-470): every second of the list's wall in one bucket, by what the run as a whole was doing at that second — working (some member's seat in a model call or a tool, or one of its legs running, or a check or a verifier running; legs_running_seconds is the part of working where only legs were — a member whose legs run has no call of its own then, and wsp-218 stopped calling that its seat idle), waiting (nobody working, some member started and not moving: blocked from the moment it blocks, an unclaimed or slow start, a named gap, a seat idle), serialised (nobody started, a member behind the cap or an `after`), barrier_run (the barrier's runs and the hand-off or daemon tick before a step; a longer stretch with no run and no seat in it is waiting, under what the log says held it or 'nothing the logs name', wsp-852), check_seat (less any stretch the list stood held inside it, from worklist-held, or from the check seat's stop where the seat that wrote the hold stayed open past it, to the go or resume that took it back: that is a person's step, waiting, named 'the barrier waits: held for a person's step — barrier <n> of <list> …' with the hold's reason, wsp-090), between_groups (a pass to the group's first start, where the run starts the group; a manual group's is a person's wait for a hand to start it, so it is waiting, named 'waiting for a hand to start'), parked (a person parked the whole list, worklist-parked to worklist-resumed: every second inside it is parked and in no other bucket, the barrier's wait and its run included, so barrier_run is the run and its own waits and never a park; parked_by names who, when and why; wall_without_parked_seconds is the wall less it, the working wall a retro attributes). A group's window runs from the previous group's pass to its own (the first group's, and that of a group behind one finished when the list started, from the list's start, the worklist-go that says started, or from its first member's start where none is recorded), so they tile the wall: a member that started before its window opened (a row cut from the previous group and started again, or worked on before the list's go) is read from the window's opening on, what it did before it is outside the wall, and attributed_seconds equals wall_seconds. between_attempts_seconds (totals, and per member) is the stretch between a row's attempts (compounding-217): a row released and started again is two seats, each with its own spawn → release or review span, and what lay between them is named for what it was — the row parked or waiting to be restarted (with the row it waited on when its `after` names one), or reviewed, sent back and reopened (rework; the row's attempt is booked in rework.attempts), or, from where a decision in force on the row says it holds for the person (to the next seat) or a question its seat put to the person stood unanswered (to the answer), a person's step and not rework, named 'the row waits for a person's step — <the decision or the question>' (wsp-311) — and is neither the seat finishing nor the seat idle, nor in idle_seconds. gap_seconds and idle_seconds above are member-seconds read per row, kept beside it: a stall inside a seat is not a gap there. seat_idle_seconds and seat_idle_by_reason (wsp-559), beside waiting_by in each group's wall_buckets and in the totals: the waiting that was a seat idle, split by what the row's log says it waited on from the moment it was written — sent back (the verdict given, the tell not delivered or delivered, the verdict with the governor), reopened, a rebase refused, a hand-off to another row, owed to another (an after), a block, waiting on the governor's or a person's answer to a question it asked (named with the question's id, from the question to its answer), the seat's own shells, the check and the verifier's hand-off, the verdict read — and 'none recorded' where no line precedes the second; where the seat's calls were not timed, 'no call timing: …' says why in its place (no transcript found for the seat, its tokens the cost table's, or a transcript with no timestamps on its calls, wsp-313)",
+            "notes": "notes: what the figures say of themselves (wsp-857) — where more than 1 % of the list's wall is in no bucket (totals.wall_buckets.unattributed_seconds), a line saying how much and that the buckets and waits do not add up to the wall. A group that ran and whose wall buckets cannot be built (wsp-919) has a line with its window; where both ends are recorded the window is in the wall and in groups[].wall_seconds, counted in unattributed_seconds and named in totals.wall_buckets.unbuilt_groups and unbuilt_seconds, so attributed_seconds is then less than wall_seconds. A member's phases are read from its group window's start (the previous group's pass; the list's start for the first group and for one behind a group finished by then), as the buckets read it, so a row spawned or given legs days before its window books those days to no gap of this one",
             "time": "per member row, spawn to verdict (wall, gaps); the seat's model and tool time are its own transcript calls inside those phases, legs only where run-leg timings exist",
         },
         "totals": {
@@ -501,7 +503,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     v["totals"]["still_running"] = json!(still_running);
     v["totals"]["cut_at"] = if still_running { json!(util::now_iso()) } else { Value::Null };
     v["totals"]["still_running_note"] = if still_running {
-        json!("the list has no pass for its last started group, so its wall runs from the first spawn to the cut (cut_at), not to a last pass; the stretch after the last record is booked as waiting, named 'still running'. A retro row on the list it reads is one of its rows and counts in the wall.")
+        json!("the list has no pass for its last started group, so its wall runs from the list's start (the first spawn, where none is recorded) to the cut (cut_at), not to a last pass; the stretch after the last record is booked as waiting, named 'still running'. A retro row on the list it reads is one of its rows and counts in the wall.")
     } else {
         Value::Null
     };
@@ -528,7 +530,7 @@ fn unbuilt_note(group: usize, open: Option<i64>, pass: Option<i64>) -> String {
 }
 
 /// The note effort.json carries where more than 1 % of the list's wall is in
-/// no bucket (`wsp-857`): the wall is the first spawn to the last pass and the
+/// no bucket (`wsp-857`): the wall is the list's start to the last pass and the
 /// buckets tile the group windows, so a gap between them is a member's span
 /// read outside every window, and the figures are not to be read as whole.
 fn unattributed_note(wb: &Value) -> Option<String> {
@@ -536,7 +538,7 @@ fn unattributed_note(wb: &Value) -> Option<String> {
     let (wall, un) = (wb["wall_seconds"].as_i64().unwrap_or(0), wb["unattributed_seconds"].as_i64().unwrap_or(0) - wb["unbuilt_seconds"].as_i64().unwrap_or(0));
     (wall > 0 && un * 100 > wall).then(|| {
         format!(
-            "unattributed: {un} s of the {wall} s wall ({:.1} %) is in no bucket — the wall runs from the first spawn to the last pass and the buckets tile the group windows, so a member's span lies outside every window; the buckets and waits do not add up to the wall",
+            "unattributed: {un} s of the {wall} s wall ({:.1} %) is in no bucket — the wall runs from the list's start to the last pass and the buckets tile the group windows, so a member's span lies outside every window; the buckets and waits do not add up to the wall",
             un as f64 * 100.0 / wall as f64
         )
     })
@@ -959,8 +961,8 @@ pub fn effort_html(v: &Value) -> String {
     b.push_str(&table(
         &["figure", "value"],
         &[
-            vec!["wall (first spawn to last pass)".into(), hms(n(t, "wall_seconds") as i64)],
-            vec!["of it, first spawn to last verdict".into(), hms(n(t, "last_verdict_wall_seconds") as i64)],
+            vec!["wall (list start to last pass)".into(), hms(n(t, "wall_seconds") as i64)],
+            vec!["of it, list start to last verdict".into(), hms(n(t, "last_verdict_wall_seconds") as i64)],
             vec!["model time".into(), hms(n(t, "model_seconds") as i64)],
             vec!["tool time".into(), format!("{} ({})", hms(n(t, "tool_seconds_total") as i64), if tool_kinds.is_empty() { "none read".into() } else { tool_kinds.join(", ") })],
             vec!["idle (wall under neither model nor tool, per row)".into(), hms(n(t, "idle_seconds") as i64)],
@@ -1056,7 +1058,7 @@ pub fn effort_html(v: &Value) -> String {
             })
             .collect();
         if !rows.is_empty() {
-            b.push_str("<p>By group (a group's window runs from the previous pass to its own):</p>");
+            b.push_str("<p>By group (group 1's window opens at the list's start, each later one at the previous group's pass, or at the list's start behind a group finished by then; each closes at its own pass. Where no start is recorded it is the first spawn. Work on a row before its window opens is outside it):</p>");
             b.push_str(&table(&["group", "window", "working", "waiting", "serialised", "barrier run", "check seat", "between", "parked"], &rows));
         }
     }
@@ -2331,7 +2333,7 @@ mod tests {
         assert_eq!(wait["seconds"], 2220);
         assert!(b["named"].as_array().unwrap().iter().any(|x| x["group"] == 2 && x["seconds"] == 2220 && x["what"].as_str().unwrap().contains("manual group")), "{b}");
         let html = effort_html(&v);
-        assert!(html.contains("first spawn to last pass") && html.contains("42m"), "the report prints the one wall");
+        assert!(html.contains("list start to last pass") && html.contains("42m"), "the report prints the one wall");
     }
 
     #[test]
@@ -2511,6 +2513,43 @@ mod tests {
         holds_to_its_windows(&v, [1100, 1200]);
         let gap = v["waits"].as_array().unwrap().iter().find(|w| w["cause"].as_str().unwrap().starts_with(crate::timeline::PARKED_CAUSE)).unwrap_or_else(|| panic!("{v}"));
         assert_eq!(gap["seconds"], 90, "from the list's start to the next spawn: {v}");
+    }
+
+    /// `wsp-953`: group 1 was finished when the list started, so nobody passes
+    /// it and group 2 has no previous pass: its window opens at the list's
+    /// start, not at r-1's spawn days before.
+    #[test]
+    fn a_group_behind_one_finished_when_the_list_started_opens_at_the_lists_start() {
+        use crate::timeline::RowFigures;
+        use crate::wallbuckets::{Class, Span};
+        let (_e, store, _w) = list("donefirst", &["r-0"]);
+        store.save_task(&Task::new("r-1", "r-1")).unwrap();
+        assert_eq!(run(&store, &["add", "donefirst", "r-1"], &[]), 0);
+        let mut r0 = store.find_task("r-0").unwrap();
+        r0.status_raw = crate::model::Status::Done.as_str().into();
+        store.save_task(&r0).unwrap();
+        assert_eq!(run(&store, &["go", "donefirst"], &[]), 0);
+        let w = store.worklist("donefirst").unwrap();
+        assert!(w.groups()[0].verdict.ends_with(crate::worklist::FINISHED_AT_START), "{:?}", w.groups()[0]);
+        let (t0, s): (i64, i64) = (1_000_000_000, 1_000_400_000);
+        let ev = |t: i64, passed: Value, started: bool| json!({ "ts": util::iso_at(t), "kind": "worklist-go", "data": { "id": "donefirst", "passed": passed, "started": started } }).to_string();
+        std::fs::write(store.state_file("events.jsonl"), [ev(s, Value::Null, true), ev(s + 1200, json!(2), false)].join("\n") + "\n").unwrap();
+        assert_eq!(crate::timeline::gather(&store, "r-1").window, Some(s));
+        let r1 = crate::timeline::shapes::figures(&crate::timeline::shapes::spawned_ahead("r-1", t0, Some(s)));
+        let fig = |id: &str| match id {
+            "r-0" => RowFigures {
+                start: t0 + 10,
+                end: t0 + 300,
+                wall: 290,
+                spans: vec![Span { start: t0 + 10, end: t0 + 300, class: Class::Seat }],
+                active: vec![(t0 + 10, t0 + 300)],
+                measured: true,
+                ..Default::default()
+            },
+            _ => r1.clone(),
+        };
+        let v = effort_with(&store, &w, None, &fig);
+        holds_to_its_windows(&v, [0, 1200]);
     }
 
     /// `wsp-857`: effort.json says so where more than 1 % of the wall is in no

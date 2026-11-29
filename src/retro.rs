@@ -213,7 +213,7 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
     let f = Figures::of(effort);
     o.push_str(&format!("# Retro · {} · {}\n\n", w.id, w.title));
     if f.cut_at.is_some() {
-        o.push_str(&format!("You are the retro seat of `{}`, a list still running: {} rows, {} of wall. The list has no pass yet, so the wall is partial — from the first spawn to the cut, not to a last pass — and a retro row on the list counts in it. Read where the wall went so far, name the causes, and file what is worth filing. Nothing here is a task to implement.\n\n", w.id, f.rows, f.wall_words()));
+        o.push_str(&format!("You are the retro seat of `{}`, a list still running: {} rows, {} of wall. The list has no pass yet, so the wall is partial — from the list's start (the first spawn where none is recorded) to the cut, not to a last pass; each group's window opens at the previous group's pass, group 1's at the list's start — and a retro row on the list counts in it. Read where the wall went so far, name the causes, and file what is worth filing. Nothing here is a task to implement.\n\n", w.id, f.rows, f.wall_words()));
     } else {
         o.push_str(&format!("You are the retro seat of `{}`, a cleared list: {} rows, {} of wall. Read where the wall went, name the causes, and file what is worth filing. Nothing here is a task to implement.\n\n", w.id, f.rows, f.wall_words()));
     }

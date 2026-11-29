@@ -118,8 +118,9 @@ pub(crate) struct Inputs {
     /// Where the row's log says an attempt at a leg was ended with the leg not
     /// done: a reset by hand, or a spawn that failed (`wsp-902`).
     pub leg_marks: Vec<LegMark>,
-    /// Where the row's group window opens: the previous group's pass, off its
-    /// `worklist-go`; for the first group, the list's start ([`start_in`]).
+    /// Where the row's group window opens ([`window_open`]): the previous
+    /// group's pass, off its `worklist-go`; for the first group, and one behind
+    /// a group finished at the list's start, that start ([`start_in`]).
     /// `None` where neither is recorded: it opens at the first start. What the row did, or waited, before it is the previous
     /// window's, and its phases are read from here on (`wsp-857`: read-api's
     /// wsp-373 first spawned days before its window, and the days were booked
@@ -231,6 +232,15 @@ fn passes_in(events: &[(i64, String, Value)], list: &str) -> Vec<(usize, i64)> {
 /// alike (`wsp-934`).
 pub(crate) fn start_in(events: &[(i64, String, Value)], list: &str) -> Option<i64> {
     events.iter().filter(|(_, k, d)| k == "worklist-go" && d["id"].as_str() == Some(list) && d["started"] == true).map(|(t, _, _)| *t).min()
+}
+
+/// Where group `n`'s window (from 1) opens: the previous group's pass. The
+/// first group, and one behind a group finished when the list started
+/// ([`crate::worklist::FINISHED_AT_START`]), has no such pass and opens at the
+/// list's start (`wsp-953`).
+pub(crate) fn window_open(groups: &[crate::model::Group], n: usize, passed: Option<i64>, started: Option<i64>) -> Option<i64> {
+    let at_start = n == 1 || n.checked_sub(2).and_then(|g| groups.get(g)).is_some_and(|g| g.verdict.ends_with(crate::worklist::FINISHED_AT_START));
+    passed.or(started.filter(|_| at_start))
 }
 
 /// The holds of `list` in an event log's lines, in order, `(start, end, why)`:
@@ -1737,9 +1747,10 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         i.parks = parks_of(&ev, l, util::epoch_secs());
         i.holds = holds_of(&ev, l, util::epoch_secs());
         i.passes = passes_in(&ev, l);
-        i.window = group.as_ref().and_then(|(_, n, _)| match n {
-            1 => start_in(&ev, l),
-            _ => i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min(),
+        let groups = store.worklist(l).map(|w| w.groups()).unwrap_or_default();
+        i.window = group.as_ref().and_then(|(_, n, _)| {
+            let passed = i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min();
+            window_open(&groups, *n, passed, start_in(&ev, l))
         });
         // Read only inside a hold ([`seat_stop`]). A check's stop is its own
         // session's: its seat id is handed out again (`wsp-932`).

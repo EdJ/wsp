@@ -5410,7 +5410,7 @@ fn go_with(
         true => {
             for g in groups.iter_mut().take(already) {
                 if g.verdict.trim().is_empty() {
-                    g.verdict = format!("{} already finished when the list started", util::now_iso());
+                    g.verdict = format!("{} {}", util::now_iso(), worklist::FINISHED_AT_START);
                 }
             }
         }
