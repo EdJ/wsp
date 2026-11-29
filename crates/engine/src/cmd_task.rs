@@ -844,7 +844,7 @@ pub fn show_json(store: &Store, needle: &str) -> Result<Value, String> {
         Ok(None) => {}
         Err(why) => return Err(format!("wsp: {why}")),
     }
-    let (t, archived) = match store.resolve_task(needle) {
+    let (t, archived) = match crate::agent_gate::lensed_found(store.resolve_task(needle)) {
         crate::store::Found::One(t) => (*t, None),
         crate::store::Found::Archived(t, path) => (*t, Some(path)),
         other => return Err(other.why(needle).unwrap_or_default()),
@@ -944,7 +944,8 @@ pub fn show(store: &Store, args: &Args) -> i32 {
             return 1;
         }
     }
-    let (mut t, archived) = match store.resolve_task(&needle) {
+    // The agent seat's lens (wsp-649): an ambiguous needle lists only the rows it may read.
+    let (mut t, archived) = match crate::agent_gate::lensed_found(store.resolve_task(&needle)) {
         crate::store::Found::One(t) => (*t, None),
         crate::store::Found::Archived(t, path) => (*t, Some(path)),
         other => {
@@ -1137,14 +1138,6 @@ pub fn show(store: &Store, args: &Args) -> i32 {
 /// knee and not a preference.
 const MAX_LOG: usize = 6;
 
-/// The log as a page: the recent entries whole, and a line saying how many
-/// earlier ones are not on it and what prints them.
-///
-/// The line is `wsp project show --decisions`'s, in the same words and for the
-/// same reason — a log that stops after six entries reads exactly like a log
-/// that has six entries, and the difference is the history somebody is about to
-/// ask an agent to re-derive. Nothing is dropped from the record: this is what
-/// is handed over, and `--log` is the whole of it.
 /// Where a row sits in the work, as `wsp show` prints it: the row it is
 /// under, what it waits on, its sub-rows, the row it was found by and its
 /// follow-ups.
@@ -1228,6 +1221,14 @@ fn link_lines(store: &Store, t: &Task, p: &Paint) -> Vec<String> {
     out
 }
 
+/// The log as a page: the recent entries whole, and a line saying how many
+/// earlier ones are not on it and what prints them.
+///
+/// The line is `wsp project show --decisions`'s, in the same words and for the
+/// same reason — a log that stops after six entries reads exactly like a log
+/// that has six entries, and the difference is the history somebody is about to
+/// ask an agent to re-derive. Nothing is dropped from the record: this is what
+/// is handed over, and `--log` is the whole of it.
 fn log_lines(p: &Paint, log: &str, id: &str, full: bool) -> Vec<String> {
     let entries = log_entries(log);
     // One over is printed rather than announced. The line that would hide a

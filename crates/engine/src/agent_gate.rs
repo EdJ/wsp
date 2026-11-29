@@ -231,11 +231,21 @@ fn read(_: &Store, _: &Args) -> Act {
     Act::Read(None)
 }
 
-/// `show <id>`: a read of the row it names; one it cannot find is the verb's
-/// to say.
+/// `show <needle>`: a read of the row it names, resolved as `show` resolves
+/// it. A piece id (`<row>-<n>`) is a read of its row, live or archived, as
+/// `pieces::addressed` finds it; else the row the needle resolves to, live or
+/// archived. A needle that names several rows passes, and `show` lists only
+/// those the lens lets through ([`lensed_found`]); one that names nothing is
+/// the verb's to say.
 fn show(store: &Store, args: &Args) -> Act {
     let id = nth(args, 0);
-    Act::Read(store.task_or_why(&id).ok().map(|t| record_of_task(&t, &|ws| member(store, ws), &crate::agent_mandate::marked(store))))
+    let marks = crate::agent_mandate::marked(store);
+    let named = |needle: &str| match store.resolve_task(needle) {
+        crate::store::Found::One(t) | crate::store::Found::Archived(t, _) => Some(record_of_task(&t, &|ws| member(store, ws), &marks)),
+        _ => None,
+    };
+    let piece = crate::store::split_piece_id(&id).and_then(|(row, _)| named(row));
+    Act::Read(piece.or_else(|| named(&id)))
 }
 
 fn ask(store: &Store, args: &Args) -> Act {
@@ -439,6 +449,26 @@ pub fn ask_listable(store: &Store, b: crate::cmd_message::HubBox, id: &str, rec:
     })
 }
 
+/// What a needle resolved to, as an agent's read may see it: a needle that
+/// names several rows names only those [`listable`] lets through, so no
+/// candidate's title reaches the agent that `may_read` refuses (one left is
+/// that row; none, nothing). Any other answer, and any call without the lens,
+/// is as it was.
+pub fn lensed_found(found: crate::store::Found) -> crate::store::Found {
+    use crate::store::Found;
+    match found {
+        Found::Ambiguous(ts) if lensed() => {
+            let mut kept: Vec<Task> = ts.into_iter().filter(listable).collect();
+            match kept.len() {
+                0 => Found::Nothing,
+                1 => Found::One(Box::new(kept.remove(0))),
+                _ => Found::Ambiguous(kept),
+            }
+        }
+        other => other,
+    }
+}
+
 /// Whether this call reads through an agent's lens: a list that would read
 /// around [`listable`] (the daemon's `ls --json --all`) reads the files instead.
 pub fn lensed() -> bool {
@@ -584,6 +614,68 @@ mod tests {
             Lens::clear();
         }
         assert!(refusals(&s).is_empty());
+    }
+
+    /// `show` resolves its needle in the door as the verb does (the second
+    /// block): an archived private row, with or without `--json`, and a piece
+    /// id of a private row are refused with the why, each recorded.
+    #[test]
+    fn show_of_an_archived_private_row_or_its_piece_is_refused() {
+        let s = store("gate-show-archived");
+        row(&s, "wsp-1", WorkspaceId::Private);
+        row(&s, "wsp-5", WorkspaceId::Private);
+        s.archive_task(&s.find_task("wsp-5").unwrap()).unwrap();
+        assert!(matches!(s.resolve_task("wsp-5"), crate::store::Found::Archived(..)), "the row is archived");
+        for (argv, row) in [
+            (vec!["show", "wsp-5"], "wsp-5"),
+            (vec!["show", "wsp-5", "--json"], "wsp-5"),
+            (vec!["show", "wsp-1-2"], "wsp-1"),
+            (vec!["show", "wsp-5-1"], "wsp-5"),
+        ] {
+            let err = gate(&s, &args(&argv), "show", &ed()).unwrap_err();
+            assert_eq!(err.why, format!("row {row} is private to ed and not marked shareable"), "{argv:?}");
+            Lens::clear();
+        }
+        assert_eq!(refusals(&s).len(), 4);
+        // Marked, the archived row reads.
+        crate::agent_mandate::mark(&s, &ed(), &person(), Subject::Row(RowId("wsp-5".into())), true).unwrap();
+        assert_eq!(gate(&s, &args(&["show", "wsp-5"]), "show", &ed()), Ok(()));
+        Lens::clear();
+    }
+
+    /// A needle that names a private and a shared row: the door lets the read
+    /// through, and `show` (by `cmd_task::show_json`, its real path) names only
+    /// the row the agent may read; the private title is never printed. The
+    /// person, with no lens, is told the needle is ambiguous, both titles named.
+    #[test]
+    fn an_ambiguous_show_names_no_private_row_to_the_agent() {
+        let s = store("gate-show-ambiguous");
+        let file = |id: &str, title: &str, ws: WorkspaceId| {
+            let mut t = Task::new(title, id);
+            t.workspace = ws;
+            s.save_task(&t).unwrap();
+        };
+        file("wsp-1", "the secret salary plan", WorkspaceId::Private);
+        file("wsp-2", "the secret team offsite", WorkspaceId::Shared(SharedName("acme".into())));
+        file("wsp-3", "the secret bonus plan", WorkspaceId::Private);
+
+        Lens::clear();
+        let why = crate::cmd_task::show_json(&s, "secret").unwrap_err();
+        assert!(why.contains("salary") && why.contains("offsite"), "the person sees every candidate: {why}");
+
+        let a = args(&["show", "secret"]);
+        assert_eq!(gate(&s, &a, "show", &ed()), Ok(()));
+        let v = crate::cmd_task::show_json(&s, "secret").unwrap();
+        assert_eq!(v["id"], "wsp-2", "the one readable candidate: {v}");
+        Lens::clear();
+
+        // Two private rows only: nothing the agent may read, so nothing named.
+        check(&s, &args(&["show", "plan"]), "show", &ed()).unwrap();
+        let why = crate::cmd_task::show_json(&s, "plan").unwrap_err();
+        assert!(!why.contains("salary") && !why.contains("bonus") && !why.contains("wsp-1"), "{why}");
+        assert_eq!(why, "wsp: no such task `plan`");
+        Lens::clear();
+        assert!(refusals(&s).is_empty(), "a candidate left out is no refusal");
     }
 
     /// The seat hook's `brief --session` is a read; plain `brief` has no line.

@@ -165,7 +165,8 @@ pub fn refused_at(store: &Store, user: &UserName, verb: &str, why: &str, at: At)
 /// so none is found yet.
 fn workspace_of(store: &Store, subject: &Subject) -> Option<WorkspaceId> {
     match subject {
-        Subject::Row(r) => store.task(&r.0).map(|t| t.workspace),
+        // Live or archived: `show` reads an archived row, so its mark is read too.
+        Subject::Row(r) => store.task(&r.0).or_else(|| store.archived_task(&r.0).map(|(t, _)| t)).map(|t| t.workspace),
         // A hub message kept here, either box, is the person's own record
         // (wsp-649: `pending` and `ask <id>` read its mark).
         Subject::Ask(a) => crate::cmd_message::hub_record(store, &a.0).map(|_| WorkspaceId::Private),
