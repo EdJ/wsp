@@ -742,6 +742,9 @@ fn log_on(store: &Store, id: &str, lines: &[String]) {
 fn raise(store: &Store, t: &Task, ask: &Ask) -> Result<String, String> {
     let (me, _) = crate::cmd_message::whoami(store);
     // Nobody sits still behind it: the seat is ended, and the answer reopens the row.
+    // The empty pane is the mark ([`crate::lapse::the_rows`]): the seat and the
+    // claim ending leave the question open, and only the row finishing closes it
+    // (`wsp-917`).
     let mut q = Message::question(me, message::Kind::Note, &ask.text, Waiting::new("", &t.id)).about(About::Task(t.id.clone()));
     let routed = crate::waiting::route(store, &q);
     match (ask.to, &routed) {
@@ -2004,6 +2007,76 @@ mod tests {
         let d: Vec<String> = crate::model::decisions_of(&store.task("wsp-101").unwrap().body).into_iter().map(|d| d.text).collect();
         assert_eq!(d, ["answering its block (Drop the old panel?): yes, drop it", "answering its block (Accept the in-tree runs?): accept them"]);
         assert_eq!(log(&store).matches("sent back:").count(), 1, "reopened once");
+    }
+
+    /// `wsp-917`: a `not held` exit's ask is the row's, not the seat's. Raised
+    /// from a leg's seat and from a member's, each outlives the seat and the
+    /// claim that raised it — still open, still the person's — and answering
+    /// it reopens the row. A governor's ask stays open the same way. The row
+    /// finishing still closes it.
+    #[test]
+    fn a_not_held_exits_ask_outlives_its_seat_and_claim_and_the_row_finishing_closes_it() {
+        let (env, store, _tree) = member("submit-ask-outlives", ARTEFACTS);
+        let blocking = |to: &str, words: &str| {
+            format!("summary: half done\n\nThe UI half needs a call.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n- {to}: {words}?\n\nowed:\n- the UI half\n")
+        };
+        let blocked = |status: &str| {
+            let mut t = store.task("wsp-101").unwrap();
+            t.status_raw = status.into();
+            store.save_task(&t).unwrap();
+        };
+        // Submit from `seat` as `kind`, then end the seat and the claim: the ask is open.
+        let exit_then_end = |kind: &str, seat: &str, to: &str, words: &str| -> crate::message::Message {
+            if kind == "leg" {
+                legged(&store, seat);
+            }
+            store.set_binding(seat, serde_json::json!({ "task_id": "wsp-101" }));
+            store.set_claim("wsp-101", serde_json::json!({ "workspace_id": seat }));
+            std::env::set_var(crate::base::seat::SEAT_ENV, seat);
+            let code = submit_in(&env, &store, &blocking(to, words), kind, seat);
+            std::env::remove_var(crate::base::seat::SEAT_ENV);
+            assert_eq!(code, 0, "{}", log(&store));
+            assert_eq!(store.task("wsp-101").unwrap().status_raw, "blocked");
+            let q = store.messages().into_values().find(|m| m.text.contains(words)).expect("the exit's ask");
+            assert_eq!(q.from, crate::message::Party::pane(seat, ""), "raised from the seat that exited");
+            store.clear_binding(seat);
+            store.clear_claim("wsp-101");
+            crate::ending::forget_exit(&store, seat);
+            let q = store.message(&q.id).unwrap();
+            assert!(q.is_open(), "{kind} {to}: the seat and the claim ending leave it open: {:?}", q.closed_json());
+            q
+        };
+
+        for (kind, seat) in [("leg", "cpd-917"), ("member", "cpd-918")] {
+            let words = format!("Keep the old panel, asked from the {kind}");
+            let q = exit_then_end(kind, seat, "person", &words);
+            let mine: Vec<String> = crate::message::raised_to_the_person(&store).into_iter().map(|m| m.id).collect();
+            assert!(mine.contains(&q.id), "{kind}: still the person's: {mine:?}");
+            answered(&store, &q, "keep it");
+            let t = store.task("wsp-101").unwrap();
+            assert_ne!(t.status_raw, "blocked", "{kind}: the answer reopens the row");
+            assert!(t.section("Log").unwrap().contains("sent back: keep it"), "{kind}: {}", log(&store));
+            blocked("doing");
+        }
+
+        // A governor ask, with a seat that governs the run.
+        store.set_governor("run", serde_json::json!({ "pane": "gp", "host": crate::util::hostname() }));
+        let q = exit_then_end("member", "cpd-919", "governor", "Accept the in-tree runs");
+        assert_eq!(q.for_seat.as_deref(), Some("run"), "routed to the run's governor");
+        answered(&store, &q, "accept them");
+        assert_ne!(store.task("wsp-101").unwrap().status_raw, "blocked", "the governor's answer reopens the row");
+        blocked("doing");
+
+        // The row finishing still closes it: review, done, parked.
+        for to in ["review", "done", "parked"] {
+            let words = format!("Which layer owns it, before {to}");
+            let q = exit_then_end("member", "cpd-920", "person", &words);
+            blocked(to);
+            let q = store.message(&q.id).unwrap();
+            assert!(!q.is_open(), "the row going to {to} closes it");
+            assert_eq!(q.closed_json().unwrap()["reason"], format!("row went to {to}"));
+            blocked("doing");
+        }
     }
 
     #[test]
