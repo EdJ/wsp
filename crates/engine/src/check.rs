@@ -814,18 +814,49 @@ pub const VIEW_TEST_FILE: &str = "tests/view_golden.rs";
 pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden";
 
 /// The paths that can move what [`VIEW_TEST_FILE`] records: the projections,
-/// the code that reads their inputs, and the record itself.
-/// `crates/engine/src/cmd_task.rs` (`ls`, `show`) is left out on purpose
-/// (`wsp-1047`): most rows of the engine touch it, and what it draws with is in
-/// `crates/view`.
+/// the code that reads their inputs and builds a recorded value, and the record
+/// itself. A new reader that the recording shows belongs here.
+///
+/// Readers left out on purpose (`wsp-1047`):
+/// - `crates/engine/src/cmd_task.rs` (`ls`, `show`): most rows of the engine
+///   touch it, and what it draws with is in `crates/view`.
+/// - `pieces.rs`, `did.rs`, `attempt.rs`, `auto_close.rs`, `retro_yours.rs`,
+///   `follow_up.rs`, `room.rs`, `pickup.rs`, `stuck.rs`, `split.rs`: the seeded
+///   store gives them nothing, so their keys are recorded empty, null or 0.
+///   One that the seed starts to fill moves in.
+/// - `src/timeline.rs`: `spend` asks it only about a pane two rows shared, and
+///   the seed has none.
+/// - `src/daemon.rs`, `src/main.rs`, `crates/wire`, `crates/base`, the store's
+///   reading and resolving: plumbing under every verb, not what draws a value.
 pub const VIEW_GLOBS: &[&str] = &[
     "crates/view/**",
     "src/readings.rs",
+    // `spend`, and what it places its ledger lines by.
     "src/spend.rs",
-    "crates/engine/src/cmd_message.rs",
+    "src/cmd_attempts.rs",
+    "src/cmd_burn.rs",
+    "src/cmd_cost.rs",
+    // `ls` and `show`: the record, its caption, stage, legs and passes.
+    "crates/store/src/caption.rs",
+    "crates/store/src/message.rs",
+    "crates/store/src/model.rs",
+    "crates/engine/src/legs.rs",
+    "crates/engine/src/stage.rs",
+    "crates/engine/src/verification.rs",
+    // `worklist ls` and `show`.
     "crates/engine/src/cmd_worklist.rs",
-    "crates/engine/src/mirror.rs",
+    "crates/engine/src/outputs.rs",
+    "crates/engine/src/waits.rs",
+    "crates/engine/src/worklist.rs",
+    // `wip`.
+    "crates/engine/src/classify.rs",
+    "crates/engine/src/fold.rs",
+    "crates/engine/src/waiting.rs",
     "crates/seats/src/cmd_agent.rs",
+    "crates/seats/src/memory.rs",
+    // `yours`, `flag`, `machine ls`, `throttle`.
+    "crates/engine/src/cmd_message.rs",
+    "crates/engine/src/mirror.rs",
     "crates/seats/src/cmd_machine.rs",
     "crates/trees/src/throttle.rs",
     "tests/fixtures/view/**",
@@ -5941,7 +5972,7 @@ exit 101
             plan(&store, &t, &tg, Some(sha)).steps.into_iter().map(|s| s.command).collect::<Vec<_>>()
         };
         let mut at = kept;
-        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("tests/fixtures/view/yours.json", true), ("crates/engine/src/cmd_task.rs", false)] {
+        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/verification.rs", true), ("tests/fixtures/view/yours.json", true), ("crates/engine/src/cmd_task.rs", false)] {
             let sha = commit_files(&repo, &[(path, "// changed\n")]);
             let steps = commands(&at, &sha);
             assert_eq!(steps.iter().any(|c| c == VIEW_COMMAND), runs, "{path}: {steps:?}");
