@@ -14,6 +14,12 @@
 //! the keep-alive queues it for the person
 //! ([`crate::repair::queue_unanswered_asks`]). Unset, it is
 //! [`agent_seat::DEFAULT_ASK_AFTER`].
+//!
+//! `status` also says the agent's safeguards (wsp-990): the hop limit past
+//! which its `wsp reply` queues a thread for the person
+//! ([`crate::cmd_message::HOP_LIMIT`]), and the day's turns and spend against
+//! their caps, read through [`crate::addon::SharedWork::agent_usage`] (the
+//! person's count across their machines, or this machine's standalone).
 
 use serde_json::json;
 use wsp_store::agent_seat::{self, AgentSeat, Setting};
@@ -170,6 +176,7 @@ struct State {
     seat: Option<AgentSeat>,
     user: Option<String>,
     connected: bool,
+    usage: crate::addon::AgentUsage,
 }
 
 fn status(store: &Store, json: bool) -> Said {
@@ -178,6 +185,7 @@ fn status(store: &Store, json: bool) -> Said {
         seat: agent_seat::read(store),
         user: crate::address::logged_in_user(),
         connected: crate::addon::get().active(store),
+        usage: crate::cmd_message::usage_today(store),
     };
     match json {
         true => (status_json(&state).to_string(), 0),
@@ -194,7 +202,39 @@ fn status_json(s: &State) -> serde_json::Value {
         "user": s.user,
         "connected": s.connected,
         "seat": s.seat.as_ref().map(|seat| json!({ "pane": seat.pane, "since": seat.since })),
+        "hop_limit": crate::cmd_message::HOP_LIMIT,
+        "usage": usage_json(&s.usage),
     })
+}
+
+/// The day's usage and its caps, as `status --json` says them.
+fn usage_json(u: &crate::addon::AgentUsage) -> serde_json::Value {
+    let (max_turns, max_spend) = crate::cmd_message::agent_caps(u);
+    json!({
+        "since": crate::util::iso_at(u.since),
+        "turns": u.turns,
+        "max_turns": max_turns,
+        "spend_micros": u.spend_micros,
+        "max_spend_micros": max_spend,
+        "capped": crate::cmd_message::over_cap(u).is_some(),
+    })
+}
+
+/// The safeguards' two lines (wsp-990): the hop limit, and the day's turns
+/// and spend against their caps, saying where a cap is reached.
+fn safeguard_lines(u: &crate::addon::AgentUsage) -> String {
+    let (max_turns, max_spend) = crate::cmd_message::agent_caps(u);
+    let capped = match crate::cmd_message::over_cap(u) {
+        Some(_) => " — a cap is reached: what it would reply to is queued for you until the day turns (UTC)",
+        None => "",
+    };
+    format!(
+        "\nit replies at most {} agent hops in a row, then queues the thread for you\ntoday: {}/{max_turns} turns, {}/{} spend{capped}",
+        crate::cmd_message::HOP_LIMIT,
+        u.turns,
+        crate::cmd_message::dollars(u.spend_micros),
+        crate::cmd_message::dollars(max_spend)
+    )
 }
 
 fn status_text(s: &State) -> String {
@@ -207,6 +247,7 @@ fn status_text(s: &State) -> String {
     let mut out = format!("{on}{seat}\nruns on {}", runs_on(&s.setting));
     if s.setting.enabled {
         out.push_str(&format!("\nan unanswered ask is queued for you after {}", asks_after(&s.setting)));
+        out.push_str(&safeguard_lines(&s.usage));
         match (&s.user, s.connected) {
             (None, _) => out.push_str("\nnot logged in to a hub: no seat is owed until `wsp login`"),
             (Some(_), false) => out.push_str("\nthe hub connection is off: no seat is owed until `wsp hub enable`"),
@@ -281,7 +322,9 @@ mod tests {
         assert_eq!((said.as_str(), code), ("agent:jesper enabled on this wsp, runs on claude (default)", 0));
         assert_eq!(
             go(&store, &["status"], &[]).0,
-            "enabled, no seat\nruns on claude (default)\nan unanswered ask is queued for you after 3600s (default)\nspeaks as agent:jesper"
+            "enabled, no seat\nruns on claude (default)\nan unanswered ask is queued for you after 3600s (default)\n\
+             it replies at most 4 agent hops in a row, then queues the thread for you\ntoday: 0/200 turns, $0.00/$5.00 spend\n\
+             speaks as agent:jesper"
         );
         let v = json_status(&store);
         assert_eq!((v["enabled"].as_bool(), v["agent"].as_str(), v["seat"].is_null()), (Some(true), Some("claude"), true));
@@ -341,6 +384,52 @@ mod tests {
             assert_eq!(go(&store, &["enable"], &[("ask-after", bad)]).1, 2, "{bad}");
         }
         assert_eq!(agent_seat::setting(&store).ask_bound(), 900, "a refused bound writes nothing");
+    }
+
+    /// Usage the shared side says for the day, with its caps.
+    struct Used(addon::AgentUsage);
+
+    impl SharedWork for Used {
+        fn user(&self) -> Option<String> {
+            Some("jesper".into())
+        }
+        fn active(&self, _: &Store) -> bool {
+            true
+        }
+        fn agent_usage(&self, _: &Store, _: u64, _: u64) -> Result<addon::AgentUsage, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// wsp-990: status says the hop limit and the day's turns and spend
+    /// against the caps the shared side says, and where one is reached.
+    #[test]
+    fn status_shows_the_hop_limit_and_the_days_turns_and_spend_against_their_caps() {
+        let store = crate::testkit::store("pa-caps");
+        agent_seat::update_setting(&store, |s| s.enabled = true).unwrap();
+        let usage = |turns, spend| addon::AgentUsage { since: 1_800_057_600, turns, spend_micros: spend, max_turns: Some(50), max_spend: Some(2_000_000) };
+        {
+            let _hub = addon::scoped(Arc::new(Used(usage(12, 1_250_000))));
+            let said = go(&store, &["status"], &[]).0;
+            assert!(said.contains("\nit replies at most 4 agent hops in a row, then queues the thread for you\n"), "{said}");
+            assert!(said.contains("\ntoday: 12/50 turns, $1.25/$2.00 spend\n"), "{said}");
+            assert!(!said.contains("cap is reached"), "{said}");
+            let v = json_status(&store);
+            assert_eq!(v["hop_limit"], 4);
+            let u = &v["usage"];
+            assert_eq!((u["turns"].as_u64(), u["max_turns"].as_u64(), u["spend_micros"].as_u64()), (Some(12), Some(50), Some(1_250_000)));
+            assert_eq!((u["max_spend_micros"].as_u64(), u["capped"].as_bool()), (Some(2_000_000), Some(false)));
+        }
+        for (turns, spend) in [(50, 0), (3, 2_000_000)] {
+            let _hub = addon::scoped(Arc::new(Used(usage(turns, spend))));
+            let said = go(&store, &["status"], &[]).0;
+            assert!(said.contains("a cap is reached: what it would reply to is queued for you"), "{said}");
+            assert_eq!(json_status(&store)["usage"]["capped"], true);
+        }
+        // Standalone: this machine's own count, against the defaults.
+        let _hub = login();
+        addon::local_usage(&store, 3, 400_000);
+        assert!(go(&store, &["status"], &[]).0.contains("\ntoday: 3/200 turns, $0.40/$5.00 spend\n"));
     }
 
     #[test]

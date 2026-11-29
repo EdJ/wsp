@@ -431,6 +431,7 @@ pub fn tick(store: &Store, seats: &dyn Seats, pass: &mut Pass) {
     wsp_base::calls::phase("agent-seat");
     agent_seat_tick(store, seats);
     queue_unanswered_asks(store, crate::util::epoch_secs());
+    report_agent_usage(store);
     // **Last, so the room it reads is the room this pass left**: every ending
     // above has freed its place, and a start taken before them would be
     // judged against seats that have already stopped. A list it starts is a
@@ -1226,6 +1227,74 @@ pub fn queue_unanswered_asks(store: &Store, now: i64) -> Vec<String> {
     let addon = crate::addon::get();
     let queue = |id: &str, why: &str| addon.leg(store, id, wsp_store_contract::Leg::Queued, Some(why));
     crate::cmd_message::queue_unanswered(store, now, bound, &queue)
+}
+
+/// What the agent seat's usage was last reported at, under the state dir: the
+/// pane, its start's epoch, and the turns and cost its `burn.json` said then.
+pub const USAGE_REPORTED_FILE: &str = "agent-usage-reported.json";
+
+/// The turns and spend a seat's tally `burn` (`burn.json`, folded) holds past
+/// what was reported (`last`, a [`USAGE_REPORTED_FILE`] record) for `pane`:
+/// the delta to report, and the record to keep once it is. `turns` counts
+/// every turn the seat began; `cost` is its current start's, so a new epoch
+/// counts from 0. A different pane counts from what was there when it was
+/// first seen, so turns another seat took are not the agent's.
+pub fn usage_delta(pane: &str, burn: &serde_json::Value, last: &serde_json::Value) -> ((u64, u64), serde_json::Value) {
+    let n = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let (turns, cost, epoch) = (n(burn, "turns"), n(burn, "cost"), n(burn, "epoch"));
+    let same_pane = last.get("pane").and_then(serde_json::Value::as_str) == Some(pane);
+    let now = serde_json::json!({ "pane": pane, "epoch": epoch, "turns": turns, "cost": cost });
+    if !same_pane {
+        // A seat first seen: what it holds now is from before it was the agent's
+        // or before this was counted, and only what follows is reported.
+        return ((0, 0), now);
+    }
+    let d_turns = turns.saturating_sub(n(last, "turns"));
+    let d_cost = match n(last, "epoch") == epoch {
+        true => cost.saturating_sub(n(last, "cost")),
+        false => cost,
+    };
+    ((d_turns, d_cost), now)
+}
+
+/// The keep-alive's third half (wsp-990): the agent seat's turns and spend
+/// since the last pass, reported through
+/// [`crate::addon::SharedWork::agent_usage`] to the day's count of its person,
+/// which the agent's reply guard reads back
+/// ([`crate::cmd_message::agent_guard`]). A report the shared side refuses is
+/// counted on this machine instead ([`crate::addon::local_usage`]), which the
+/// guard falls back to when the shared side does not answer. The delta, where
+/// the tally moved.
+pub fn report_agent_usage(store: &Store) -> Option<(u64, u64)> {
+    let rec = wsp_store::agent_seat::read(store)?;
+    let burn = crate::fold::burn_of(store, &rec.pane);
+    let path = store.state.join(USAGE_REPORTED_FILE);
+    let last: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let ((turns, spend), now) = usage_delta(&rec.pane, &burn, &last);
+    if now == last {
+        return None;
+    }
+    if turns > 0 || spend > 0 {
+        match crate::addon::get().agent_usage(store, turns, spend) {
+            Ok(u) => {
+                let (max_turns, max_spend) = crate::cmd_message::agent_caps(&u);
+                stamp(store, &format!(
+                    "agent usage reported: +{turns} turns, +{} · today {}/{max_turns} turns, {}/{}",
+                    crate::cmd_message::dollars(spend),
+                    u.turns,
+                    crate::cmd_message::dollars(u.spend_micros),
+                    crate::cmd_message::dollars(max_spend)
+                ));
+            }
+            Err(why) => {
+                // Counted here too, so the guard's fallback still sees it.
+                crate::addon::local_usage(store, turns, spend);
+                stamp(store, &format!("agent usage not reported (+{turns} turns): {why} — counted on this machine"));
+            }
+        }
+    }
+    let _ = crate::store::write_atomic(&path, &now.to_string());
+    Some((turns, spend))
 }
 
 /// End the agent seat at its next idle, and clear its record once that is

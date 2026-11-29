@@ -3876,13 +3876,15 @@ pub fn reply(store: &Store, args: &Args) -> i32 {
 /// from the agent's seat, else the person). A tell takes no answer, so a reply
 /// to one is a tell back to its sender's agent, naming it `re`.
 fn reply_to(store: &Store, args: &Args, id: &str, rec: &serde_json::Value, text: &str) -> i32 {
-    // The agent's seat answers as the agent; anyone else answers as the person,
-    // and so passes the rule a person's question is closed by (wsp-880).
-    if !speaks_as_agent_here(store) {
-        if let Err(why) = the_person(&hub_answerer(store, args)) {
-            eprintln!("wsp: {id} would be answered as the person: {why}");
-            return 1;
-        }
+    // The agent's seat answers as the agent, under its guard (wsp-990).
+    if speaks_as_agent_here(store) {
+        return agent_reply(store, args, id, rec, text);
+    }
+    // Anyone else answers as the person, and so passes the rule a person's
+    // question is closed by (wsp-880).
+    if let Err(why) = the_person(&hub_answerer(store, args)) {
+        eprintln!("wsp: {id} would be answered as the person: {why}");
+        return 1;
     }
     let f = HubFacts::of(rec);
     let from = record_sender(rec);
@@ -3890,14 +3892,13 @@ fn reply_to(store: &Store, args: &Args, id: &str, rec: &serde_json::Value, text:
     let shared = crate::addon::get();
     if f.kind != wsp_store_contract::AskKind::Ask {
         let user = record_str(rec, "from_user").to_string();
-        let mut msg = crate::addon::Outgoing::tell(
+        let msg = crate::addon::Outgoing::tell(
             format!("agent:{user}"),
             sender(store),
             crate::place::seat_from_env().map(|s| s.to_string()),
             text.to_string(),
             Some(id.to_string()),
         );
-        msg.as_agent = speaks_as_agent_here(store);
         return match send_hub(store, &format!("agent:{user}"), &msg) {
             Ok((rid, ruser)) => {
                 match args.json() {
@@ -3928,6 +3929,225 @@ fn reply_to(store: &Store, args: &Args, id: &str, rec: &serde_json::Value, text:
         }
         Err(why) => {
             eprintln!("wsp: {id} is not answered: {why}");
+            1
+        }
+    }
+}
+
+// ── The agent's reply guard (wsp-990) ───────────────────────────────────────
+//
+// Two personal agents answering each other forever, or one baited into long,
+// costly turns, is stopped here, at `wsp reply` from the agent seat. The hop
+// count is read from the local copy of the thread: the `re` chain through the
+// two boxes, counting consecutive messages the hub stamped `agent:` (or this
+// wsp sent as its agent) with no person's message between them, so it needs
+// no wire change. The daily caps are the person's, across their machines, read
+// through [`crate::addon::SharedWork::agent_usage`]. Past either, the message
+// is queued for the person (`msg.leg queued`) instead of answered.
+
+/// The most consecutive agent messages a thread carries before the agent
+/// must leave it to its person: a reply that would be hop 5 is refused.
+pub const HOP_LIMIT: usize = 4;
+
+/// The agent's turns in a day where the shared side says no cap.
+pub const DEFAULT_MAX_TURNS_DAY: u64 = 200;
+
+/// The agent's spend in a day, in millionths of a US dollar, where the
+/// shared side says no cap: $5.
+pub const DEFAULT_MAX_SPEND_DAY: u64 = 5_000_000;
+
+/// The caps on `u`: the shared side's where it says one, else the default.
+pub fn agent_caps(u: &crate::addon::AgentUsage) -> (u64, u64) {
+    (u.max_turns.unwrap_or(DEFAULT_MAX_TURNS_DAY), u.max_spend.unwrap_or(DEFAULT_MAX_SPEND_DAY))
+}
+
+/// Spend in millionths of a US dollar, as a person reads it: `$1.25`.
+pub fn dollars(micros: u64) -> String {
+    format!("${}.{:02}", micros / 1_000_000, micros % 1_000_000 / 10_000)
+}
+
+/// Why the agent may take no more turns today, where it may not: a cap
+/// reached, said with its figure.
+pub fn over_cap(u: &crate::addon::AgentUsage) -> Option<String> {
+    let (turns, spend) = agent_caps(u);
+    if u.turns >= turns {
+        return Some(format!("the agent's daily cap of {turns} turns is reached ({} today), so it is queued for its person", u.turns));
+    }
+    if u.spend_micros >= spend {
+        return Some(format!(
+            "the agent's daily spend cap of {} is reached ({} today), so it is queued for its person",
+            dollars(spend),
+            dollars(u.spend_micros)
+        ));
+    }
+    None
+}
+
+/// The day's usage as the agent's guard reads it: the shared side's, or this
+/// machine's own count where the shared side does not answer, so a hub that
+/// is down never lifts the caps.
+pub fn usage_today(store: &Store) -> crate::addon::AgentUsage {
+    crate::addon::get().agent_usage(store, 0, 0).unwrap_or_else(|_| crate::addon::local_usage(store, 0, 0))
+}
+
+/// Whether a record here was spoken by an agent: stamped `agent:` by the hub,
+/// or sent from here as this user's agent.
+fn by_an_agent(rec: &serde_json::Value) -> bool {
+    matches!(HubFacts::of(rec).by, Some(wsp_store_contract::Principal::Agent(_))) || rec.get("as_agent").and_then(|a| a.as_bool()) == Some(true)
+}
+
+/// The hops of the thread ending at the hub's message `id`: how many
+/// consecutive messages back along its `re` chain, `id` included, an agent
+/// spoke, stopping at a person's message or the first one not kept here.
+pub fn agent_hops(store: &Store, id: &str) -> usize {
+    let mut all = hub_box(store, HubBox::Sent);
+    all.extend(hub_box(store, HubBox::Received));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut at = Some(id.to_string());
+    while let Some(i) = at.take() {
+        let Some(rec) = all.get(&i) else { break };
+        if !by_an_agent(rec) || !seen.insert(i) {
+            break;
+        }
+        at = rec.get("re").and_then(|r| r.as_str()).map(str::to_string);
+    }
+    seen.len()
+}
+
+/// The agent's line on a thread past the hop limit.
+pub fn hops_why(hops: usize) -> String {
+    format!("{hops} agent replies in a row with no person between them, and an agent never replies past {HOP_LIMIT}: queued for its person")
+}
+
+/// The agent's line on the message it answered with the thread's last hop.
+pub fn last_hop_why() -> String {
+    format!("the agent's reply was the thread's {HOP_LIMIT}th agent reply in a row, the last one an agent may send: the thread is its person's from here")
+}
+
+/// What the agent's guard says of a reply to `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Guard {
+    /// Reply: it is the thread's hop `hop`.
+    Reply { hop: usize },
+    /// Queue it for the person instead, with the agent's line on why.
+    Queue(String),
+}
+
+/// The agent's guard on a reply to the hub's message `id`, received here: past
+/// [`HOP_LIMIT`], or at a daily cap (`usage`), it is queued for the person.
+pub fn agent_guard(store: &Store, id: &str, usage: &crate::addon::AgentUsage) -> Guard {
+    let hops = agent_hops(store, id);
+    if hops >= HOP_LIMIT {
+        return Guard::Queue(hops_why(hops));
+    }
+    match over_cap(usage) {
+        Some(why) => Guard::Queue(why),
+        None => Guard::Reply { hop: hops + 1 },
+    }
+}
+
+/// What the agent's guarded reply did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Turned {
+    /// A tell, answered with a tell back (`id`, routed to `user`), the
+    /// thread's hop `hop`; at [`HOP_LIMIT`] the tell answered is queued for
+    /// the person too (`last`), since the other agent may not reply.
+    Told { id: String, user: String, hop: usize, last: bool, msg: crate::addon::Outgoing },
+    /// An ask, answered, as the hub stamped who answers.
+    Answered { by: Option<wsp_store_contract::Principal>, hop: usize },
+    /// Not answered: queued for the person, with the line why.
+    Queued { why: String },
+}
+
+/// Move the hub's message `id` to `queued` for its person with `why`, and
+/// write the leg onto the record here.
+fn queue_for_person(store: &Store, id: &str, why: &str) -> Result<crate::addon::Incoming, String> {
+    let m = crate::addon::get().leg(store, id, wsp_store_contract::Leg::Queued, Some(why))?;
+    if let Err(e) = note_leg(store, &m) {
+        crate::store::log_line(store, &format!("{id} is queued for its person on the hub, and the record of it here was not written: {e}"));
+    }
+    crate::store::log_line(store, &format!("{id} queued for its person by the agent's guard: {why}"));
+    Ok(m)
+}
+
+/// The agent seat's reply to the hub's message `id` (received here, `rec`)
+/// with `text`, under its guard ([`agent_guard`]), sent `from` the seat's
+/// address in `seat`: a tell is answered with a tell back to its sender's
+/// agent, an ask with `msg.leg answered`; past the guard it is queued for the
+/// person. What `wsp reply` runs in the agent seat; a test drives it as that
+/// seat would.
+pub fn agent_turn(store: &Store, id: &str, rec: &serde_json::Value, text: &str, from: &str, seat: Option<String>) -> Result<Turned, String> {
+    let hop = match agent_guard(store, id, &usage_today(store)) {
+        Guard::Queue(why) => {
+            queue_for_person(store, id, &why).map_err(|e| format!("{id} is not answered ({why}), and it was not queued for its person: {e}"))?;
+            return Ok(Turned::Queued { why });
+        }
+        Guard::Reply { hop } => hop,
+    };
+    if HubFacts::of(rec).kind == wsp_store_contract::AskKind::Ask {
+        let m = crate::addon::get().leg(store, id, wsp_store_contract::Leg::Answered, Some(text)).map_err(|why| format!("{id} is not answered: {why}"))?;
+        crate::store::log_line(store, &format!("answered {id} through the hub, as the agent, hop {hop}"));
+        return Ok(Turned::Answered { by: m.answered_by, hop });
+    }
+    let to = format!("agent:{}", record_str(rec, "from_user"));
+    let mut msg = crate::addon::Outgoing::tell(to.clone(), from.to_string(), seat, text.to_string(), Some(id.to_string()));
+    msg.as_agent = true;
+    let (rid, ruser) = send_hub(store, &to, &msg)?;
+    let last = hop >= HOP_LIMIT;
+    if last {
+        if let Err(e) = queue_for_person(store, id, &last_hop_why()) {
+            crate::store::log_line(store, &format!("{id} closed the thread's hops and was not queued for its person: {e}"));
+        }
+    }
+    Ok(Turned::Told { id: rid, user: ruser, hop, last, msg })
+}
+
+/// `wsp reply` in the agent seat: [`agent_turn`], said. A reply the guard
+/// refuses exits 1, saying it is queued for the person.
+fn agent_reply(store: &Store, args: &Args, id: &str, rec: &serde_json::Value, text: &str) -> i32 {
+    let user = agent_user(rec).unwrap_or_else(|| record_str(rec, "user").to_string());
+    let person = crate::sender::line(&wsp_store_contract::Principal::Person(user.clone()));
+    let from = sender(store);
+    let seat = crate::place::seat_from_env().map(|s| s.to_string());
+    match agent_turn(store, id, rec, text, &from, seat) {
+        Ok(Turned::Queued { why }) => {
+            match args.json() {
+                true => println!("{}", json!({ "id": id, "leg": "queued", "for": format!("person:{user}"), "why": why, "refused": true })),
+                false => eprintln!("wsp: {id} is not answered: {why} — it is in Needs you for {person}; do not reply to it again"),
+            }
+            1
+        }
+        Ok(Turned::Told { id: rid, user: ruser, hop, last, msg }) => {
+            let to = crate::sender::line(&wsp_store_contract::Principal::Agent(wsp_store_contract::UserName(ruser.clone())));
+            match args.json() {
+                true => {
+                    let mut v = sent_json(&msg, &rid, &ruser);
+                    v["hop"] = json!(hop);
+                    v["last"] = json!(last);
+                    println!("{v}")
+                }
+                false => {
+                    println!("↩ {id} is a tell, which takes no answer: told {to} back · {rid} · leg delivered");
+                    if last {
+                        println!("⇢ that was the thread's last agent reply ({hop} of {HOP_LIMIT} in a row): {id} is queued for {person}");
+                    }
+                }
+            }
+            0
+        }
+        Ok(Turned::Answered { by, hop }) => {
+            let by_line = by.as_ref().map(crate::sender::line).unwrap_or_else(|| "you".into());
+            match args.json() {
+                true => println!(
+                    "{}",
+                    json!({ "id": id, "leg": "answered", "answered_by": by.as_ref().map(crate::sender::id), "by": by_line, "to": crate::sender::id(&record_sender(rec)), "hop": hop })
+                ),
+                false => println!("↩ {id} answered, as {by_line} · it goes back to {}", crate::sender::line(&record_sender(rec))),
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("wsp: {why}");
             1
         }
     }
@@ -6279,5 +6499,211 @@ mod untrusted_tests {
         assert_eq!(store.tasks().len(), tasks, "no row made");
         assert!(store.claims().is_empty(), "nothing claimed");
         assert_eq!(received(&store, "h-7").expect("recorded")["text"], m.text.as_str(), "the words kept as written");
+    }
+}
+
+#[cfg(test)]
+mod agent_guard_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::addon::{AgentUsage, Incoming, Outgoing, SharedWork};
+    use wsp_store_contract::{AskKind, Deliver, Leg, Principal, UserName};
+
+    /// Ed's hub, faked: the legs and sends asked of it, and the day's usage it says.
+    #[derive(Default)]
+    struct Hub {
+        usage: AgentUsage,
+        legs: Mutex<Vec<(String, Leg, Option<String>)>>,
+        sent: Mutex<Vec<Outgoing>>,
+    }
+
+    impl SharedWork for Hub {
+        fn active(&self, _: &Store) -> bool {
+            true
+        }
+        fn user(&self) -> Option<String> {
+            Some("ed".into())
+        }
+        fn send(&self, _: &Store, msg: Outgoing) -> Result<(String, String), String> {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(msg);
+            Ok((format!("h-r{}", sent.len()), "jesper".into()))
+        }
+        fn leg(&self, store: &Store, id: &str, leg: Leg, text: Option<&str>) -> Result<Incoming, String> {
+            self.legs.lock().unwrap().push((id.into(), leg, text.map(str::to_string)));
+            let rec = received(store, id).ok_or("no such message")?;
+            let f = HubFacts::of(&rec);
+            Ok(Incoming {
+                id: id.into(),
+                to: record_str(&rec, "to").into(),
+                user: "ed".into(),
+                from_user: record_str(&rec, "from_user").into(),
+                from: record_str(&rec, "from").into(),
+                seat: None,
+                text: record_str(&rec, "text").into(),
+                re: rec["re"].as_str().map(str::to_string),
+                by: f.by,
+                kind: f.kind,
+                deliver: Deliver::WhenActive,
+                leg,
+                answered_by: (leg == Leg::Answered).then(|| agent("ed")),
+                why: (leg == Leg::Queued).then(|| text.unwrap_or_default().to_string()),
+            })
+        }
+        fn agent_usage(&self, _: &Store, _: u64, _: u64) -> Result<AgentUsage, String> {
+            Ok(self.usage.clone())
+        }
+    }
+
+    fn agent(u: &str) -> Principal {
+        Principal::Agent(UserName(u.into()))
+    }
+
+    fn person(u: &str) -> Principal {
+        Principal::Person(u.into())
+    }
+
+    /// Keep in Ed's inbox a message from Jesper's side, stamped `by`, replying to `re`.
+    fn got(store: &Store, id: &str, by: Principal, re: Option<&str>, kind: AskKind) {
+        let mut rec = json!({ "from_user": "jesper", "from": "primary:jesper", "to": "agent:ed", "text": "and you?", "re": re, "at": 0 });
+        HubFacts { by: Some(by), kind, deliver: Deliver::WhenActive, leg: Leg::Delivered, answered_by: None, why: None }.put(&mut rec);
+        note_received(store, id, rec).unwrap();
+    }
+
+    /// Keep in Ed's sent box a tell Ed's agent sent back to `re`.
+    fn sent_by_agent(store: &Store, id: &str, re: &str) {
+        let mut m = Outgoing::tell("agent:jesper".into(), "agent:ed".into(), None, "and you?".into(), Some(re.into()));
+        m.as_agent = true;
+        note_sent(store, id, "jesper", &m).unwrap();
+    }
+
+    fn turn(store: &Store, id: &str) -> Turned {
+        let rec = received(store, id).expect("received");
+        agent_turn(store, id, &rec, "and you?", "agent:ed", Some("cpd-a1".into())).expect("a turn")
+    }
+
+    #[test]
+    fn the_hop_count_is_the_agent_messages_in_a_row_back_along_the_re_chain_through_both_boxes() {
+        let store = crate::testkit::store("hops-chain");
+        got(&store, "h-1", person("jesper"), None, AskKind::Tell);
+        sent_by_agent(&store, "h-2", "h-1");
+        got(&store, "h-3", agent("jesper"), Some("h-2"), AskKind::Tell);
+        sent_by_agent(&store, "h-4", "h-3");
+        got(&store, "h-5", agent("jesper"), Some("h-4"), AskKind::Tell);
+        assert_eq!(agent_hops(&store, "h-1"), 0, "a person's message is no hop");
+        assert_eq!(agent_hops(&store, "h-3"), 2);
+        assert_eq!(agent_hops(&store, "h-5"), 4, "received and sent alike");
+        // A person speaking in the thread starts the count again.
+        got(&store, "h-6", person("jesper"), Some("h-5"), AskKind::Tell);
+        sent_by_agent(&store, "h-7", "h-6");
+        got(&store, "h-8", agent("jesper"), Some("h-7"), AskKind::Tell);
+        assert_eq!(agent_hops(&store, "h-8"), 2);
+        // A thread whose start is not kept here counts what is; a chain that
+        // names itself ends.
+        got(&store, "h-9", agent("jesper"), Some("h-gone"), AskKind::Tell);
+        assert_eq!(agent_hops(&store, "h-9"), 1);
+        got(&store, "h-10", agent("jesper"), Some("h-10"), AskKind::Tell);
+        assert_eq!(agent_hops(&store, "h-10"), 1);
+        assert_eq!(agent_hops(&store, "h-unknown"), 0);
+    }
+
+    #[test]
+    fn past_the_hop_limit_or_at_a_daily_cap_the_guard_queues_and_under_both_it_replies_with_its_hop() {
+        let store = crate::testkit::store("hops-guard");
+        got(&store, "h-1", person("jesper"), None, AskKind::Tell);
+        sent_by_agent(&store, "h-2", "h-1");
+        got(&store, "h-3", agent("jesper"), Some("h-2"), AskKind::Tell);
+        sent_by_agent(&store, "h-4", "h-3");
+        got(&store, "h-5", agent("jesper"), Some("h-4"), AskKind::Tell);
+        let none = AgentUsage::default();
+        assert_eq!(agent_guard(&store, "h-1", &none), Guard::Reply { hop: 1 });
+        assert_eq!(agent_guard(&store, "h-3", &none), Guard::Reply { hop: 3 });
+        assert_eq!(agent_guard(&store, "h-5", &none), Guard::Queue(hops_why(4)), "hop 5 is past the limit");
+
+        let at = |turns, spend_micros, max_turns| AgentUsage { turns, spend_micros, max_turns, ..AgentUsage::default() };
+        let Guard::Queue(why) = agent_guard(&store, "h-1", &at(DEFAULT_MAX_TURNS_DAY, 0, None)) else { panic!("the default turn cap") };
+        assert!(why.contains("daily cap of 200 turns") && why.contains("queued for its person"), "{why}");
+        let Guard::Queue(why) = agent_guard(&store, "h-1", &at(3, DEFAULT_MAX_SPEND_DAY, None)) else { panic!("the default spend cap") };
+        assert!(why.contains("daily spend cap of $5.00"), "{why}");
+        assert!(matches!(agent_guard(&store, "h-1", &at(2, 0, Some(2))), Guard::Queue(_)), "the hub's cap stands over the default");
+        assert_eq!(agent_guard(&store, "h-1", &at(199, 4_999_999, None)), Guard::Reply { hop: 1 });
+        assert_eq!(over_cap(&at(199, 4_999_999, None)), None);
+    }
+
+    /// Jesper's agent opens a thread with Ed's: Ed's agent tells back at hop
+    /// 2, sends the thread's last hop at 4 and hands the message it answered
+    /// to Ed, and at hop 5 is refused, the message queued for Ed instead.
+    #[test]
+    fn the_agents_turn_sends_the_last_hop_and_queues_it_and_past_the_limit_only_queues() {
+        let store = crate::testkit::store("hops-turn");
+        let hub = Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        got(&store, "h-1", agent("jesper"), None, AskKind::Tell);
+        let Turned::Told { id, hop: 2, last: false, msg, .. } = turn(&store, "h-1") else { panic!("hop 2") };
+        assert_eq!((id.as_str(), msg.to.as_str(), msg.re.as_deref(), msg.as_agent), ("h-r1", "agent:jesper", Some("h-1"), true));
+        assert!(hub.legs.lock().unwrap().is_empty(), "nothing queued under the limit");
+
+        got(&store, "h-3", agent("jesper"), Some("h-r1"), AskKind::Tell);
+        let Turned::Told { id, hop: 4, last: true, .. } = turn(&store, "h-3") else { panic!("hop 4, the last") };
+        assert_eq!(id, "h-r2", "the last hop is sent");
+        assert_eq!(*hub.legs.lock().unwrap(), vec![("h-3".to_string(), Leg::Queued, Some(last_hop_why()))], "and its thread handed to Ed");
+        assert_eq!(HubFacts::of(&received(&store, "h-3").unwrap()).leg, Leg::Queued, "the record here says so");
+
+        got(&store, "h-5", agent("jesper"), Some("h-r2"), AskKind::Tell);
+        assert_eq!(turn(&store, "h-5"), Turned::Queued { why: hops_why(5) });
+        assert_eq!(hub.sent.lock().unwrap().len(), 2, "no third tell back");
+        assert_eq!(hub.legs.lock().unwrap().last().cloned(), Some(("h-5".to_string(), Leg::Queued, Some(hops_why(5)))));
+        assert_eq!(HubFacts::of(&received(&store, "h-5").unwrap()).leg, Leg::Queued);
+    }
+
+    #[test]
+    fn at_a_daily_cap_the_agents_turn_queues_an_ask_instead_of_answering_it() {
+        let store = crate::testkit::store("hops-cap");
+        let capped = AgentUsage { turns: 40, max_turns: Some(40), ..AgentUsage::default() };
+        let hub = Arc::new(Hub { usage: capped, ..Hub::default() });
+        let _hub = crate::addon::scoped(hub.clone());
+        got(&store, "h-1", person("jesper"), None, AskKind::Ask);
+        let Turned::Queued { why } = turn(&store, "h-1") else { panic!("queued at the cap") };
+        assert!(why.contains("daily cap of 40 turns is reached (40 today)"), "{why}");
+        assert_eq!(*hub.legs.lock().unwrap(), vec![("h-1".to_string(), Leg::Queued, Some(why))], "queued, never answered");
+
+        // Under the cap the same ask is answered, as the agent.
+        let hub = Arc::new(Hub::default());
+        let _under = crate::addon::scoped(hub.clone());
+        got(&store, "h-2", person("jesper"), None, AskKind::Ask);
+        assert_eq!(turn(&store, "h-2"), Turned::Answered { by: Some(agent("ed")), hop: 1 });
+        assert_eq!(hub.legs.lock().unwrap()[0].1, Leg::Answered);
+    }
+
+    /// The keep-alive reports what the agent seat's tally moved since the
+    /// last pass: a seat first seen reports nothing it held before, a new
+    /// start's cost counts from 0, and the turns from where they were.
+    #[test]
+    fn the_keep_alive_reports_the_agent_seats_turns_and_spend_since_the_last_pass() {
+        let burn = |turns: u64, cost: u64, epoch: u64| json!({ "turns": turns, "cost": cost, "epoch": epoch });
+        let (d, kept) = crate::repair::usage_delta("cpd-a1", &burn(7, 900, 1), &serde_json::Value::Null);
+        assert_eq!(d, (0, 0), "first seen: counted from here");
+        let (d, kept) = crate::repair::usage_delta("cpd-a1", &burn(9, 1500, 1), &kept);
+        assert_eq!(d, (2, 600));
+        let (d, kept) = crate::repair::usage_delta("cpd-a1", &burn(10, 200, 2), &kept);
+        assert_eq!(d, (1, 200), "a new start's cost is all new");
+        let (d, _) = crate::repair::usage_delta("cpd-a2", &burn(3, 50, 1), &kept);
+        assert_eq!(d, (0, 0), "a new pane is first seen");
+    }
+
+    /// Standalone the day's count is this machine's, and a new UTC day starts it at 0.
+    #[test]
+    fn the_standalone_count_adds_up_within_a_day_and_starts_again_the_next() {
+        let store = crate::testkit::store("usage-local");
+        let day = 1_800_057_600;
+        assert_eq!(crate::addon::local_usage_at(&store, day + 10, 0, 0), AgentUsage { since: day, ..AgentUsage::default() });
+        crate::addon::local_usage_at(&store, day + 10, 1, 250_000);
+        let u = crate::addon::local_usage_at(&store, day + 20, 2, 100_000);
+        assert_eq!((u.since, u.turns, u.spend_micros, u.max_turns), (day, 3, 350_000, None));
+        assert_eq!(crate::addon::local_usage_at(&store, day + 86_400, 0, 0).turns, 0, "the next day");
+        assert_eq!(crate::addon::Standalone.agent_usage(&store, 0, 0).map(|u| u.max_spend), Ok(None), "standalone says no caps");
+        assert_eq!(dollars(1_250_000), "$1.25");
+        assert_eq!(dollars(5_000_000), "$5.00");
     }
 }

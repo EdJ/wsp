@@ -236,6 +236,60 @@ pub struct Removal {
     pub done: String,
 }
 
+/// One person's agent usage for the day, and the caps on it (wsp-990): what
+/// [`SharedWork::agent_usage`] answers. The day is UTC; `since` is its
+/// midnight, epoch seconds. Spend is in millionths of a US dollar, as a
+/// seat's `cost_micros` counts it. A cap is `None` where the shared side
+/// does not say one, and the agent's own default stands
+/// (`cmd_message::DEFAULT_MAX_TURNS_DAY`, `cmd_message::DEFAULT_MAX_SPEND_DAY`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentUsage {
+    pub since: i64,
+    pub turns: u64,
+    pub spend_micros: u64,
+    pub max_turns: Option<u64>,
+    pub max_spend: Option<u64>,
+}
+
+/// The file the standalone count is kept in, under the state dir.
+pub const LOCAL_USAGE_FILE: &str = "agent-usage.json";
+
+/// The standalone [`SharedWork::agent_usage`]: this machine's own count for
+/// the day, kept in [`LOCAL_USAGE_FILE`], `turns` and `spend_micros` added
+/// to it (both 0 reads it and writes nothing). A new day starts at 0. It
+/// says no caps. Also what a caller falls back to where the shared side does
+/// not answer, so a hub that is down never lifts the caps.
+pub fn local_usage(store: &Store, turns: u64, spend_micros: u64) -> AgentUsage {
+    local_usage_at(store, crate::util::epoch_secs(), turns, spend_micros)
+}
+
+/// [`local_usage`] at `now`, epoch seconds.
+pub fn local_usage_at(store: &Store, now: i64, turns: u64, spend_micros: u64) -> AgentUsage {
+    let since = now - now.rem_euclid(86_400);
+    let path = store.state.join(LOCAL_USAGE_FILE);
+    let read = || {
+        let v: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        match v.get("since").and_then(Value::as_i64) == Some(since) {
+            true => AgentUsage { since, turns: n("turns"), spend_micros: n("spend_micros"), max_turns: None, max_spend: None },
+            false => AgentUsage { since, ..AgentUsage::default() },
+        }
+    };
+    if turns == 0 && spend_micros == 0 {
+        return read();
+    }
+    store.locked(|| {
+        let mut u = read();
+        u.turns += turns;
+        u.spend_micros += spend_micros;
+        let _ = std::fs::create_dir_all(&store.state);
+        let v = serde_json::json!({ "since": u.since, "turns": u.turns, "spend_micros": u.spend_micros });
+        let tmp = store.state.join(format!(".{LOCAL_USAGE_FILE}.{}.tmp", std::process::id()));
+        let _ = std::fs::write(&tmp, v.to_string()).and_then(|()| std::fs::rename(&tmp, &path));
+        u
+    })
+}
+
 /// What the shared side says of who this process is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhoAmI {
@@ -424,6 +478,16 @@ pub trait SharedWork: Send + Sync {
     /// is at. Refused standalone ([`NOT_LOGGED_IN`]); nothing is read.
     fn messages(&self, _store: &Store) -> Result<Vec<Incoming>, String> {
         Err(NOT_LOGGED_IN.into())
+    }
+
+    /// Add `turns` agent turns and their `spend_micros` to the day's count of
+    /// this user's agent, across all of the user's machines, and answer the
+    /// day's totals after the add with the caps on them (wsp-990): `0, 0`
+    /// reads it. The keep-alive reports each turn of the agent seat through
+    /// it, and the agent's reply guard reads it back. Standalone it counts on
+    /// this machine ([`local_usage`]) and says no caps.
+    fn agent_usage(&self, store: &Store, turns: u64, spend_micros: u64) -> Result<AgentUsage, String> {
+        Ok(local_usage(store, turns, spend_micros))
     }
 
     /// What `wsp doctor` says of the shared side. `alive` says whether a seat
