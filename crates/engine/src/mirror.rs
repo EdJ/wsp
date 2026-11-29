@@ -724,7 +724,9 @@ pub const HUB_RECORD: &str = "hub_record";
 /// received one), or this wsp's sending seat (a sent one). State: raised at
 /// `delivered`, acked while queued or shown, answered once it has ended.
 /// `fields`: `box`, `hub_id`, `address` (the address it was sent to), `at`,
-/// `why`, and the record under [`HUB_RECORD`].
+/// `why`, and the record under [`HUB_RECORD`]. One received here that its
+/// agent handed to its person (queued or shown) is to `person:<user>` and
+/// carries `for` and the Needs you fields ([`crate::attention::needs_you_fields`]).
 pub fn hub_asks(
     received: &serde_json::Map<String, serde_json::Value>,
     sent: &serde_json::Map<String, serde_json::Value>,
@@ -742,7 +744,13 @@ pub fn hub_asks(
             (None, true) if !seat.is_empty() => Principal::Seat(SeatId(seat.clone())),
             (None, true) => Principal::Person("person".into()),
         };
+        // Handed to the person (wsp-880): whose Needs you it is in.
+        let handed = match (sent_here, facts.leg) {
+            (false, Leg::Queued | Leg::Shown) => crate::cmd_message::agent_user(v),
+            _ => None,
+        };
         let to = match (sent_here, s(v, "pane"), s(v, "user")) {
+            (false, ..) if handed.is_some() => handed.clone().map(Principal::Person),
             (false, pane, _) if !pane.is_empty() => Some(Principal::Seat(SeatId(pane))),
             (true, _, user) if !user.is_empty() => Some(Principal::Person(user)),
             _ => None,
@@ -759,6 +767,13 @@ pub fn hub_asks(
         put(&mut f, "address", &s(v, "to"));
         put(&mut f, "at", &v.get("at").map(|a| a.to_string()).unwrap_or_default());
         put(&mut f, "why", facts.why.as_deref().unwrap_or(""));
+        if let Some(user) = &handed {
+            put(&mut f, "for", &format!("person:{user}"));
+            let entry = crate::attention::needs_you_entry(id, v);
+            for (k, val) in crate::attention::needs_you_fields(&entry) {
+                put(&mut f, k, &val);
+            }
+        }
         f.insert(HUB_RECORD.into(), v.to_string());
         // A reply names a message the other box holds: one received here
         // answers what this wsp sent, and the other way round.

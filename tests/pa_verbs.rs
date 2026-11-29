@@ -339,8 +339,8 @@ fn the_personal_agents_verbs_against_a_real_hub() {
     let at = ed.ok(&["ask", &lunch_id]);
     assert!(at.starts_with(&format!("{lunch_id} · ask from Jesper (person:jesper) · delivered to Ed's agent (agent:ed)")), "{at}");
 
-    // ── Shown to ed: withdrawing it now is the hub's refusal, as it stands ──
-    ed_hub().msg_leg(MsgLeg { id: release_id.clone(), leg: Leg::Shown, as_agent: false, text: None }).unwrap();
+    // ── Shown to ed (his `wsp pending` above read it: wsp-880): withdrawing it now is the hub's refusal, as it stands ──
+    assert_eq!(ed.record("inbox.json", &release_id)["leg"], "shown", "the person's read is shown");
     jesper.wait("the shown leg in jesper's record", Duration::from_secs(30), |j| j.record("sent.json", &release_id)["leg"] == "shown");
     let why = jesper.fail(&["ask", "withdraw", &release_id]);
     assert!(why.starts_with(&format!("wsp: {release_id} is not withdrawn: ")), "{why}");

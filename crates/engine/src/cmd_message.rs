@@ -1591,18 +1591,29 @@ pub fn yours(store: &Store, args: &Args) -> i32 {
     }
     let items = yours_in(store, project.as_deref());
     let review = review_count(store, project.as_deref(), &index);
+    // What the person's agent handed over through the hub (wsp-880): no
+    // project's, so listed whole and only with no project asked for.
+    let handed = match project {
+        None => crate::attention::needs_you(store),
+        Some(_) => Vec::new(),
+    };
 
     if args.json() {
         let state = crate::mirror::state_of(store, crate::mirror::LOCAL);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&wsp_view::asks::yours(&state, util::epoch_secs(), project.as_deref())).unwrap_or_default()
-        );
+        let mut v = wsp_view::asks::yours(&state, util::epoch_secs(), project.as_deref());
+        if let Some(o) = v.as_object_mut() {
+            o.insert("messages".into(), json!(handed));
+        }
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return 0;
     }
     let p = Paint::new();
-    if items.is_empty() {
+    if items.is_empty() && handed.is_empty() {
         println!("{}", p.dim("nothing waits on the person"));
+    }
+    for m in &handed {
+        println!("{} {}  {}", p.red("?"), p.bold(m["id"].as_str().unwrap_or_default()), crate::attention::needs_you_line(m));
+        println!("  {}", p.dim(&format!("through the hub · {}", m["leg"].as_str().unwrap_or_default())));
     }
     for q in &items {
         println!("{} {}  {}", p.red("?"), p.bold(&q.id), q.title());
@@ -2634,7 +2645,13 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     whom, from the record here
   wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
   wsp ask withdraw <hub-id>         take one you sent back, while delivered or
-                                    queued; once shown the hub refuses"##,
+                                    queued; once shown the hub refuses
+  wsp ask queue <hub-id> [--why "…"]  from the agent seat: hand one delivered to
+                                    it to its person, with your line on why;
+                                    it is in their Needs you
+  wsp ask shown <hub-id>            the person has seen one queued for them (a
+                                    seat's read never says so); `wsp pending`
+                                    and `wsp ask <hub-id>` outside a seat do too"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Plumbing,
@@ -3455,6 +3472,12 @@ fn ask_hub_forms(store: &Store, args: &Args, clock: &dyn Clock) -> Option<i32> {
     if first == "withdraw" {
         return Some(withdraw(store, args));
     }
+    if first == "queue" {
+        return Some(queue(store, args));
+    }
+    if first == "shown" {
+        return Some(shown(store, args));
+    }
     if let Some(addr @ (crate::address::Address::At(_) | crate::address::Address::Agent(_))) = crate::address::parse(&first) {
         let book = crate::address::Book::read(store);
         return match crate::address::resolve(&addr, &book) {
@@ -3658,12 +3681,22 @@ fn record_str<'a>(rec: &'a serde_json::Value, k: &str) -> &'a str {
 
 /// The principal a received record is from: the hub's stamp, else the user it
 /// was routed from.
-fn record_sender(rec: &serde_json::Value) -> wsp_store_contract::Principal {
+pub fn record_sender(rec: &serde_json::Value) -> wsp_store_contract::Principal {
     HubFacts::of(rec).by.unwrap_or_else(|| wsp_store_contract::Principal::Person(record_str(rec, "from_user").to_string()))
 }
 
 /// `wsp ask <id>`: where a hub message is, from the record here (no dial).
+/// The person reading one queued for them ([`the_person_reading`]) has been
+/// shown it, and the hub is told so ([`mark_shown`]).
 fn where_is(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json::Value) -> i32 {
+    let code = print_where(store, args, b, id, rec);
+    if b == HubBox::Received && waits_on_reading(rec) && the_person_reading() {
+        mark_shown(store, id);
+    }
+    code
+}
+
+fn print_where(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json::Value) -> i32 {
     let f = HubFacts::of(rec);
     let user = record_str(rec, "user");
     let at = rec.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -3729,23 +3762,30 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
     let seat = crate::place::seat_from_env().map(|s| s.to_string());
     let agent = speaks_as_agent_here(store);
     let me = crate::address::logged_in_user();
-    let (as_who, wants) = match (agent, &seat) {
-        (true, _) => (format!("agent:{}", me.as_deref().unwrap_or_default()), Some(wsp_store_contract::Leg::Delivered)),
-        (false, None) => (crate::cmd_whoami::person(), Some(wsp_store_contract::Leg::Queued)),
-        (false, Some(pane)) => (pane.clone(), None),
+    use wsp_store_contract::Leg;
+    // The agent's inbox is what is delivered to it; the person's, what its agent
+    // handed over, read or not yet (wsp-880).
+    let (as_who, wants): (String, &[Leg]) = match (agent, &seat) {
+        (true, _) => (format!("agent:{}", me.as_deref().unwrap_or_default()), &[Leg::Delivered]),
+        (false, None) => (crate::cmd_whoami::person(), &[Leg::Queued, Leg::Shown]),
+        (false, Some(pane)) => (pane.clone(), &[]),
     };
     let by_at = |all: serde_json::Map<String, serde_json::Value>| {
         let mut v: Vec<(String, serde_json::Value)> = all.into_iter().collect();
         v.sort_by_key(|(id, r)| (r.get("at").and_then(|a| a.as_i64()).unwrap_or(0), id.clone()));
         v
     };
-    let waiting: Vec<(String, serde_json::Value)> = match wants {
-        Some(leg) => by_at(hub_box(store, HubBox::Received))
-            .into_iter()
-            .filter(|(_, r)| to_an_agent(record_str(r, "to")) && HubFacts::of(r).leg == leg)
-            .collect(),
-        None => Vec::new(),
-    };
+    let waiting: Vec<(String, serde_json::Value)> = by_at(hub_box(store, HubBox::Received))
+        .into_iter()
+        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && wants.contains(&HubFacts::of(r).leg))
+        .collect();
+    // What is listed here is read: the person has been shown each one still
+    // queued. The lines below print the record as it was read.
+    if !agent && the_person_reading() {
+        for (id, _) in waiting.iter().filter(|(_, r)| waits_on_reading(r)) {
+            mark_shown(store, id);
+        }
+    }
     let mine = |r: &serde_json::Value| {
         let as_agent = r.get("as_agent").and_then(|v| v.as_bool()).unwrap_or(false);
         let from_seat = r.get("seat").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
@@ -3836,6 +3876,14 @@ pub fn reply(store: &Store, args: &Args) -> i32 {
 /// from the agent's seat, else the person). A tell takes no answer, so a reply
 /// to one is a tell back to its sender's agent, naming it `re`.
 fn reply_to(store: &Store, args: &Args, id: &str, rec: &serde_json::Value, text: &str) -> i32 {
+    // The agent's seat answers as the agent; anyone else answers as the person,
+    // and so passes the rule a person's question is closed by (wsp-880).
+    if !speaks_as_agent_here(store) {
+        if let Err(why) = the_person(&hub_answerer(store, args)) {
+            eprintln!("wsp: {id} would be answered as the person: {why}");
+            return 1;
+        }
+    }
     let f = HubFacts::of(rec);
     let from = record_sender(rec);
     let to_line = crate::sender::line(&from);
@@ -3908,6 +3956,159 @@ fn withdraw(store: &Store, args: &Args) -> i32 {
         }
         Err(why) => {
             eprintln!("wsp: {id} is not withdrawn: {why}");
+            1
+        }
+    }
+}
+
+// ── The second leg: handed to the person on their own wsp (wsp-880) ─────────
+//
+// The agent seat hands a message to its person with `wsp ask queue <id>`
+// (`msg.leg queued`, stamped `agent:<user>`, with its line on why). It is then
+// in Needs you on this wsp ([`crate::attention::needs_you`]). It is shown when
+// the person reads it: `wsp pending` or `wsp ask <id>` outside a seat, or `wsp
+// ask shown <id>`, which the app runs once it has drawn the message in focus
+// (`msg.leg shown`, as `person:<user>`). A seat's read never moves it. The
+// person's `wsp reply` or `wsp answer` answers as the person.
+
+/// Whether this caller is the person reading: a command run in no seat (no
+/// `WSP_SEAT_ID`) and by no agent process ([`an_agent_process`]). The one
+/// answer every `msg.leg shown` rests on, so pa3's wsp-885 adds quiet hours
+/// here and nowhere else.
+pub fn the_person_reading() -> bool {
+    person_reads(crate::place::seat_from_env().is_some(), an_agent_process(|k| std::env::var_os(k)))
+}
+
+/// [`the_person_reading`] with what it reads passed in.
+fn person_reads(in_a_seat: bool, an_agent: bool) -> bool {
+    !in_a_seat && !an_agent
+}
+
+/// Who answers a hub message here, read as [`the_person`] reads a caller: a
+/// governor seat, any other seat (an agent's pane, as the agent seat is
+/// handled before this), or an agent process; `--as-person` is the person in
+/// one of those panes, saying so.
+fn hub_answerer(store: &Store, args: &Args) -> Answerer {
+    Answerer {
+        seat: whoami(store).0.scope().is_some(),
+        agent: crate::place::seat_from_env().is_some() || an_agent_process(|k| std::env::var_os(k)),
+        as_person: args.has("as-person"),
+    }
+}
+
+/// Whether a received record waits on its person to read it: a message to
+/// this user's agent that the agent queued, not yet shown.
+pub fn waits_on_reading(rec: &serde_json::Value) -> bool {
+    to_an_agent(record_str(rec, "to")) && HubFacts::of(rec).leg == wsp_store_contract::Leg::Queued
+}
+
+/// The user a received message to `agent:<user>` is for, read off its address.
+pub fn agent_user(rec: &serde_json::Value) -> Option<String> {
+    match crate::address::parse(record_str(rec, "to")) {
+        Some(crate::address::Address::Agent(u)) => Some(u.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// The person has read the hub's message `id`: `msg.leg shown`, sent as the
+/// person's login, the record here written by the add-on. A refusal or a
+/// connection that is off is said in the log, and the read stands.
+fn mark_shown(store: &Store, id: &str) -> Option<crate::addon::Incoming> {
+    match crate::addon::get().leg(store, id, wsp_store_contract::Leg::Shown, None) {
+        Ok(m) => {
+            crate::store::log_line(store, &format!("{id} was read by the person here: shown"));
+            Some(m)
+        }
+        Err(why) => {
+            crate::store::log_line(store, &format!("{id} was read by the person here, and the hub was not told it was shown: {why}"));
+            None
+        }
+    }
+}
+
+/// A received hub message a verb names (`args.rest[1]`), or the usage or
+/// refusal said and its exit.
+fn received_named(store: &Store, args: &Args, verb: &str) -> Result<(String, serde_json::Value), i32> {
+    let Some(needle) = args.rest.get(1).cloned() else {
+        eprintln!("usage: wsp ask {verb} <id>   · `wsp pending` lists what waits on you");
+        return Err(2);
+    };
+    match hub_record(store, &needle) {
+        Some((HubBox::Received, id, rec)) => Ok((id, rec)),
+        _ => {
+            eprintln!("wsp: no message `{needle}` came here through the hub — `wsp pending` lists what waits on you");
+            Err(1)
+        }
+    }
+}
+
+/// `wsp ask queue <id> [--why "…"]`: the agent seat hands a message delivered
+/// to it to its person, with its line on why (`msg.leg queued`, stamped
+/// `agent:<user>`). From any other seat or a shell it is refused.
+fn queue(store: &Store, args: &Args) -> i32 {
+    let (id, rec) = match received_named(store, args, "queue [--why \"…\"]") {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if !speaks_as_agent_here(store) {
+        eprintln!("wsp: `wsp ask queue` is the agent seat's: it hands {id} to its person, and this is not that seat — `wsp whoami` says which seat speaks as the agent");
+        return 1;
+    }
+    let why = args.get("why").map(|w| w.trim().to_string()).filter(|w| !w.is_empty() && w != "true");
+    let user = agent_user(&rec).unwrap_or_default();
+    let person = crate::sender::line(&wsp_store_contract::Principal::Person(user.clone()));
+    match crate::addon::get().leg(store, &id, wsp_store_contract::Leg::Queued, why.as_deref()) {
+        Ok(m) => {
+            crate::store::log_line(store, &format!("{id} queued for person:{user} by its agent"));
+            match args.json() {
+                true => println!("{}", json!({ "id": id, "leg": wire_word!(&m.leg), "for": format!("person:{user}"), "why": m.why.or(why) })),
+                false => println!("⇢ {id} queued for {person}: it is in Needs you on their wsp until they read it"),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("wsp: {id} is not queued: {e}");
+            1
+        }
+    }
+}
+
+/// `wsp ask shown <id>`: the person has seen a message their agent queued for
+/// them (the app runs it once it has drawn the message in focus). Refused in a
+/// seat or an agent: a seat's read never makes it shown.
+fn shown(store: &Store, args: &Args) -> i32 {
+    let (id, rec) = match received_named(store, args, "shown") {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if !the_person_reading() {
+        eprintln!("wsp: {id} is the person's to read, and this is a seat or an agent — a seat's read never makes it shown");
+        return 1;
+    }
+    let user = agent_user(&rec).unwrap_or_default();
+    let person = crate::sender::line(&wsp_store_contract::Principal::Person(user.clone()));
+    let leg = HubFacts::of(&rec).leg;
+    let said = |leg: wsp_store_contract::Leg| match args.json() {
+        true => println!("{}", json!({ "id": id, "leg": wire_word!(&leg), "for": format!("person:{user}") })),
+        false => println!("✓ {id} shown to {person}"),
+    };
+    match leg {
+        wsp_store_contract::Leg::Shown => {
+            said(leg);
+            0
+        }
+        wsp_store_contract::Leg::Queued => match mark_shown(store, &id) {
+            Some(m) => {
+                said(m.leg);
+                0
+            }
+            None => {
+                eprintln!("wsp: {id} is not marked shown: the hub was not told — `wsp hub status` says why");
+                1
+            }
+        },
+        other => {
+            eprintln!("wsp: {id} is {}: only a message queued for the person is shown", leg_text(other));
             1
         }
     }
@@ -5685,6 +5886,83 @@ mod hub_record_tests {
 
     fn hand_ok(_: &SeatId, _: &str, _: &Principal, _: &str) -> Result<String, String> {
         Ok("o-1".into())
+    }
+
+    /// Jesper, at his shell, asks Ed's agent: message `id` at `leg`, as Ed's wsp keeps it.
+    fn to_ed(id: &str, leg: Leg, why: Option<&str>) -> Incoming {
+        Incoming {
+            id: id.into(),
+            to: "agent:ed".into(),
+            user: "ed".into(),
+            from_user: "jesper".into(),
+            from: "person:jesper".into(),
+            seat: None,
+            by: Some(Principal::Person("jesper".into())),
+            leg,
+            why: why.map(str::to_string),
+            ..asked()
+        }
+    }
+
+    /// wsp-880: what Ed's agent queued for Ed is in Ed's Needs you, with its
+    /// sender line and the agent's line, while queued or shown, and in the
+    /// local API's asks as Ed's; nothing delivered, ended or sent is.
+    #[test]
+    fn a_message_its_agent_queued_is_in_needs_you_with_its_sender_and_line_until_it_ends() {
+        let (_env, store) = crate::testkit::isolated_store("hub-needs-you");
+        assert!(crate::attention::needs_you(&store).is_empty());
+        for m in [to_ed("h-q", Leg::Queued, Some("this is Ed's to decide")), to_ed("h-d", Leg::Delivered, None), to_ed("h-a", Leg::Answered, None)] {
+            assert!(note_listed(&store, HubBox::Received, &m).unwrap());
+        }
+        let sent_one = Incoming { id: "h-s".into(), to: "agent:zed".into(), user: "zed".into(), ..to_ed("h-s", Leg::Queued, Some("zed's")) };
+        assert!(note_listed(&store, HubBox::Sent, &sent_one).unwrap());
+
+        let n = crate::attention::needs_you(&store);
+        let ids: Vec<&str> = n.iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["h-q"], "{n:?}");
+        let e = &n[0];
+        let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
+        assert_eq!(
+            (s("for"), s("from"), s("sender"), s("why"), s("leg"), s("kind"), s("text")),
+            ("person:ed".into(), "person:jesper".into(), "Jesper (person:jesper)".into(), "this is Ed's to decide".into(), "queued".into(), "ask".into(), "lunch on friday?".into())
+        );
+        assert_eq!((s("reply"), s("shown")), ("wsp reply h-q -".into(), "wsp ask shown h-q".into()));
+        assert!(waits_on_reading(&received(&store, "h-q").unwrap()));
+        assert!(!waits_on_reading(&received(&store, "h-d").unwrap()));
+
+        // In the local API's asks, the received one is Ed's; the sent one is nobody's here.
+        let asks = crate::mirror::read_attention(&store);
+        let q = ask_of(asks.clone(), "hub:h-q");
+        assert_eq!(q.fields.get("for").map(String::as_str), Some("person:ed"));
+        assert_eq!(q.to, Some(Principal::Person("ed".into())));
+        assert_eq!(q.fields.get("attention").map(String::as_str), Some("needs-you"), "{:?}", q.fields);
+        assert_eq!(
+            q.fields["attention_text"],
+            "Jesper (person:jesper) asks \"lunch on friday?\" · your agent: \"this is Ed's to decide\" · `wsp reply h-q -` answers it as you"
+        );
+        let act: serde_json::Value = serde_json::from_str(&q.fields["action"]).unwrap();
+        assert_eq!((act["verb"].as_str(), act["args"][0].as_str(), act["buttons"][0]["label"].as_str()), (Some("reply"), Some("h-q"), Some("Reply")), "{act}");
+        assert_eq!(ask_of(asks.clone(), "hub:h-d").fields.get("for"), None);
+        assert_eq!(ask_of(asks, "hub-sent:h-s").fields.get("for"), None);
+
+        // Shown: still his to answer, and the agent's line is kept.
+        note_listed(&store, HubBox::Received, &to_ed("h-q", Leg::Shown, None)).unwrap();
+        let n = crate::attention::needs_you(&store);
+        assert_eq!((n[0]["leg"].as_str(), n[0]["why"].as_str()), (Some("shown"), Some("this is Ed's to decide")));
+        assert!(!waits_on_reading(&received(&store, "h-q").unwrap()), "read once is read");
+
+        // Answered: it leaves Needs you.
+        note_listed(&store, HubBox::Received, &to_ed("h-q", Leg::Answered, None)).unwrap();
+        assert!(crate::attention::needs_you(&store).is_empty());
+    }
+
+    /// wsp-880: the one answer to "is this the person reading": no seat, no agent.
+    #[test]
+    fn only_a_command_in_no_seat_and_run_by_no_agent_is_the_person_reading() {
+        assert!(person_reads(false, false));
+        assert!(!person_reads(true, false), "a seat's read, the agent seat's included");
+        assert!(!person_reads(false, true), "an agent process outside a seat");
+        assert!(!person_reads(true, true));
     }
 
     fn ask_of(es: Vec<Entity>, id: &str) -> wsp_store_contract::Ask {

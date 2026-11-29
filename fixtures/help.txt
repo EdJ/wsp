@@ -981,6 +981,12 @@ PLUMBING
   wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
   wsp ask withdraw <hub-id>         take one you sent back, while delivered or
                                     queued; once shown the hub refuses
+  wsp ask queue <hub-id> [--why "…"]  from the agent seat: hand one delivered to
+                                    it to its person, with your line on why;
+                                    it is in their Needs you
+  wsp ask shown <hub-id>            the person has seen one queued for them (a
+                                    seat's read never says so); `wsp pending`
+                                    and `wsp ask <hub-id>` outside a seat do too
   wsp ask <id|list> --person "…"    a question only the person may answer: it is
                                     in `wsp yours`, holds the barrier of the
                                     group it names, and a seat or an agent may
