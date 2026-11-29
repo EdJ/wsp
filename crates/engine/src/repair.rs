@@ -2493,15 +2493,45 @@ fn unparked_but_claimed(store: &Store, id: &str, claims: &std::collections::BTre
 
 /// The other list whose run started `id` and whose claim stands on it at
 /// `doing` (`wsp-946`: `wsp worklist add --also` keeps a row in two lists).
-/// A claim made by hand since that start is not the other list's. At `review`
+/// A claim made by hand since that start is not the other list's; one by the
+/// seat that start put there is, with no new start line (`wsp-959`). At `review`
 /// the run reads the row as its own member and says what it is owed.
 fn claimed_elsewhere(store: &Store, id: &str, list: &str, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> Option<String> {
     let t = store.find_task(id).filter(|t| t.status() == Status::Doing && claims.contains_key(&t.id))?;
     let log = t.section("Log").unwrap_or_default();
     let owned = crate::cycle::OWNED;
-    let last = log.lines().map(|l| undated(l.trim())).filter(|l| l.starts_with(owned) || fresh_start(l)).last()?;
-    let by = last.strip_prefix(owned)?.split_whitespace().next()?;
-    (by != list).then(|| by.to_string())
+    // The pane of the newest claim, the one the standing start put there, and
+    // the list that start was for.
+    let (mut seat, mut started, mut by) = (None, None, None);
+    for line in log.lines().map(|l| undated(l.trim())) {
+        if let Some(rest) = line.strip_prefix(owned) {
+            (started, by) = (seat, rest.split_whitespace().next());
+        } else if fresh_start(line) {
+            seat = line.strip_prefix(CLAIMED).and_then(|r| r.split([' ', ',']).next());
+            if seat.is_none() || seat != started {
+                (started, by) = (None, None);
+            }
+        }
+    }
+    by.filter(|by| *by != list).map(str::to_string)
+}
+
+/// A member that has left group `at` ends its wait there, answered or not:
+/// added back, it is said again (`wsp-959`). Written only for a row outside the
+/// group, where no start is being read off the last line of its log.
+fn forget_parked(store: &Store, list: &str, at: usize, pos: &Position) {
+    use crate::message::Party;
+    let place = format!("{PARKED_WAIT} {list} group {at}:");
+    for m in store.messages().into_values().filter(|m| m.from == Party::wsp()) {
+        let Some(row) = m.about.task() else { continue };
+        if m.title() != parked_headline(row, list) || pos.members.iter().any(|s| s.id == row) {
+            continue;
+        }
+        let said = |l: &str| undated(l.trim()).starts_with(&place);
+        if store.find_task(row).is_some_and(|t| t.section("Log").unwrap_or_default().lines().any(said)) {
+            said_once_per_reason(store, row, &place, &format!("{place} no longer in the group"));
+        }
+    }
 }
 
 /// Close the open items about this run's waiting members that `over` names.
@@ -2534,7 +2564,8 @@ fn lapse_parked(store: &Store, list: &str, why: &str, over: impl Fn(&str) -> boo
 ///
 /// Once per reason and group, in `cycle.log` and to the person alike; a changed
 /// reason replaces the item, and a member the run no longer waits on this way
-/// has its item closed. The item is a question for the person, so it is in `wsp yours` and
+/// has its item closed; one that left the group and came back is a new wait
+/// ([`forget_parked`]). The item is a question for the person, so it is in `wsp yours` and
 /// holds the group's barrier while it is open.
 fn parked_members(store: &Store, w: &Worklist, at: usize, pos: &Position) {
     use crate::message::{self, About, Kind, Message, Party, Waiting};
@@ -2546,6 +2577,7 @@ fn parked_members(store: &Store, w: &Worklist, at: usize, pos: &Position) {
     lapse_parked(store, &w.id, "the run no longer waits on it this way", |row| {
         !pos.members.iter().any(|s| s.id == row && waits(s))
     });
+    forget_parked(store, &w.id, at, pos);
     let tasks = store.tasks_shared();
     let only_waiting = pos.members.iter().all(|s| waits(s) || (s.finished() && crate::cycle::verified(&tasks, &s.id)));
     let mut repos = None;
@@ -5866,6 +5898,80 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
 
         assert!(store.clear_claim("m-3"));
         tick(&store, &seats, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+    }
+
+    /// `wsp-959`: the seat `other` started on the third member claims it again,
+    /// which writes a claim line and no start line. Silent before this row.
+    #[test]
+    fn a_member_reclaimed_by_the_seat_another_list_started_is_still_said_until_cut() {
+        let (_env, store) = scratch("claimedagain");
+        for id in ["m-1", "m-2"] {
+            member(&store, id, Status::Review);
+            crate::verification::record(&store, id, crate::verification::State::Holds, "it holds", None, None).unwrap();
+        }
+        let mut t = Task::new("m-3", "m-3");
+        t.set_status(Status::Doing);
+        t.log(&format!("{} other group 1", crate::cycle::STARTED_BY));
+        t.log("claimed by pane cpd-1 · spawned at sonnet/high");
+        t.log(&format!("{} other group 1", crate::cycle::OWNED));
+        t.log("claimed by pane cpd-1");
+        store.save_task(&t).unwrap();
+        list(&store, &["m-1", "m-2", "m-3"], "claude");
+        claim(&store, "m-3", "cpd-1");
+        let seats = Fake::new(&[("cpd-1", Some(State::Working))]);
+        stamped();
+
+        for _ in 0..3 {
+            tick(&store, &seats, &mut Pass::new());
+        }
+        let said: Vec<String> = stamped().into_iter().filter(|l| l.contains("waits on m-3")).collect();
+        assert!(said.len() == 1 && said[0].contains("the other run") && said[0].contains("wsp worklist cut run m-3"), "{said:?}");
+        assert_eq!(items(&store).len(), 1);
+
+        let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "other has it")]);
+        assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+        tick(&store, &seats, &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+
+        // Another seat's claim is a hand claim, not the other list's.
+        let mut t = store.find_task("m-3").unwrap();
+        t.log("claimed by pane cpd-2, taken up from cpd-1");
+        store.save_task(&t).unwrap();
+        assert_eq!(claimed_elsewhere(&store, "m-3", "run", &store.claims()), None);
+    }
+
+    /// `wsp-959`: a parked member cut out of the group and added back to it
+    /// holds it again. Silent before this row: the row's log still carried the
+    /// sentence for this group. The groups are written back as the run's own
+    /// prerequisite pull writes them; `add` and `mv` refuse the group being run.
+    #[test]
+    fn a_parked_member_removed_and_added_back_is_said_again() {
+        let (_env, store) = scratch("parkedback");
+        held_by_a_parked_member(&store, &[]);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert_eq!(said_of_the_parked().len(), 1);
+        let before = store.worklist("run").unwrap().groups();
+
+        let args = crate::base::args::Args::synth("worklist", &["cut", "run", "m-3"], &[("why", "not this group")]);
+        assert_eq!(crate::cmd_worklist::cut_by(&store, &args, &[], None), 0);
+        tick(&store, &Fake::empty(), &mut Pass::new());
+        assert!(items(&store).is_empty(), "{:?}", items(&store));
+        stamped();
+
+        let mut w = store.worklist("run").unwrap();
+        w.set_groups(&before);
+        store.save_worklist(&w).unwrap();
+        for _ in 0..3 {
+            tick(&store, &Fake::empty(), &mut Pass::new());
+        }
+        let said = said_of_the_parked();
+        assert!(said.len() == 1 && said[0].starts_with("run group 1:") && said[0].contains("wsp unpark m-3"), "{said:?}");
+        assert_eq!(items(&store).len(), 1);
+
+        let args = crate::base::args::Args::synth("unpark", &["m-3"], &[]);
+        assert_eq!(crate::cmd_task::unpark(&store, &args), 0);
+        tick(&store, &Fake::empty(), &mut Pass::new());
         assert!(items(&store).is_empty(), "{:?}", items(&store));
     }
 
