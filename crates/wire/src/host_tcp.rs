@@ -1452,3 +1452,19 @@ impl Drop for Subscription {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_census_of_a_state_with_no_manager_lists_no_seats_and_waits_no_dial() {
+        let env = crate::util::isolated("host-tcp-census");
+        let dir = env.state();
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        let r = census(&dir, "test");
+        assert!(r.rows.is_empty());
+        assert!(start.elapsed() < SILENT * 2, "a missing record costs no dial wait");
+    }
+}
