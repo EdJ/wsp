@@ -88,9 +88,11 @@ pub fn ask_to_merge(store: &Store, w: &Worklist, at: usize, pos: &Position) {
         return;
     }
     let tasks = store.tasks_shared();
+    // `done` too: a member merged, landed and closed still holds. The status is
+    // read now, since this step may have sent a row back since `pos` was read.
     let holds = pos.members.iter().all(|s| {
-        s.finished() && !s.owes_a_verifier()
-            || crate::cycle::verified(&tasks, &s.id) && store.find_task(&s.id).is_some_and(|t| t.status() == Status::Review)
+        crate::cycle::verified(&tasks, &s.id)
+            && store.find_task(&s.id).is_some_and(|t| matches!(t.status(), Status::Review | Status::Done))
     });
     if !holds {
         return;
@@ -562,6 +564,45 @@ mod tests {
         let open: Vec<_> = asks().into_iter().filter(Message::is_open).collect();
         assert_eq!(open.len(), 1);
         assert!(open[0].text.contains("- m-2 at 0123456789ab: no open PR was found"), "{}", open[0].text);
+    }
+
+    #[test]
+    fn a_member_merged_and_closed_does_not_stop_the_ask_for_the_rest() {
+        use crate::verification::State;
+        let f = fix("ask-closed", true, &["work"], "m-1");
+        git(&f.repo, &["checkout", "--quiet", "-b", "m-2", "master"]);
+        let ready = commit(&f.repo, "other");
+        git(&f.repo, &["push", "--quiet", "origin", "m-2"]);
+        git(&f.repo, &["checkout", "--quiet", "master"]);
+        let mut t = Task::new("m-2", "m-2");
+        t.project = Some("p".into());
+        t.set_status(Status::Review);
+        t.log(&format!("{} {ready} on m-2", crate::repair::READY));
+        f.store.save_task(&t).unwrap();
+        let mut list = f.list.clone();
+        list.set_groups(&[Group { members: vec!["m-1".into(), "m-2".into()], agent: "claude".into(), ..Group::default() }]);
+        f.store.save_worklist(&list).unwrap();
+        let asks = || f.store.messages().into_values().filter(|m| m.text.starts_with(ASK)).collect::<Vec<_>>();
+
+        verdict(&f.store, "m-1", State::Holds, None);
+        let sha = f.merge("m-1", false);
+        f.pass();
+        f.landed_as(&sha);
+        let mut t = f.store.find_task("m-1").unwrap();
+        t.set_status(Status::Done);
+        f.store.save_task(&t).unwrap();
+        crate::cycle::step(&f.store, &list, &crate::cycle::tests::Blind);
+        assert!(asks().is_empty(), "m-2 does not hold yet: {:?}", asks());
+        // The merge commit is new code, so that step opened a pass on it.
+        verdict(&f.store, "m-1", State::Holds, None);
+
+        let url = "https://github.com/o/r/pull/2";
+        verdict(&f.store, "m-2", State::Holds, Some(url));
+        crate::cycle::step(&f.store, &list, &crate::cycle::tests::Blind);
+        let said = asks();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].is_open() && said[0].text.contains("- m-2 at ") && said[0].text.contains(url), "{}", said[0].text);
+        assert!(!said[0].text.contains("- m-1 at "), "{}", said[0].text);
     }
 
     #[test]
