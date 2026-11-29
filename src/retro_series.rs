@@ -53,25 +53,15 @@ pub fn is_retros_list(w: &Worklist) -> bool {
     w.groups().first().is_some_and(|g| g.agent.trim() == RETRO_AGENT && g.verdict.trim().is_empty())
 }
 
-/// Put a timing-retro row on the open retros list, filing the next `retro-N`
-/// (planned, not alone, one group on the retro agent line at x2) when none is
-/// open. Returns the list's id. The run starts the row like any member; nothing
-/// is spawned here.
+/// Put a timing-retro row on a retros list of its own: the next `retro-N`
+/// (planned, not alone, one group on the retro agent line at x2). One list per
+/// retro (`wsp-616`), so the list's wall is that retro's and not the time it
+/// stood open between clears. Returns the list's id. The run starts the row like
+/// any member; nothing is spawned here.
 pub fn place_retro(store: &Store, row: &str, project: Option<&str>) -> Result<String, String> {
-    let open = store.worklists().into_iter().filter(is_retros_list).max_by_key(|w| number_of(DEFECTS, &w.id));
-    if let Some(mut w) = open {
-        let mut groups = w.groups();
-        if !groups[0].members.iter().any(|m| m == row) {
-            groups[0].members.push(row.to_string());
-        }
-        w.log(&format!("{row} → group 1 · the timing retro"));
-        w.set_groups(&groups);
-        store.save_worklist(&w).map_err(|e| format!("write failed: {e}"))?;
-        return Ok(w.id);
-    }
     let next = store.worklists().iter().filter_map(|w| number_of(DEFECTS, &w.id)).max().unwrap_or(0) + 1;
     let id = format!("{DEFECTS}-{next}");
-    let mut w = Worklist::new(&id, &format!("Timing retros {next}"));
+    let mut w = Worklist::new(&id, &format!("Timing retro {next}"));
     w.set_planned();
     w.alone = Some(false);
     w.no_retro = true;
