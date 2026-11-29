@@ -3142,7 +3142,9 @@ pub fn queue_unanswered(store: &Store, now: i64, bound: i64, queue: &Queue) -> V
     let mut moved = Vec::new();
     for (id, record) in inbox(store) {
         let facts = HubFacts::of(&record);
-        let typed_here = record.get("listed").and_then(|l| l.as_bool()) != Some(true);
+        let flag = |k: &str| record.get(k).and_then(|l| l.as_bool()) == Some(true);
+        // A record kept for the person (wsp-877) was never typed into the seat.
+        let typed_here = !flag("listed") && !flag("for_the_person");
         let at = |k: &str| record.get(k).and_then(|v| v.as_i64());
         let due = at("at").is_some_and(|t| t + bound <= now) && at("queue_tried").is_none_or(|t| t + bound <= now);
         if !typed_here || facts.kind != AskKind::Ask || facts.leg != Leg::Delivered || facts.deliver == Deliver::AgentOnly || !due {
