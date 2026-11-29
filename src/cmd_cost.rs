@@ -19,7 +19,8 @@
 //! (`wsp-956`): where nothing says when the session started, and an earlier row
 //! on the seat has only its release line's window, the later row is not given
 //! the whole session. It counts its own release line's window, and is
-//! unmeasured until it has one. A claim a spawn wrote (`spawned at` or
+//! unmeasured until it has one. An earlier row whose release logged no spend
+//! does not hide the one before it. A claim a spawn wrote (`spawned at` or
 //! `packet` on its line) opened a new session, whatever its id held before.
 //!
 //! **A governor counts in full toward the group the run stood at when it was
@@ -234,19 +235,23 @@ impl Sessions {
     }
 
     /// Whether the session on `pane` at `opened` may be one that already held
-    /// another row: the last use of the id by another holder was an attempt
-    /// with a window of its own, and no session of the id ended since. Never
-    /// where a spawn wrote the claim at `opened`: an earlier line that is
-    /// missing was lost, and the session found is this row's.
+    /// another row: going back from the last use of the id by another holder,
+    /// past row attempts that logged no window and opened no session, the use
+    /// reached is an attempt with a window of its own, and no session of the id
+    /// ended since. Never where a spawn wrote the claim at `opened`: an earlier
+    /// line that is missing was lost, and the session found is this row's.
     fn took_an_earlier_row(&self, pane: &str, opened: i64) -> bool {
-        if self.spawned.iter().any(|c| c.0 == pane && c.1 == opened) {
+        let spawned = |at: i64| self.spawned.iter().any(|c| c.0 == pane && c.1 == at);
+        let windowed = |at: i64| self.windowed.iter().any(|w| w.0 == pane && w.1 == at);
+        if spawned(opened) {
             return false;
         }
         let own: Vec<&Option<String>> = self.uses.iter().filter(|u| u.pane == pane && u.at == opened).map(|u| &u.holder).collect();
-        let earlier = self.uses.iter().filter(|u| u.pane == pane && u.at < opened && !own.contains(&&u.holder)).map(|u| u.at).max();
-        earlier.is_some_and(|at| {
-            self.windowed.iter().any(|w| w.0 == pane && w.1 == at)
-                && !crate::cmd_burn::ledger_lines(&self.state, pane).iter().any(|l| (at..=opened).contains(&ended_of(l).unwrap_or(0)))
+        let mut earlier: Vec<&Use> = self.uses.iter().filter(|u| u.pane == pane && u.at < opened && !own.contains(&&u.holder)).collect();
+        earlier.sort_by_key(|u| std::cmp::Reverse(u.at));
+        let reached = earlier.into_iter().find(|u| windowed(u.at) || spawned(u.at) || !u.holder.as_deref().is_some_and(|h| h.starts_with("row:")));
+        reached.is_some_and(|u| {
+            windowed(u.at) && !crate::cmd_burn::ledger_lines(&self.state, pane).iter().any(|l| (u.at..=opened).contains(&ended_of(l).unwrap_or(0)))
         })
     }
 
@@ -1296,6 +1301,31 @@ mod tests {
             let es = entries(&store, "run").unwrap();
             assert_eq!((es[1].fig.measured, es[1].fig.exact, es[1].fig.usd), (true, true, Some(900)), "{clause}: {es:?}");
         }
+    }
+
+    /// `wsp-1033`: three rows on one session, and the middle release logs no
+    /// spend: the third still reads its own window, not the whole line.
+    #[test]
+    fn a_release_with_no_spend_does_not_hide_the_sessions_earlier_row() {
+        let (env, store) = fixture("cost-three-rows");
+        store.save_task(&Task::new("m-3", "m-3")).unwrap();
+        let mut w = store.worklist("run").unwrap();
+        let mut gs = w.groups();
+        gs[1].members.push("m-3".into());
+        w.set_groups(&gs);
+        store.save_worklist(&w).unwrap();
+        let row = |id: &str, hour: u32, spend: &str| {
+            let mut t = store.find_task(id).unwrap();
+            t.body = format!("## Log\n- 2026-10-18T0{hour}:00:00Z claimed by pane cpd-7\n- 2026-10-18T0{hour}:30:00Z released after 30m{spend}\n");
+            store.save_task(&t).unwrap();
+        };
+        row("m-1", 1, " · ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out");
+        row("m-2", 2, "");
+        row("m-3", 3, " · ran opus-5-5/high · 3 turns · 1M cache 3k in 3k out");
+        ledger(&env.state(), &[spent("cpd-7", "2026-10-18T04:00:00Z", 9, 900)]);
+        let es = entries(&store, "run").unwrap();
+        let outputs: Vec<_> = es.iter().map(|e| (e.member.as_deref().unwrap(), e.fig.output)).collect();
+        assert_eq!(outputs, [("m-1", Some(1_000)), ("m-2", None), ("m-3", Some(3_000))], "{es:?}");
     }
 
     /// One session that took its row twice is counted once.
