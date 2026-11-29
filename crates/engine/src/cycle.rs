@@ -4358,10 +4358,21 @@ pub fn sent_back_order_taken(store: &Store, id: &str, said: &str) {
 /// typed (`wsp-1042`), without the one the order of that rework leg already is.
 /// `None` when nothing is owed. One ASCII line.
 pub fn leg_sent_back_order(t: &Task, leg: &str) -> Option<String> {
+    let own = crate::legs::legs(t).last().is_some_and(|l| l.name == leg) && crate::verification::leg_carries_newest(t);
+    owed_beside_order(t, own)
+}
+
+/// [`leg_sent_back_order`] for piece `n`'s seat (`wsp-1045`), without the
+/// send-back that appended that piece.
+pub fn piece_sent_back_order(t: &Task, n: usize) -> Option<String> {
+    let own = crate::verification::logged_since_send_back(t, &format!("wsp: appended piece {n} in "));
+    owed_beside_order(t, own)
+}
+
+fn owed_beside_order(t: &Task, own: bool) -> Option<String> {
     if t.status() != Status::Doing {
         return None;
     }
-    let own = crate::legs::legs(t).last().is_some_and(|l| l.name == leg) && crate::verification::leg_carries_newest(t);
     let reason = crate::repair::undelivered_beside(t, own)?;
     Some(ascii_line(&format!(
         " {id} was also sent back with this, which no seat has been told: {reason}. Fix it too (`wsp show {id}`).",
@@ -4373,6 +4384,14 @@ pub fn leg_sent_back_order(t: &Task, leg: &str) -> Option<String> {
 pub fn leg_sent_back_order_taken(store: &Store, id: &str, leg: &str, said: &str) {
     let Some(t) = store.find_task(id) else { return };
     if leg_sent_back_order(&t, leg).as_deref() == Some(said) {
+        crate::repair::note_tell_delivered(store, id);
+    }
+}
+
+/// [`sent_back_order_taken`] for a piece's seat and its [`piece_sent_back_order`].
+pub fn piece_sent_back_order_taken(store: &Store, id: &str, n: usize, said: &str) {
+    let Some(t) = store.find_task(id) else { return };
+    if piece_sent_back_order(&t, n).as_deref() == Some(said) {
         crate::repair::note_tell_delivered(store, id);
     }
 }

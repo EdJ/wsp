@@ -1879,15 +1879,15 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 ///
 /// A seat whose first order is not yet recorded is typed nothing either
 /// (`wsp-1044`): the reason is owed to that order, or to the idle retry where
-/// the order was already composed. A piece's order may not say it, so there only
-/// a rework leg counts as carrying it.
+/// the order was already composed. A starting seat may be another piece's, so
+/// there only a rework leg counts as carrying it.
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     let mut reasons = store.find_task(id).map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
     let carried = !reasons.is_empty();
     let starting = crate::repair::first_order_pending(store, id);
     if starting || store.panes_for_task(id).is_empty() {
         let reworked = store.find_task(id).is_some_and(|t| {
-            crate::verification::leg_carries_newest(&t) || (!starting && !crate::pieces::record(&t).pieces.is_empty())
+            crate::verification::leg_carries_newest(&t) || (!starting && crate::verification::pieces_carry_newest(&t))
         });
         if carried || !reworked {
             crate::repair::note_tell_pending(store, id);
@@ -6900,6 +6900,59 @@ pub mod tests {
         crate::verification::send_back(&mut t, util::now_iso(), "wsp's rebase", None, REBASE_FAILED, None);
         store.save_task(&t).unwrap();
         store
+    }
+
+    /// `m-1` as pieces with its one piece done and no seat, and a send-back as
+    /// a verdict makes it: the move, then the delivery.
+    fn pieces_row(tag: &str) -> Store {
+        let store = scratch(tag);
+        released(&store, "m-1", "claimed by pane cpd-1 · spawned at opus/high");
+        let mut t = store.find_task("m-1").unwrap();
+        let done = crate::pieces::Piece { state: crate::pieces::State::Done, ..crate::pieces::Piece::pending(1, "build", 1) };
+        crate::pieces::write(&mut t, &crate::pieces::Record { pieces: vec![done], ..Default::default() });
+        store.save_task(&t).unwrap();
+        store
+    }
+
+    fn pieces_blocked_with(store: &Store, text: &str) {
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+        store.save_task(&t).unwrap();
+        crate::verification::deliver_unless_reworked(store, "m-1", text);
+    }
+
+    /// `wsp-1045`: the rework piece a send-back appends carries it.
+    #[test]
+    fn a_pieces_send_back_that_appends_a_rework_piece_is_not_owed() {
+        let store = pieces_row("piecesappends");
+        pieces_blocked_with(&store, "the first thing owed");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(crate::pieces::record(&t).pieces.len(), 2);
+        assert_eq!(crate::repair::undelivered_reason(&t), None, "{:?}", t.section("Log"));
+    }
+
+    /// `wsp-1045`: one that appends none, a rework being open already, is in no
+    /// piece's overview: it is owed, and the next seat's order carries it once.
+    #[test]
+    fn a_pieces_send_back_that_appends_no_rework_piece_is_owed_to_the_next_order_once() {
+        let store = pieces_row("piecesnone");
+        pieces_blocked_with(&store, "the first thing owed");
+        pieces_blocked_with(&store, "the second thing owed");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(crate::pieces::record(&t).pieces.len(), 2, "none appended");
+        let owed = crate::repair::undelivered_reason(&t).expect("marked owed");
+        assert!(owed.contains("the second thing owed") && !owed.contains("the first thing owed"), "{owed}");
+
+        let said = crate::cycle::sent_back_order(&t).unwrap();
+        assert_eq!(said.matches("the second thing owed").count(), 1, "{said}");
+        let piece = crate::cycle::piece_sent_back_order(&t, 2).expect("a piece's seat is told too");
+        assert_eq!(piece.matches("the second thing owed").count(), 1, "{piece}");
+        assert!(!piece.contains("the first thing owed"), "its overview has that one: {piece}");
+
+        crate::cycle::piece_sent_back_order_taken(&store, "m-1", 2, &piece);
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(crate::repair::undelivered_reason(&t), None);
+        assert_eq!(crate::cycle::piece_sent_back_order(&t, 2), None, "once");
     }
 
     /// `wsp-846`: the seat is told, without the carriage returns `wsp tell` refuses.

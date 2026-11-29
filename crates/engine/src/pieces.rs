@@ -791,7 +791,7 @@ const VERIFIER_HEAD: &str = "The verifier blocked this row. Its verdict, which i
 
 /// Whether a rework piece is still owed in the last batch, so a verdict
 /// recorded twice is one send-back and not two.
-fn rework_open(rec: &Record) -> bool {
+pub(crate) fn rework_open(rec: &Record) -> bool {
     let last = last_batch(rec);
     rec.pieces.iter().any(|p| {
         p.batch == last && (p.title == "rework" || p.title.starts_with("rework of ")) && matches!(p.state, State::Pending | State::Running | State::Blocked)

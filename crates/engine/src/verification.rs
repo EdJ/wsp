@@ -1319,13 +1319,23 @@ pub fn owed(text: &str, checked: &[crate::did::Checked]) -> String {
 /// appended that leg. One that found a rework leg already open appended none,
 /// and no leg's order has it (`wsp-1042`).
 pub(crate) fn leg_carries_newest(t: &Task) -> bool {
+    crate::legs::rework_open(&crate::legs::legs(t)) && logged_since_send_back(t, "wsp: appended leg")
+}
+
+/// [`leg_carries_newest`] for pieces: the newest send-back appended a rework
+/// piece, whose overview it is (`wsp-1045`).
+pub(crate) fn pieces_carry_newest(t: &Task) -> bool {
+    crate::pieces::rework_open(&crate::pieces::record(t)) && logged_since_send_back(t, "wsp: appended piece ")
+}
+
+/// Whether a `## Log` line below the newest send-back holds `what`.
+pub(crate) fn logged_since_send_back(t: &Task, what: &str) -> bool {
     let log = t.section("Log").unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();
-    crate::legs::rework_open(&crate::legs::legs(t))
-        && lines
-            .iter()
-            .rposition(|l| l.contains(crate::cycle::SENT_BACK))
-            .is_some_and(|at| lines[at + 1..].iter().any(|l| l.contains("wsp: appended leg")))
+    lines
+        .iter()
+        .rposition(|l| l.contains(crate::cycle::SENT_BACK))
+        .is_some_and(|at| lines[at + 1..].iter().any(|l| l.contains(what)))
 }
 
 /// A blocking verdict's reason, told to the member's pane unless the rework leg

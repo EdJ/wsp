@@ -297,7 +297,9 @@ tier and `why:`, with the verdict as its overview and the named piece's
 done-when as its own. A verdict that names no piece gets one rework piece over
 the row. The row goes back to `doing` and the run opens the batch. This is
 legs' rework, one per named piece instead of one per row, because pieces are
-separable and the others stand.
+separable and the others stand. A send-back
+while that rework is still open appends no piece (`wsp-1045`): it is typed to
+the row's seat, or, with none, goes after the next piece's order.
 
 **The risk this takes.** The verifier reads more in one session. On
 react-pass-3, two of 35 members were sent back (compounding-189 four times,
