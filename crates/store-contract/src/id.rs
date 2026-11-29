@@ -167,20 +167,18 @@ impl<'de> Deserialize<'de> for WorkspaceId {
 }
 
 /// The scope a knowledge document lives in (docs/knowledge-layers.md): a
-/// person's private one, a group's (a shared workspace), or the org's.
+/// workspace (a person's private one, or a group's shared one), or the org's.
+/// A type of its own, so [`WorkspaceId`], which has no org, is not changed.
 ///
-/// Its text form, which serde writes, is wsp-knowledge's `Scope`'s (wsp-660):
-/// `private`, `shared:<name>` or `org`. The first two are spelled as
-/// [`WorkspaceId`] spells them; `org` is no workspace, and [`WorkspaceId`] is
-/// not changed for it (docs/knowledge-layers.md, assumption 1). Any string is
-/// a group's name, as in [`SharedName`].
+/// Its text form, which serde writes, is `private`, `shared:<name>` or `org`:
+/// a workspace's is [`WorkspaceId`]'s own. It must agree with wsp-knowledge's
+/// `Scope` (wsp-660), which writes the same three and does not link this crate.
+/// `private` names no person by design: a spoke's private workspace never
+/// leaves it, so one store holds one private scope.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KnowledgeScope {
-    /// A person's own scope (`private`). It names no person, as the private
-    /// workspace names none.
-    Private,
-    /// A group's scope, the shared workspace of that name (`shared:<name>`).
-    Shared(SharedName),
+    /// A workspace's scope (`private`, `shared:<name>`).
+    Workspace(WorkspaceId),
     /// The org's scope (`org`).
     Org,
 }
@@ -188,8 +186,7 @@ pub enum KnowledgeScope {
 impl std::fmt::Display for KnowledgeScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            KnowledgeScope::Private => f.write_str("private"),
-            KnowledgeScope::Shared(n) => write!(f, "shared:{}", n.0),
+            KnowledgeScope::Workspace(w) => w.fmt(f),
             KnowledgeScope::Org => f.write_str("org"),
         }
     }
@@ -198,14 +195,12 @@ impl std::fmt::Display for KnowledgeScope {
 impl std::str::FromStr for KnowledgeScope {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "private" => Ok(KnowledgeScope::Private),
-            "org" => Ok(KnowledgeScope::Org),
-            _ => match s.strip_prefix("shared:") {
-                Some(n) => Ok(KnowledgeScope::Shared(SharedName(n.to_string()))),
-                None => Err(format!("not a scope: `{s}` (`private`, `shared:<name>` or `org`)")),
-            },
+        if s == "org" {
+            return Ok(KnowledgeScope::Org);
         }
+        s.parse()
+            .map(KnowledgeScope::Workspace)
+            .map_err(|_| format!("not a scope: `{s}` (`private`, `shared:<name>` or `org`)"))
     }
 }
 

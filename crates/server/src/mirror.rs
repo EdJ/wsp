@@ -455,8 +455,8 @@ mod tests {
     /// `mirrored`, naming the scope's repo: only the knowledge domain decides them.
     #[test]
     fn the_knowledge_verbs_are_refused_mirrored() {
-        use wsp_store_contract::{KnowledgeScope, SharedName};
-        for scope in [KnowledgeScope::Private, KnowledgeScope::Shared(SharedName("acme".into())), KnowledgeScope::Org] {
+        use wsp_store_contract::{KnowledgeScope, SharedName, WorkspaceId};
+        for scope in [KnowledgeScope::Workspace(WorkspaceId::Private), KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))), KnowledgeScope::Org] {
             for cmd in [
                 Command::KnowledgeRepoSet { scope: scope.clone(), root: "/srv/knowledge".into() },
                 Command::KnowledgeMoved { scope: scope.clone(), head: "ab".repeat(20) },

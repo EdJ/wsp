@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use wsp_api::*;
 use wsp_store_contract::{
     AgentMandate, At, Block, Claim, Entity, EventKind, Fence, GroupId, KnowledgeScope, LeaseName, ListState, MachineName,
-    ProjectId, ReleaseTo, Rev, RowState, SeatState, SharedName, Subject, Token, TokenId, Transport, UserName, Verdict,
+    ProjectId, ReleaseTo, Rev, RowState, SeatState, SharedName, Subject, Token, TokenId, Transport, UserName, Verdict, WorkspaceId,
 };
 
 // ---------------------------------------------------------------- fixtures
@@ -576,7 +576,7 @@ fn requests() -> Vec<Frame> {
             on: true,
         },
         Command::KnowledgeRepoSet {
-            scope: KnowledgeScope::Shared(SharedName("acme".into())),
+            scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
             root: "/srv/knowledge/acme".into(),
         },
         Command::KnowledgeMoved { scope: KnowledgeScope::Org, head: "ab".repeat(20) },

@@ -302,7 +302,7 @@ fn commands() -> Vec<Command> {
             on: false,
         },
         Command::KnowledgeRepoSet {
-            scope: KnowledgeScope::Shared(SharedName("acme".into())),
+            scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
             root: "/srv/knowledge/acme".into(),
         },
         Command::KnowledgeMoved {
@@ -1070,10 +1070,10 @@ fn the_whole_state_events_and_feed_round_trip() {
             user: UserName("ann".into()),
         },
         Subject::Doc {
-            scope: KnowledgeScope::Shared(SharedName("acme".into())),
+            scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
             id: DocId("deploys".into()),
         },
-        Subject::KnowledgeRepo(KnowledgeScope::Private),
+        Subject::KnowledgeRepo(KnowledgeScope::Workspace(WorkspaceId::Private)),
     ];
     for sub in &subjects {
         trip(sub);
@@ -1716,9 +1716,9 @@ fn an_ask_that_corrects_another_carries_it() {
 // ------------------------------------------------------------ knowledge (wsp-661)
 
 fn scopes() -> Vec<KnowledgeScope> {
-    let mut out = vec![KnowledgeScope::Private, KnowledgeScope::Org];
+    let mut out = vec![KnowledgeScope::Workspace(WorkspaceId::Private), KnowledgeScope::Org];
     for name in ["acme", "", "a:b", "a/b", "%", "%2F", "a%25/b%2Fc", "shared:x", "ünï😀", "/"] {
-        out.push(KnowledgeScope::Shared(SharedName(name.into())));
+        out.push(KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName(name.into()))));
     }
     out
 }
@@ -1727,13 +1727,20 @@ fn scopes() -> Vec<KnowledgeScope> {
 /// a bare string, as wsp-knowledge's `Scope` writes it (wsp-660).
 #[test]
 fn a_knowledge_scope_is_private_shared_or_org_by_its_text() {
-    assert_eq!(trip(&KnowledgeScope::Private), json!("private"));
+    assert_eq!(trip(&KnowledgeScope::Workspace(WorkspaceId::Private)), json!("private"));
     assert_eq!(trip(&KnowledgeScope::Org), json!("org"));
-    assert_eq!(trip(&KnowledgeScope::Shared(SharedName("acme".into()))), json!("shared:acme"));
+    assert_eq!(trip(&KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into())))), json!("shared:acme"));
     for s in scopes() {
         assert_eq!(s.to_string().parse::<KnowledgeScope>(), Ok(s.clone()));
         assert_eq!(trip(&s), json!(s.to_string()));
+        // A workspace's scope is written as the workspace is.
+        if let KnowledgeScope::Workspace(w) = &s {
+            assert_eq!(trip(&s), trip(w));
+        }
     }
+    // A shared workspace named `org` is no org: only the bare word is.
+    let named_org = KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("org".into())));
+    assert_eq!(trip(&named_org), json!("shared:org"));
     for bad in ["", "shared", "group:acme", "Org", "private:ed"] {
         assert!(serde_json::from_value::<KnowledgeScope>(json!(bad)).is_err(), "{bad}");
     }
@@ -1768,10 +1775,10 @@ fn a_doc_subjects_text_form_is_total() {
             );
         }
     }
-    let acme = KnowledgeScope::Shared(SharedName("acme".into()));
+    let acme = KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into())));
     assert_eq!(Subject::doc_text(&acme, &DocId("deploys".into())), "doc:shared:acme/deploys");
     assert_eq!(Subject::doc_text(&KnowledgeScope::Org, &DocId("x".into())), "doc:org/x");
-    let odd = KnowledgeScope::Shared(SharedName("a/b%".into()));
+    let odd = KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("a/b%".into())));
     assert_eq!(Subject::doc_text(&odd, &DocId("c/d".into())), "doc:shared:a%2Fb%25/c/d");
     for bad in ["", "doc:", "doc:org", "row:wsp-1", "doc:group:x/y", "doc:shared:a%2/y", "doc:shared:%zz/y"] {
         assert_eq!(Subject::from_doc_text(bad), None, "{bad}");
@@ -1784,7 +1791,7 @@ fn a_doc_subjects_text_form_is_total() {
 #[test]
 fn a_knowledge_repo_round_trips_in_its_wire_form() {
     let repo = KnowledgeRepo {
-        scope: KnowledgeScope::Shared(SharedName("acme".into())),
+        scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
         root: "/srv/knowledge/acme".into(),
         head: None,
     };
@@ -1805,7 +1812,7 @@ fn a_knowledge_repo_round_trips_in_its_wire_form() {
 /// The two commands in their wire form: neither is fenced.
 #[test]
 fn the_knowledge_commands_round_trip_in_their_wire_form() {
-    let set = Command::KnowledgeRepoSet { scope: KnowledgeScope::Private, root: "/k".into() };
+    let set = Command::KnowledgeRepoSet { scope: KnowledgeScope::Workspace(WorkspaceId::Private), root: "/k".into() };
     assert_eq!(
         trip(&set),
         json!({"verb": "knowledge.repo.set", "args": {"scope": "private", "root": "/k"}})

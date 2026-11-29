@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn the_knowledge_verbs_are_refused_as_illegal() {
         let ed = Principal::Person("ed".into());
-        for scope in [KnowledgeScope::Private, KnowledgeScope::Shared(SharedName("acme".into())), KnowledgeScope::Org] {
+        for scope in [KnowledgeScope::Workspace(WorkspaceId::Private), KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))), KnowledgeScope::Org] {
             for (cmd, word) in [
                 (Command::KnowledgeRepoSet { scope: scope.clone(), root: "/srv/knowledge".into() }, "knowledge.repo.set"),
                 (Command::KnowledgeMoved { scope: scope.clone(), head: "ab".repeat(20) }, "knowledge.moved"),

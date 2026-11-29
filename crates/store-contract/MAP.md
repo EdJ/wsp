@@ -11,7 +11,7 @@ state core's types yet (wsp-046): the conformance suite (wsp-047) and `wsp-store
   unchanged; the modules below, re-exported at the root
 - `src/id.rs` — 2.1's keys and 2.2's values: `EventId` (monotonic), `IdempotencyKey`, `Token` (per lease name),
   `Rev`, `At` (Unix ms), the ids (`RowId`, `ListId`, `GroupId`, `SeatId`, `OrderId`, `AskId`, `MachineName`,
-  `LeaseName`, with `LeaseName::deliver(&SeatId)` naming `deliver:<seat>`, `ProjectId`, `RunKey`, and the hub's `UserName`, `TokenId` and `SharedName`: any string, text form the string itself; `WorkspaceId`, wsp-168; `KnowledgeScope`, `DocId` and `DocVersion`, wsp-661), and `Principal` (person, seat, manager, executor, `wsp:<instance>`, and `agent:<person>`, wsp-872)
+  `LeaseName`, with `LeaseName::deliver(&SeatId)` naming `deliver:<seat>`, `ProjectId`, `RunKey`, and the hub's `UserName`, `TokenId` and `SharedName`: any string, text form the string itself; `WorkspaceId`, wsp-168; `KnowledgeScope` (`Workspace(WorkspaceId)` or `Org`), `DocId` and `DocVersion`, wsp-661), and `Principal` (person, seat, manager, executor, `wsp:<instance>`, and `agent:<person>`, wsp-872)
 - `src/entity.rs` — 2.1's entities with section 3's states as enums: `Row`/`RowState` (3.3), `List`, `Group` and
   their shared `ListState` (3.4), `Seat`/`SeatState` (3.2), `Order`/`OrderState` (3.1), `Claim`, `Ask` (kind
   ask/note/flag/tell, with its two legs: `Deliver`, `Leg`, `answered_by`, `re`, wsp-872, and `corrects`, wsp-646), the agent's mandate (`AgentMandate`, `MayShare`, `ShareTopic`, `ProposalKind`, `Urgent`, `Sender`, `Quiet`, `QuietHours`, wsp-646, below), `Run`, `Machine`/`Transport`, `Lease`, and the hub's `User` and `Credential` with `IdentityState` (wsp-158); `State`, the whole domain as `snapshot()` returns it;
@@ -210,9 +210,12 @@ docs/knowledge-layers.md, phase 1 (`kl1-files`), as types only (R2); the knowled
 nothing in the root crate names them yet. Documents stay files in git (docs/state-core.md 2.5, option C: prose people
 write stays Markdown); the store holds only where a scope's repo is and which commit it is at.
 
-- **`KnowledgeScope`**: `Private` (`private`), `Shared(SharedName)` (`shared:<name>`, a group's) or `Org` (`org`), on
-  the wire as that string: wsp-knowledge's `Scope`'s text (wsp-660), which does not link the contract. `WorkspaceId`
-  is not changed for the org (docs/knowledge-layers.md, assumption 1), so this is a type of its own.
+- **`KnowledgeScope`**: `Workspace(WorkspaceId)` or `Org`, its own type, so `WorkspaceId` (which has no org) is not
+  changed (docs/knowledge-layers.md, assumption 1; the governor's direction on wsp-661). On the wire as a string:
+  `private` and `shared:<name>`, a workspace's as `WorkspaceId` writes it, or `org`. **This text and wsp-knowledge's
+  `Scope`'s (wsp-660) must agree**: that crate writes the same three and links no contract, and wsp-662's machines
+  crate links only the contract, so only each crate's own test of its text holds them together. `private` names no person by
+  design: a spoke's private workspace never leaves it, so one store holds one private scope.
 - **`DocId`** (the front matter's `id`, any string) and **`DocVersion`** (its `version`, a bare `u64`; nothing here
   checks it is 1 or more).
 - **`Subject::Doc { scope, id }`**: a document's event stream, where kl4 and kl5 write the knowledge log, in the
