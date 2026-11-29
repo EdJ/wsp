@@ -1861,7 +1861,8 @@ pub fn run_said(t: &Task) -> crate::waiting::Said {
             said.undelivered = None;
         } else if l.contains(TELL_PENDING) {
             said.undelivered = stamp_of(l);
-        } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) {
+        } else if l.contains(TELL_UNSAYABLE) || (l.contains(TELL_DELIVERED) && delivered_through(l).is_none()) {
+            // A delivery that stops short of the newest leaves its mark standing.
             said.undelivered = None;
         }
     }
@@ -2085,6 +2086,14 @@ pub(crate) fn landed_since_sent_back(t: &Task) -> Option<String> {
 
 pub const TELL_PENDING: &str = "wsp: the sent-back reason did not reach its pane — typed when the seat reads idle";
 const TELL_DELIVERED: &str = "wsp: the sent-back reason reached its pane";
+/// After [`TELL_DELIVERED`]: it reaches this far down the `## Log`'s send-backs,
+/// counted from the top, and those below are still owed (`wsp-1048`).
+const TELL_THROUGH: &str = " up to send-back ";
+
+/// How far down the send-backs a delivered line reaches, where not all of them.
+fn delivered_through(l: &str) -> Option<usize> {
+    l.split_once(TELL_DELIVERED)?.1.strip_prefix(TELL_THROUGH)?.trim().parse().ok()
+}
 
 /// The row's line for a send-back `wsp tell` refused as terminal output: the
 /// governor has it, and nothing is pending.
@@ -2134,31 +2143,62 @@ pub(crate) fn in_order(reasons: &[String]) -> String {
 /// newest `sent back:` one, and whether that one is marked undelivered. A
 /// review ends the round, and nothing from before it is owed.
 fn send_backs_owed(t: &Task) -> (Vec<String>, Option<String>, bool) {
+    // Each owed reason with its place among the send-backs, for [`TELL_THROUGH`].
     let (mut owed, mut newest, mut pending) = (Vec::new(), None, false);
+    let mut nth = 0;
     let log = t.section("Log").unwrap_or_default();
     for l in log.lines() {
         let said = l.trim().strip_prefix("- ").and_then(|r| r.split_once(' ')).map_or("", |(_, said)| said);
         if let Some(rest) = l.split(crate::cycle::SENT_BACK).nth(1) {
             if pending {
-                owed.extend(newest.take());
+                owed.extend(newest.take().map(|r| (nth, r)));
             }
+            nth += 1;
             newest = Some(rest.trim().to_string());
             pending = false;
         } else if l.contains(TELL_PENDING) {
             pending = true;
         } else if l.contains(TELL_DELIVERED) || l.contains(TELL_UNSAYABLE) || said.starts_with("review:") || said == "→ review" {
-            owed.clear();
-            pending = false;
+            let through = delivered_through(l).unwrap_or(nth);
+            owed.retain(|(n, _)| *n > through);
+            pending &= nth > through;
         }
     }
-    (owed, newest, pending)
+    (owed.into_iter().map(|(_, r)| r).collect(), newest, pending)
 }
 
-/// Records that what was owed to the member's pane has been typed to it.
-pub(crate) fn note_tell_delivered(store: &Store, id: &str) {
+/// How many send-backs the row's `## Log` holds.
+pub(crate) fn send_backs(t: &Task) -> usize {
+    t.section("Log").unwrap_or_default().lines().filter(|l| l.contains(crate::cycle::SENT_BACK)).count()
+}
+
+/// The row as its `## Log` stood before the send-back after the `n`th.
+pub(crate) fn as_of_send_back(t: &Task, n: usize) -> Task {
+    let log = t.section("Log").unwrap_or_default();
+    let mut seen = 0;
+    let kept: Vec<&str> = log
+        .lines()
+        .take_while(|l| {
+            seen += usize::from(l.contains(crate::cycle::SENT_BACK));
+            seen <= n
+        })
+        .collect();
+    let mut cut = t.clone();
+    crate::model::set_section_in(&mut cut.body, "Log", &kept.join("\n"));
+    cut
+}
+
+/// Records that what was owed to the member's pane has been typed to it: all of
+/// it, or only as far as the `through`th send-back where the row has had another
+/// since what was typed was composed (`wsp-1048`).
+pub(crate) fn note_tell_delivered(store: &Store, id: &str, through: Option<usize>) {
     store.locked(|| {
         let Some(mut t) = store.find_task(id) else { return };
-        let _ = crate::log::note(store, &mut t, TELL_DELIVERED);
+        let line = match through.filter(|n| *n < send_backs(&t)) {
+            Some(n) => format!("{TELL_DELIVERED}{TELL_THROUGH}{n}"),
+            None => TELL_DELIVERED.to_string(),
+        };
+        let _ = crate::log::note(store, &mut t, &line);
     });
 }
 
@@ -2227,7 +2267,7 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
             continue;
         }
         if told == crate::cmd_task::Told::Yes {
-            note_tell_delivered(store, &t.id);
+            note_tell_delivered(store, &t.id, None);
             stamp(store, &format!("{}: the send-back that did not reach {seat} was typed to it, now it reads idle", t.id));
         } else {
             // **An idle seat that has now refused the send-back twice is not
@@ -5679,10 +5719,10 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert_eq!(told[0].1.matches("the third thing owed").count(), 1, "{told:?}");
     }
 
-    /// `wsp-1041`: an order composed before a newer send-back records nothing,
-    /// so what is owed is still typed.
+    /// `wsp-1048`: a send-back written after a starting seat's order is composed
+    /// leaves what that order carried delivered, and only it is typed.
     #[test]
-    fn an_order_older_than_the_newest_send_back_is_not_recorded_as_delivering() {
+    fn an_order_older_than_the_newest_send_back_delivers_what_it_carried() {
         let (_env, store) = scratch("staleorder");
         member(&store, "m-1", Status::Review);
         let reopen = |reason: &str| {
@@ -5690,11 +5730,55 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
             assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
         };
         reopen("the first thing owed");
+        let _ = member_told();
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        claim(&store, "m-1", "cpd-1");
         let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
         reopen("the second thing owed");
         crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
         let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
-        assert!(owed.find("the first thing owed").unwrap() < owed.find("the second thing owed").unwrap(), "{owed}");
+        assert!(owed.contains("the second thing owed") && !owed.contains("the first thing owed"), "{owed}");
+
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+        retry_undelivered_tells(&store, &idle);
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("the second thing owed") && !told[0].1.contains("the first thing owed"), "{told:?}");
+        assert_eq!(undelivered_reason(&store.find_task("m-1").unwrap()), None, "both delivered");
+    }
+
+    /// `wsp-1048`: the same where the later send-back is a verdict, whose head
+    /// the order composed before it does not have.
+    #[test]
+    fn a_verdict_written_after_an_order_is_composed_leaves_only_itself_owed() {
+        let (_env, store) = scratch("staleverdict");
+        member(&store, "m-1", Status::Doing);
+        let blocked = |text: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+            store.save_task(&t).unwrap();
+            note_tell_pending(&store, "m-1");
+        };
+        blocked("the first thing owed");
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        blocked("the second thing owed");
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
+        assert!(owed.contains("the second thing owed") && !owed.contains("the first thing owed"), "{owed}");
+    }
+
+    /// `wsp-1048`: the leg's order has the same reach.
+    #[test]
+    fn a_legs_order_older_than_the_newest_send_back_delivers_what_it_carried() {
+        let (_env, store) = legs_row("staleleg");
+        blocked_with(&store, "the first thing owed");
+        blocked_with(&store, "the second thing owed");
+        let said = crate::cycle::leg_sent_back_order(&store.find_task("m-1").unwrap(), "rework").expect("owed");
+        blocked_with(&store, "the third thing owed");
+        crate::cycle::leg_sent_back_order_taken(&store, "m-1", "rework", &said);
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
+        assert!(owed.contains("the third thing owed") && !owed.contains("the second thing owed"), "{owed}");
     }
 
     /// `wsp-1041`: a newer send-back that goes to no pane, here to a rework leg,

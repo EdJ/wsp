@@ -4303,6 +4303,29 @@ pub fn verdict_head(text: &str) -> String {
 /// `None` for a row that was not sent back, or has gone back to review since.
 /// One ASCII line, as every work order is.
 pub fn sent_back_order(t: &Task) -> Option<String> {
+    let (lead, answered) = sent_back_lead(t)?;
+    if answered {
+        return Some(ascii_line(&format!(
+            "{lead} The decision is under ## Decisions (`wsp show {id}`). Act on it, commit, and `wsp submit {id}` when done.",
+            id = t.id,
+        )));
+    }
+    let verdict = crate::verification::passes(t)
+        .pop()
+        .filter(|p| p.state == crate::verification::State::Blocks && !p.text.trim().is_empty())
+        .map(|p| format!(" The verdict begins: {}", util::fold(&verdict_head(&p.text))))
+        .unwrap_or_default();
+    let text = format!(
+        "{lead}{verdict} The whole verdict is under ## Verification (`wsp show {id}`). \
+         Fix what it found and commit; `wsp submit {id}` is refused at a commit a verifier already blocked, unchanged.",
+        id = t.id,
+    );
+    Some(ascii_line(&text))
+}
+
+/// [`sent_back_order`] up to the end of its reasons, which no verdict changes,
+/// and whether those are answers to the member's own question.
+fn sent_back_lead(t: &Task) -> Option<(String, bool)> {
     if t.status() != Status::Doing {
         return None;
     }
@@ -4324,33 +4347,36 @@ pub fn sent_back_order(t: &Task) -> Option<String> {
     let reason = crate::repair::in_order(&reasons);
     if reasons.iter().all(|r| r.starts_with(ANSWERED_BY)) {
         // Not a verdict: the member asked, and was answered (`wsp-635`).
-        return Some(ascii_line(&format!(
-            " {id} was blocked on a question and the run reopened it, so it is yours to carry on: {reason}. \
-             The decision is under ## Decisions (`wsp show {id}`). Act on it, commit, and `wsp submit {id}` when done.",
+        let lead = format!(
+            " {id} was blocked on a question and the run reopened it, so it is yours to carry on: {reason}.",
             id = t.id,
-        )));
+        );
+        return Some((lead, true));
     }
-    let verdict = crate::verification::passes(t)
-        .pop()
-        .filter(|p| p.state == crate::verification::State::Blocks && !p.text.trim().is_empty())
-        .map(|p| format!(" The verdict begins: {}", util::fold(&verdict_head(&p.text))))
-        .unwrap_or_default();
-    let text = format!(
-        " {id} was sent back to doing, so it is yours to fix: {reason}.{verdict} The whole verdict is under ## Verification (`wsp show {id}`). \
-         Fix what it found and commit; `wsp submit {id}` is refused at a commit a verifier already blocked, unchanged.",
-        id = t.id,
-    );
-    Some(ascii_line(&text))
+    Some((format!(" {id} was sent back to doing, so it is yours to fix: {reason}.", id = t.id), false))
 }
 
 /// A seat took `said`, its first order's [`sent_back_order`]: what that carried
 /// is owed no longer, so the idle retry does not type it again (`wsp-1041`).
-/// Nothing is recorded where the row was sent back again while the seat started,
-/// since `said` has not got that reason.
+/// A send-back written since `said` was composed stays owed (`wsp-1048`).
 pub fn sent_back_order_taken(store: &Store, id: &str, said: &str) {
+    order_taken(store, id, |t| {
+        // Both sentences that can follow the reasons start "The".
+        sent_back_lead(t).is_some_and(|(lead, _)| said.starts_with(&format!("{} The ", ascii_line(&lead))))
+    });
+}
+
+/// Records as delivered the send-backs up to the newest one an order carried:
+/// `carried` says whether the order has what the row, as it stood after that
+/// send-back, would have put in it.
+fn order_taken(store: &Store, id: &str, carried: impl Fn(&Task) -> bool) {
     let Some(t) = store.find_task(id) else { return };
-    if crate::repair::undelivered_reason(&t).is_some() && sent_back_order(&t).as_deref() == Some(said) {
-        crate::repair::note_tell_delivered(store, id);
+    if crate::repair::undelivered_reason(&t).is_none() {
+        return;
+    }
+    let newest = (1..=crate::repair::send_backs(&t)).rev().find(|n| carried(&crate::repair::as_of_send_back(&t, *n)));
+    if newest.is_some() {
+        crate::repair::note_tell_delivered(store, id, newest);
     }
 }
 
@@ -4382,18 +4408,12 @@ fn owed_beside_order(t: &Task, own: bool) -> Option<String> {
 
 /// [`sent_back_order_taken`] for a leg's seat and its [`leg_sent_back_order`].
 pub fn leg_sent_back_order_taken(store: &Store, id: &str, leg: &str, said: &str) {
-    let Some(t) = store.find_task(id) else { return };
-    if leg_sent_back_order(&t, leg).as_deref() == Some(said) {
-        crate::repair::note_tell_delivered(store, id);
-    }
+    order_taken(store, id, |t| leg_sent_back_order(t, leg).as_deref() == Some(said));
 }
 
 /// [`sent_back_order_taken`] for a piece's seat and its [`piece_sent_back_order`].
 pub fn piece_sent_back_order_taken(store: &Store, id: &str, n: usize, said: &str) {
-    let Some(t) = store.find_task(id) else { return };
-    if piece_sent_back_order(&t, n).as_deref() == Some(said) {
-        crate::repair::note_tell_delivered(store, id);
-    }
+    order_taken(store, id, |t| piece_sent_back_order(t, n).as_deref() == Some(said));
 }
 
 fn ascii_line(s: &str) -> String {

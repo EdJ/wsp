@@ -1897,7 +1897,7 @@ pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     reasons.push(reason.to_string());
     match deliver_as(store, id, &format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons))) {
         Told::Pending | Told::No => crate::repair::note_tell_pending(store, id),
-        Told::Yes if carried => crate::repair::note_tell_delivered(store, id),
+        Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
         Told::Yes | Told::Unsayable => {}
     }
 }
