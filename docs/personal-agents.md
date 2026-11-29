@@ -165,7 +165,7 @@ Decided by the person on 2026-11-28 (d8, "Personal agents under the hub"), after
 | `delivered`, `queued` | withdraw | `withdrawn` | the sender's login; refused once `shown` |
 | `delivered`, `queued` | expire | `expired` | the hub's own sweep, at or after a `by` deadline |
 
-Every other move is refused, by name, with nothing written. An answer with text goes back to the sender as a reply, as replies through the hub do today. `deliver` is stored in phase 1: urgent and agent-only are acted on by phases 2 and 3, except that the agent's own pass never queues an agent-only message for its person.
+Every other move is refused, by name, with nothing written. An answer with text goes back to the sender as a reply, as replies through the hub do today. `deliver` is stored in phase 1: urgent and agent-only are acted on by phases 2 and 3, except that the agent's own pass never queues an agent-only message for its person. That pass, run by the agent seat's keep-alive, queues for the person an ask still at `delivered` after this wsp's bound (`wsp agent enable --ask-after SECS`, an hour by default), as the person's login (wsp-879).
 
 **The rows** (pa1-tell, re-planned by wsp-975). A contract row and the hub's own rows come before the rows that use them.
 
