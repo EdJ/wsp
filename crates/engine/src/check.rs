@@ -813,12 +813,25 @@ pub fn help_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> O
 pub const VIEW_TEST_FILE: &str = "tests/view_golden.rs";
 pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden";
 
-/// The paths that can move what [`VIEW_TEST_FILE`] records: every source of
-/// the binary and its crates, and the record itself. Not a list of the readers:
-/// one picked by hand missed files that build a recorded value, and a new file
-/// is covered without an edit here. A run too many costs seconds, a run too
-/// few a stale recording.
-pub const VIEW_GLOBS: &[&str] = &["src/**", "crates/**", "tests/fixtures/view/**", "tests/view_seed/**", VIEW_TEST_FILE];
+/// The paths that can move what [`VIEW_TEST_FILE`] records. Coarse on purpose:
+/// whole source directories, not the files that read for a projection. A list
+/// traced by hand twice missed one, and a run too many costs about 10s where a
+/// run too few lands a stale recording. So most of what these catch renders
+/// nothing, and none of that is costly enough to carve out.
+pub const VIEW_GLOBS: &[&str] = &[
+    "src/**",
+    "crates/engine/src/**",
+    "crates/view/**",
+    // The seats and machines of `wip` and `machine ls`, the records `ls` and
+    // `show` print, and `throttle`.
+    "crates/seats/src/**",
+    "crates/store/src/**",
+    "crates/trees/src/**",
+    // The record, and the seeded store it is taken from.
+    "tests/fixtures/view/**",
+    "tests/view_seed/**",
+    VIEW_TEST_FILE,
+];
 
 /// The one source left out (`wsp-1047`): most rows of the engine touch it. It
 /// gathers what `ls` and `show` print, so a change there alone that moves
@@ -5933,7 +5946,7 @@ exit 101
             plan(&store, &t, &tg, Some(sha)).steps.into_iter().map(|s| s.command).collect::<Vec<_>>()
         };
         let mut at = kept;
-        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/after.rs", true), ("crates/engine/src/history.rs", true), ("tests/fixtures/view/yours.json", true), ("docs/notes.md", false), ("crates/engine/src/cmd_task.rs", false)] {
+        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/after.rs", true), ("crates/engine/src/history.rs", true), ("crates/seats/src/cmd_machine.rs", true), ("crates/store/src/model.rs", true), ("crates/trees/src/throttle.rs", true), ("tests/fixtures/view/yours.json", true), ("docs/notes.md", false), ("crates/engine/src/cmd_task.rs", false)] {
             let sha = commit_files(&repo, &[(path, "// changed\n")]);
             let steps = commands(&at, &sha);
             assert_eq!(steps.iter().any(|c| c == VIEW_COMMAND), runs, "{path}: {steps:?}");
