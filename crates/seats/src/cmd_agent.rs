@@ -6265,6 +6265,17 @@ fn dangling(subject: &str, kind: &str, name: &str, filed: bool) -> Result<String
     }
 }
 
+/// What this machine lacks for a seat to start, each with its fix (`wsp-981`):
+/// a project root Claude Code does not trust, and the pack builder. Detection
+/// only; the setup is the person's.
+fn setup_health(roots: &[std::path::PathBuf], problems: &mut Vec<String>) {
+    if roots.is_empty() {
+        return;
+    }
+    problems.extend(roots.iter().filter_map(|r| crate::local_trust::untrusted(r)));
+    problems.extend(crate::packet_gen::pack_bin().err());
+}
+
 pub fn doctor(store: &Store, args: &Args) -> i32 {
     let mut problems: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -6422,6 +6433,8 @@ pub fn doctor(store: &Store, args: &Args) -> i32 {
             }
         }
     }
+
+    setup_health(&seen, &mut problems);
 
     // The fifth piece of shared mutable state, and the last one nothing was
     // watching: `refs/stash`, one stack per repository however many worktrees
@@ -7010,7 +7023,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 section: crate::verbs::Section::Plumbing,
                 order: 150,
                 text: r##"  wsp doctor [--fix | --fix-identity]
-                                    integrity check. --fix-identity only repairs a
+                                    integrity check, and this machine's setup: a
+                                    project root Claude Code does not trust, an
+                                    unbuilt pack builder. --fix-identity only repairs a
                                     store git that cannot commit: sets the
                                     missing repo-local user.name/user.email and,
                                     only if signing is what fails,
@@ -10360,6 +10375,38 @@ mod tests {
 
 
     // ---- doctor and peek, offline ------------------------------------------
+
+    /// `wsp-981`: on a machine with a root Claude Code was never run in and no
+    /// built `ixv2`, both are named with their fixes, and a trusted root is not.
+    #[test]
+    fn doctor_names_an_untrusted_root_and_a_missing_pack_builder_with_their_fixes() {
+        let env = util::isolated("doctor-setup");
+        let (home, trusted, untrusted) = (env.path("home"), env.path("trusted"), env.path("untrusted"));
+        for d in [&home, &trusted, &untrusted] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (trusted, untrusted) = (trusted.canonicalize().unwrap(), untrusted.canonicalize().unwrap());
+        let record = json!({ "projects": { trusted.display().to_string(): { "hasTrustDialogAccepted": true } } });
+        std::fs::write(home.join(".claude.json"), record.to_string()).unwrap();
+        let saved: Vec<_> = ["HOME", "CLAUDE_CONFIG_DIR", "WSP_PACK_BIN"].map(|k| (k, std::env::var_os(k))).into();
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        std::env::remove_var("WSP_PACK_BIN");
+
+        let mut problems = Vec::new();
+        setup_health(&[trusted.clone(), untrusted.clone()], &mut problems);
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let at = untrusted.display().to_string();
+        assert!(problems[0].contains(&at) && problems[0].contains("run `claude` once"), "{problems:?}");
+        assert!(problems[1].contains("link your compounding checkout") && problems[1].contains("cargo build --release"), "{problems:?}");
+    }
 
     /// A retired record is not a missing one, and `doctor` is the one tool run
     /// specifically to tell a broken store from a healthy one — so saying

@@ -5122,7 +5122,7 @@ fn list_wide_refusal(store: &Store, list: &str, id: &str, why: &str) {
 }
 
 /// Park `list` with the cause, log it and tell its seat.
-fn park_list_for(store: &Store, list: &str, why: &str) {
+pub(crate) fn park_list_for(store: &Store, list: &str, why: &str) {
     let Some(mut w) = store.worklist(list) else { return };
     let said = format!("every seat of this run needs what is missing, so nothing is started: {why}");
     if crate::cmd_worklist::park_for_cause(store, &mut w, &said) {

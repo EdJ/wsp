@@ -152,6 +152,28 @@ pub fn clear(dir: &Path, dry: bool) -> (Vec<String>, bool) {
     (said, !kept.trees.is_empty())
 }
 
+/// Why a seat under `root` would stop at Claude Code's folder-trust dialog, with
+/// the fix, or `None` (`wsp-981`). Read only: the entry is a person's to make.
+/// Trust of a directory covers what is under it, so the root's ancestors count.
+/// `None` too for a root that is not there and a record that cannot be read,
+/// which say nothing about trust.
+pub fn untrusted(root: &Path) -> Option<String> {
+    let file = claude_json();
+    // A test reads a record it made, never the person's.
+    if crate::base::under_test() && !file.starts_with(std::env::temp_dir()) {
+        return None;
+    }
+    let real = std::fs::canonicalize(root).ok()?;
+    let doc: Value = match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(_) => return None,
+    };
+    let trusted = real.ancestors().filter_map(Path::to_str).any(|d| doc["projects"][d]["hasTrustDialogAccepted"] == true);
+    let at = real.display();
+    (!trusted).then(|| format!("Claude Code does not trust {at}; fix: run `claude` once in {at} and choose \"Yes, I trust this folder\""))
+}
+
 /// What a seat's screen says when it is stopped at Claude Code's folder-trust
 /// dialog: which tree, and the fix. `None` for any other screen.
 pub fn dialog_fix(screen: &str) -> Option<String> {
@@ -192,6 +214,7 @@ mod tests {
     /// is left to its owner, and `clear` takes back exactly what was added.
     #[test]
     fn a_sandbox_trees_trust_is_added_backed_up_and_taken_back_and_nothing_else_is_touched() {
+        let _env = crate::util::isolated("local-trust-flow");
         let root = tmp("flow");
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();

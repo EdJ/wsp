@@ -116,6 +116,11 @@ pub fn tick_on(store: &Store, machine: Option<Machine>) -> Option<String> {
         let caption = caption_for(&seen);
         match crate::cmd_worklist::start_planned(store, &w.id, &why, &caption) {
             0 => {
+                // `go` parked it before a seat (`wsp-981`) and has said why:
+                // not a start to record.
+                if store.worklist(&w.id).is_some_and(|n| n.status() == WorklistStatus::Parked) {
+                    return None;
+                }
                 told(store, &w.id, &why);
                 return Some(w.id);
             }
@@ -405,6 +410,48 @@ mod tests {
         assert!(lines[1].contains("planned list second") && lines[1].contains("held by room"), "{lines:?}");
         assert_eq!(tick_on(&store, room(8)), None);
         assert!(seen_of(&store, "second").kinds.is_empty(), "the record of a started list goes");
+    }
+
+    /// `wsp-981`: a list whose repository Claude Code does not trust is parked
+    /// with that reason at its start, before any seat; a `resume` leaves it
+    /// parked until the root is trusted.
+    #[test]
+    fn a_list_in_an_untrusted_repository_parks_before_its_first_spawn_with_the_reason() {
+        let (env, store) = setup("untrusted");
+        let (config, repo) = (env.path("claude"), env.path("repo"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap().display().to_string();
+        let mut p = crate::model::Project::new("proj");
+        p.roots = vec![repo.clone()];
+        store.save_project(&p).unwrap();
+        planned(&store, "list", "p-1", "2026-11-05T09:00:00Z");
+        let mut t = store.find_task("p-1").unwrap();
+        t.project = Some("proj".into());
+        store.save_task(&t).unwrap();
+        assert!(store.worklist("list").unwrap().groups()[0].policy().is_some_and(|p| p.kind == "claude"));
+        let saved = std::env::var_os("CLAUDE_CONFIG_DIR");
+        std::env::set_var("CLAUDE_CONFIG_DIR", &config);
+
+        let started = tick_on(&store, room(8));
+        let parked = store.worklist("list").unwrap();
+        let resumed_untrusted = wl(&store, &["resume", "list"]);
+        let after_resume = store.worklist("list").unwrap().status();
+        let record = serde_json::json!({ "projects": { repo.clone(): { "hasTrustDialogAccepted": true } } });
+        std::fs::write(config.join(".claude.json"), record.to_string()).unwrap();
+        let resumed_trusted = wl(&store, &["resume", "list"]);
+        match saved {
+            Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+
+        assert_eq!(started, None, "a parked list is not told as started");
+        assert_eq!(parked.status(), WorklistStatus::Parked);
+        let log = parked.section("Log").unwrap_or_default();
+        assert!(log.contains(&format!("Claude Code does not trust {repo}; fix: run `claude` once")), "{log}");
+        assert_eq!((resumed_untrusted, after_resume), (1, WorklistStatus::Parked));
+        assert_eq!(resumed_trusted, 0);
+        assert_eq!(store.worklist("list").unwrap().status(), WorklistStatus::Running);
     }
 
     /// A list of three members in one x3 group, `together` or not.

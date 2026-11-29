@@ -192,8 +192,13 @@ pub fn pack_bin() -> Result<PathBuf, String> {
     }
     Err(match named {
         Some(p) => format!("WSP_PACK_BIN={} is not a file", util::contract(&p)),
-        None => "the pack builder is not built: `cargo build --release` in ~/claude/compounding/spikes/indexing-v2, or set WSP_PACK_BIN"
-            .to_string(),
+        None => {
+            let link = match util::expand("~/claude/compounding").exists() {
+                true => "",
+                false => "link your compounding checkout to ~/claude/compounding, then ",
+            };
+            format!("the pack builder is not built: {link}`cargo build --release` in ~/claude/compounding/spikes/indexing-v2, or set WSP_PACK_BIN")
+        }
     })
 }
 

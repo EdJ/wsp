@@ -5503,6 +5503,10 @@ fn go_with(
                 crate::outputs::after_last_pass(store, &w);
             }
         }
+        // Before the poke, whose step is what starts the seats.
+        if park_if_untrusted(store, &w) {
+            w = store.worklist(&w.id).unwrap_or(w);
+        }
         crate::cycle::poke_list(store, &w.id, "go", crossed);
     }
     // The check whose verdict this is is recorded on the group, and has
@@ -6949,6 +6953,30 @@ pub fn park_for_cause(store: &Store, w: &mut Worklist, why: &str) -> bool {
     true
 }
 
+/// Park a list that has just been set running when a row it has still to start
+/// on claude is in a repository Claude Code does not trust (`wsp-981`): every
+/// start there stops at the trust dialog and spends the list's tries. `true`
+/// when it parked. A sandbox's spawn trusts its own trees, so is not asked.
+fn park_if_untrusted(store: &Store, w: &Worklist) -> bool {
+    let in_sandbox = store.state.parent().and_then(std::path::Path::parent).and_then(|d| d.file_name()).is_some_and(|n| n == "sandbox");
+    if in_sandbox || w.status() != WorklistStatus::Running {
+        return false;
+    }
+    let index = crate::resolve::Index::new(store.projects());
+    let why = w
+        .groups()
+        .iter()
+        .flat_map(|g| g.members.iter().filter(|id| g.policy_for(id).is_some_and(|p| p.kind == "claude")))
+        .filter_map(|id| store.find_task(id).filter(|t| t.status() == Status::Todo))
+        .filter_map(|t| index.root_for(t.project.as_deref()?, &t.named_paths()))
+        .find_map(|root| crate::local_trust::untrusted(&util::expand(&root)));
+    let Some(why) = why else { return false };
+    crate::cycle::park_list_for(store, &w.id, &why);
+    eprintln!("wsp: `{}` is parked before any seat is started: {why}", w.id);
+    eprintln!("     then `wsp worklist resume {}`", w.id);
+    true
+}
+
 /// `wsp worklist park [<slug>] "why"` — a person's pause. `wsp-173`.
 ///
 /// **Not `hold`, and the difference is the way back.** `hold` is a barrier's
@@ -7110,6 +7138,9 @@ pub fn resume(store: &Store, args: &Args) -> i32 {
         return code;
     }
     store.log_event("worklist-resumed", json!({ "id": w.id, "at": pos.at, "said": said, "by": crate::cmd_message::caller(store) }));
+    if park_if_untrusted(store, &w) {
+        return 1;
+    }
     crate::cycle::poke_list(store, &w.id, "resume", None);
 
     let st = state(store, &w, &pos);
