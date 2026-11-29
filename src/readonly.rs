@@ -43,7 +43,7 @@ pub const ACTIONS: &[&str] = &[
     "rename", "caption", "rm", "archive", "ask", "answer", "yours", "ack", "watch", "verified", "check", "spawn", "despawn",
     "attend", "claim", "release", "pin", "unpin", "doctor", "say", "tell", "flag", "reconcile",
     "attempts", "leg", "install", "daemon", "brief", "commit-help", "machine", "migrate", "code", "retro", "packet", "sandbox",
-    "mandate", "cold", "after", "scratch", "artefact", "done", "stuck", "verifications", "panel", "init",
+    "mandate", "cold", "after", "scratch", "artefact", "done", "stuck", "verifications", "panel", "init", "grant", "granted",
     "project", "product", "initiative", "resume", "govern", "view", "kanban", "checkout", "land", "verify", "report", "throttle", "submit", "login", "logout", "publish",
 ];
 

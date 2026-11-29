@@ -377,6 +377,13 @@ AGENTS
                                     jobs, read from the manager. wsp stops no
                                     process by pid (`wsp reap <pid>` is removed):
                                     a seat's end with it, a job's with the job
+  wsp grant <row> mv [--pane <seat>]
+                                    the person's, from a shell of their own: allow a
+                                    verb on their deny list to the one seat on <row>,
+                                    for as long as it holds the row
+  wsp granted mv <id> -p proj | --parent <id>|none
+                                    `wsp mv` for a seat the person granted it to;
+                                    refused to every other caller, logged on the row
   wsp mandate [<proj>] [--clear]    standing direction: work here without asking
   wsp govern [<proj>]               who is in every seat, or in the one named.
                                     Reports only: it never takes a seat

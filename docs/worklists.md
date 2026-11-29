@@ -156,6 +156,17 @@ work, writes the step as `owed:` `- person: <step>` and drops the ask. The row
 goes to review, wsp logs the step and tells the governor it belongs to the
 list's closing person row, and the step is its own closing row.
 
+**A denied verb, allowed to one seat (wsp-615).** Where the step is `wsp mv`,
+which the person's deny list refuses every agent seat, the person may allow it
+to the seat on the row. The seat asks with `wsp ask <row> --person --wait`, so it
+stays seated; the person runs `wsp grant <row> mv` in a shell of their own and
+answers; the seat runs `wsp granted mv …`. The grant is to that one seat and ends
+when it no longer holds the row. The grant and each call are logged on the row.
+wsp refuses a grant from a seat or an agent's
+process, which guards against habit and not against a process that edits its
+environment; to have Claude Code refuse the call too, add `Bash(wsp grant:*)` to
+your deny list.
+
 ## A done-when that waits on another list's run (wsp-870)
 
 An item such as "the next check of <row> ends with no exit 143" is shown by

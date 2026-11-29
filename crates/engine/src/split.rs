@@ -106,7 +106,7 @@ pub fn filed_anyway(parent: &str, child: &str) -> String {
 /// working a member. A seat working one row is refused `wsp leg add` on another
 /// (`legs::another_rows_seat`). wsp-303's barrier order told its seat to
 /// `wsp mv` 86 rows, and `wsp mv` is on the person's deny list, so every agent
-/// seat is refused it. Each one became an ask and a done-when nobody could
+/// seat is refused it unless the person grants it to that seat (`wsp-615`). Each one became an ask and a done-when nobody could
 /// finish. A packet whose row names one lists it with what to do instead
 /// ([`seat_rule`]), and a done-when or overview that names one is warned about
 /// ([`named_in`]).
@@ -144,7 +144,7 @@ impl Refused {
                 crate::legs::ask_a_planner("that row")
             ),
             Refused::Mv => format!(
-                "`wsp mv`: on the person's deny list, so every agent seat is refused it. Instead: `wsp ask {id} --person` for the person to run it, and hold: what rests on it stays not held until they say it is done"
+                "`wsp mv`: on the person's deny list, so every agent seat is refused it. Instead: `wsp ask {id} --person` with `--wait`, so this seat stays, for the person to allow it to this seat (`wsp grant {id} mv`, then answer) or to run it themselves. Once granted, run it as `wsp granted mv …`; until one or the other, what rests on it stays not held"
             ),
         }
     }
