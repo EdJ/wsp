@@ -895,7 +895,7 @@ mod tests {
         assert_eq!(none["method"], "token");
         assert_eq!((none["workspaces"].clone(), none["workspaces_at"].clone(), none["admin"].clone()), (json!(null), json!(null), json!(null)));
         assert_eq!(none["machine"]["id"], json!(null), "no dial has made one yet");
-        crate::hub_members::Members { user: "ann".into(), workspaces: ["shared:team".to_string()].into(), at: 1_800_000_000 }.write(&store).unwrap();
+        crate::hub_members::Members { user: "ann".into(), workspaces: ["shared:team".to_string()].into(), at: 1_800_000_000, ..Default::default() }.write(&store).unwrap();
         let id = crate::hub_client::machine::this(&h).unwrap().id;
         let doc = serde_json::Value::Object(account_json(&store, &login, Some(&h)));
         assert_eq!(doc["workspaces"], json!(["shared:team"]));
@@ -903,7 +903,7 @@ mod tests {
         assert_eq!(doc["machine"]["id"], json!(id));
         assert!(!doc.to_string().contains("tok-sekrit"));
         // Another user's kept workspaces are not this login's.
-        crate::hub_members::Members { user: "bo".into(), workspaces: ["shared:x".to_string()].into(), at: 1 }.write(&store).unwrap();
+        crate::hub_members::Members { user: "bo".into(), workspaces: ["shared:x".to_string()].into(), at: 1, ..Default::default() }.write(&store).unwrap();
         assert_eq!(serde_json::Value::Object(account_json(&store, &login, Some(&h)))["workspaces"], json!(null));
     }
 

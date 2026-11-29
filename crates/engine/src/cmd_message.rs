@@ -191,6 +191,11 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
     if args.has("of") || args.has("then") {
         return ask_of(store, args);
     }
+    // A person's agent through the hub (wsp-877): `withdraw <id>`, `@<name>`,
+    // or a hub message's id with nothing to say.
+    if let Some(code) = ask_hub_forms(store, args, clock) {
+        return code;
+    }
     let Some(needle) = args.rest.first().cloned() else {
         return open(store, args);
     };
@@ -886,6 +891,16 @@ pub fn answer(store: &Store, args: &Args) -> i32 {
         eprintln!("       wsp ask   lists what is open, with its id");
         return 2;
     };
+    // A message the hub delivered here is answered as `wsp reply` answers it (wsp-877).
+    if !needle.starts_with("m-") && store.message(&needle).is_none() {
+        if let Some((HubBox::Received, id, rec)) = hub_record(store, &needle) {
+            let text = match crate::prose::prose(args, 1) {
+                Ok(t) => t,
+                Err(code) => return code,
+            };
+            return reply_to(store, args, &id, &rec, &text);
+        }
+    }
     let q = match find(store, &needle) {
         Ok(m) => m,
         Err(code) => return code,
@@ -2608,6 +2623,21 @@ pub const VERBS: &[crate::verbs::Verb] = &[
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Plumbing,
+                order: 335,
+                text: r##"  wsp ask @<name> "…"|- [--wait] [--urgent|--agent-only|--by T]
+                                    a question to a person's agent through the
+                                    hub: prints the hub's id and its leg;
+                                    --wait blocks until it is answered and
+                                    prints the answer and who gave it
+  wsp ask <hub-id>                  where it is: delivered to the agent, queued
+                                    for the person, shown, or answered and by
+                                    whom, from the record here
+  wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
+  wsp ask withdraw <hub-id>         take one you sent back, while delivered or
+                                    queued; once shown the hub refuses"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Plumbing,
                 order: 340,
                 text: r##"  wsp ask <id|list> --person "…"    a question only the person may answer: it is
                                     in `wsp yours`, holds the barrier of the
@@ -2935,6 +2965,9 @@ pub fn hub_dressed(m: &crate::addon::Incoming) -> String {
         return untrusted_dressed(m);
     }
     let who = hub_speaker(m);
+    if to_an_agent(&m.to) {
+        return format!("{who} says: {} {}", m.text.trim_end(), reply_line(m));
+    }
     format!("{who} says: {} [from {who} · reply: wsp tell {} --re {} -]", m.text.trim_end(), reply_address(m), m.id)
 }
 
@@ -3014,6 +3047,14 @@ pub fn untrusted_dressed(m: &crate::addon::Incoming) -> String {
         }
     };
     let e = crate::sender::escape;
+    if to_an_agent(&m.to) {
+        return format!(
+            "{} sent you a message, {UNTRUSTED}: {} · {MANDATE} {}",
+            crate::sender::line(&hub_stamp(m)),
+            quoted(m.text.trim_end()),
+            reply_line(m),
+        );
+    }
     format!(
         "{} sent you a message, {UNTRUSTED}: {} · {MANDATE} [from {} · reply: wsp tell {} --re {} -]",
         crate::sender::line(&hub_stamp(m)),
@@ -3047,6 +3088,9 @@ pub fn hub_sender(m: &crate::addon::Incoming) -> wsp_store_contract::Principal {
 pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::Hand) -> Result<bool, String> {
     if told_here(store, &m.id) {
         return Ok(false);
+    }
+    if for_the_person(m) {
+        return keep_for_the_person(store, m).map(|()| true);
     }
     let addr = crate::address::parse(&m.to).ok_or_else(|| format!("`{}` is no address", m.to))?;
     // The hub routed it to `m.user`, the user this spoke's connection is: what
@@ -3127,6 +3171,28 @@ pub fn queue_unanswered(store: &Store, now: i64, bound: i64, queue: &Queue) -> V
     moved
 }
 
+/// Whether `m` is for this user's own person (`person:<user>`): what the hub
+/// sends back when a message from a shell here is answered with words
+/// (wsp-877), the answer naming it `re`. No seat answers to it.
+fn for_the_person(m: &crate::addon::Incoming) -> bool {
+    m.to.trim() == format!("person:{}", m.user.trim())
+}
+
+/// Keep a message for this user's own person in the inbox, telling no seat:
+/// the answer `wsp ask <id>` and `wsp ask --wait` read the words of, and
+/// what wsp-880 shows the person.
+fn keep_for_the_person(store: &Store, m: &crate::addon::Incoming) -> Result<(), String> {
+    let mut record = serde_json::json!({
+        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "re": m.re, "text": m.text,
+        "for_the_person": true, "at": crate::util::epoch_secs(),
+    });
+    HubFacts::of_message(m).put(&mut record);
+    note_received(store, &m.id, record).map_err(|e| format!("the inbox was not written: {e}"))?;
+    let re = m.re.as_deref().map(|r| format!(", answering {r}")).unwrap_or_default();
+    crate::store::log_line(store, &format!("kept {} from {} for the person through the hub{re}", m.id, crate::sender::id(&hub_stamp(m))));
+    Ok(())
+}
+
 /// The address a tell sends to the hub, or `None` for one delivered here: a
 /// reply (`re`) to a message the hub delivered here goes back through it; an
 /// address that resolves to its remote form is routed by it; anything else,
@@ -3191,33 +3257,688 @@ pub fn tell_via_hub(store: &Store, args: &Args, needle: &str, text: &str, re: Op
     }
     let seat = crate::place::seat_from_env().map(|s| s.to_string());
     let book = crate::address::Book::read(store);
-    let msg = off_machine(store, &book, needle, text, re, from, seat)?;
-    let to = msg.to.clone();
-    match shared.send(store, msg.clone()) {
+    let mut msg = off_machine(store, &book, needle, text, re, from, seat)?;
+    // `--urgent`, `--agent-only`, `--by <time>` (wsp-877): stored on the hub's record.
+    msg.deliver = match deliver_of(args) {
+        Ok(d) => d,
+        Err(why) => {
+            eprintln!("wsp: {why}");
+            return Some(2);
+        }
+    };
+    match send_hub(store, needle, &msg) {
         Ok((id, user)) => {
-            if let Err(e) = note_sent(store, &id, &user, &msg) {
-                eprintln!("wsp: the hub took it ({id}), and the record of it here was not written: {e}");
-            }
-            store.log_event(
-                "agent-told",
-                serde_json::json!({
-                    "target": to, "pane": "", "chars": text.len(), "id": id, "from": from, "re": re, "text": text,
-                    "via": "hub", "user": user, "at": crate::util::epoch_secs(), "turn": false,
-                }),
-            );
-            crate::store::log_line(store, &format!("told {to} through the hub: queued for {user} ({id}), from {from}"));
             match args.json() {
-                true => println!("{}", serde_json::json!({ "target": to, "id": id, "user": user, "via": "hub", "queued": true, "re": re })),
-                false => println!("{}", Paint::new().dim(&format!("→ {to} · through the hub, queued for {user} · {id}"))),
+                true => println!("{}", sent_json(&msg, &id, &user)),
+                false => println!(
+                    "{}",
+                    Paint::new().dim(&format!("→ {} · through the hub to {user} · {id} · leg delivered{}", msg.to, deliver_suffix(&msg.deliver)))
+                ),
             }
             Some(0)
         }
         Err(why) => {
-            eprintln!("wsp: `{needle}` is another user's, and the hub did not take it: {why}");
+            eprintln!("wsp: {why}");
             Some(1)
         }
     }
 }
+
+// ── Personal agents' verbs (wsp-877) ────────────────────────────────────────
+//
+// `wsp tell @ed` and `wsp ask @ed` send through the add-on as `Outgoing {
+// kind, deliver, as_agent }`; `wsp reply` (and `wsp answer`) answers a
+// message the hub delivered here; `wsp pending` reads both boxes with no dial;
+// `wsp ask withdraw <id>` takes one back; `wsp ask <id>` says where one is.
+// Every person named in their words is the sender line (`crate::sender`) of a
+// principal the hub stamped or routed to, never a name taken from a message.
+
+const BY_FORMS: &str = "--by takes a time: 2026-12-01T16:00:00Z, 2026-12-01, or a span from now, +30m, +2h, +1d";
+
+/// How a message is handed to its person, from `--urgent`, `--agent-only` or
+/// `--by <time>`, at most one: stored on the hub's record, and acted on by
+/// phases 2 and 3. None of them is when the person is next active.
+pub fn deliver_of(args: &Args) -> Result<wsp_store_contract::Deliver, String> {
+    use wsp_store_contract::Deliver;
+    let by = match args.get("by") {
+        Some(t) if t != "true" && !t.trim().is_empty() => Some(t),
+        Some(_) => return Err(BY_FORMS.into()),
+        None => None,
+    };
+    match (args.has("urgent"), args.has("agent-only"), by) {
+        (false, false, None) => Ok(Deliver::WhenActive),
+        (true, false, None) => Ok(Deliver::Urgent),
+        (false, true, None) => Ok(Deliver::AgentOnly),
+        (false, false, Some(t)) => deadline(&t, util::epoch_secs()).map(|s| Deliver::By(wsp_store_contract::At(s as u64 * 1000))),
+        _ => Err("--urgent, --agent-only and --by each say how the message is handed to its person — give one".into()),
+    }
+}
+
+/// The moment `--by` names, in epoch seconds: an ISO time or date, or a span
+/// from `now` (`+30m`, `2h`, `+1d`). One already past is refused.
+fn deadline(t: &str, now: i64) -> Result<i64, String> {
+    let t = t.trim();
+    let span = t.strip_prefix('+').unwrap_or(t);
+    let unit = |u: char| match u {
+        'm' => Some(60),
+        'h' => Some(3600),
+        'd' => Some(86_400),
+        _ => None,
+    };
+    let at = match span.chars().last().and_then(unit) {
+        Some(secs) if span.len() > 1 && span[..span.len() - 1].chars().all(|c| c.is_ascii_digit()) => {
+            now + span[..span.len() - 1].parse::<i64>().map_err(|_| BY_FORMS.to_string())? * secs
+        }
+        _ if t.len() >= 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' && util::epoch_of(t) > 0 => util::epoch_of(t),
+        _ => return Err(BY_FORMS.into()),
+    };
+    if at <= now {
+        return Err(format!("--by {t} is already past"));
+    }
+    Ok(at)
+}
+
+/// `deliver` in words.
+fn deliver_words(d: &wsp_store_contract::Deliver) -> String {
+    use wsp_store_contract::Deliver;
+    match d {
+        Deliver::WhenActive => "when active".into(),
+        Deliver::Urgent => "urgent".into(),
+        Deliver::AgentOnly => "for the agent only".into(),
+        Deliver::By(at) => format!("by {}", util::iso_at((at.0 / 1000) as i64)),
+    }
+}
+
+/// A leg, a kind or a deliver in its wire form (`delivered`, `ask`).
+macro_rules! wire_word {
+    ($v:expr) => {
+        serde_json::to_value($v).unwrap_or_default()
+    };
+}
+
+fn leg_text(l: wsp_store_contract::Leg) -> String {
+    wire_word!(&l).as_str().unwrap_or("delivered").to_string()
+}
+
+/// Whether this process is the recorded agent seat, alive, on a wsp logged in
+/// to a hub: what makes a send or a leg move speak as `agent:<user>`. Read from
+/// which pane this is and the records, never from an argument.
+pub fn speaks_as_agent_here(store: &Store) -> bool {
+    let seat = crate::place::seat_from_env().map(|s| s.to_string());
+    let login = crate::address::logged_in_user();
+    let record = wsp_store::agent_seat::read(store);
+    crate::cmd_whoami::speaks_as(record.as_ref(), seat.as_deref(), login.as_deref().map(str::trim), crate::cmd_whoami::pane_alive).is_some()
+}
+
+/// Whether `m` is a 1:1 message to a person's agent (`agent:<user>`), the kind
+/// `wsp reply` answers.
+pub fn to_an_agent(to: &str) -> bool {
+    matches!(crate::address::parse(to), Some(crate::address::Address::Agent(_)))
+}
+
+/// The reply line a message to a person's agent ends with: who it is from,
+/// in the sender line of the hub's stamp, and the verb that answers it.
+pub fn reply_line(m: &crate::addon::Incoming) -> String {
+    format!("[from {} · reply: wsp reply {} -]", crate::sender::line(&hub_stamp(m)), crate::sender::escape(&m.id))
+}
+
+/// Send `msg` through the add-on, and keep it in the sent box: the hub's id
+/// and the user it was routed to, or why the hub did not take it (said here).
+fn send_hub(store: &Store, needle: &str, msg: &crate::addon::Outgoing) -> Result<(String, String), String> {
+    let (id, user) = crate::addon::get().send(store, msg.clone()).map_err(|why| format!("`{needle}` is another user's, and the hub did not take it: {why}"))?;
+    if let Err(e) = note_sent(store, &id, &user, msg) {
+        eprintln!("wsp: the hub took it ({id}), and the record of it here was not written: {e}");
+    }
+    store.log_event(
+        "agent-told",
+        serde_json::json!({
+            "target": msg.to, "pane": "", "chars": msg.text.len(), "id": id, "from": msg.from, "re": msg.re, "text": msg.text,
+            "via": "hub", "user": user, "kind": wire_word!(&msg.kind), "deliver": wire_word!(&msg.deliver),
+            "as_agent": msg.as_agent, "at": crate::util::epoch_secs(), "turn": false,
+        }),
+    );
+    let what = match msg.kind {
+        wsp_store_contract::AskKind::Ask => "asked",
+        _ => "told",
+    };
+    crate::store::log_line(store, &format!("{what} {} through the hub: delivered for {user} ({id}), from {}", msg.to, msg.from));
+    Ok((id, user))
+}
+
+/// What `wsp tell` and `wsp ask` print for a message the hub took: the hub's
+/// id and the leg it is at (`delivered`, where every message starts).
+fn sent_json(msg: &crate::addon::Outgoing, id: &str, user: &str) -> serde_json::Value {
+    json!({
+        "target": msg.to, "id": id, "user": user, "via": "hub", "queued": true, "re": msg.re,
+        "leg": "delivered", "kind": wire_word!(&msg.kind), "deliver": wire_word!(&msg.deliver), "as_agent": msg.as_agent,
+    })
+}
+
+fn deliver_suffix(d: &wsp_store_contract::Deliver) -> String {
+    match d.is_when_active() {
+        true => String::new(),
+        false => format!(" · {}", deliver_words(d)),
+    }
+}
+
+/// The hub's record a needle names, in either box: the id whole, or a prefix
+/// of exactly one. The box, the id and the record.
+pub fn hub_record(store: &Store, needle: &str) -> Option<(HubBox, String, serde_json::Value)> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for b in [HubBox::Received, HubBox::Sent] {
+        for (id, rec) in hub_box(store, b) {
+            if id == needle {
+                return Some((b, id, rec));
+            }
+            if id.starts_with(needle) {
+                hits.push((b, id, rec));
+            }
+        }
+    }
+    match hits.len() {
+        1 => hits.pop(),
+        _ => None,
+    }
+}
+
+/// `wsp ask <first word> …` where it is a personal agent's form: `withdraw
+/// <id>`, an `@<name>` or `agent:<user>` the hub routes, or the id of a hub
+/// message with nothing to say. `None` for every other ask, as before.
+fn ask_hub_forms(store: &Store, args: &Args, clock: &dyn Clock) -> Option<i32> {
+    let first = args.rest.first()?.trim().to_string();
+    if first == "withdraw" {
+        return Some(withdraw(store, args));
+    }
+    if let Some(addr @ (crate::address::Address::At(_) | crate::address::Address::Agent(_))) = crate::address::parse(&first) {
+        let book = crate::address::Book::read(store);
+        return match crate::address::resolve(&addr, &book) {
+            Ok(found) if found.len() == 1 && found[0].remote => Some(ask_hub(store, args, &first, &found[0].pane, &book, clock)),
+            // A seat here: a question needs a row to land on, as before.
+            Ok(_) => None,
+            Err(why) => {
+                eprintln!("wsp: `{first}`: {why}");
+                Some(1)
+            }
+        };
+    }
+    if args.text(1).trim().is_empty() && args.get("from").is_none() {
+        let (b, id, rec) = hub_record(store, &first)?;
+        if !args.has("wait") {
+            return Some(where_is(store, args, b, &id, &rec));
+        }
+        if b != HubBox::Sent {
+            eprintln!("wsp: {id} came here; `--wait` waits on an answer to one you sent — `wsp reply {id} -` answers it");
+            return Some(2);
+        }
+        return Some(match Wait::read(args) {
+            Ok(w) => wait_hub(store, args, &id, w.timeout, clock),
+            Err(why) => {
+                eprintln!("wsp: {why}");
+                2
+            }
+        });
+    }
+    None
+}
+
+/// `wsp ask @ed "…" [--wait]`: a question to a person's agent through the hub,
+/// kept in the sent box; with `--wait`, the answer printed once it comes.
+fn ask_hub(store: &Store, args: &Args, needle: &str, to: &str, book: &crate::address::Book, clock: &dyn Clock) -> i32 {
+    let deliver = match deliver_of(args) {
+        Ok(d) => d,
+        Err(why) => {
+            eprintln!("wsp: {why}");
+            return 2;
+        }
+    };
+    let wait = match Wait::read(args) {
+        Ok(w) => w,
+        Err(why) => {
+            eprintln!("wsp: {why}");
+            return 2;
+        }
+    };
+    let text = match crate::prose::prose(args, 1) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    if !crate::addon::get().active(store) {
+        eprintln!("wsp: `{needle}` is reached through the hub, and this wsp's connection to it is off — `wsp hub status` says why");
+        return 1;
+    }
+    let seat = crate::place::seat_from_env().map(|s| s.to_string());
+    let record = wsp_store::agent_seat::read(store);
+    let as_agent = crate::cmd_whoami::speaks_as(record.as_ref(), seat.as_deref(), book.login.as_deref().map(str::trim), crate::cmd_whoami::pane_alive).is_some();
+    let msg = crate::addon::Outgoing {
+        to: to.to_string(),
+        from: sender(store),
+        seat,
+        text,
+        re: None,
+        as_agent,
+        kind: wsp_store_contract::AskKind::Ask,
+        deliver,
+    };
+    let (id, user) = match send_hub(store, needle, &msg) {
+        Ok(v) => v,
+        Err(why) => {
+            eprintln!("wsp: {why}");
+            return 1;
+        }
+    };
+    let agent = crate::sender::line(&wsp_store_contract::Principal::Agent(wsp_store_contract::UserName(user.clone())));
+    if !wait.on || !args.json() {
+        match args.json() {
+            true => println!("{}", sent_json(&msg, &id, &user)),
+            false => println!(
+                "? {id}  asked of {agent} · through the hub · leg delivered{} · `wsp ask {id}` says where it is",
+                deliver_suffix(&msg.deliver)
+            ),
+        }
+    }
+    if !wait.on {
+        return 0;
+    }
+    wait_hub(store, args, &id, wait.timeout, clock)
+}
+
+/// How often `--wait` on a hub message asks the hub for its leg, where no
+/// daemon here is following it.
+const LIST_MS: u64 = 2000;
+
+/// The answer to a hub message `id` this wsp sent: who answered, and the words
+/// where the reply carrying them is here (a received message naming it `re`).
+fn hub_answer(store: &Store, id: &str) -> Option<(Option<wsp_store_contract::Principal>, Option<String>)> {
+    let f = HubFacts::of(&sent(store, id)?);
+    if f.leg != wsp_store_contract::Leg::Answered {
+        return None;
+    }
+    let words = hub_box(store, HubBox::Received)
+        .values()
+        .find(|r| r.get("re").and_then(|v| v.as_str()) == Some(id))
+        .and_then(|r| r.get("text").and_then(|t| t.as_str()).map(str::to_string));
+    Some((f.answered_by, words))
+}
+
+/// `wsp ask @ed "…" --wait`: block until the message is answered, withdrawn or
+/// expired, reading the sent record and asking the hub every [`LIST_MS`]. Exit
+/// 0 with the answer, 3 when it ended otherwise or the wait ran out (it stays
+/// open), bounded by [`TOOL_SLICE`] as every `--wait` is.
+fn wait_hub(store: &Store, args: &Args, id: &str, timeout: Option<u64>, clock: &dyn Clock) -> i32 {
+    use wsp_store_contract::Leg;
+    let bound = timeout.map_or(TOOL_SLICE, |t| t.min(TOOL_SLICE));
+    let deadline = clock.now_ms().saturating_add(bound.saturating_mul(1000));
+    let shared = crate::addon::get();
+    let mut next_list = 0;
+    loop {
+        let now = clock.now_ms();
+        if now >= next_list && shared.active(store) {
+            let _ = shared.messages(store);
+            next_list = now + LIST_MS;
+        }
+        let leg = sent(store, id).map(|r| HubFacts::of(&r).leg);
+        if leg == Some(Leg::Answered) {
+            // The reply carrying the words may come a moment after the leg.
+            let mut answer = hub_answer(store, id);
+            let settle = clock.now_ms() + LIST_MS;
+            while answer.as_ref().is_some_and(|(_, w)| w.is_none()) && clock.now_ms() < settle.min(deadline) {
+                clock.sleep_ms(POLL_MS);
+                if shared.active(store) {
+                    let _ = shared.messages(store);
+                }
+                answer = hub_answer(store, id);
+            }
+            let (by, words) = answer.unwrap_or((None, None));
+            let by_line = by.as_ref().map(crate::sender::line);
+            match args.json() {
+                true => println!(
+                    "{}",
+                    json!({ "id": id, "outcome": "answered", "answered_by": by.as_ref().map(crate::sender::id), "by": by_line, "answer": words })
+                ),
+                false => {
+                    if let Some(w) = &words {
+                        println!("{}", w.trim_end());
+                    }
+                    eprintln!("{}", Paint::new().dim(&format!("{id} answered by {}", by_line.as_deref().unwrap_or("its recipient"))));
+                }
+            }
+            return 0;
+        }
+        if let Some(l @ (Leg::Withdrawn | Leg::Expired)) = leg {
+            let why = match l {
+                Leg::Withdrawn => "withdrawn",
+                _ => "expired unanswered",
+            };
+            eprintln!("wsp: {id} was {why}");
+            if args.json() {
+                println!("{}", json!({ "id": id, "outcome": leg_text(l) }));
+            }
+            return 3;
+        }
+        if now >= deadline {
+            eprintln!("wsp: still waiting on {id} after {bound}s — it stays open; `wsp ask {id}` says where it is");
+            if args.json() {
+                println!("{}", json!({ "id": id, "outcome": "still-waiting", "after": bound }));
+            }
+            return 3;
+        }
+        clock.sleep_ms(POLL_MS.min(deadline - now));
+    }
+}
+
+/// Where a message is, as its sender reads it: delivered to the agent, queued
+/// for the person (with the agent's line on why), shown to the person, or
+/// answered and by whom. `user` is the user it was routed to.
+fn where_words(f: &HubFacts, user: &str) -> String {
+    use wsp_store_contract::{Leg, Principal, UserName};
+    let agent = crate::sender::line(&Principal::Agent(UserName(user.to_string())));
+    let person = crate::sender::line(&Principal::Person(user.to_string()));
+    match f.leg {
+        Leg::Delivered => format!("delivered to {agent}"),
+        Leg::Queued => match &f.why {
+            Some(w) => format!("queued for {person}, as {agent} said: {}", quoted(w)),
+            None => format!("queued for {person}"),
+        },
+        Leg::Shown => format!("shown to {person}"),
+        Leg::Answered => format!("answered by {}", f.answered_by.as_ref().map(crate::sender::line).unwrap_or_else(|| "its recipient".into())),
+        Leg::Withdrawn => "withdrawn by its sender".into(),
+        Leg::Expired => "expired unanswered".into(),
+    }
+}
+
+fn record_str<'a>(rec: &'a serde_json::Value, k: &str) -> &'a str {
+    rec.get(k).and_then(|v| v.as_str()).unwrap_or_default()
+}
+
+/// The principal a received record is from: the hub's stamp, else the user it
+/// was routed from.
+fn record_sender(rec: &serde_json::Value) -> wsp_store_contract::Principal {
+    HubFacts::of(rec).by.unwrap_or_else(|| wsp_store_contract::Principal::Person(record_str(rec, "from_user").to_string()))
+}
+
+/// `wsp ask <id>`: where a hub message is, from the record here (no dial).
+fn where_is(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json::Value) -> i32 {
+    let f = HubFacts::of(rec);
+    let user = record_str(rec, "user");
+    let at = rec.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
+    let place = where_words(&f, user);
+    let answer_words = match b {
+        HubBox::Sent => hub_answer(store, id).and_then(|(_, w)| w),
+        HubBox::Received => None,
+    };
+    let (who, side) = match b {
+        HubBox::Sent => (crate::sender::line(&wsp_store_contract::Principal::Agent(wsp_store_contract::UserName(user.to_string()))), "to"),
+        HubBox::Received => (crate::sender::line(&record_sender(rec)), "from"),
+    };
+    if args.json() {
+        println!(
+            "{}",
+            json!({
+                "id": id, "box": match b { HubBox::Sent => "sent", HubBox::Received => "received" },
+                "kind": wire_word!(&f.kind), "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg),
+                "where": place, "to": record_str(rec, "to"), "user": user,
+                "from": f.by.as_ref().map(crate::sender::id), "answered_by": f.answered_by.as_ref().map(crate::sender::id),
+                "why": f.why, "text": record_str(rec, "text"), "answer": answer_words, "at": util::iso_at(at),
+            })
+        );
+        return 0;
+    }
+    println!("{id} · {} {side} {who} · {place}", leg_kind(&f));
+    println!("  {}", quoted(record_str(rec, "text").trim_end()));
+    if let Some(words) = answer_words {
+        println!("  ↩ {}", quoted(words.trim_end()));
+    }
+    let reply = match (b, f.leg, f.kind) {
+        (HubBox::Received, wsp_store_contract::Leg::Delivered | wsp_store_contract::Leg::Queued | wsp_store_contract::Leg::Shown, _) => format!(" · `wsp reply {id} -` answers it"),
+        (HubBox::Sent, wsp_store_contract::Leg::Delivered | wsp_store_contract::Leg::Queued, _) => format!(" · `wsp ask withdraw {id}` takes it back"),
+        _ => String::new(),
+    };
+    println!("{}", Paint::new().dim(&format!("  {} · {}{reply}", deliver_words(&f.deliver), util::iso_at(at))));
+    0
+}
+
+fn leg_kind(f: &HubFacts) -> &'static str {
+    match f.kind {
+        wsp_store_contract::AskKind::Ask => "ask",
+        _ => "tell",
+    }
+}
+
+/// Whether a message this wsp sent still waits on its other end: not yet
+/// answered, withdrawn or expired, and (a tell takes no answer) not yet shown.
+fn unanswered(f: &HubFacts) -> bool {
+    use wsp_store_contract::Leg;
+    match f.leg {
+        Leg::Delivered | Leg::Queued => true,
+        Leg::Shown => f.kind == wsp_store_contract::AskKind::Ask,
+        Leg::Answered | Leg::Withdrawn | Leg::Expired => false,
+    }
+}
+
+/// `wsp pending [--json]`: what waits on the caller, from the two boxes here,
+/// with no dial. In the agent's seat its inbox (received, at `delivered`); for
+/// the person outside a seat, what is queued for them; for anyone, what they
+/// sent that is not answered yet, with its leg.
+pub fn pending(store: &Store, args: &Args) -> i32 {
+    let seat = crate::place::seat_from_env().map(|s| s.to_string());
+    let agent = speaks_as_agent_here(store);
+    let me = crate::address::logged_in_user();
+    let (as_who, wants) = match (agent, &seat) {
+        (true, _) => (format!("agent:{}", me.as_deref().unwrap_or_default()), Some(wsp_store_contract::Leg::Delivered)),
+        (false, None) => (crate::cmd_whoami::person(), Some(wsp_store_contract::Leg::Queued)),
+        (false, Some(pane)) => (pane.clone(), None),
+    };
+    let by_at = |all: serde_json::Map<String, serde_json::Value>| {
+        let mut v: Vec<(String, serde_json::Value)> = all.into_iter().collect();
+        v.sort_by_key(|(id, r)| (r.get("at").and_then(|a| a.as_i64()).unwrap_or(0), id.clone()));
+        v
+    };
+    let waiting: Vec<(String, serde_json::Value)> = match wants {
+        Some(leg) => by_at(hub_box(store, HubBox::Received))
+            .into_iter()
+            .filter(|(_, r)| to_an_agent(record_str(r, "to")) && HubFacts::of(r).leg == leg)
+            .collect(),
+        None => Vec::new(),
+    };
+    let mine = |r: &serde_json::Value| {
+        let as_agent = r.get("as_agent").and_then(|v| v.as_bool()).unwrap_or(false);
+        let from_seat = r.get("seat").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        match agent {
+            true => as_agent,
+            false => !as_agent && from_seat == seat.as_deref(),
+        }
+    };
+    let sent_open: Vec<(String, serde_json::Value)> =
+        by_at(hub_box(store, HubBox::Sent)).into_iter().filter(|(_, r)| mine(r) && unanswered(&HubFacts::of(r))).collect();
+    if args.json() {
+        let w: Vec<serde_json::Value> = waiting
+            .iter()
+            .map(|(id, r)| {
+                let f = HubFacts::of(r);
+                let from = record_sender(r);
+                json!({
+                    "id": id, "from": crate::sender::id(&from), "sender": crate::sender::line(&from), "kind": wire_word!(&f.kind),
+                    "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg), "why": f.why, "text": record_str(r, "text"),
+                    "at": util::iso_at(r.get("at").and_then(|a| a.as_i64()).unwrap_or(0)),
+                })
+            })
+            .collect();
+        let s: Vec<serde_json::Value> = sent_open
+            .iter()
+            .map(|(id, r)| {
+                let f = HubFacts::of(r);
+                json!({
+                    "id": id, "to": record_str(r, "to"), "user": record_str(r, "user"), "kind": wire_word!(&f.kind),
+                    "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg), "where": where_words(&f, record_str(r, "user")),
+                    "text": record_str(r, "text"), "at": util::iso_at(r.get("at").and_then(|a| a.as_i64()).unwrap_or(0)),
+                })
+            })
+            .collect();
+        println!("{}", json!({ "as": as_who, "waiting": w, "sent": s }));
+        return 0;
+    }
+    let p = Paint::new();
+    if waiting.is_empty() && sent_open.is_empty() {
+        println!("nothing waits on {as_who}, and nothing {as_who} sent through the hub waits on an answer");
+        return 0;
+    }
+    let short = |t: &str| {
+        let t = t.trim_end();
+        match t.chars().count() > 80 {
+            true => quoted(&format!("{}…", t.chars().take(79).collect::<String>())),
+            false => quoted(t),
+        }
+    };
+    if !waiting.is_empty() {
+        println!("{} ({})", p.bold(&format!("waiting on {as_who}")), waiting.len());
+        for (id, r) in &waiting {
+            let f = HubFacts::of(r);
+            let why = f.why.as_deref().map(|w| format!(" · queued: {}", quoted(w))).unwrap_or_default();
+            println!("  {id}  {} from {}{why}{} · {}", leg_kind(&f), crate::sender::line(&record_sender(r)), deliver_suffix(&f.deliver), short(record_str(r, "text")));
+            println!("{}", p.dim(&format!("        `wsp reply {id} -` answers it")));
+        }
+    }
+    if !sent_open.is_empty() {
+        println!("{} ({})", p.bold(&format!("sent by {as_who}, not answered")), sent_open.len());
+        for (id, r) in &sent_open {
+            let f = HubFacts::of(r);
+            println!("  {id}  {} · {} · {}", leg_kind(&f), where_words(&f, record_str(r, "user")), short(record_str(r, "text")));
+        }
+    }
+    0
+}
+
+/// `wsp reply <id> "…"|-`: answer a message the hub delivered here.
+pub fn reply(store: &Store, args: &Args) -> i32 {
+    let Some(needle) = args.rest.first().cloned() else {
+        eprintln!("usage: wsp reply <id> \"…\"   (or `-` to read it from stdin) · `wsp pending` lists what waits on you");
+        return 2;
+    };
+    let Some((HubBox::Received, id, rec)) = hub_record(store, &needle) else {
+        eprintln!("wsp: no message `{needle}` came here through the hub — `wsp pending` lists what waits on you");
+        return 1;
+    };
+    let text = match crate::prose::prose(args, 1) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    reply_to(store, args, &id, &rec, &text)
+}
+
+/// Answer the hub's message `id` (received here, `rec`) with `text`: `msg.leg
+/// answered` through the add-on, where the hub stamps who answers (the agent
+/// from the agent's seat, else the person). A tell takes no answer, so a reply
+/// to one is a tell back to its sender's agent, naming it `re`.
+fn reply_to(store: &Store, args: &Args, id: &str, rec: &serde_json::Value, text: &str) -> i32 {
+    let f = HubFacts::of(rec);
+    let from = record_sender(rec);
+    let to_line = crate::sender::line(&from);
+    let shared = crate::addon::get();
+    if f.kind != wsp_store_contract::AskKind::Ask {
+        let user = record_str(rec, "from_user").to_string();
+        let mut msg = crate::addon::Outgoing::tell(
+            format!("agent:{user}"),
+            sender(store),
+            crate::place::seat_from_env().map(|s| s.to_string()),
+            text.to_string(),
+            Some(id.to_string()),
+        );
+        msg.as_agent = speaks_as_agent_here(store);
+        return match send_hub(store, &format!("agent:{user}"), &msg) {
+            Ok((rid, ruser)) => {
+                match args.json() {
+                    true => println!("{}", sent_json(&msg, &rid, &ruser)),
+                    false => println!("↩ {id} is a tell, which takes no answer: told {} back · {rid} · leg delivered", crate::sender::line(&wsp_store_contract::Principal::Agent(wsp_store_contract::UserName(ruser.clone())))),
+                }
+                0
+            }
+            Err(why) => {
+                eprintln!("wsp: {why}");
+                1
+            }
+        };
+    }
+    match shared.leg(store, id, wsp_store_contract::Leg::Answered, Some(text)) {
+        Ok(m) => {
+            let by = m.answered_by.clone();
+            let by_line = by.as_ref().map(crate::sender::line).unwrap_or_else(|| "you".into());
+            crate::store::log_line(store, &format!("answered {id} through the hub, as {}", by.as_ref().map(crate::sender::id).unwrap_or_default()));
+            match args.json() {
+                true => println!(
+                    "{}",
+                    json!({ "id": id, "leg": wire_word!(&m.leg), "answered_by": by.as_ref().map(crate::sender::id), "by": by_line, "to": crate::sender::id(&from) })
+                ),
+                false => println!("↩ {id} answered, as {by_line} · it goes back to {to_line}"),
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("wsp: {id} is not answered: {why}");
+            1
+        }
+    }
+}
+
+/// `wsp ask withdraw <id>`: take back a message this wsp sent, while it is
+/// `delivered` or `queued`. Once it is shown the hub refuses, and its refusal
+/// is printed as it stands.
+fn withdraw(store: &Store, args: &Args) -> i32 {
+    let Some(needle) = args.rest.get(1).cloned() else {
+        eprintln!("usage: wsp ask withdraw <id>   · `wsp pending` lists what you sent that is not answered");
+        return 2;
+    };
+    let Some((HubBox::Sent, id, rec)) = hub_record(store, &needle) else {
+        eprintln!("wsp: no message `{needle}` was sent from here through the hub — `wsp pending` lists what you sent");
+        return 1;
+    };
+    match crate::addon::get().leg(store, &id, wsp_store_contract::Leg::Withdrawn, None) {
+        Ok(m) => {
+            let user = record_str(&rec, "user");
+            match args.json() {
+                true => println!("{}", json!({ "id": id, "leg": wire_word!(&m.leg), "user": user })),
+                false => println!("↶ {id} withdrawn: it is no longer handed to {}", crate::sender::line(&wsp_store_contract::Principal::Person(user.to_string()))),
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("wsp: {id} is not withdrawn: {why}");
+            1
+        }
+    }
+}
+
+/// `wsp pending` and `wsp reply`.
+pub const PA_VERBS: &[crate::verbs::Verb] = &[
+    crate::verbs::Verb {
+        names: &["pending"],
+        run: pending,
+        help: &[crate::verbs::Help {
+            section: crate::verbs::Section::Plumbing,
+            order: 360,
+            text: r##"  wsp pending [--json]              the hub's messages waiting on you, read here:
+                                    the agent seat's inbox, what is queued for
+                                    the person, and what you sent that is not
+                                    answered yet, with its leg. `wsp inbox` is
+                                    rows with no project"##,
+        }],
+    },
+    crate::verbs::Verb {
+        names: &["reply"],
+        run: reply,
+        help: &[crate::verbs::Help {
+            section: crate::verbs::Section::Plumbing,
+            order: 361,
+            text: r##"  wsp reply <id> "…"|-              answer a message the hub delivered here: as
+                                    the agent from its seat, else as you (`wsp
+                                    answer <id>` does the same); a tell takes no
+                                    answer, so a reply to one is a tell back"##,
+        }],
+    },
+];
 
 /// A governor record putting `pane` in `scope`'s seat, for another module's test.
 #[cfg(any(test, feature = "test-support"))]
@@ -5152,6 +5873,48 @@ mod untrusted_tests {
     }
 
     const FOOTER: &str = "[from primary:mallory@mallory · reply: wsp tell primary:mallory --re h-7 -]";
+
+    /// wsp-877: a message to a person's agent ends with the reply line: who
+    /// it is from, in the sender line of the hub's stamp, and `wsp reply`. A
+    /// person's message reads as theirs, the agent's as the agent's; the
+    /// address it was sent from names nobody in it.
+    #[test]
+    fn a_message_to_an_agent_ends_with_the_reply_line_of_the_stamp() {
+        let to_agent = |by: Principal| Incoming { to: "agent:ed".into(), from: "Jesper's agent".into(), by: Some(by), ..from_mallory("lunch on friday?") };
+        let person = untrusted_dressed(&to_agent(Principal::Person("jesper".into())));
+        assert!(person.starts_with("Jesper (person:jesper) sent you a message, "), "{person}");
+        assert!(person.ends_with(" [from Jesper (person:jesper) · reply: wsp reply h-7 -]"), "{person}");
+        let agent = untrusted_dressed(&to_agent(Principal::Agent(UserName("jesper".into()))));
+        assert!(agent.ends_with(" [from Jesper's agent (agent:jesper) · reply: wsp reply h-7 -]"), "{agent}");
+        assert_eq!(agent.matches("[from ").count(), 1, "{agent}");
+        // From this user's own spoke (not another user's): the same line.
+        let own = Incoming { from_user: "ed".into(), by: Some(Principal::Person("ed".into())), ..to_agent(Principal::Person("ed".into())) };
+        assert!(hub_dressed(&own).ends_with(" [from Ed (person:ed) · reply: wsp reply h-7 -]"), "{}", hub_dressed(&own));
+        // A message to a seat keeps its footer.
+        assert!(untrusted_dressed(&from_mallory("hi")).ends_with(FOOTER));
+    }
+
+    /// wsp-877: `--by` reads an ISO time or date, or a span from now, and a
+    /// moment already past is refused; the three ways are one at a time.
+    #[test]
+    fn by_is_a_moment_in_the_future_and_deliver_takes_one_way() {
+        let now = 1_800_000_000;
+        assert_eq!(deadline("+30m", now), Ok(now + 1800));
+        assert_eq!(deadline("2h", now), Ok(now + 7200));
+        assert_eq!(deadline("+1d", now), Ok(now + 86_400));
+        assert_eq!(deadline("2027-01-16T00:00:00Z", now), Ok(util::epoch_of("2027-01-16T00:00:00Z")));
+        assert_eq!(deadline("2027-01-16", now), Ok(util::epoch_of("2027-01-16")));
+        assert!(deadline("2020-01-01", now).unwrap_err().contains("already past"));
+        for bad in ["soon", "h", "+m", "16:00", "2d3h"] {
+            assert_eq!(deadline(bad, now), Err(BY_FORMS.into()), "{bad}");
+        }
+        let args = |v: &[&str]| crate::base::args::Args::parse(std::iter::once("tell".to_string()).chain(v.iter().map(|s| s.to_string())).collect());
+        assert_eq!(deliver_of(&args(&["@ed", "hi"])), Ok(Deliver::WhenActive));
+        assert_eq!(deliver_of(&args(&["@ed", "hi", "--urgent"])), Ok(Deliver::Urgent));
+        assert_eq!(deliver_of(&args(&["@ed", "hi", "--agent-only"])), Ok(Deliver::AgentOnly));
+        assert!(matches!(deliver_of(&args(&["@ed", "hi", "--by", "+2h"])), Ok(Deliver::By(_))));
+        assert!(deliver_of(&args(&["@ed", "hi", "--urgent", "--agent-only"])).unwrap_err().contains("give one"));
+    }
 
     #[test]
     fn a_message_from_another_user_is_quoted_attributed_and_said_to_be_no_instruction() {

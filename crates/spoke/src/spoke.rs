@@ -376,7 +376,9 @@ impl SharedWork for Spoke {
             return Err(off_said(&format!("the leg of {id} is not moved, and nothing was sent")));
         }
         let home = home().ok_or("no HOME, so no hub login")?;
-        let ask = wsp_hub_protocol::MsgLeg { id: id.to_string(), leg, as_agent: false, text: text.map(str::to_string) };
+        // The agent seat's move is the agent's; anyone else's is the person's (wsp-877).
+        let as_agent = wsp_engine::cmd_message::speaks_as_agent_here(store);
+        let ask = wsp_hub_protocol::MsgLeg { id: id.to_string(), leg, as_agent, text: text.map(str::to_string) };
         let m = hub_sync::dial(&home).and_then(|mut c| c.msg_leg(ask).map_err(|e| e.to_string()))?;
         let now = hub_sync::incoming(&m);
         if let Err(e) = wsp_engine::cmd_message::note_leg(store, &now) {

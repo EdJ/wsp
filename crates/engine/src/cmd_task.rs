@@ -4363,7 +4363,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
             crate::verbs::Help {
                 section: crate::verbs::Section::Tasks,
                 order: 70,
-                text: r##"  wsp inbox                         tasks with no project"##,
+                text: r##"  wsp inbox                         tasks with no project; the hub's messages
+                                    waiting on you are `wsp pending`"##,
             },
         ],
     },

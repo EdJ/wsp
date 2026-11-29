@@ -7055,6 +7055,18 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     held and then delivered; `--full` adds the
                                     text"##,
             },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 701,
+                text: r##"  wsp tell @<name> "…" [--urgent|--agent-only|--by T]
+                                    tell a person's agent through the hub (a
+                                    live seat here named so is that seat):
+                                    prints the hub's id and its leg. How it is
+                                    handed to the person is stored: --urgent,
+                                    --agent-only (filed, not passed on), or --by
+                                    2026-12-01T16:00:00Z|+2h. `wsp who` lists
+                                    whom you can reach"##,
+            },
         ],
     },
     crate::verbs::Verb {
