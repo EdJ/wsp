@@ -16,7 +16,9 @@
 //!
 //! # What this is not, which is where the task was blocked
 //!
-//! It **raises no flag and writes no message.** That was the open question —
+//! It **raises no flag and writes no message**, with one exception: a run's row
+//! at review that nothing will verify and that has no seat left, which is put to
+//! the person ([`flag_unready`], `wsp-980`). Raising one was the open question —
 //! *"raising a flag is a store mutation on a timer, and that is a different
 //! kind of thing to review"* — and `wsp-095` answered it by distinguishing a
 //! level from an edge. A stopped agent is a [`crate::message::Shape::Signal`]:
@@ -290,6 +292,8 @@ pub fn tick(store: &Store, pass: &mut Pass, source: &mut dyn Source, at: i64) ->
     }
     pass.ticks += 1;
     let mut now = source.sample();
+    let unready = unready(store);
+    now.extend(unready.iter().cloned());
     let (mut ledger, known) = load(store).unwrap_or_default();
     // **A seat that is gone says nothing** (`wsp-649`). Read neither as a level
     // nor held across a tick that could not see: see [`orphaned`].
@@ -326,6 +330,7 @@ pub fn tick(store: &Store, pass: &mut Pass, source: &mut dyn Source, at: i64) ->
     // register and in `wsp wip`, `doctor` and the panel.
     save(store, &ledger, pass.ticks);
     deliver(store, &emits);
+    flag_unready(store, &ledger, &unready);
     // The third audience, the one that spends tokens, is the caller's: the
     // daemon hands these edges to `wake`, which decides which are worth
     // re-invoking a governor for. `wake` is a seat, above this pass, so the
@@ -625,6 +630,95 @@ pub fn stand_down(store: &Store) {
         o.insert("pid".into(), json!(0));
     }
     store.set_watch(KEY, rec);
+}
+
+// ── A row at review that nothing will verify (wsp-980) ──────────────────────
+
+/// The start of the id of the person's item about such a row.
+const UNREADY_ITEM: &str = "m-unready-";
+
+/// A level for each row a running list verifies that sits at `review`, ahead of
+/// the trunk, with no ready line for its tip: no verifier is ever started on it,
+/// so it waits until somebody is told what records it.
+///
+/// [`Kind::Blocked`] and not [`Kind::Review`], which a run's governor is not
+/// woken for. Settling, because a verifier's land moves the tip for a moment.
+/// Not a row that lands by merge, nor a hold owing its land, which the run
+/// retries itself.
+fn unready(store: &Store) -> Vec<Signal> {
+    use crate::worklist::{Landing, Reading};
+    let running = crate::worklist::Running::read(store);
+    let mut repos = None;
+    let mut out = Vec::new();
+    for t in store.tasks_shared().iter() {
+        if t.status() != crate::model::Status::Review
+            || !running.of(&t.id).is_some_and(|p| p.run)
+            || crate::lands::by_merge(store, &t.id)
+            || crate::verification::land_owed(t).is_some()
+        {
+            continue;
+        }
+        let repos = repos.get_or_insert_with(|| crate::worklist::Repos::new(store));
+        let s = crate::worklist::member(store, repos, &t.id, Reading::Landed);
+        if s.ready || !matches!(s.landing, Some(Landing::Ahead { .. })) {
+            continue;
+        }
+        let index = crate::resolve::Index::new(store.projects());
+        let to = crate::governors::seat_for(
+            &store.governors(),
+            &index,
+            running.list_for(t),
+            t.project.as_deref(),
+            store.allocated_to(&t.id).as_deref(),
+        )
+        .map_or_else(|| crate::watch_levels::EVERYONE.to_string(), |seat| seat.scope);
+        let detail = format!("at review and not recorded ready, so no verifier starts · {}", records_ready(&t.id));
+        out.push(Signal::new(Kind::Blocked, &t.id, &detail).to(&to).settling());
+    }
+    out
+}
+
+/// The commands that record a row ready.
+fn records_ready(id: &str) -> String {
+    format!("`wsp submit {id}` from its seat, or `wsp review {id} \"…\"` in its tree")
+}
+
+/// The person's item for an [`unready`] row with no seat left, neither its own
+/// nor a governor's: a level addressed to everyone reaches only a hook. Raised
+/// once the level has been said, once per wait (the id counts the row's ready
+/// lines), and acknowledged when the row stops being unready.
+fn flag_unready(store: &Store, ledger: &Ledger, unready: &[Signal]) {
+    use crate::message::{self, About, Message, Party};
+    let over: Vec<String> = store
+        .messages_shared()
+        .values()
+        .filter(|m| m.id.starts_with(UNREADY_ITEM) && m.needs_attention())
+        .filter(|m| !unready.iter().any(|s| m.about.task() == Some(s.subject.as_str())))
+        .map(|m| m.id.clone())
+        .collect();
+    for id in over {
+        let _ = message::acknowledge(store, &id, &Party::wsp());
+    }
+    for s in unready {
+        if s.to != crate::watch_levels::EVERYONE
+            || !ledger.told().any(|told| told.key() == s.key())
+            || !store.panes_for_task(&s.subject).is_empty()
+        {
+            continue;
+        }
+        let Some(t) = store.find_task(&s.subject) else { continue };
+        let waits = t.section("Log").unwrap_or_default().matches(crate::repair::READY).count();
+        let text = format!(
+            "{id}: at review and not recorded ready, so no verifier starts\n\n\
+             No seat is left to record it. Run {fix}.",
+            id = t.id,
+            fix = records_ready(&t.id),
+        );
+        let mut m = Message::new(Party::wsp(), crate::message::Kind::Note, &text).about(About::Task(t.id.clone()));
+        // The shape of a message id: it ends in a `p…` segment.
+        m.id = format!("{UNREADY_ITEM}{}-p{waits}", t.id);
+        let _ = message::raise(store, &m);
+    }
 }
 
 // ── Needs you: a message handed to the person (wsp-880) ─────────────────────
@@ -1092,6 +1186,68 @@ mod tests {
         tick(&store, &mut pass, &mut Fake(&store, vec![]), 0);
         tick(&store, &mut pass, &mut Fake(&store, vec![stall("a-1")]), 60);
         assert_eq!(store.events_of("attention-raised")[0]["to"], "tonight");
+    }
+
+    /// **`wsp-980`: a run's row at review with no ready line is never silent.**
+    /// Its governor is told the commands; with no seat left at all, the person
+    /// is; and the item goes once the row is recorded ready.
+    #[test]
+    fn a_row_at_review_not_recorded_ready_is_raised_with_its_fix() {
+        let (env, store) = store("unready");
+        // Primed on a quiet machine, so what appears afterwards is news.
+        let mut pass = Pass::new();
+        tick(&store, &mut pass, &mut Fake(&store, vec![]), 0);
+        let repo = env.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::testkit::repo(&repo);
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        let tree = repo.join(".worktrees").join("a-1");
+        git(&repo, &["worktree", "add", "--quiet", "-b", "a-1", &tree.display().to_string()]);
+        git(&tree, &["commit", "--quiet", "--allow-empty", "-m", "work"]);
+        let mut p = crate::model::Project::new("wsp");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        task(&store, "a-1", Some("wsp"));
+        let mut t = store.find_task("a-1").unwrap();
+        t.status_raw = "review".into();
+        store.save_task(&t).unwrap();
+        let mut w = Worklist::new("tonight", "tonight");
+        w.set_status(WorklistStatus::Running);
+        w.set_groups(&[Group { members: vec!["a-1".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+
+        let items = || crate::message::raised(&store).into_iter().filter(|m| m.id.starts_with(UNREADY_ITEM)).collect::<Vec<_>>();
+        tick(&store, &mut pass, &mut Fake(&store, vec![]), 60);
+        assert!(items().is_empty(), "not while it settles");
+        let out = tick(&store, &mut pass, &mut Fake(&store, vec![]), 60 + SETTLE);
+        let said = &out.iter().find(|e| e.signal.subject == "a-1").expect("raised").signal;
+        assert!(said.detail.contains("`wsp submit a-1`") && said.detail.contains("`wsp review a-1"), "{}", said.detail);
+        assert_eq!(items().len(), 1, "no seat is left, so it is the person's");
+        assert!(items()[0].text.contains("`wsp review a-1"), "{}", items()[0].text);
+
+        // A governor takes the seat: the level is theirs.
+        store.set_governor("tonight", json!({ "workspace": "w3", "pane": "w3:p1", "host": util::hostname() }));
+        assert_eq!(unready(&store)[0].to, "tonight");
+
+        let tip = git(&tree, &["rev-parse", "HEAD"]);
+        let mut t = store.find_task("a-1").unwrap();
+        t.log(&format!("{} {tip} on a-1", crate::repair::READY));
+        store.save_task(&t).unwrap();
+        tick(&store, &mut pass, &mut Fake(&store, vec![]), SETTLE + 120);
+        assert!(unready(&store).is_empty(), "recorded ready: a verifier is owed");
+        assert!(items().is_empty(), "and the person's item is gone");
     }
 
     /// **The sink, driven rather than described.** `wsp-095` Part 5 says the
