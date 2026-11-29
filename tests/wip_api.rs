@@ -32,6 +32,7 @@
 //! manager's `seats` reply on both paths.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -353,17 +354,28 @@ fn ran(children: &Value) -> Vec<String> {
     children.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
 }
 
-/// A listener that counts the connections it accepts, until the test ends.
+/// A listener that counts the wsp dials it gets, until the test ends: the
+/// connections whose first line is a `hello` frame. It never welcomes one: it
+/// reads that line, counts it and closes. Other programs on the machine connect
+/// to a new loopback port too (a dev-server finder's `GET /`), and are not
+/// counted.
 fn counting_listener() -> (String, Arc<AtomicUsize>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let n = Arc::new(AtomicUsize::new(0));
     let seen = n.clone();
     std::thread::spawn(move || {
-        for s in l.incoming() {
-            if s.is_ok() {
-                seen.fetch_add(1, Ordering::SeqCst);
-            }
+        for s in l.incoming().flatten() {
+            let seen = seen.clone();
+            // A thread each: one that sends nothing holds up no other.
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut line = String::new();
+                let _ = BufReader::new(&s).read_line(&mut line);
+                if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["type"] == "hello") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            });
         }
     });
     (addr, n)
