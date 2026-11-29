@@ -22,6 +22,10 @@ wsp-server = { path = "../server" }
 wsp-api = { path = "../api" }
 wsp-client = { path = "../client" }
 wsp-view = { path = "../view" }
+# The lookalike rule (wsp-1016): UTS #39 skeleton, pinned exactly; the hub pins the same (see `sender`).
+unicode-security = "=0.1.3"
+# Its NFD, the step before the skeleton: the version unicode-security 0.1.3 itself resolves to.
+unicode-normalization = "=0.1.26"
 
 [dev-dependencies]
 wsp-base = { path = "../base", features = ["test-support"] }
