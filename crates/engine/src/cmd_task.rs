@@ -368,8 +368,7 @@ pub fn list(store: &Store, args: &Args) -> i32 {
     // (`wsp-320`): status, priority, title, project and parent are all a row
     // draws, and opening all 1800 task files to draw them was most of what a
     // `wsp ls` cost. `--json` above still reads the tasks, for what it prints.
-    let all: Vec<Task> = store.task_heads().iter().map(|h| h.bodiless()).collect();
-    let tasks = keep(all.clone(), args, &index, scope.clone());
+    let (tasks, all) = ls_rows(store, args, &index, scope.clone());
 
     let p = Paint::new();
     if tasks.is_empty() {
@@ -377,7 +376,7 @@ pub fn list(store: &Store, args: &Args) -> i32 {
             Some(s) => println!("{}", p.dim(&format!("no open tasks in {s} — wsp add \"…\""))),
             None => println!("{}", p.dim("no open tasks — wsp add \"…\"")),
         }
-        if let Some(l) = crate::follow_up::line(&crate::follow_up::unheld(store)) {
+        if let Some(l) = crate::follow_up::line(&unheld_seen(store)) {
             println!("{}", p.yellow(&l));
         }
         return 0;
@@ -390,11 +389,32 @@ pub fn list(store: &Store, args: &Args) -> i32 {
     // Follow-ups nothing will run (`wsp-345`): found by a closed row, on no
     // list and under no seat. Named under the rows, whatever the scope, since
     // a row nobody runs is lost wherever it is filed.
-    if let Some(l) = crate::follow_up::line(&crate::follow_up::unheld(store)) {
+    if let Some(l) = crate::follow_up::line(&unheld_seen(store)) {
         println!();
         println!("{}", p.yellow(&l));
     }
     0
+}
+
+/// What `wsp ls` draws: the rows its filters keep, and every row the counts
+/// on a parent read. Both pass the agent seat's lens (wsp-649), so a parent's
+/// `(n open)` counts no row the agent may not read.
+fn ls_rows(store: &Store, args: &Args, index: &Index, scope: Option<String>) -> (Vec<Task>, Vec<Task>) {
+    let all: Vec<Task> = store.task_heads().iter().map(|h| h.bodiless()).filter(crate::agent_gate::listable).collect();
+    let tasks = keep(all.clone(), args, index, scope);
+    (tasks, all)
+}
+
+/// The follow-ups nothing will run (`wsp-345`), less any row the agent seat's
+/// lens leaves out (wsp-649).
+fn unheld_seen(store: &Store) -> Vec<crate::follow_up::Unheld> {
+    let mut rows = crate::follow_up::unheld(store);
+    if crate::agent_gate::lensed() {
+        let seen: std::collections::BTreeSet<String> =
+            store.task_heads().iter().map(|h| h.bodiless()).filter(crate::agent_gate::listable).map(|t| t.id).collect();
+        rows.retain(|u| seen.contains(&u.id));
+    }
+    rows
 }
 
 /// The dim scope line above a listing.
@@ -607,7 +627,9 @@ fn archived_hits(
 /// can see; guessing at them would produce a sentence about `--all` that is not
 /// true of what `--all` would do with the flags still on.
 fn nothing(store: &Store, index: &Index, args: &Args, scope: Option<&str>, needle: &str) -> String {
-    let matched: Vec<Task> = store.tasks().into_iter().filter(|t| t.matches(needle)).collect();
+    // Counted through the agent seat's lens (wsp-649): a count of rows it may
+    // not read would answer, one probe at a time, what they say.
+    let matched: Vec<Task> = store.tasks().into_iter().filter(crate::agent_gate::listable).filter(|t| t.matches(needle)).collect();
     let narrowed = args.has("status") || args.has("tag");
     let typed = quoted(needle);
     if !narrowed {
@@ -641,7 +663,7 @@ fn nothing(store: &Store, index: &Index, args: &Args, scope: Option<&str>, needl
     // searched and it still answered nothing. What it can see from here are
     // hits some visible filter hid, and naming a key already typed says
     // nothing about which one to take off.
-    match store.archived_tasks().iter().filter(|t| t.matches(needle)).count() {
+    match store.archived_tasks().iter().filter(|t| crate::agent_gate::listable(t)).filter(|t| t.matches(needle)).count() {
         0 => format!("nothing matching \"{needle}\""),
         n if narrowed || args.has("all") => {
             format!("nothing matching \"{needle}\" — {n} in the archive")
@@ -867,7 +889,7 @@ pub fn show_json(store: &Store, needle: &str) -> Result<Value, String> {
     if let Some(f) = &t.found_by {
         v["found_by"] = Value::String(f.clone());
     }
-    let all = store.tasks();
+    let all: Vec<Task> = store.tasks().into_iter().filter(crate::agent_gate::listable).collect();
     let found = crate::follow_up::of(&all, &t.id);
     if !found.is_empty() {
         v["follow_ups"] = json!(found.iter().map(|k| json!({ "id": k.id, "status": k.status().as_str(), "title": k.title })).collect::<Vec<_>>());
@@ -980,73 +1002,8 @@ pub fn show(store: &Store, args: &Args) -> i32 {
         println!("{} {}", p.dim(&util::pad("archived", 9)), util::contract(path));
     }
 
-    // Where it sits in the work, both ways. A sub-task read on its own is
-    // missing the thing that says why it exists.
-    let all = store.tasks();
-    // Read from the archive only when the live store does not have it, which
-    // on nearly every task is never — `show` is run constantly and the walk is
-    // a directory read per archive month. What it buys is that the line stops
-    // *disappearing*: a parent that gets swept took the whole `under` row with
-    // it, so a sub-task read on its own lost the one thing that says why it
-    // exists, and said nothing about having lost it. Silence about what was
-    // not looked at is the defect this row is named for, and `show` had its
-    // own copy.
-    if let Some((parent, filed)) = t.parent.as_ref().and_then(|id| {
-        all.iter()
-            .find(|x| &x.id == id)
-            .map(|x| (x.clone(), false))
-            .or_else(|| store.archived_task(id).map(|(x, _)| (x, true)))
-    }) {
-        println!(
-            "{} {}  {}{}",
-            p.dim(&util::pad("under", 9)),
-            p.dim(&parent.id),
-            util::truncate(&parent.title, 56),
-            if filed { p.dim("  · archived") } else { String::new() }
-        );
-    }
-    // What it rests on, beside what it is under: the two are the two edges a
-    // task has, and `after` is the one a run waits on.
-    if !t.after.is_empty() {
-        println!("{} {}", p.dim(&util::pad("after", 9)), t.after.join("  "));
-    }
-    let kids = crate::resolve::children_of(&all, &t.id);
-    for (i, k) in kids.iter().enumerate() {
-        println!(
-            "{} {} {} {}",
-            p.dim(&util::pad(if i == 0 { "sub" } else { "" }, 9)),
-            p.dim(&k.id),
-            p.dim(&util::pad(k.status().as_str(), 8)),
-            util::truncate(&k.title, 56)
-        );
-    }
-    // The other way a row comes from another (`wsp-345`): found while doing
-    // it. Beside `under` and `sub`, and never one of them, because a follow-up
-    // holds nothing open; both ends say so, as both ends of a parent do.
-    if let Some((origin, filed)) = t.found_by.as_ref().and_then(|id| {
-        all.iter()
-            .find(|x| &x.id == id)
-            .map(|x| (x.clone(), false))
-            .or_else(|| store.archived_task(id).map(|(x, _)| (x, true)))
-    }) {
-        println!(
-            "{} {}  {}{}",
-            p.dim(&util::pad("from", 9)),
-            p.dim(&origin.id),
-            util::truncate(&origin.title, 56),
-            if filed { p.dim("  · archived") } else { String::new() }
-        );
-    } else if let Some(id) = &t.found_by {
-        println!("{} {}", p.dim(&util::pad("from", 9)), p.dim(id));
-    }
-    for (i, k) in crate::follow_up::of(&all, &t.id).iter().enumerate() {
-        println!(
-            "{} {} {} {}",
-            p.dim(&util::pad(if i == 0 { "follow-up" } else { "" }, 9)),
-            p.dim(&k.id),
-            p.dim(&util::pad(k.status().as_str(), 8)),
-            util::truncate(&k.title, 56)
-        );
+    for l in link_lines(store, &t, &p) {
+        println!("{l}");
     }
 
     // And where it sits in the *run*, which is the other structure a task can
@@ -1188,6 +1145,89 @@ const MAX_LOG: usize = 6;
 /// that has six entries, and the difference is the history somebody is about to
 /// ask an agent to re-derive. Nothing is dropped from the record: this is what
 /// is handed over, and `--log` is the whole of it.
+/// Where a row sits in the work, as `wsp show` prints it: the row it is
+/// under, what it waits on, its sub-rows, the row it was found by and its
+/// follow-ups.
+///
+/// Every linked row passes the agent seat's lens (wsp-649): a sub-row or
+/// follow-up the agent may not read is left out, and a parent or origin it may
+/// not read is named by the id this row already carries, without its title.
+fn link_lines(store: &Store, t: &Task, p: &Paint) -> Vec<String> {
+    let mut out = Vec::new();
+    let seen = crate::agent_gate::listable;
+    // Where it sits in the work, both ways. A sub-task read on its own is
+    // missing the thing that says why it exists.
+    let all: Vec<Task> = store.tasks();
+    // Read from the archive only when the live store does not have it, which
+    // on nearly every task is never — `show` is run constantly and the walk is
+    // a directory read per archive month. What it buys is that the line stops
+    // *disappearing*: a parent that gets swept took the whole `under` row with
+    // it, so a sub-task read on its own lost the one thing that says why it
+    // exists, and said nothing about having lost it. Silence about what was
+    // not looked at is the defect this row is named for, and `show` had its
+    // own copy.
+    let linked = |id: &String| {
+        all.iter()
+            .find(|x| &x.id == id)
+            .map(|x| (x.clone(), false))
+            .or_else(|| store.archived_task(id).map(|(x, _)| (x, true)))
+    };
+    match t.parent.as_ref().and_then(linked) {
+        Some((parent, filed)) if seen(&parent) => out.push(format!(
+            "{} {}  {}{}",
+            p.dim(&util::pad("under", 9)),
+            p.dim(&parent.id),
+            util::truncate(&parent.title, 56),
+            if filed { p.dim("  · archived") } else { String::new() }
+        )),
+        Some((parent, _)) => out.push(format!("{} {}", p.dim(&util::pad("under", 9)), p.dim(&parent.id))),
+        None => {}
+    }
+    // What it rests on, beside what it is under: the two are the two edges a
+    // task has, and `after` is the one a run waits on.
+    if !t.after.is_empty() {
+        out.push(format!("{} {}", p.dim(&util::pad("after", 9)), t.after.join("  ")));
+    }
+    let shown: Vec<Task> = all.iter().filter(|x| seen(x)).cloned().collect();
+    let kids = crate::resolve::children_of(&shown, &t.id);
+    for (i, k) in kids.iter().enumerate() {
+        out.push(format!(
+            "{} {} {} {}",
+            p.dim(&util::pad(if i == 0 { "sub" } else { "" }, 9)),
+            p.dim(&k.id),
+            p.dim(&util::pad(k.status().as_str(), 8)),
+            util::truncate(&k.title, 56)
+        ));
+    }
+    // The other way a row comes from another (`wsp-345`): found while doing
+    // it. Beside `under` and `sub`, and never one of them, because a follow-up
+    // holds nothing open; both ends say so, as both ends of a parent do.
+    match t.found_by.as_ref().and_then(linked) {
+        Some((origin, filed)) if seen(&origin) => out.push(format!(
+            "{} {}  {}{}",
+            p.dim(&util::pad("from", 9)),
+            p.dim(&origin.id),
+            util::truncate(&origin.title, 56),
+            if filed { p.dim("  · archived") } else { String::new() }
+        )),
+        _ => {
+            if let Some(id) = &t.found_by {
+                out.push(format!("{} {}", p.dim(&util::pad("from", 9)), p.dim(id)));
+            }
+        }
+    }
+    for (i, k) in crate::follow_up::of(&shown, &t.id).iter().enumerate() {
+        out.push(format!(
+            "{} {} {} {}",
+            p.dim(&util::pad(if i == 0 { "follow-up" } else { "" }, 9)),
+            p.dim(&k.id),
+            p.dim(&util::pad(k.status().as_str(), 8)),
+            util::truncate(&k.title, 56)
+        ));
+    }
+    out
+}
+
 fn log_lines(p: &Paint, log: &str, id: &str, full: bool) -> Vec<String> {
     let entries = log_entries(log);
     // One over is printed rather than announced. The line that would hide a
@@ -4298,9 +4338,7 @@ const LS_READ: std::time::Duration = std::time::Duration::from_secs(2);
 /// [`LS_DIAL`], a read fails, the daemon has no `tasks` reading yet, or the
 /// reading does not tell of the rows the heads do.
 fn ls_all_api(store: &Store, args: &Args) -> Option<String> {
-    let filtered = ["project", "status", "tag"].iter().any(|k| args.has(k));
-    // The agent seat's lens (wsp-649) is applied to the files' rows, never the daemon's.
-    if !args.has("all") || filtered || crate::agent_gate::lensed() || std::env::var("WSP_READ").is_ok_and(|v| v.trim() == "files") {
+    if ls_reads_files(args) {
         return None;
     }
     if !store.state.join(wsp_api::LISTEN_FILE).exists() {
@@ -4318,6 +4356,15 @@ fn ls_all_api(store: &Store, args: &Args) -> Option<String> {
         wsp_view::task::ls_of_reading(&heads, &tasks).ok_or_else(|| "the `tasks` reading trails the rows".to_string())
     };
     read().map_err(|why| eprintln!("wsp: ls reads the files: {why}")).ok()
+}
+
+/// Whether `ls --json` reads the files rather than the daemon: for any `ls`
+/// but `--all` unfiltered, under `WSP_READ=files`, and while the agent seat's
+/// lens is set (wsp-649), which is applied to the files' rows, never the
+/// daemon's.
+fn ls_reads_files(args: &Args) -> bool {
+    let filtered = ["project", "status", "tag"].iter().any(|k| args.has(k));
+    !args.has("all") || filtered || crate::agent_gate::lensed() || std::env::var("WSP_READ").is_ok_and(|v| v.trim() == "files")
 }
 
 /// What `ls --json` prints of `tasks` beside each record, as `wsp-view` takes
@@ -7021,5 +7068,87 @@ pub mod tests {
         assert!(crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow().is_empty()));
         let t = store.find_task("m-1").unwrap();
         assert!(crate::repair::undelivered_reason(&t).is_none(), "{:?}", t.section("Log"));
+    }
+
+    /// wsp-649: an agent's `ls`, `find` and `show` read through the lens the
+    /// door sets, by `cmd_task`'s own paths. Under the empty mandate a private
+    /// row is left out of a list, uncounted on its parent and in `find`'s
+    /// no-hit sentence, and a readable row's `show` names no unreadable linked
+    /// row's title. The person, with no lens, sees all of it.
+    #[test]
+    fn the_agent_seats_lens_reaches_ls_find_and_shows_links() {
+        use crate::agent_gate::{check, Lens};
+        use wsp_store_contract::{Principal, RowId, SharedName, Subject, UserName, WorkspaceId};
+        let s = scratch("agent-lens");
+        let ed = UserName("ed".into());
+        let file = |id: &str, title: &str, f: &dyn Fn(&mut Task)| {
+            let mut t = Task::new(title, id);
+            t.workspace = WorkspaceId::Private;
+            f(&mut t);
+            s.save_task(&t).unwrap();
+        };
+        file("wsp-1", "the plan we share", &|_| {});
+        file("wsp-2", "salary secret", &|t| t.parent = Some("wsp-1".into()));
+        file("wsp-3", "bonus secret", &|t| t.found_by = Some("wsp-1".into()));
+        file("wsp-5", "salary history", &|t| t.set_status(Status::Done));
+        file("wsp-6", "a shared step", &|t| t.parent = Some("wsp-7".into()));
+        file("wsp-7", "secret parent", &|_| {});
+        file("wsp-8", "the team's row", &|t| t.workspace = WorkspaceId::Shared(SharedName("acme".into())));
+        for id in ["wsp-1", "wsp-6"] {
+            crate::agent_mandate::mark(&s, &ed, &Principal::Person("ed".into()), Subject::Row(RowId(id.into())), true).unwrap();
+        }
+        let index = Index::new(s.projects());
+        let p = Paint::plain();
+        let ls = Args::synth("ls", &[], &[("all", "")]);
+        let find = Args::synth("find", &["salary"], &[]);
+        let ids = |ts: &[Task]| {
+            let mut v = ts.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+            v.sort();
+            v
+        };
+        let shown = |id: &str| link_lines(&s, &s.find_task(id).unwrap(), &p).join("\n");
+
+        // The person: every row, the counts and the titles.
+        Lens::clear();
+        let (tasks, all) = ls_rows(&s, &ls, &index, None);
+        assert_eq!(ids(&tasks), ["wsp-1", "wsp-2", "wsp-3", "wsp-5", "wsp-6", "wsp-7", "wsp-8"].map(String::from).to_vec());
+        assert!(task_lines(&tasks, &all, &p, false, &Default::default()).join("\n").contains("(1 open)"));
+        assert!(nothing(&s, &index, &find, None, "salary").contains("1 finished"));
+        assert!(shown("wsp-1").contains("salary secret") && shown("wsp-1").contains("bonus secret"));
+        assert!(shown("wsp-6").contains("secret parent"));
+        assert!(!ls_reads_files(&Args::synth("ls", &[], &[("all", ""), ("json", "")])) || std::env::var("WSP_READ").is_ok());
+
+        // The agent's `ls`: the door's lens, read by `ls_rows` and `keep`.
+        check(&s, &ls, "ls", &ed).unwrap();
+        let (tasks, all) = ls_rows(&s, &ls, &index, None);
+        assert_eq!(ids(&tasks), ["wsp-1", "wsp-6", "wsp-8"].map(String::from).to_vec(), "a list leaves the private rows out");
+        let drawn = task_lines(&tasks, &all, &p, false, &Default::default()).join("\n");
+        assert!(!drawn.contains("open)") && !drawn.contains("secret"), "a parent counts no row the agent may not read: {drawn}");
+        assert!(ls_reads_files(&Args::synth("ls", &[], &[("all", ""), ("json", "")])), "the daemon's rows are read around the lens");
+        Lens::clear();
+
+        // The agent's `find`: no hit, and no count of the private rows that match.
+        check(&s, &find, "find", &ed).unwrap();
+        assert!(filtered(&s, &find, &index, None).iter().all(|t| !t.matches("salary")));
+        assert_eq!(nothing(&s, &index, &find, None, "salary"), "nothing matching \"salary\"");
+        Lens::clear();
+
+        // The agent's `show` of a marked row: no unmarked sub-row's, follow-up's
+        // or parent's title; the parent is named by its id alone.
+        check(&s, &Args::synth("show", &["wsp-1"], &[]), "show", &ed).unwrap();
+        let one = shown("wsp-1");
+        assert!(!one.contains("wsp-2") && !one.contains("wsp-3") && !one.contains("secret"), "{one}");
+        assert!(show_json(&s, "wsp-1").unwrap().get("follow_ups").is_none());
+        Lens::clear();
+        check(&s, &Args::synth("show", &["wsp-6"], &[]), "show", &ed).unwrap();
+        let six = shown("wsp-6");
+        assert!(six.contains("under") && six.contains("wsp-7") && !six.contains("secret parent"), "{six}");
+        Lens::clear();
+
+        // The mark cleared: gone from the agent's `ls` at the next call.
+        crate::agent_mandate::mark(&s, &ed, &Principal::Person("ed".into()), Subject::Row(RowId("wsp-1".into())), false).unwrap();
+        check(&s, &ls, "ls", &ed).unwrap();
+        assert_eq!(ids(&ls_rows(&s, &ls, &index, None).0), ["wsp-6", "wsp-8"].map(String::from).to_vec());
+        Lens::clear();
     }
 }
