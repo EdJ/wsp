@@ -321,6 +321,10 @@ pub(crate) fn start_api(store: &Store) -> Option<Api> {
     cfg.port = crate::mirror::api_port();
     cfg.addrs = tailnet_addrs();
     cfg.views = Some(std::sync::Arc::new(Views { root: store.root.clone(), state: store.state.clone() }));
+    // Whose wsp this is (wsp-1094): the user logged in to the hub here, whose
+    // private knowledge scope the store holds. No login is no person, and the
+    // private scope is `not_found` to everyone, failing closed.
+    cfg.person = wsp_engine::address::logged_in_user().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
     let server = match wsp_server::Server::start(db.clone(), cfg) {
         Ok(s) => Some(s),
         Err(e) => {
