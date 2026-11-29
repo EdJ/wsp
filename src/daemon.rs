@@ -255,6 +255,8 @@ pub(crate) struct Api {
     _readings: Option<(std::thread::JoinHandle<()>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// wsp-756: the compaction pass, ended with the daemon.
     _compact: (std::thread::JoinHandle<()>, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// wsp-663: the repos of record's heads, stopped and joined when dropped.
+    _knowledge: crate::knowledge::Watch,
 }
 
 /// How often the daemon compacts `state.db` (wsp-756): superseded `mirror.put`
@@ -340,7 +342,11 @@ pub(crate) fn start_api(store: &Store) -> Option<Api> {
     };
     let readings = crate::readings::start(store, db.clone());
     let compact = start_compaction(store, sqlite, COMPACT_EVERY);
-    Some(Api { db, _server: server, _mirror: mirror, _deliver: deliver, _readings: readings, _compact: compact })
+    // Each scope's repo of record, its head read once a second in process
+    // (wsp-663): a move is `knowledge.moved` and its lint in `cycle.log`. With
+    // no `KnowledgeRepo` recorded it reads the event head and does nothing.
+    let knowledge = crate::knowledge::start(store, db.clone());
+    Some(Api { db, _server: server, _mirror: mirror, _deliver: deliver, _readings: readings, _compact: compact, _knowledge: knowledge })
 }
 
 static TERMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

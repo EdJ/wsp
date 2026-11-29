@@ -30,6 +30,8 @@ wsp-store-sqlite = { path = "crates/store-sqlite" }
 wsp-api = { path = "crates/api" }
 wsp-client = { path = "crates/client" }
 wsp-view = { path = "crates/view" }
+# The knowledge formats (wsp-660): the daemon lints a repo of record whose head moved (src/knowledge.rs).
+wsp-knowledge = { path = "crates/knowledge" }
 
 [dev-dependencies]
 # The hub tests run a real hub as an external program (`wsp_spoke::testhub`: WSP_HUB_BIN or WSP_HUB_IMAGE).

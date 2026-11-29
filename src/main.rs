@@ -29,6 +29,7 @@ mod cmd_report;
 mod cmd_verifications;
 mod cmd_piece;
 mod daemon;
+mod knowledge;
 mod readings;
 mod detail;
 mod draw;
