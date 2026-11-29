@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) use wsp_trees::{at_stop, check_tree, cmd_checkout, cmd_verify, gc, greens, guard, overlap, throttle, treecopy, warm};
 pub(crate) use wsp_engine::{addon, address, affected, after, artefact, attempt, attention, auto_close, barrier, barrier_replay, barrier_run, build_output, by_merge, check, classify, closing, cmd_initiative, cmd_mandate, cmd_message, cmd_migrate, cmd_submit, cmd_task, cmd_whoami, cmd_worklist, cold, cycle, deliver, did, disk, door, duplicate, ending, exit, fold, follow_up, history, hold, hold_close, inner, leg_seat, leg_tree, legs, list_sweep, liveness, local_trust, mirror, orders, outputs, owed, packet, packet_gen, pickup, piece_close, piece_seat, pieces, record_workspace, refusals, repair, retro_yours, room, scope, scratch, size_check, split, stage, stand_down, starts, stepping, stuck, tell_log, untaken, verification, verifier_packet, waiting, waits, worklist};
-pub(crate) use wsp_seats::{agent_commands, cmd_agent, cmd_attend, cmd_brief, cmd_govern, cmd_install, cmd_machine, cmd_project, cmd_resume, cmd_role, cmd_sandbox, cmd_spawn, cmd_stamp, cmd_watch, kind_attention, kind_data, memory, wake};
+pub(crate) use wsp_seats::{agent_commands, cmd_agent, cmd_agent_mandate, cmd_attend, cmd_brief, cmd_govern, cmd_install, cmd_machine, cmd_project, cmd_resume, cmd_role, cmd_sandbox, cmd_spawn, cmd_stamp, cmd_watch, kind_attention, kind_data, memory, wake};
 // The shared-work add-on, in its own crate (neither the engine nor the seats name it); re-exported at the old paths.
 pub(crate) use wsp_spoke::{cmd_allocate, cmd_hub, cmd_login, cmd_publish, cmd_safeguards, hub_cache, hub_journal, hub_lease, hub_members, hub_switch, hub_sync, reconcile, spoke};
 mod base;

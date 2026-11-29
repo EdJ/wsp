@@ -34,6 +34,7 @@ pub fn install_db() {
 
 pub mod agent_commands;
 pub mod cmd_agent;
+pub mod cmd_agent_mandate;
 pub mod cmd_attend;
 pub mod cmd_brief;
 pub mod cmd_govern;

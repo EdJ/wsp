@@ -386,6 +386,7 @@ AGENTS
                                     `wsp mv` for the seat the person allowed it to;
                                     refused to every other caller, logged on the row
   wsp mandate [<proj>] [--clear]    standing direction: work here without asking
+                                    (your agent's is `wsp agent mandate`)
   wsp govern [<proj>]               who is in every seat, or in the one named.
                                     Reports only: it never takes a seat
   wsp govern <proj> --take          take the custodial seat on a project: raised
@@ -454,6 +455,17 @@ AGENTS
   wsp agent disable                 turn your agent off on this wsp
   wsp agent status [--json]         whether it is enabled here, what it runs on
                                     and the seat it is in
+  wsp agent mandate [--json|--form] what your agent may share, agree to, who may
+                                    interrupt you and your quiet hours; kept on
+                                    this machine. Not `wsp mandate` (a seat's)
+  wsp agent mandate edit [--from FILE|-] | set agree|topic|urgent|kinds +X -Y
+                                    | set per-hour N | set quiet 22:00-07:00 [ZONE]|off
+                                    | set active yes|no: change it; a change made
+                                    over a newer revision is refused as stale
+  wsp share <row> [--off]           mark a row of your private workspace as one
+                                    your agent may share, or clear the mark; a
+                                    shared workspace's rows are shared already
+  wsp share ls [--json]             the rows marked shareable
   wsp wip [--json]                  everything in flight, with agents
   wsp stamp [--headless] [--json]   has anything changed? Three opaque tokens
                                     for a separate process polling on an
