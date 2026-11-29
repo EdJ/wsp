@@ -7023,9 +7023,7 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 section: crate::verbs::Section::Plumbing,
                 order: 150,
                 text: r##"  wsp doctor [--fix | --fix-identity]
-                                    integrity check, and this machine's setup: a
-                                    project root Claude Code does not trust, an
-                                    unbuilt pack builder. --fix-identity only repairs a
+                                    integrity check. --fix-identity only repairs a
                                     store git that cannot commit: sets the
                                     missing repo-local user.name/user.email and,
                                     only if signing is what fails,
