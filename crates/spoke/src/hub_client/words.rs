@@ -80,6 +80,8 @@ pub fn refusal(r: &Refusal, text: &str) -> String {
         Refusal::Held { lease, holder } => format!("{} is held by {}", lease.0, principal::text(holder)),
         Refusal::Stale { lease, current } => format!("stale: {} has moved on to token {}, past the one this was sent under", lease.0, current.0),
         Refusal::Conflict { current } => format!("conflict: the revision named is not the current one ({})", current.0),
+        // The hub holds no mandate and refuses nothing so: the words are the rule's own.
+        Refusal::OutsideMandate { why } => format!("outside the mandate: {why}"),
         Refusal::Unknown if more => text.to_string(),
         Refusal::Unknown => "the hub refused it, for a reason this wsp does not know (a newer hub)".into(),
     }
@@ -161,6 +163,7 @@ mod tests {
             Refusal::Illegal { subject: Subject::User(UserName("cy".into())), state: "revoked".into(), verb: "hub.member.set".into() },
             Refusal::Forbidden { by: Principal::Person("bo".into()) },
             Refusal::Invalid { reason: "shared workspace team exists".into() },
+            Refusal::OutsideMandate { why: "private to bo and not marked shareable".into() },
             Refusal::Unknown,
         ];
         for r in all {

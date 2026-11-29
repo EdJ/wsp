@@ -334,10 +334,156 @@ pub struct Ask {
     /// The ask it replies to, for a thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub re: Option<AskId>,
+    /// The ask it corrects: the store's copy of the hub's `corrects`
+    /// (docs/personal-agents.md, "Accountability"). Who may correct is the
+    /// hub's guard (the corrected message's sender), never this record's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<AskId>,
     /// Its other fields, by name, as today's files say them; untyped until step
     /// 4 types the ones that stay (wsp-070).
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+}
+
+/// A topic of a person's private workspace that their [`AgentMandate`] turns
+/// on (docs/personal-agents.md, "The mandate, as built"). A topic is derived
+/// when it is asked for, never stored: turning one on shares what it derives
+/// and no record. A topic this build does not know, from a newer writer,
+/// reads as `Unknown`, which shares nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareTopic {
+    /// Whether the person is active, and their quiet hours ([`Quiet`]).
+    Availability,
+    /// The titles of the person's rows in `doing`.
+    WorkingOn,
+    /// A topic this build does not know, from a newer writer.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What of the person's private workspace their agent may share, beyond the
+/// records carrying a share mark ([`Command::ShareMark`](crate::Command::ShareMark)).
+/// The shared workspaces the person is a member of are always shareable and
+/// are not listed here. Empty by default: nothing private is shared.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MayShare {
+    /// The topics turned on.
+    #[serde(default)]
+    pub topics: BTreeSet<ShareTopic>,
+}
+
+/// A proposal's kind (`information`, `schedule`), as a quorum names it. Any
+/// string is a kind here: nothing parses or checks one, and which kinds there
+/// are is phase 4's (docs/personal-agents.md, "Quorum").
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProposalKind(pub String);
+
+/// Whose message may interrupt: one principal, or a user as either of theirs.
+/// Serialized in serde's derived form (`{"user": "bo"}`,
+/// `{"principal": {"agent": "bo"}}`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sender {
+    /// Exactly this principal (`agent:bo` and not `person:bo`).
+    Principal(Principal),
+    /// The user, as `person:<user>` or as `agent:<user>`.
+    User(UserName),
+}
+
+/// Which messages marked [`Deliver::Urgent`] may interrupt the person. A
+/// message interrupts when its sender is in `from`, its kind is in `kinds`
+/// and its sender has interrupted fewer than `per_hour` times in the last
+/// hour; every other urgent message is handed over as `when_active`. Empty by
+/// default on all three, so the person is interrupted by nobody.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Urgent {
+    /// The senders who may interrupt.
+    #[serde(default)]
+    pub from: BTreeSet<Sender>,
+    /// The kinds of message that may interrupt.
+    #[serde(default)]
+    pub kinds: BTreeSet<AskKind>,
+    /// The most interruptions one sender is allowed in an hour; 0 is none.
+    #[serde(default)]
+    pub per_hour: u32,
+}
+
+/// One span of quiet hours, every day, in a zone. `from` and `to` are minutes
+/// after midnight (0 to 1439) on that zone's clock; a `to` at or before `from`
+/// ends on the next day (`22:00` to `07:00` is 1320 to 420). `zone` is an IANA
+/// name (`Europe/Copenhagen`). Nothing here reads a clock or checks a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHours {
+    pub from: u16,
+    pub to: u16,
+    pub zone: String,
+}
+
+/// When the person is not to be disturbed, whatever [`Urgent`] allows: inside
+/// any of `hours`, and before `until`. Empty by default: no quiet time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quiet {
+    /// The daily quiet hours.
+    #[serde(default)]
+    pub hours: Vec<QuietHours>,
+    /// Do not disturb until this moment; past, it says nothing.
+    #[serde(default)]
+    pub until: Option<At>,
+}
+
+/// A personal agent's mandate: what `agent:<user>` may share, agree to and
+/// interrupt its person for (docs/personal-agents.md, "The mandate, as
+/// built"). One per person, a record of that person's private workspace on
+/// their own wsp, so it is in no [`State`], no [`Entity`] and no snapshot, and
+/// nothing sends it. Not `wsp mandate`, a seat's standing direction, which the
+/// contract does not name.
+///
+/// Every field but `user` defaults to empty, so `{"user": "ed"}` is the empty
+/// mandate, which is also what a person with no mandate has
+/// ([`AgentMandate::empty`]). What the agent may do (tell, ask, answer, vote)
+/// is no field: it is the rule's constant (wsp-647).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMandate {
+    /// Whose it is.
+    pub user: UserName,
+    /// Its revision, stamped by the store that keeps it; the empty one's is
+    /// [`Rev::default`].
+    #[serde(default)]
+    pub rev: Rev,
+    #[serde(default)]
+    pub may_share: MayShare,
+    /// The proposal kinds the agent may answer yes or no to; any other is
+    /// "needs my person".
+    #[serde(default)]
+    pub may_agree: BTreeSet<ProposalKind>,
+    #[serde(default)]
+    pub urgent: Urgent,
+    #[serde(default)]
+    pub quiet: Quiet,
+    /// Whether the agent answers for its person while they are active; when
+    /// `false` it files and surfaces, and leaves answering to them.
+    #[serde(default)]
+    pub answer_while_active: bool,
+}
+
+impl AgentMandate {
+    /// The mandate of a person who has written none: it shares nothing
+    /// private, agrees to nothing, is interrupted by nobody, has no quiet time
+    /// and does not answer while its person is active. A reader that finds no
+    /// mandate for `user` reads this one.
+    pub fn empty(user: UserName) -> AgentMandate {
+        AgentMandate {
+            user,
+            rev: Rev::default(),
+            may_share: MayShare::default(),
+            may_agree: BTreeSet::new(),
+            urgent: Urgent::default(),
+            quiet: Quiet::default(),
+            answer_while_active: false,
+        }
+    }
 }
 
 /// A check, a verification or a barrier run (2.1).

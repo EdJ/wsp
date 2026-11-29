@@ -100,7 +100,7 @@ Your agent's authority is a mandate you write and can change at any time; by def
 
 **Its own principal.** The agent acts as `agent:jesper`, never as `person:jesper`. Every message, answer and vote shows "Jesper's agent", so nobody mistakes its word for yours, and every rule can tell the two apart.
 
-**The mandate,** kept in your private workspace:
+**The mandate,** kept in your private workspace (its record, field by field, is "The mandate, as built"):
 
 - **May share:** what is in the group and org workspaces you belong to, plus anything you mark shareable in your private one ("my availability", "what I am working on"). Never a private row, tree, transcript or secret by default.
 - **May agree to:** quorum kinds you list, for example schedule and information, but not trunk or spend.
@@ -224,6 +224,62 @@ Re-planned by wsp-998 on 2026-11-29, on d8 and the person's four answers of 2026
 | wsp-1076 | `workspace:<name>` as an address, `thread`, and a workspace's message limit (R5) | crates/hub-protocol | wsp-hub-010 |
 | wsp-hub-010 | The hub fans a workspace message out to every other member's agent | the hub's repository | wsp-hub-011, wsp-655 |
 | wsp-hub-011 | The workspace's message limit on the hub | the hub's repository | wsp-656 |
+
+## The mandate, as built
+
+Typed by wsp-646 in `wsp-store-contract` (crates/store-contract/MAP.md, "Personal agents: the agent's mandate"). The mandate is a record wsp reads and refuses by, not a prompt. This section is the record. Its guards and its home on the person's wsp are wsp-654's, the rule that reads it is wsp-647's, the door that refuses by it is wsp-649's, and the person's verb, `wsp agent mandate`, is wsp-648's.
+
+**Where it lives.** One `AgentMandate` per person, in that person's private workspace on their own wsp. It is in no snapshot, no subscription and no hub message, so nothing sends it and no other user can read it (d7). The person's agent seat may read it and may not set it.
+
+**Who may set it.** The person, as `person:<user>`, for their own mandate, and nobody else: not `agent:<user>`, not a seat, a manager or another user. Every field below is set that way, in one command, `mandate.set { mandate, seen }`, which replaces the whole mandate. `seen` is the revision the person read. If the mandate has changed since, the set is refused `conflict { current }` and nothing is written.
+
+**A person with no mandate has the empty one.** It shares nothing private, agrees to nothing and is interrupted by nobody. A reader that finds no record reads `AgentMandate::empty(user)`, and a record that names only its user decodes as the same, so every default below is the closed one.
+
+| Field | What it says | Default | Who sets it |
+|---|---|---|---|
+| `user` | Whose mandate it is | The person whose wsp it is | Nobody: it is the record's key |
+| `rev` | Its revision, which a `mandate.set` must name as `seen` | Empty (never set) | The store, on each accepted set |
+| `may_share.topics` | The named topics of the private workspace the agent may share | None | The person |
+| `may_agree` | The proposal kinds the agent may answer yes or no to (`information`, `schedule`, …) | None: every proposal is "needs my person" | The person |
+| `urgent.from` | Who may interrupt: a user (as person or agent), or one principal | Nobody | The person |
+| `urgent.kinds` | Which kinds of message may interrupt (`ask`, `tell`, `note`, `flag`) | None | The person |
+| `urgent.per_hour` | The most interruptions one sender is allowed in an hour | 0 | The person |
+| `quiet.hours` | Daily quiet hours, each `from` and `to` on a named zone's clock | None | The person |
+| `quiet.until` | Do not disturb until this moment | None | The person |
+| `answer_while_active` | Whether the agent answers for the person while they are active ("When you are here") | `false`: it files and surfaces, and leaves answering to the person | The person |
+
+**May share.** Three things are shareable, and nothing else is.
+
+| What | How it becomes shareable | Who decides |
+|---|---|---|
+| A record of a shared workspace the person is a member of | Always: it is shared already. No field says so | The hub's membership |
+| A record of the private workspace with a share mark | `share.mark { subject, on }` sets the mark (`on: true`) or clears it. Rows today; notes once phase 3 has them (wsp-882) | The person, on their own private record |
+| A topic the mandate turns on | It is listed in `may_share.topics` | The person |
+
+A topic is derived when it is asked for and is not stored, so turning one on shares what it derives and no record. The first two:
+
+| Topic | What it shares |
+|---|---|
+| `availability` | Whether the person is active, and their quiet hours |
+| `working_on` | The titles of the person's rows in `doing`, and nothing else of those rows |
+
+A tree, a transcript or a secret is never shareable. No mark and no topic names one: a mark is on a row or a note, and neither topic reads a file.
+
+**May agree to.** A list of proposal kinds, empty by default. Phase 4 reads it on the voter's own wsp. Trunk, release and spend stay people-only whatever the list says.
+
+**May do** is not a field. Tell, ask, answer and vote are the whole set, a constant of the rule (wsp-647), so no mandate can widen it.
+
+**Urgent.** An urgent message interrupts the person only when all three hold: its sender is in `urgent.from`, its kind is in `urgent.kinds`, and that sender has interrupted fewer than `urgent.per_hour` times in the last hour. Otherwise it is handed over when the person is next active, and the sender is told it was downgraded (wsp-650). The receiver's wsp decides this, because the mandate is there.
+
+**Quiet.** Inside any of `quiet.hours`, or before `quiet.until`, nothing interrupts, whatever `urgent` allows. Quiet hours are minutes after midnight on an IANA zone's clock (`Europe/Copenhagen`), and a span whose end is at or before its start runs past midnight.
+
+**The refusal.** An agent that asks for what its mandate does not allow is refused `outside_mandate { why }`. The `why` names the rule ("private to ed and not marked shareable"), and the agent seat's verb prints it. Only the agent is refused so: the same call by the person is untouched. Each refusal is recorded on the person's wsp as `mandate.refused`, beside `mandate.set` and `share.marked`, so the person can read what their agent tried.
+
+**A correction.** The store's copy of a message carries `corrects`, the message it corrects, as the hub has it (wsp-1073). Who may correct is the hub's rule: only the corrected message's sender (wsp-hub-006).
+
+**Not `wsp mandate`.** `wsp mandate` is a seat's standing direction: which project an agent may take work in without being asked. It is set by whoever directs that seat. The agent's mandate is a person's rules for their own personal agent, and its verb is `wsp agent mandate`. The first lets a seat do more unasked. The second only narrows what the agent may do.
+
+**Assumed, for the person to confirm:** that `availability` and `working_on` are the first two topics and are derived, and that the verb is `wsp agent mandate`.
 
 ## Open questions
 

@@ -599,6 +599,7 @@ mod tests {
             leg: Default::default(),
             answered_by: None,
             re: None,
+            corrects: None,
             fields: Default::default(),
         }
     }

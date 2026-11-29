@@ -235,6 +235,8 @@ fn about(cmd: &Command) -> Subject {
         Command::HubMemberSet { workspace, user, .. } => {
             Subject::Member { workspace: workspace.clone(), user: user.clone() }
         }
+        Command::MandateSet { mandate, .. } => Subject::User(mandate.user.clone()),
+        Command::ShareMark { subject, .. } => subject.clone(),
         Command::SeatSpawn { row: None, .. } | Command::AskRaise { about: None, .. } | Command::Mirror { .. } => {
             Subject::Project(ProjectId(String::new()))
         }

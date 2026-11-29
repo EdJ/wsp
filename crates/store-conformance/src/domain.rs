@@ -363,6 +363,8 @@ impl Domain for TestDomain {
             | Command::AskShown { .. }
             | Command::AskWithdraw { .. }
             | Command::AskExpire { .. }
+            | Command::MandateSet { .. }
+            | Command::ShareMark { .. }
             | Command::MachineSet { .. } => {
                 return Err(invalid(format!("{} is not in the test domain", verb(cmd))));
             }

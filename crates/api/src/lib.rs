@@ -106,7 +106,8 @@ pub const READ_VERBS: &[&str] = &[
 /// The command verbs, as the contract's [`Command`] names them on the wire: the
 /// 19 of 4.2, step 1's `mirror`, and step 2's orders machine (`order.deliver`
 /// and the executor's answers, wsp-117), the hub's identity verbs (wsp-158), and
-/// an ask's legs (wsp-872: `ask.queue`, `ask.shown`, `ask.withdraw`, `ask.expire`). A server that does not run one yet answers
+/// an ask's legs (wsp-872: `ask.queue`, `ask.shown`, `ask.withdraw`, `ask.expire`), and the agent's mandate
+/// (wsp-646: `mandate.set`, `share.mark`). A server that does not run one yet answers
 /// it [`Code::Unsupported`]; a verb in neither table is unknown to this build.
 pub const COMMAND_VERBS: &[&str] = &[
     "row.add",
@@ -145,6 +146,8 @@ pub const COMMAND_VERBS: &[&str] = &[
     "ask.shown",
     "ask.withdraw",
     "ask.expire",
+    "mandate.set",
+    "share.mark",
 ];
 
 // ---------------------------------------------------------------- identities
@@ -546,6 +549,11 @@ pub enum Code {
     Illegal,
     Forbidden,
     Invalid,
+    /// A person's agent asked for what its mandate does not allow (wsp-646);
+    /// the refusal's `why` names the rule, and the agent seat's verbs print
+    /// it. Added after the eight above: an older peer reads it as
+    /// [`Code::Unknown`].
+    OutsideMandate,
     // The API's own.
     /// A line or a request that did not decode, a known verb whose `args` did
     /// not fit, or a frame out of order (a request before the hello).

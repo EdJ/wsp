@@ -421,6 +421,7 @@ fn code_of(r: &Refusal) -> Code {
         Refusal::Illegal { .. } => Code::Illegal,
         Refusal::Forbidden { .. } => Code::Forbidden,
         Refusal::Invalid { .. } => Code::Invalid,
+        Refusal::OutsideMandate { .. } => Code::OutsideMandate,
         Refusal::Unknown => Code::Unknown,
     }
 }

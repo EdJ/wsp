@@ -69,7 +69,7 @@ fn ed() -> Principal {
     Principal::Person("ed".into())
 }
 
-const COMMANDS: usize = 36;
+const COMMANDS: usize = 38;
 
 fn command(c: &Command) -> (usize, &'static str) {
     match c {
@@ -109,6 +109,8 @@ fn command(c: &Command) -> (usize, &'static str) {
         Command::AskShown { .. } => (33, "ask.shown"),
         Command::AskWithdraw { .. } => (34, "ask.withdraw"),
         Command::AskExpire { .. } => (35, "ask.expire"),
+        Command::MandateSet { .. } => (36, "mandate.set"),
+        Command::ShareMark { .. } => (37, "share.mark"),
     }
 }
 
@@ -281,6 +283,22 @@ fn commands() -> Vec<Command> {
             deliver: Deliver::By(At(5_000)),
             re: Some(AskId("m-1".into())),
         },
+        Command::MandateSet {
+            mandate: full_mandate(),
+            seen: Rev("3".into()),
+        },
+        Command::MandateSet {
+            mandate: AgentMandate::empty(UserName("ed".into())),
+            seen: Rev::default(),
+        },
+        Command::ShareMark {
+            subject: Subject::Row(row()),
+            on: true,
+        },
+        Command::ShareMark {
+            subject: Subject::Row(row()),
+            on: false,
+        },
     ]
 }
 
@@ -324,7 +342,7 @@ fn every_command_round_trips_under_its_verb() {
     });
 }
 
-const EVENT_KINDS: usize = 66;
+const EVENT_KINDS: usize = 69;
 
 fn event_kind(k: &EventKind) -> (usize, &'static str) {
     use EventKind::*;
@@ -395,6 +413,9 @@ fn event_kind(k: &EventKind) -> (usize, &'static str) {
         MsgReported => (63, "msg.reported"),
         HubUserMessagingSet => (64, "hub.user.messaging_set"),
         HubMessagesPurged => (65, "hub.messages.purged"),
+        MandateSet => (66, "mandate.set"),
+        ShareMarked => (67, "share.marked"),
+        MandateRefused => (68, "mandate.refused"),
     }
 }
 
@@ -468,6 +489,9 @@ fn every_event_kind_round_trips_under_its_name() {
         MsgReported,
         HubUserMessagingSet,
         HubMessagesPurged,
+        MandateSet,
+        ShareMarked,
+        MandateRefused,
     ];
     table(&kinds, EVENT_KINDS, event_kind, as_str);
     // A newer writer's kind reads as Unknown.
@@ -665,7 +689,7 @@ fn every_entity_state_round_trips_under_its_name() {
     );
 }
 
-const REFUSALS: usize = 9;
+const REFUSALS: usize = 10;
 
 fn refusal(r: &Refusal) -> (usize, &'static str) {
     match r {
@@ -678,6 +702,7 @@ fn refusal(r: &Refusal) -> (usize, &'static str) {
         Refusal::Forbidden { .. } => (6, "forbidden"),
         Refusal::Invalid { .. } => (7, "invalid"),
         Refusal::Unknown => (8, "unknown"),
+        Refusal::OutsideMandate { .. } => (9, "outside_mandate"),
     }
 }
 
@@ -713,8 +738,15 @@ fn every_refusal_round_trips_under_its_code() {
             reason: "no seat".into(),
         },
         Refusal::Unknown,
+        Refusal::OutsideMandate {
+            why: "private to ed and not marked shareable".into(),
+        },
     ];
     table(&all, REFUSALS, refusal, |v| as_str(&v["code"]));
+    assert_eq!(
+        trip(&all[9]),
+        json!({"code": "outside_mandate", "why": "private to ed and not marked shareable"})
+    );
     let r: Refusal = serde_json::from_value(json!({"code": "rate_limited", "after": 3})).unwrap();
     assert_eq!(r, Refusal::Unknown, "a newer peer's code reads as Unknown");
     trip(&Error::Refused(Refusal::TooOld { oldest: EventId(1) }));
@@ -818,6 +850,7 @@ fn state() -> State {
             leg: Default::default(),
             answered_by: None,
             re: None,
+            corrects: None,
             fields: BTreeMap::from([("person".into(), "yes".into())]),
         },
     );
@@ -837,6 +870,7 @@ fn state() -> State {
             leg: Leg::Answered,
             answered_by: Some(Principal::Agent(UserName("ed".into()))),
             re: Some(AskId("m-1".into())),
+            corrects: Some(AskId("m-0".into())),
             fields: BTreeMap::new(),
         },
     );
@@ -1470,7 +1504,8 @@ fn every_delivery_round_trips() {
 
 /// An `Ask` and an `ask.raise` written before the two legs (wsp-872) decode
 /// with `deliver: when_active`, the first leg, no answerer and no thread, and
-/// are written again with none of the new fields, so their bytes are kept.
+/// are written again with none of the new fields, so their bytes are kept. The
+/// same holds of `corrects` (wsp-646).
 #[test]
 fn asks_from_before_the_legs_still_decode_and_keep_their_bytes() {
     let old = json!({
@@ -1481,6 +1516,7 @@ fn asks_from_before_the_legs_still_decode_and_keep_their_bytes() {
     assert_eq!(ask.deliver, Deliver::WhenActive);
     assert_eq!(ask.leg, Leg::Delivered);
     assert_eq!((ask.answered_by.clone(), ask.re.clone()), (None, None));
+    assert_eq!(ask.corrects, None, "an ask from before `corrects` corrects nothing");
     assert_eq!(ask.state, AskState::Acked);
     assert_eq!(serde_json::to_value(&ask).unwrap(), old);
 
@@ -1498,4 +1534,152 @@ fn asks_from_before_the_legs_still_decode_and_keep_their_bytes() {
         }
     );
     assert_eq!(serde_json::to_value(&raise).unwrap(), old);
+}
+
+// ---------------------------------------------------------------- the agent's mandate (wsp-646)
+
+/// A mandate with every field set: two topics, two kinds, a user and a
+/// principal who may interrupt, quiet hours past midnight and a
+/// do-not-disturb.
+fn full_mandate() -> AgentMandate {
+    AgentMandate {
+        user: UserName("ed".into()),
+        rev: Rev("3".into()),
+        may_share: MayShare {
+            topics: BTreeSet::from([ShareTopic::Availability, ShareTopic::WorkingOn]),
+        },
+        may_agree: BTreeSet::from([ProposalKind("information".into()), ProposalKind("schedule".into())]),
+        urgent: Urgent {
+            from: BTreeSet::from([
+                Sender::User(UserName("bo".into())),
+                Sender::Principal(Principal::Agent(UserName("ann".into()))),
+            ]),
+            kinds: BTreeSet::from([AskKind::Ask, AskKind::Flag]),
+            per_hour: 2,
+        },
+        quiet: Quiet {
+            hours: vec![QuietHours { from: 1320, to: 420, zone: "Europe/Copenhagen".into() }],
+            until: Some(At(9_000)),
+        },
+        answer_while_active: true,
+    }
+}
+
+/// The mandate and each of its parts round-trip under their wire names; the
+/// whole frame is pinned, so a renamed field fails here.
+#[test]
+fn the_agent_mandate_round_trips_in_its_wire_form() {
+    assert_eq!(
+        trip(&full_mandate()),
+        json!({
+            "user": "ed",
+            "rev": "3",
+            "may_share": {"topics": ["availability", "working_on"]},
+            "may_agree": ["information", "schedule"],
+            "urgent": {
+                "from": [{"principal": {"agent": "ann"}}, {"user": "bo"}],
+                "kinds": ["ask", "flag"],
+                "per_hour": 2
+            },
+            "quiet": {
+                "hours": [{"from": 1320, "to": 420, "zone": "Europe/Copenhagen"}],
+                "until": 9000
+            },
+            "answer_while_active": true
+        })
+    );
+    // Each part alone.
+    let m = full_mandate();
+    trip(&m.may_share);
+    trip(&m.urgent);
+    trip(&m.quiet);
+    trip(&m.quiet.hours[0]);
+    assert_eq!(trip(&ProposalKind("schedule".into())), json!("schedule"));
+    assert_eq!(trip(&Sender::User(UserName("bo".into()))), json!({"user": "bo"}));
+    assert_eq!(trip(&Sender::Principal(ed())), json!({"principal": {"person": "ed"}}));
+    // The commands that carry them.
+    assert_eq!(
+        trip(&Command::ShareMark { subject: Subject::Row(row()), on: true }),
+        json!({"verb": "share.mark", "args": {"subject": {"row": "wsp-046"}, "on": true}})
+    );
+    let set = trip(&Command::MandateSet { mandate: full_mandate(), seen: Rev("2".into()) });
+    assert_eq!((as_str(&set["verb"]), &set["args"]["seen"]), ("mandate.set".to_string(), &json!("2")));
+    assert_eq!(set["args"]["mandate"], serde_json::to_value(full_mandate()).unwrap());
+}
+
+/// Every topic round-trips under its name, held exhaustive: a topic added
+/// later fails to compile here until it has a frame. One this build does not
+/// know reads as `Unknown`, as an event kind does.
+#[test]
+fn every_share_topic_round_trips_under_its_name() {
+    fn wire(t: &ShareTopic) -> &'static str {
+        match t {
+            ShareTopic::Availability => "availability",
+            ShareTopic::WorkingOn => "working_on",
+            ShareTopic::Unknown => "unknown",
+        }
+    }
+    for t in [ShareTopic::Availability, ShareTopic::WorkingOn, ShareTopic::Unknown] {
+        assert_eq!(trip(&t), json!(wire(&t)), "{t:?}");
+    }
+    let newer: MayShare = serde_json::from_value(json!({"topics": ["availability", "calendar"]})).unwrap();
+    assert_eq!(newer.topics, BTreeSet::from([ShareTopic::Availability, ShareTopic::Unknown]));
+}
+
+/// A person with no mandate has the empty one: it shares nothing private,
+/// agrees to nothing, is interrupted by nobody, has no quiet time and does
+/// not answer while its person is active. A record that names only its user
+/// (or a part written as `{}`) decodes as the same, so a field added later
+/// reads as its default.
+#[test]
+fn an_absent_mandate_reads_as_the_empty_default() {
+    let user = UserName("ed".into());
+    let empty = AgentMandate::empty(user.clone());
+    assert_eq!(empty.user, user);
+    assert_eq!(empty.rev, Rev::default());
+    assert_eq!(empty.rev, Rev(String::new()), "the revision of what was never set");
+    assert!(empty.may_share.topics.is_empty(), "shares nothing private");
+    assert!(empty.may_agree.is_empty(), "agrees to nothing");
+    assert!(empty.urgent.from.is_empty() && empty.urgent.kinds.is_empty(), "interrupted by nobody");
+    assert_eq!(empty.urgent.per_hour, 0);
+    assert_eq!(empty.quiet, Quiet { hours: vec![], until: None });
+    assert!(!empty.answer_while_active);
+
+    // What a store finds when nothing was written, and what it reads it as.
+    let absent: Option<AgentMandate> = serde_json::from_value(json!(null)).unwrap();
+    assert_eq!(absent.unwrap_or_else(|| AgentMandate::empty(user.clone())), empty);
+    // The user alone, or parts with nothing in them, are the empty mandate too.
+    let bare: AgentMandate = serde_json::from_value(json!({"user": "ed"})).unwrap();
+    assert_eq!(bare, empty);
+    let hollow: AgentMandate =
+        serde_json::from_value(json!({"user": "ed", "may_share": {}, "urgent": {}, "quiet": {}})).unwrap();
+    assert_eq!(hollow, empty);
+    // And it is written whole, every field at its default.
+    assert_eq!(
+        trip(&empty),
+        json!({
+            "user": "ed",
+            "rev": "",
+            "may_share": {"topics": []},
+            "may_agree": [],
+            "urgent": {"from": [], "kinds": [], "per_hour": 0},
+            "quiet": {"hours": [], "until": null},
+            "answer_while_active": false
+        })
+    );
+}
+
+/// `Ask.corrects` (the store's copy of the hub's `corrects`) round-trips, and
+/// is written only when the ask corrects one.
+#[test]
+fn an_ask_that_corrects_another_carries_it() {
+    let ask: Ask = serde_json::from_value(json!({
+        "id": "m-2", "kind": "tell", "from": {"agent": "ed"}, "to": {"agent": "bo"},
+        "text": "7489, not 7488", "state": "raised", "corrects": "m-1"
+    }))
+    .unwrap();
+    assert_eq!(ask.corrects, Some(AskId("m-1".into())));
+    assert_eq!(trip(&ask)["corrects"], json!("m-1"));
+    let plain = Ask { corrects: None, ..ask };
+    assert!(trip(&plain).get("corrects").is_none(), "none is written without the field");
 }

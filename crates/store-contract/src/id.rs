@@ -32,7 +32,10 @@ pub struct Token(pub u64);
 
 /// A revision of a text section, opaque to the caller: `set_text` is refused
 /// with [`Refusal::Conflict`](crate::Refusal::Conflict) unless it names the current one.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Also an [`AgentMandate`](crate::AgentMandate)'s revision. The default, the
+/// empty string, is the revision of what was never set: it is what the empty
+/// mandate carries, and what a first `mandate.set` names as `seen`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Rev(pub String);
 

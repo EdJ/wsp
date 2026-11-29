@@ -235,6 +235,25 @@ pub enum EventKind {
     // principal the admin, the payload `{"purged"}`: how many were dropped.
     #[serde(rename = "hub.messages.purged")]
     HubMessagesPurged,
+    // The agent's mandate (wsp-646), on the person's own wsp and nowhere
+    // else. A reader that does not know one reads it as `Unknown`.
+    //
+    // The person set their mandate (`mandate.set`). The subject is the user
+    // whose it is, the workspace private, the principal the person, the
+    // payload the `AgentMandate` as stored, with its new `rev`.
+    #[serde(rename = "mandate.set")]
+    MandateSet,
+    // The person set or cleared a share mark (`share.mark`). The subject is
+    // the record marked, the workspace private, the principal the person, the
+    // payload `{"on"}`: whether it carries the mark now.
+    #[serde(rename = "share.marked")]
+    ShareMarked,
+    // The agent seat was refused `outside_mandate` (wsp-649). The subject is
+    // the user whose agent it is, the workspace private, the principal
+    // `agent:<user>`, the payload `{"verb", "why"}`: what it tried, and the
+    // refusal's `why`.
+    #[serde(rename = "mandate.refused")]
+    MandateRefused,
     // Text (2.5).
     #[serde(rename = "text.set")]
     TextSet,

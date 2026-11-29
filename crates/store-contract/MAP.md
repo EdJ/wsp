@@ -14,7 +14,7 @@ state core's types yet (wsp-046): the conformance suite (wsp-047) and `wsp-store
   `LeaseName`, with `LeaseName::deliver(&SeatId)` naming `deliver:<seat>`, `ProjectId`, `RunKey`, and the hub's `UserName`, `TokenId` and `SharedName`: any string, text form the string itself; `WorkspaceId`, wsp-168), and `Principal` (person, seat, manager, executor, `wsp:<instance>`, and `agent:<person>`, wsp-872)
 - `src/entity.rs` — 2.1's entities with section 3's states as enums: `Row`/`RowState` (3.3), `List`, `Group` and
   their shared `ListState` (3.4), `Seat`/`SeatState` (3.2), `Order`/`OrderState` (3.1), `Claim`, `Ask` (kind
-  ask/note/flag/tell, with its two legs: `Deliver`, `Leg`, `answered_by`, `re`, wsp-872), `Run`, `Machine`/`Transport`, `Lease`, and the hub's `User` and `Credential` with `IdentityState` (wsp-158); `State`, the whole domain as `snapshot()` returns it;
+  ask/note/flag/tell, with its two legs: `Deliver`, `Leg`, `answered_by`, `re`, wsp-872, and `corrects`, wsp-646), the agent's mandate (`AgentMandate`, `MayShare`, `ShareTopic`, `ProposalKind`, `Urgent`, `Sender`, `Quiet`, `QuietHours`, wsp-646, below), `Run`, `Machine`/`Transport`, `Lease`, and the hub's `User` and `Credential` with `IdentityState` (wsp-158); `State`, the whole domain as `snapshot()` returns it;
   `Entity`, one of row, list, seat, claim, order, ask, machine, whole, as `mirror` puts it (wsp-070). `Row`,
   `List`, `Group`, `Seat` and `Ask` carry `fields` (name → value), `Machine` its `facts`
 - `src/event.rs` — `Event` (2.1: id, at, principal, kind, subject, payload), `EventKind` (the kinds section 3's
@@ -23,8 +23,9 @@ state core's types yet (wsp-046): the conformance suite (wsp-047) and `wsp-store
 - `src/command.rs` — `Command`, one variant per command verb of 4.2, tagged `verb` with `args` as 4.1's envelope
   carries them, `Mirror { put, gone }` (wire `mirror`, step 1's), and step 2's orders verbs (below); `Fence { lease, token }` (2.2) and `FENCED_VERBS`; `Applied` (the new events' ids); `Block`,
   `Verdict`, `ReleaseTo`
-- `src/refusal.rs` — `Refusal`, tagged `code`: `stale` (a fence), `too_old` (4.3), `conflict` (a text rev),
-  `held`, `not_found`, `illegal` (a guard of section 3), `forbidden`, `invalid`, and `unknown` for a newer
+- `src/refusal.rs` — `Refusal`, tagged `code`: `stale` (a fence), `too_old` (4.3), `conflict` (a text rev, or a
+  mandate's), `held`, `not_found`, `illegal` (a guard of section 3), `forbidden`, `invalid`, `outside_mandate`
+  (`why`: a person's agent asked for what its mandate does not allow, wsp-646), and `unknown` for a newer
   peer's code; `Error` (refused, or the backend failed) and `Result`
 - `src/domain.rs` — `Domain`: `decide` and `evolve`, the two signatures `apply` validates through (below)
 - `src/store.rs` — 2.2's trait family: `Reads`, `Events` (`events_after`, `head`, `wait_for`), `Commands`
@@ -36,7 +37,8 @@ state core's types yet (wsp-046): the conformance suite (wsp-047) and `wsp-store
   each table's coverage held by an exhaustive match; `FENCED_VERBS` held to the variants carrying `args.fence`; one
   `State` of every entity, with `fields`; frames from before the `fields` maps, and an `order.send` and `Order` from
   before `first` and `why`, decode; an `Ask` and an `ask.raise` from before the legs decode and keep their bytes;
-  `LeaseName::deliver`'s spelling; a trivial `Store` and `Domain`
+  the agent's mandate in its pinned wire form, every `ShareTopic`, and an absent mandate reading as the empty one;
+  `Ask.corrects`; `LeaseName::deliver`'s spelling; a trivial `Store` and `Domain`
 
 ## Contract
 
@@ -151,6 +153,56 @@ that decides them. Nothing parallel is invented: the agent is one more principal
   `ask.withdrawn`, `ask.expired`, subject the ask, payload `null`. No guard here.
 - **Who refuses them today**: `TestDomain` (`invalid`, as its other ask verbs) and the server's `mirror::Mirror`
   (`illegal`, state `mirrored`, subject the ask).
+
+## Personal agents: the agent's mandate (wsp-646)
+
+docs/personal-agents.md, "Acting as you" and "The mandate, as built", as types only (R2). wsp-654 writes the guards
+and the mandate's home on the person's wsp, wsp-647 the rule that reads it, wsp-649 the door that refuses by it.
+
+- **Two things are called a mandate, and only one is here.** `wsp mandate` (crates/engine/src/cmd_mandate.rs,
+  `mandates.json`) is a *seat's standing direction*: which project an agent in a workspace may take work in without
+  being asked, set by whoever directs that seat, keyed by agent id, and read by `wsp brief` and the resolve chain. The
+  contract does not name it. `AgentMandate` is a *person's rules for their personal agent*: what `agent:<person>` may
+  share, agree to and interrupt them for, set by that person alone, one per person, read by the rule that refuses the
+  agent (`outside_mandate`). Its verb is `wsp agent mandate` (wsp-648). The first widens what a seat does unasked; the
+  second only narrows what the agent may do, and never widens what the person may.
+- **`AgentMandate { user, rev, may_share, may_agree, urgent, quiet, answer_while_active }`**, one per person. Every
+  field but `user` is `#[serde(default)]` and its default is the closed one, so `{"user": "ed"}` is the empty mandate.
+  `AgentMandate::empty(user)` builds it: a person with no mandate has that one (shares nothing private, agrees to
+  nothing, interrupted by nobody). The one constructor here beside `LeaseName::deliver`, so the default has one home.
+  - `rev: Rev`, stamped by the store that keeps it. `Rev` gained `Default` (the empty string): the revision of what
+    was never set, which the empty mandate carries and a first `mandate.set` names as `seen`.
+  - `may_share: MayShare { topics: BTreeSet<ShareTopic> }`. `ShareTopic` is `availability` (presence and quiet hours)
+    or `working_on` (the titles of the person's rows in `doing`): derived when asked for, never stored. A topic from
+    a newer writer reads `unknown`, which shares nothing. The shared workspaces the person is a member of are always
+    shareable and are no field; a marked record is `share.mark`'s, below.
+  - `may_agree: BTreeSet<ProposalKind>`: `ProposalKind` is any string (`information`, `schedule`); which kinds there
+    are is phase 4's, and that `trunk`, `release` and `spend` are people-only is the tally's, whatever is listed.
+  - `urgent: Urgent { from: BTreeSet<Sender>, kinds: BTreeSet<AskKind>, per_hour: u32 }`. `Sender` is
+    `{"principal": <Principal>}` (exactly that one) or `{"user": <UserName>}` (the user as person or agent). A message
+    interrupts only when its sender, its kind and the sender's count this hour all pass; all three default closed.
+  - `quiet: Quiet { hours: Vec<QuietHours>, until: Option<At> }`, `QuietHours { from, to, zone }`: minutes after
+    midnight (0 to 1439) on an IANA zone's clock, a `to` at or before `from` ending the next day. Nothing here reads a
+    clock or checks a value.
+  - `answer_while_active: bool`, `false` by default.
+  - **May do is no field**: tell, ask, answer and vote are the whole set, a constant of wsp-647's rule.
+- **Commands**: `mandate.set { mandate, seen }` (`seen` the revision the writer read; the store stamps the new one, so
+  `mandate.rev` is not read) and `share.mark { subject, on }` (set or clear a share mark on a record: a row, `Subject::Row`, today; a note
+  once phase 3 gives its `Note` a subject, wsp-882). Neither is fenced. Their guards (the person only, for their own; `conflict { current }` on
+  a stale `seen`; a private record only) are wsp-654's.
+- **Events**: `mandate.set` (subject `User(user)`, payload the `AgentMandate` as stored), `share.marked` (subject the
+  record, payload `{"on"}`), `mandate.refused` (subject `User(user)`, by `agent:<user>`, payload `{"verb", "why"}`:
+  wsp-649's record of a refusal). No new `Subject`: a mandate is about its user.
+- **The refusal**: `outside_mandate { why }`, where `why` names the rule in words the agent seat's verbs print. Only
+  `agent:<person>` is refused so. `wsp-api` spells it as the code `outside_mandate`; an older peer reads `unknown`.
+- **Not in `State`, `Entity` or a snapshot.** The mandate and the marks are records of the person's private workspace
+  on their own wsp (d7). `State` is what `snapshot()` and `subscribe` send, so a field there would be a path that
+  sends them; there is none. wsp-654's module keeps them, and reads `AgentMandate::empty` where it finds none.
+- **`Ask.corrects: Option<AskId>`**: the store's copy of the hub's `corrects` (wsp-1073 puts it on the hub's wire), for
+  wsp-651's visible correction. `#[serde(default)]` and written only when set, so an ask stored before it keeps its
+  bytes. Who may correct is the hub's guard (wsp-hub-006), not this record's. `ask.raise` does not carry it.
+- **Who refuses the commands today**: `TestDomain` (`invalid`, as its ask verbs) and the server's `mirror::Mirror`
+  (`illegal`, state `mirrored`, subject the mandate's user or the marked record).
 
 ## What a backend and a domain must agree on (wsp-065)
 

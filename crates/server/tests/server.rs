@@ -253,6 +253,7 @@ fn everything() -> Vec<Entity> {
             leg: Default::default(),
             answered_by: None,
             re: None,
+            corrects: None,
             fields: Default::default(),
         }),
         Entity::Machine(Machine {
@@ -590,6 +591,7 @@ fn wip_answers_bodies_only_on_open_rows_and_state_beside_it_is_unchanged() {
         leg: Default::default(),
         answered_by: None,
         re: None,
+        corrects: None,
         fields: Default::default(),
     }));
     apply(&store, put, vec![], "all");
