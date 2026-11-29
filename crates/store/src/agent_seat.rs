@@ -227,6 +227,11 @@ pub const SETTING_FILE: &str = "personal_agent.json";
 /// runs personal agents is open question 5 of docs/personal-agents.md.
 pub const DEFAULT_AGENT: &str = "claude";
 
+/// How long an ask may sit at `delivered` in the agent's inbox, in seconds,
+/// before the keep-alive's pass queues it for the person (wsp-879), where its
+/// person named no bound of their own ([`Setting::ask_after`]).
+pub const DEFAULT_ASK_AFTER: i64 = 3600;
+
 /// Whether the agent is enabled on this wsp, and the policy its person chose.
 /// No file reads as disabled with nothing chosen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -234,6 +239,9 @@ pub struct Setting {
     pub enabled: bool,
     /// The chosen policy line; `None` follows [`DEFAULT_AGENT`].
     pub agent: Option<String>,
+    /// The chosen bound on an unanswered ask, in seconds; `None` follows
+    /// [`DEFAULT_ASK_AFTER`].
+    pub ask_after: Option<i64>,
 }
 
 impl Setting {
@@ -246,6 +254,12 @@ impl Setting {
     pub fn policy(&self) -> Policy {
         Policy::parse(self.line()).or_else(|| Policy::parse(DEFAULT_AGENT)).expect("the default is a policy")
     }
+
+    /// How long an ask may sit at `delivered` before it is queued for the
+    /// person: the chosen bound, or [`DEFAULT_ASK_AFTER`].
+    pub fn ask_bound(&self) -> i64 {
+        self.ask_after.unwrap_or(DEFAULT_ASK_AFTER)
+    }
 }
 
 pub fn setting(store: &Store) -> Setting {
@@ -253,6 +267,7 @@ pub fn setting(store: &Store) -> Setting {
     Setting {
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
         agent: v.get("agent").and_then(Value::as_str).filter(|a| Policy::parse(a).is_some()).map(str::to_string),
+        ask_after: v.get("ask_after").and_then(Value::as_i64).filter(|n| *n >= 0),
     }
 }
 
@@ -262,7 +277,7 @@ pub fn update_setting(store: &Store, f: impl FnOnce(&mut Setting)) -> std::io::R
         let mut s = setting(store);
         f(&mut s);
         std::fs::create_dir_all(store.state_file(""))?;
-        let rec = json!({ "enabled": s.enabled, "agent": s.agent });
+        let rec = json!({ "enabled": s.enabled, "agent": s.agent, "ask_after": s.ask_after });
         write_atomic(&store.state_file(SETTING_FILE), &rec.to_string())?;
         Ok(s)
     })

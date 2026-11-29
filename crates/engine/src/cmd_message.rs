@@ -3078,6 +3078,55 @@ pub fn receive(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon::H
     Ok(true)
 }
 
+/// How the pass below moves a message on the hub: its id and the agent's line
+/// on why, to `queued`; the message as it now stands, or why not.
+pub type Queue<'a> = dyn Fn(&str, &str) -> Result<crate::addon::Incoming, String> + 'a;
+
+/// The agent's line on an ask it never answered, as the hub keeps it.
+pub fn unanswered_why(bound: i64) -> String {
+    format!("nobody answered it within {bound}s in the agent's inbox, so it is queued for its person")
+}
+
+/// The asks typed into the agent seat here that have sat at `delivered` for
+/// `bound` seconds or more by `now`, each moved to `queued` for the person by
+/// `queue` (wsp-879): the ids moved. A `deliver: agent_only` message is never
+/// moved, nor a tell, nor one only listed here. A move that fails is said in
+/// the log and tried again a bound later, so a hub that refuses it is not
+/// asked every pass.
+pub fn queue_unanswered(store: &Store, now: i64, bound: i64, queue: &Queue) -> Vec<String> {
+    use wsp_store_contract::{AskKind, Deliver, Leg};
+    let mut moved = Vec::new();
+    for (id, record) in inbox(store) {
+        let facts = HubFacts::of(&record);
+        let typed_here = record.get("listed").and_then(|l| l.as_bool()) != Some(true);
+        let at = |k: &str| record.get(k).and_then(|v| v.as_i64());
+        let due = at("at").is_some_and(|t| t + bound <= now) && at("queue_tried").is_none_or(|t| t + bound <= now);
+        if !typed_here || facts.kind != AskKind::Ask || facts.leg != Leg::Delivered || facts.deliver == Deliver::AgentOnly || !due {
+            continue;
+        }
+        match queue(&id, &unanswered_why(bound)) {
+            Ok(m) => {
+                if let Err(e) = note_leg(store, &m) {
+                    crate::store::log_line(store, &format!("{id} is queued for its person on the hub, and the record of it here was not written: {e}"));
+                }
+                crate::store::log_line(store, &format!("{id} sat unanswered in the agent's inbox for {bound}s: queued for its person"));
+                moved.push(id);
+            }
+            Err(why) => {
+                let _ = store.locked(|| {
+                    let mut all = inbox(store);
+                    if let Some(r) = all.get_mut(&id).and_then(|r| r.as_object_mut()) {
+                        r.insert("queue_tried".into(), serde_json::json!(now));
+                    }
+                    write_box(store, HubBox::Received, all)
+                });
+                crate::store::log_line(store, &format!("{id} sat unanswered for {bound}s and was not queued for its person: {why} — tried again in {bound}s"));
+            }
+        }
+    }
+    moved
+}
+
 /// The address a tell sends to the hub, or `None` for one delivered here: a
 /// reply (`re`) to a message the hub delivered here goes back through it; an
 /// address that resolves to its remote form is routed by it; anything else,

@@ -840,6 +840,7 @@ dependencies = [
  "wsp-engine",
  "wsp-host",
  "wsp-host-api",
+ "wsp-hub-protocol",
  "wsp-manager",
  "wsp-objects",
  "wsp-seats",

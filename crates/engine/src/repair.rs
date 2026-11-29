@@ -430,6 +430,7 @@ pub fn tick(store: &Store, seats: &dyn Seats, pass: &mut Pass) {
     // And the person's own agent seat, while it is owed (wsp-878).
     wsp_base::calls::phase("agent-seat");
     agent_seat_tick(store, seats);
+    queue_unanswered_asks(store, crate::util::epoch_secs());
     // **Last, so the room it reads is the room this pass left**: every ending
     // above has freed its place, and a start taken before them would be
     // judged against seats that have already stopped. A list it starts is a
@@ -1209,6 +1210,22 @@ fn agent_seat_tick(store: &Store, seats: &dyn Seats) {
         agent_seat::start_failed(store, &key, &why);
         stamp(store, &format!("agent:{user}: the seat's start failed — {why}"));
     }
+}
+
+/// The keep-alive's second half (wsp-879): while the agent is owed, an ask
+/// that has sat at `delivered` in its inbox for this wsp's bound
+/// ([`wsp_store::agent_seat::Setting::ask_bound`]) is queued for the person,
+/// through the hub as the person's login ([`crate::addon::SharedWork::leg`]).
+/// Never a `deliver: agent_only` message
+/// ([`crate::cmd_message::queue_unanswered`]). The ids moved.
+pub fn queue_unanswered_asks(store: &Store, now: i64) -> Vec<String> {
+    if !agent_seat_owed(store) {
+        return Vec::new();
+    }
+    let bound = wsp_store::agent_seat::setting(store).ask_bound();
+    let addon = crate::addon::get();
+    let queue = |id: &str, why: &str| addon.leg(store, id, wsp_store_contract::Leg::Queued, Some(why));
+    crate::cmd_message::queue_unanswered(store, now, bound, &queue)
 }
 
 /// End the agent seat at its next idle, and clear its record once that is

@@ -8,6 +8,12 @@
 //! ends a recorded seat at its next idle and clears the record. `status` only
 //! reads the record, so it says what was seated, not whether that pane still
 //! answers.
+//!
+//! `enable --ask-after SECS` sets this wsp's bound on an ask nobody answers
+//! (wsp-879): how long it may sit at `delivered` in the agent's inbox before
+//! the keep-alive queues it for the person
+//! ([`crate::repair::queue_unanswered_asks`]). Unset, it is
+//! [`agent_seat::DEFAULT_ASK_AFTER`].
 
 use serde_json::json;
 use wsp_store::agent_seat::{self, AgentSeat, Setting};
@@ -15,7 +21,8 @@ use wsp_store::agent_seat::{self, AgentSeat, Setting};
 use crate::base::args::Args;
 use crate::store::Store;
 
-const USAGE: &str = "usage: wsp agent enable [--kind K] [--model M] [--effort E] | wsp agent disable | wsp agent status [--json]";
+const USAGE: &str =
+    "usage: wsp agent enable [--kind K] [--model M] [--effort E] [--ask-after SECS] | wsp agent disable | wsp agent status [--json]";
 
 /// What a verb says and the code it exits with: stdout for 0, stderr otherwise.
 type Said = (String, i32);
@@ -84,9 +91,24 @@ fn chosen(args: &Args) -> Result<Option<String>, String> {
     Ok(Some([Some(kind), model, effort].into_iter().flatten().collect::<Vec<_>>().join(" ")))
 }
 
+/// The bound `--ask-after` names, in seconds, or `None` where it was not given.
+fn ask_after(args: &Args) -> Result<Option<i64>, String> {
+    match args.get("ask-after") {
+        None => Ok(None),
+        Some(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!("--ask-after {v}: a number of seconds above 0 (the default is {})", agent_seat::DEFAULT_ASK_AFTER)),
+        },
+    }
+}
+
 fn enable(store: &Store, args: &Args) -> Said {
     let chosen = match chosen(args) {
         Ok(c) => c,
+        Err(why) => return (format!("wsp agent enable: {why}"), 2),
+    };
+    let bound = match ask_after(args) {
+        Ok(b) => b,
         Err(why) => return (format!("wsp agent enable: {why}"), 2),
     };
     let Some(user) = crate::address::logged_in_user() else {
@@ -96,6 +118,9 @@ fn enable(store: &Store, args: &Args) -> Said {
         s.enabled = true;
         if chosen.is_some() {
             s.agent = chosen;
+        }
+        if bound.is_some() {
+            s.ask_after = bound;
         }
     });
     match written {
@@ -120,6 +145,14 @@ fn disable(store: &Store, seats: &dyn crate::cycle::Seats) -> Said {
         None => (said.into(), 0),
         Some(Ok(pane)) => (format!("{said}; its seat {pane} ends at its next idle"), 0),
         Some(Err(e)) => (format!("{said}, but its seat's ending could not be arranged: {e} — the daemon tries again"), 1),
+    }
+}
+
+/// The bound on an unanswered ask, as `status` says it.
+fn asks_after(s: &Setting) -> String {
+    match s.ask_after {
+        Some(n) => format!("{n}s"),
+        None => format!("{}s (default)", s.ask_bound()),
     }
 }
 
@@ -157,6 +190,7 @@ fn status_json(s: &State) -> serde_json::Value {
         "enabled": s.setting.enabled,
         "agent": s.setting.line(),
         "default": s.setting.agent.is_none(),
+        "ask_after": s.setting.ask_bound(),
         "user": s.user,
         "connected": s.connected,
         "seat": s.seat.as_ref().map(|seat| json!({ "pane": seat.pane, "since": seat.since })),
@@ -172,6 +206,7 @@ fn status_text(s: &State) -> String {
     };
     let mut out = format!("{on}{seat}\nruns on {}", runs_on(&s.setting));
     if s.setting.enabled {
+        out.push_str(&format!("\nan unanswered ask is queued for you after {}", asks_after(&s.setting)));
         match (&s.user, s.connected) {
             (None, _) => out.push_str("\nnot logged in to a hub: no seat is owed until `wsp login`"),
             (Some(_), false) => out.push_str("\nthe hub connection is off: no seat is owed until `wsp hub enable`"),
@@ -244,7 +279,10 @@ mod tests {
 
         let (said, code) = go(&store, &["enable"], &[]);
         assert_eq!((said.as_str(), code), ("agent:jesper enabled on this wsp, runs on claude (default)", 0));
-        assert_eq!(go(&store, &["status"], &[]).0, "enabled, no seat\nruns on claude (default)\nspeaks as agent:jesper");
+        assert_eq!(
+            go(&store, &["status"], &[]).0,
+            "enabled, no seat\nruns on claude (default)\nan unanswered ask is queued for you after 3600s (default)\nspeaks as agent:jesper"
+        );
         let v = json_status(&store);
         assert_eq!((v["enabled"].as_bool(), v["agent"].as_str(), v["seat"].is_null()), (Some(true), Some("claude"), true));
         assert_eq!((v["user"].as_str(), v["default"].as_bool(), v["connected"].as_bool()), (Some("jesper"), Some(true), Some(true)));
@@ -284,6 +322,25 @@ mod tests {
         assert_eq!(s.policy().spawn_flags(), ["--kind", "claude", "--model", "opus", "--effort", "high"]);
         go(&store, &["enable"], &[("kind", "pi")]);
         assert_eq!(agent_seat::setting(&store).line(), "pi", "a new kind drops the old model");
+    }
+
+    /// wsp-879: the bound on an unanswered ask is this wsp's setting, its
+    /// default one constant, and a bare `enable` keeps a bound once set.
+    #[test]
+    fn ask_after_sets_the_bound_and_a_bare_enable_keeps_it() {
+        let store = crate::testkit::store("pa-bound");
+        let _hub = login();
+        assert_eq!(agent_seat::setting(&store).ask_bound(), agent_seat::DEFAULT_ASK_AFTER);
+        assert_eq!(go(&store, &["enable"], &[("ask-after", "900")]).1, 0);
+        assert_eq!(agent_seat::setting(&store).ask_bound(), 900);
+        go(&store, &["enable"], &[("model", "opus")]);
+        assert_eq!(agent_seat::setting(&store).ask_bound(), 900, "kept");
+        assert!(go(&store, &["status"], &[]).0.contains("queued for you after 900s"));
+        assert_eq!(json_status(&store)["ask_after"], 900);
+        for bad in ["0", "-5", "soon"] {
+            assert_eq!(go(&store, &["enable"], &[("ask-after", bad)]).1, 2, "{bad}");
+        }
+        assert_eq!(agent_seat::setting(&store).ask_bound(), 900, "a refused bound writes nothing");
     }
 
     #[test]
