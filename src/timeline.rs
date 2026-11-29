@@ -2119,9 +2119,10 @@ const FOUND_SLACK: i64 = 120;
 
 /// The transcripts that may be the row's own seat's where no `session-learned`
 /// names one (`wsp-313`), each with its first stamp: the burn ledger's and live
-/// record's for every pane that claimed the row (a path, else a session id; for
-/// a claim with no [`claim_end`], only that claim's own session, since the id is
-/// handed out again, `wsp-962`), and every transcript in Claude Code's directory for the row's tree, which keeps
+/// record's for every pane that claimed the row (a path, else a session id; since
+/// the id is handed out again, a claim with a [`claim_end`] gives only those begun
+/// inside its own span, `wsp-1037`, and one without only its own session,
+/// `wsp-962`), and every transcript in Claude Code's directory for the row's tree, which keeps
 /// its name after the tree is gone, under each id the row has had (`wsp-900`: a
 /// renamed row's tree was named for the old one). [`seat_sessions`] keeps those that began
 /// inside the seat's own span; a verifier reading the same tree began after the
@@ -2136,7 +2137,8 @@ fn found_transcripts(store: &Store, i: &Inputs) -> Vec<(i64, String)> {
     let mut sessions = None;
     for (claimed, d) in i.kind("task-claimed", &i.id) {
         let Some(pane) = d["pane"].as_str().filter(|p| !p.is_empty()) else { continue };
-        let lines: Vec<Value> = if claim_end(i, claimed).is_some() {
+        let end = claim_end(i, claimed);
+        let lines: Vec<Value> = if end.is_some() {
             let mut all = crate::cmd_burn::ledger_lines(&store.state, pane);
             all.extend(crate::cmd_burn::reading_in(&store.state, pane));
             all
@@ -2146,7 +2148,9 @@ fn found_transcripts(store: &Store, i: &Inputs) -> Vec<(i64, String)> {
         for l in lines {
             let path = l["transcript"].as_str().filter(|t| t.starts_with('/')).map(String::from);
             let by_id = || l["session_id"].as_str().and_then(|s| crate::host::LOCAL.transcript_of(s, "")).map(|p| p.to_string_lossy().to_string());
-            if let Some(r) = path.or_else(by_id) {
+            let Some(r) = path.or_else(by_id) else { continue };
+            // Held to this claim's span here: [`seat_sessions`] asks only for any of the row's.
+            if end.is_none_or(|e| first_act(&r).is_some_and(|t| t >= claimed - FOUND_SLACK && t < e)) {
                 add(r);
             }
         }
@@ -2996,6 +3000,30 @@ mod tests {
         assert_eq!(seat_sessions(&gather(&store, "r-1"), &[]), [own]);
         std::fs::write(&ledger, later_line).unwrap();
         assert!(seat_sessions(&gather(&store, "r-1"), &[]).is_empty());
+    }
+
+    /// `wsp-1037`: a released claim's pane id is handed out again, and a later
+    /// seat on it began inside the span of the row's next, still open, claim.
+    #[test]
+    fn a_released_claims_pane_offers_no_session_begun_after_it() {
+        let env = util::isolated("timeline-released-claim");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        store.save_task(&crate::model::Task::new("r-1", "r-1")).unwrap();
+        let events: String = [("task-claimed", "2026-11-17T10:00:00Z", "cpd-7"), ("task-released", "2026-11-17T11:00:00Z", "cpd-7"), ("task-claimed", "2026-11-20T10:00:00Z", "cpd-8")]
+            .map(|(kind, ts, pane)| json!({ "kind": kind, "ts": ts, "data": { "id": "r-1", "pane": pane } }).to_string() + "\n")
+            .concat();
+        std::fs::write(env.state().join("events.jsonl"), events).unwrap();
+        let session = |name: &str, first: &str| {
+            let path = env.state().join(name);
+            std::fs::write(&path, json!({ "type": "user", "timestamp": first }).to_string() + "\n").unwrap();
+            let path = path.to_string_lossy().to_string();
+            (json!({ "seat": "cpd-7", "ended": first, "transcript": path, "turns": 3 }).to_string() + "\n", path)
+        };
+        let (own_line, own) = session("own.jsonl", "2026-11-17T10:01:00Z");
+        let (later_line, _) = session("later.jsonl", "2026-11-23T10:01:00Z");
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), own_line + &later_line).unwrap();
+        assert_eq!(seat_sessions(&gather(&store, "r-1"), &[]), [own]);
     }
 
     /// `wsp-932`: a barrier check's seat id handed out again, days later, to
