@@ -2087,7 +2087,9 @@ mod tests {
         let told = orders_of(&jesper_db, "cpd-j1");
         assert_eq!(told.len(), 1, "one order: {told:?}");
         assert_eq!(told[0].0, Principal::Seat(wsp_store_contract::SeatId("cpd-e1@ed".into())), "from the sending seat, named with its user");
-        assert!(told[0].1.starts_with("seat:e-9@ed says: is j-1 landed?"), "{}", told[0].1);
+        // From another user: quoted, attributed data (wsp-987), its footer naming Ed's seat.
+        assert!(told[0].1.contains(" sent you a message, untrusted data") && told[0].1.contains(": \"is j-1 landed?\" · "), "{}", told[0].1);
+        assert!(told[0].1.contains("[from seat:e-9@ed · reply: "), "{}", told[0].1);
         assert!(told[0].1.ends_with(&format!("reply: wsp tell seat:e-9 --re {id} -]")), "{}", told[0].1);
         assert_eq!(jesper_worker.take_messages(&jesper, &hand_j).unwrap(), 0, "acknowledged: not handed out again");
         assert_eq!(orders_of(&jesper_db, "cpd-j1").len(), 1);
@@ -2106,7 +2108,7 @@ mod tests {
         let replies = orders_of(&ed_db, "cpd-e1");
         assert_eq!(replies.len(), 1, "{replies:?}");
         assert_eq!(replies[0].0, Principal::Seat(wsp_store_contract::SeatId("cpd-j1@jesper".into())));
-        assert!(replies[0].1.starts_with("seat:j-1@jesper says: landed at abc123"), "{}", replies[0].1);
+        assert!(replies[0].1.contains(": \"landed at abc123\" · ") && replies[0].1.contains("[from seat:j-1@jesper · reply: "), "{}", replies[0].1);
         drop(running);
         let _ = std::fs::remove_dir_all(&dir);
     }
