@@ -2529,7 +2529,7 @@ fn waiting_for_merge(store: &Store, w: &Worklist, s: &worklist::Standing, by: &c
     if !said_once_per_reason(store, id, &format!("{WHY_NOT} {id} is at "), &said) {
         return;
     }
-    let owed = if held { String::new() } else { format!(" {}", Flow::Verified.owes(id)) };
+    let owed = if held { String::new() } else { format!(" {}", Flow::ByMerge.owes(id)) };
     crate::cycle::tell_logged(store, w, &format!(
         "{id} in the {} run is at {word}, {WAITING} — it lands by merge ({}), so neither wsp nor its seat lands it: \
          the reviewer merges its PR, and the row lands when its commits reach the remote's trunk.{owed}",
@@ -5171,6 +5171,48 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         }
         assert!(landed_for().is_empty(), "a by-merge row is the reviewer's to land, idle seat or not");
         assert!(governed().is_empty(), "and the notice is not said again");
+    }
+
+    /// `wsp-1022`: the same row with no hold in is told what a by-merge member
+    /// owes, the governor and the member alike, and neither is told that a
+    /// verifier lands it.
+    #[test]
+    fn a_by_merge_row_with_no_hold_is_told_its_prs_merge_lands_it() {
+        let (env, store) = scratch("bymergeunheld");
+        landed_member(&env, &store, true);
+        let mut p = store.project("p").unwrap();
+        p.lands = crate::lands::BY_MERGE.into();
+        store.save_project(&p).unwrap();
+        assert!(!crate::cycle::verified(&store.tasks(), "m-1"), "no hold is in");
+        claim(&store, "m-1", "cpd-1");
+        let _ = (governed(), member_told(), stamped());
+
+        tick(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]), &mut Pass::new());
+        let gov = governed();
+        assert_eq!(
+            gov,
+            vec!["m-1 in the run run is at review, waiting for the PR to merge — it lands by merge (the project p), so neither \
+                  wsp nor its seat lands it: the reviewer merges its PR, and the row lands when its commits reach the remote's \
+                  trunk. It lands when its PR is merged: its member pushes its branch, opens the PR and ends with \
+                  `wsp submit m-1`."
+                .to_string()],
+            "the governor's, golden"
+        );
+        let told = member_told();
+        assert_eq!(
+            told,
+            vec![(
+                "m-1".to_string(),
+                "wsp: m-1 is at review, waiting for the PR to merge — it lands by merge (the project p), so never `wsp land` \
+                 it or land by hand. Push your branch and open its PR if there is none; the row lands when the PR merges. It \
+                 lands when its PR is merged: its member pushes its branch, opens the PR and ends with `wsp submit m-1`."
+                    .to_string()
+            )],
+            "the member's, golden"
+        );
+        for said in [&gov[0], &told[0].1] {
+            assert!(!said.contains("verifier"), "{said}");
+        }
     }
 
     /// `wsp-328`, seen on `compounding-040`: the member moved itself to review
