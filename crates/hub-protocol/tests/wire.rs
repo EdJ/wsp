@@ -20,12 +20,12 @@ use wsp_api as api;
 use wsp_hub_protocol as p;
 use wsp_hub_protocol::{
     Answer, ApiToken, Blob, Call, Code, Failure, Frame, Hello, HubMessage, IdentityCommand, IdsAlloc, LeaseHold,
-    LeaseRelease, LeaseTake, Login, LoginDone, LoginPrompt, Move, MsgSend, NoArgs, Outcome, RefMove, RefRetire, Refused, Reply, ReqId,
+    LeaseRelease, LeaseTake, Login, LoginDone, LoginPrompt, Move, MsgBox, MsgLeg, MsgList, MsgSend, NoArgs, Outcome, RefMove, RefRetire, Refused, Reply, ReqId,
     Request, SyncCall, Verb, Welcome,
 };
 use wsp_objects::{ObjectId, Refs, WorkspaceId};
 use wsp_store_contract::{
-    At, Credential, Event, EventId, EventKind, Feed, IdempotencyKey, IdentityState, Lease, LeaseName, MachineName,
+    AskKind, At, Credential, Deliver, Leg, Event, EventId, EventKind, Feed, IdempotencyKey, IdentityState, Lease, LeaseName, MachineName,
     Principal, Refusal, Rev, RowId, SeatId, SharedName, SharedWorkspace, State, Subject, Subscribe, Token, TokenId,
     User, UserName,
 };
@@ -269,7 +269,7 @@ fn every_frame_type_is_todays_bytes() {
 
 const VERBS: usize = 5;
 const COMMANDS: usize = 7;
-const SYNCS: usize = 13;
+const SYNCS: usize = 15;
 const CALLS: usize = VERBS + COMMANDS + SYNCS + 1;
 
 fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
@@ -309,6 +309,8 @@ fn sync_ordinal(c: &SyncCall) -> (usize, &'static str) {
         SyncCall::MsgTake(_) => (10, "msg.take"),
         SyncCall::MsgAck { .. } => (11, "msg.ack"),
         SyncCall::Retire(_) => (12, "refs.retire"),
+        SyncCall::MsgLeg(_) => (13, "msg.leg"),
+        SyncCall::MsgList(_) => (14, "msg.list"),
     }
 }
 
@@ -373,14 +375,14 @@ fn requests() -> Vec<Frame> {
         SyncCall::LeaseTake(LeaseTake { workspace: ws(), row: row() }),
         SyncCall::LeaseRenew(LeaseHold { row: row(), token: Token(3) }),
         SyncCall::LeaseRelease(LeaseRelease::own(RowId("drive:wsp-list".into()), Token(3))),
-        SyncCall::MsgSend(MsgSend {
-            to: "seat:wsp-071".into(),
-            from: "seat:wsp-470".into(),
-            seat: Some("%3".into()),
-            text: "is it landed?".into(),
-            re: Some("hm-1".into()),
-        }),
-        SyncCall::MsgSend(MsgSend { to: "primary:bo".into(), from: "person".into(), seat: None, text: "hi".into(), re: None }),
+        SyncCall::MsgSend(MsgSend::tell(
+            "seat:wsp-071".into(),
+            "seat:wsp-470".into(),
+            Some("%3".into()),
+            "is it landed?".into(),
+            Some("hm-1".into()),
+        )),
+        SyncCall::MsgSend(MsgSend::tell("primary:bo".into(), "person".into(), None, "hi".into(), None)),
         SyncCall::MsgTake(NoArgs {}),
         SyncCall::MsgAck { ids: vec!["hm-1".into(), "hm-2".into()] },
     ];
@@ -402,7 +404,33 @@ fn requests() -> Vec<Frame> {
     out.push(Call::Verb(Verb::HubInfo(NoArgs {})));
     out.push(Call::Command(IdentityCommand::HubUserAdmin { name: UserName("bo".into()), admin: true }));
     out.push(Call::Sync(SyncCall::LeaseRelease(LeaseRelease { row: row(), token: Token(7), workspace: Some(ws()), admin: true })));
+    // wsp-983's 1:1 message record, after the frames frozen before it: `msg.send`
+    // to `agent:<user>` with its additive fields, `msg.leg` and `msg.list`.
+    out.extend(msg_requests().into_iter().map(Call::Sync));
     out.into_iter().enumerate().map(|(i, c)| request(i as u64 + 1, c)).collect()
+}
+
+/// wsp-983's requests: a `msg.send` saying each additive field, and
+/// `msg.leg` and `msg.list` with their optional fields present and absent.
+fn msg_requests() -> Vec<SyncCall> {
+    vec![
+        SyncCall::MsgSend(MsgSend {
+            as_agent: true,
+            kind: AskKind::Ask,
+            deliver: Deliver::By(At(1_800_000_600_000)),
+            ..MsgSend::tell("agent:bo".into(), "agent".into(), Some("%7".into()), "ship friday?".into(), Some("hm-0".into()))
+        }),
+        SyncCall::MsgSend(MsgSend { deliver: Deliver::Urgent, ..MsgSend::tell("agent:bo".into(), "person".into(), None, "the port moved".into(), None) }),
+        SyncCall::MsgSend(MsgSend {
+            kind: AskKind::Note,
+            deliver: Deliver::AgentOnly,
+            ..MsgSend::tell("agent:bo".into(), "person".into(), None, "api on 7488".into(), None)
+        }),
+        SyncCall::MsgLeg(MsgLeg { id: "hm-1".into(), leg: Leg::Queued, as_agent: true, text: Some("needs your yes".into()) }),
+        SyncCall::MsgLeg(MsgLeg { id: "hm-1".into(), leg: Leg::Shown, as_agent: false, text: None }),
+        SyncCall::MsgList(MsgList { mailbox: MsgBox::Sent, leg: Some(Leg::Answered), after: Some("hm-1".into()) }),
+        SyncCall::MsgList(MsgList { mailbox: MsgBox::Received, leg: None, after: None }),
+    ]
 }
 
 #[test]
@@ -454,13 +482,13 @@ fn the_verb_tables_are_the_variants_and_todays() {
     assert!(p::SYNC_VERBS.iter().all(|v| !api::READ_VERBS.contains(v) && !api::COMMAND_VERBS.contains(v)));
     assert_eq!(
         p::SYNC_VERBS,
-        ["sync.heads", "sync.have", "sync.put", "sync.get", "refs.move", "ids.alloc", "lease.take", "lease.renew", "lease.release", "msg.send", "msg.take", "msg.ack", "refs.retire"]
+        ["sync.heads", "sync.have", "sync.put", "sync.get", "refs.move", "ids.alloc", "lease.take", "lease.renew", "lease.release", "msg.send", "msg.take", "msg.ack", "refs.retire", "msg.leg", "msg.list"]
     );
 }
 
 // ---------------------------------------------------------------- replies
 
-const ANSWERS: usize = 18;
+const ANSWERS: usize = 19;
 
 fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
     let Frame::Reply(Reply { outcome: Outcome::Ok(a), .. }) = f else { panic!("not an ok reply: {f:?}") };
@@ -483,6 +511,7 @@ fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
         Answer::Acked { .. } => (15, "acked"),
         Answer::Retired { .. } => (16, "retired"),
         Answer::Info(_) => (17, "info"),
+        Answer::Message(_) => (18, "message"),
     }
 }
 
@@ -506,6 +535,27 @@ fn a_message(seat: Option<&str>, re: Option<&str>) -> HubMessage {
         text: "is it landed?".into(),
         re: re.map(str::to_string),
         at: At(1_800_000_000_000),
+        by: None,
+        kind: AskKind::Tell,
+        deliver: Deliver::WhenActive,
+        leg: Leg::Delivered,
+        answered_by: None,
+        why: None,
+    }
+}
+
+/// A 1:1 message to `agent:bo` with every field wsp-983 added said.
+fn an_agent_message(leg: Leg) -> HubMessage {
+    HubMessage {
+        to: "agent:bo".into(),
+        from: "agent".into(),
+        by: Some(Principal::Agent(UserName("ann".into()))),
+        kind: AskKind::Ask,
+        deliver: Deliver::By(At(1_800_000_600_000)),
+        leg,
+        answered_by: (leg == Leg::Answered).then(|| Principal::Person("bo".into())),
+        why: Some("needs your yes".into()),
+        ..a_message(Some("%7"), None)
     }
 }
 
@@ -576,6 +626,10 @@ fn answers() -> Vec<Frame> {
             }),
             vec![],
         ),
+        // wsp-983: `msg.leg`'s answer, and `msg.list`'s (`messages`) with the record's fields.
+        ok(31, Answer::Message(an_agent_message(Leg::Answered)), vec![414, 415]),
+        ok(32, Answer::Message(HubMessage { by: Some(ann()), leg: Leg::Shown, ..a_message(None, None) }), vec![416]),
+        ok(33, Answer::Messages(vec![an_agent_message(Leg::Queued), an_agent_message(Leg::Withdrawn), an_agent_message(Leg::Expired)]), vec![]),
     ]
 }
 
@@ -708,6 +762,18 @@ fn feeds() -> Vec<Frame> {
         Frame::Feed(Feed::Gone { subject: Subject::Row(row()), at: EventId(414) }),
     ];
     out.extend(events().into_iter().map(|e| Frame::Feed(Feed::Event(e))));
+    // wsp-983: a message moved to another leg, in the feed of each end.
+    for user in ["ann", "bo"] {
+        out.push(Frame::Feed(Feed::Event(Event {
+            id: EventId(415),
+            at: At(1_763_400_000_415),
+            principal: Principal::Person("bo".into()),
+            kind: EventKind::MsgLeg,
+            subject: Subject::User(UserName(user.into())),
+            workspace: Default::default(),
+            payload: json!({ "id": "hm-1", "leg": "shown" }),
+        })));
+    }
     out
 }
 
@@ -829,6 +895,62 @@ fn peers_of_other_versions_decode() {
     assert_eq!(events, ok(2, Answer::Events { events: vec![], head: EventId(9), through: EventId(0) }, vec![]));
     let failure = decode(r#"{"type":"reply","id":2,"err":{"code":"fenced"}}"#);
     assert_eq!(failure, Frame::Reply(Reply { id: ReqId(2), outcome: Outcome::Err(Failure { code: Code::Fenced, text: String::new(), refusal: None }), events: vec![] }));
+}
+
+/// A `msg.send` and a message written before wsp-983 (the frozen lines
+/// above) read as a tell, delivered when active, at leg `delivered`, sent
+/// not as the agent and stamped by nobody the line names; and a send or a
+/// message that says none of the new fields is written as those bytes still.
+#[test]
+fn a_message_from_before_the_record_is_a_delivered_tell() {
+    let send = decode(r#"{"type":"request","v":1,"id":28,"by":"person:ann","verb":"msg.send","args":{"to":"primary:bo","from":"person","text":"hi"}}"#);
+    let Call::Sync(SyncCall::MsgSend(m)) = call_of(&send) else { panic!("{send:?}") };
+    assert!(!m.as_agent);
+    assert_eq!((m.kind, m.deliver), (AskKind::Tell, Deliver::WhenActive));
+    assert_eq!(m, &MsgSend::tell("primary:bo".into(), "person".into(), None, "hi".into(), None));
+    let take = decode(
+        r#"{"type":"reply","id":22,"ok":{"messages":[{"id":"hm-1","to":"seat:wsp-071","user":"bo","from_user":"ann","from":"seat:wsp-470","text":"is it landed?","at":1800000000000}]},"events":[]}"#,
+    );
+    let Frame::Reply(Reply { outcome: Outcome::Ok(Answer::Messages(ms)), .. }) = &take else { panic!("{take:?}") };
+    let m = &ms[0];
+    assert_eq!((m.kind, m.deliver, m.leg), (AskKind::Tell, Deliver::WhenActive, Leg::Delivered));
+    assert_eq!((&m.by, &m.answered_by, &m.why), (&None, &None, &None));
+    assert_eq!(m, &a_message(None, None));
+}
+
+/// The record's spelling, pinned: `agent:<user>` as an address, `as_agent`,
+/// the stamped `by` and `answered_by` in the text form, `kind`, `deliver`,
+/// `leg`, `why`; `msg.leg`, `msg.list` with its `box`, `message`, and the
+/// `msg.leg` event.
+#[test]
+fn the_message_record_spelling_is_pinned() {
+    let lines = [
+        (
+            request(1, Call::Sync(msg_requests().remove(0))),
+            r#"{"type":"request","v":1,"id":1,"by":"person:ann","verb":"msg.send","args":{"to":"agent:bo","from":"agent","seat":"%7","text":"ship friday?","re":"hm-0","as_agent":true,"kind":"ask","deliver":{"by":1800000600000}}}"#,
+        ),
+        (
+            request(2, Call::Sync(SyncCall::MsgLeg(MsgLeg { id: "hm-1".into(), leg: Leg::Answered, as_agent: false, text: Some("yes".into()) }))),
+            r#"{"type":"request","v":1,"id":2,"by":"person:ann","verb":"msg.leg","args":{"id":"hm-1","leg":"answered","text":"yes"}}"#,
+        ),
+        (
+            request(3, Call::Sync(SyncCall::MsgList(MsgList { mailbox: MsgBox::Received, leg: Some(Leg::Queued), after: Some("hm-4".into()) }))),
+            r#"{"type":"request","v":1,"id":3,"by":"person:ann","verb":"msg.list","args":{"box":"received","leg":"queued","after":"hm-4"}}"#,
+        ),
+        (
+            ok(2, Answer::Message(an_agent_message(Leg::Answered)), vec![]),
+            r#"{"type":"reply","id":2,"ok":{"message":{"id":"hm-1","to":"agent:bo","user":"bo","from_user":"ann","from":"agent","seat":"%7","text":"is it landed?","at":1800000000000,"by":"agent:ann","kind":"ask","deliver":{"by":1800000600000},"leg":"answered","answered_by":"person:bo","why":"needs your yes"}},"events":[]}"#,
+        ),
+    ];
+    for (frame, line) in lines {
+        assert_eq!(serde_json::to_string(&frame).unwrap(), line);
+        assert_eq!(decode(line), frame);
+    }
+    let event = serde_json::to_value(EventKind::MsgLeg).unwrap();
+    assert_eq!(event, json!("msg.leg"));
+    // A sync verb this build does not know still keeps its id.
+    let (id, verb, _) = unknown(r#"{"type":"request","v":1,"id":7,"by":"person:ann","verb":"msg.forward","args":{"id":"hm-1"}}"#);
+    assert_eq!((id, verb.as_str()), (7, "msg.forward"));
 }
 
 /// `refs.retire`, its answer and `sync.heads`' `retired`, spelled as the hub

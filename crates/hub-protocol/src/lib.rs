@@ -48,13 +48,13 @@ pub use conn::{ConnError, Connection, MAX_LINE};
 pub use identity::{IdentityCommand, COMMAND_VERBS};
 pub use info::{HubInfo, HubLogin, HubQuotas, WorkspaceUsage};
 pub use sync::{
-    Blob, HubMessage, IdsAlloc, LeaseHold, LeaseRelease, LeaseTake, Move, MsgSend, RefMove, RefRetire, SyncCall, FENCE_TOKEN, MAX_IDS,
-    MAX_PAST, SYNC_VERBS,
+    Blob, HubMessage, IdsAlloc, LeaseHold, LeaseRelease, LeaseTake, Move, MsgBox, MsgLeg, MsgList, MsgSend, RefMove, RefRetire, SyncCall,
+    FENCE_TOKEN, MAX_IDS, MAX_PAST, SYNC_VERBS,
 };
 
 /// The contract's types the frames carry whole.
 pub use wsp_store_contract::{
-    At, Event, EventId, Feed, IdempotencyKey, Principal, Refusal, RowId, SharedName, State, Subject, Subscribe,
+    AskKind, At, Deliver, Event, EventId, Feed, IdempotencyKey, Leg, Principal, Refusal, RowId, SharedName, State, Subject, Subscribe,
     Token, TokenId, UserName, BEAT_SECS, MISSED_BEATS,
 };
 /// The object format's types the sync verbs carry.
@@ -428,7 +428,8 @@ pub enum Answer {
     Released,
     /// `msg.send`: the message's id on the hub and the user it was routed to.
     Queued { id: String, user: String },
-    /// `msg.take`: the messages queued for the caller, oldest first.
+    /// `msg.take`: the messages queued for the caller, oldest first; and
+    /// `msg.list`: the caller's sent or received messages, oldest first.
     Messages(Vec<HubMessage>),
     /// `msg.ack`: how many of the ids left the caller's queue.
     Acked { acked: u32 },
@@ -444,6 +445,9 @@ pub enum Answer {
     /// `hub.info`: what the hub tells an admin of itself. Only `hub.info`
     /// answers it, which an older client never sends.
     Info(HubInfo),
+    /// `msg.leg`: the message as it now stands, at its new leg. Only
+    /// `msg.leg` answers it, which an older client never sends.
+    Message(HubMessage),
 }
 
 /// What `err` carries: `{ code, text }`, and the contract's refusal whole

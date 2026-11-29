@@ -324,7 +324,7 @@ fn every_command_round_trips_under_its_verb() {
     });
 }
 
-const EVENT_KINDS: usize = 62;
+const EVENT_KINDS: usize = 63;
 
 fn event_kind(k: &EventKind) -> (usize, &'static str) {
     use EventKind::*;
@@ -391,6 +391,7 @@ fn event_kind(k: &EventKind) -> (usize, &'static str) {
         AskShown => (59, "ask.shown"),
         AskWithdrawn => (60, "ask.withdrawn"),
         AskExpired => (61, "ask.expired"),
+        MsgLeg => (62, "msg.leg"),
     }
 }
 
@@ -460,6 +461,7 @@ fn every_event_kind_round_trips_under_its_name() {
         AskShown,
         AskWithdrawn,
         AskExpired,
+        MsgLeg,
     ];
     table(&kinds, EVENT_KINDS, event_kind, as_str);
     // A newer writer's kind reads as Unknown.

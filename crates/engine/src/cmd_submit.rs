@@ -55,7 +55,9 @@
 //! [`crate::waiting::route`]. `owed:` lines that open `person:` are the steps
 //! owed to the person (compounding-470): the row still goes on, they are logged
 //! by name and its governor is told they belong to the list's closing person
-//! row. Either way the seat is ended (D1, `wsp-615`): from this call it holds no
+//! row. A step only the person can do is its own closing row (`wsp-920`), so it
+//! is owed and not asked: a `person:` ask is a decision and holds the row, and
+//! the plan of an exit that blocks on one says so. Either way the seat is ended (D1, `wsp-615`): from this call it holds no
 //! place under the cap, and [`crate::ending::end_exit`] ends it at its `Stop`,
 //! the tree kept — a verifier's and a check's seat the same. The answer to a
 //! decision ask reopens the row with the answer as its `sent back:` reason, and
@@ -659,6 +661,10 @@ fn owed_to_the_person(e: &Exit) -> Vec<String> {
     e.owed.iter().flatten().filter_map(|o| o.strip_prefix("person:").map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect()
 }
 
+/// Said under an exit that blocks on a `person:` ask: a step is not a decision,
+/// and a row held on one stands until the person comes by (`wsp-920`).
+const PERSON_STEP: &str = "  a `person:` ask holds the row until it is answered. If it is a step only the person can do (a run, a click) and not a decision: do the seat's own work, then write the step as `owed:` `- person: <step>` and drop the ask — the row goes to review, and the step is its own closing row";
+
 /// What an accepted exit would do, as `--dry-run` says it.
 fn plan_lines(t: &Task, c: &Checked, e: &Exit) -> Vec<String> {
     let mut out = Vec::new();
@@ -675,7 +681,12 @@ fn plan_lines(t: &Task, c: &Checked, e: &Exit) -> Vec<String> {
     match e.outcome() {
         Outcome::Ready => out.push(format!("  {} to review, the file as its account; the verifier runs", t.id)),
         Outcome::Partial => out.push(format!("  {} to review as partial, owed: {}", t.id, e.owed.iter().flatten().cloned().collect::<Vec<_>>().join("; "))),
-        Outcome::Blocked(asks) => out.push(format!("  {} blocked on {} ask(s), routed: {}", t.id, asks.len(), asks.iter().map(|a| util::truncate(&a.text, 60)).collect::<Vec<_>>().join("; "))),
+        Outcome::Blocked(asks) => {
+            out.push(format!("  {} blocked on {} ask(s), routed: {}", t.id, asks.len(), asks.iter().map(|a| util::truncate(&a.text, 60)).collect::<Vec<_>>().join("; ")));
+            if asks.iter().any(|a| matches!(a.to, To::Person)) {
+                out.push(PERSON_STEP.into());
+            }
+        }
         Outcome::Unowed => {}
     }
     for a in e.asks.iter().filter(|a| !a.decides()) {
@@ -2004,6 +2015,21 @@ mod tests {
         assert_eq!(t.status_raw, "review", "the row goes on; the person's steps are owed apart");
         let log = t.section("Log").unwrap();
         assert!(log.contains("owed to the person: drive the native half in the app") && log.contains("partial: owed"), "{log}");
+    }
+
+    /// `wsp-920`: an exit that would block on a `person:` ask is told that a
+    /// step is owed instead; a `governor:` ask is not.
+    #[test]
+    fn a_block_on_a_person_ask_says_a_step_is_owed_to_its_own_closing_row() {
+        let (_env, store, _tree) = member("submit-person-step", ARTEFACTS);
+        let t = store.task("wsp-101").unwrap();
+        for (to, said) in [("person", true), ("governor", false)] {
+            let text = format!("summary: all but the run\n\nThe run needs a person.\n\ndone-when:\n- not held: the work — the run\n\nasks:\n- {to}: Need the run done by hand\n\nowed: nothing\n");
+            let c = validate(&store, &t, &text, None);
+            let lines = plan_lines(&t, &c, c.exit.as_ref().expect("the exit parses"));
+            assert!(lines.iter().any(|l| l.contains("blocked on 1 ask(s)")), "{lines:#?}");
+            assert_eq!(lines.iter().any(|l| l == PERSON_STEP), said, "{to}: {lines:#?}");
+        }
     }
 
     #[test]

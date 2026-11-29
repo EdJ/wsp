@@ -18,6 +18,13 @@
 //! - `verifier:<row>`: the seat a standing verification pass on the row is in
 //! - `check:<list>`: the seat of the list's running barrier check
 //! - `list:<name>`: every live seat on the list, members and governor
+//! - `@<name>`: a live seat id here is that seat, as the bare id is; any other
+//!   name is the remote `agent:<name>` the hub routes (`wsp-875`). Whether the
+//!   sender may reach that person is the hub's call, so nothing here reads
+//!   members; `@` of the user logged in here goes through the hub too, so the
+//!   message has a record there like any other
+//! - `agent:<user>`: another user's agent, the remote form the hub routes; for
+//!   the user logged in here it is refused until the agent seat is (`wsp-879`)
 //!
 //! **Pure over a [`Book`]**, a snapshot of the records the answer is read
 //! from, so every address and every refusal can be proved without a backend.
@@ -51,6 +58,10 @@ pub enum Address {
     Verifier(String),
     Check(String),
     List(String),
+    /// `@<name>`: a seat here, or the person `<name>`'s agent on the hub (`wsp-875`).
+    At(String),
+    /// `agent:<user>`: the form the hub routes to a person's agent (`wsp-875`).
+    Agent(String),
 }
 
 impl Address {
@@ -62,12 +73,15 @@ impl Address {
 
 /// The address a word spells, or `None` for a bare word (a row or seat id).
 ///
-/// Only the six spellings above: a backend pane id (`w1:p6`) has a colon too,
+/// Only the spellings above: a backend pane id (`w1:p6`) has a colon too,
 /// and a prefix that is not one of these words leaves it a pane id.
 pub fn parse(word: &str) -> Option<Address> {
     let word = word.trim();
     if word == crate::governors::PRIMARY {
         return Some(Address::Primary);
+    }
+    if let Some(name) = word.strip_prefix('@') {
+        return Some(Address::At(name.trim().to_string()));
     }
     let (kind, name) = word.split_once(':')?;
     let name = name.trim().to_string();
@@ -78,6 +92,7 @@ pub fn parse(word: &str) -> Option<Address> {
         "verifier" => Address::Verifier(name),
         "check" => Address::Check(name),
         "list" => Address::List(name),
+        "agent" => Address::Agent(name),
         _ => return None,
     };
     Some(addr)
@@ -150,6 +165,14 @@ impl Book {
         crate::governors::seat_of_scope(scope, &self.governors).map(|s| s.pane).filter(|p| !p.is_empty())
     }
 
+    /// Whether `id` is a seat standing here: a pane bound to a row, a pane a
+    /// governor is in, or the seat an agent record says it is in.
+    fn is_live_seat(&self, id: &str) -> bool {
+        self.bindings.contains_key(id)
+            || self.governors.keys().any(|s| self.governor_pane(s).as_deref() == Some(id))
+            || self.agents.values().any(|a| a.get("seat").and_then(Value::as_str) == Some(id))
+    }
+
     /// Every scope with somebody in its seat, for a refusal to name.
     fn seated_scopes(&self) -> Vec<String> {
         self.governors.keys().filter(|s| self.governor_pane(s).is_some()).cloned().collect()
@@ -201,6 +224,39 @@ fn user_primary(book: &Book, user: &str) -> Result<Vec<Named>, String> {
     Ok(vec![Named { pane: key, what: format!("the primary of {user}, through the hub"), remote: true }])
 }
 
+/// `@<name>`: a live seat here is that seat; any other name is the remote
+/// `agent:<name>`, which needs a login to send through the hub. The logged-in
+/// user's own name goes through the hub too, so the message is recorded there.
+fn at_name(book: &Book, name: &str) -> Result<Vec<Named>, String> {
+    if name.is_empty() {
+        return Err("`@` names nobody — `@<name>` for a person's agent, or `@<seat>` for a seat here".into());
+    }
+    if book.is_live_seat(name) {
+        return Ok(vec![named(name, format!("the seat {name}"))]);
+    }
+    if book.user().is_none() {
+        return Err(format!(
+            "`@{name}` is no seat here, and reaching {name}'s agent needs a login — `wsp login` first, or `wsp wip` for the seats here"
+        ));
+    }
+    Ok(vec![remote(format!("agent:{name}"), format!("the agent of {name}, through the hub"))])
+}
+
+/// `agent:<user>`: the remote form for another user; for the user logged in
+/// here, refused until this machine has an agent seat to deliver to (`wsp-879`).
+fn agent(book: &Book, user: &str) -> Result<Vec<Named>, String> {
+    if user.is_empty() {
+        return Err("`agent:` names no user — `agent:<user>`, or `@<name>`".into());
+    }
+    let Some(me) = book.user() else {
+        return Err(format!("`agent:{user}` needs a login to send through the hub — `wsp login` first"));
+    };
+    if me == user {
+        return Err(format!("no agent seat here for {user} — `agent:{user}` reaches nobody on this machine yet"));
+    }
+    Ok(vec![remote(format!("agent:{user}"), format!("the agent of {user}, through the hub"))])
+}
+
 fn or_none(v: Vec<String>) -> String {
     match v.is_empty() {
         true => "none".into(),
@@ -232,6 +288,8 @@ pub fn resolve(addr: &Address, book: &Book) -> Result<Vec<Named>, String> {
         Address::Verifier(row) => verifier(book, row)?,
         Address::Check(list) => check(book, list)?,
         Address::List(name) => return list(book, name),
+        Address::At(name) => at_name(book, name)?,
+        Address::Agent(user) => agent(book, user)?,
     };
     one(addr, found)
 }
@@ -574,6 +632,60 @@ mod tests {
         b.governors.remove("run");
         b.bindings.clear();
         assert!(at("list:run", &b).unwrap_err().contains("nobody is seated on run"));
+    }
+
+    /// `wsp-875`: `@` of a live seat here is that seat, with or without a login,
+    /// as the bare id would be.
+    #[test]
+    fn at_a_live_seat_is_that_seat() {
+        assert_eq!(parse("@cpd-1"), Some(Address::At("cpd-1".into())));
+        for b in [book(), logged_in("ed")] {
+            let found = at("@cpd-1", &b).unwrap();
+            assert_eq!((found[0].pane.as_str(), found[0].remote), ("cpd-1", false));
+            assert_eq!(panes(at("@cpd-101", &b)), vec!["cpd-101"], "a governor's seat");
+        }
+        let mut b = book();
+        b.agents.insert("a-7".into(), json!({ "seat": "cpd-7" }));
+        assert_eq!(panes(at("@cpd-7", &b)), vec!["cpd-7"], "an agent's seat");
+    }
+
+    #[test]
+    fn at_any_other_name_is_the_remote_agent_the_hub_routes() {
+        let b = logged_in("ed");
+        let found = at("@jesper", &b).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].pane.as_str(), found[0].remote), ("agent:jesper", true));
+        assert!(found[0].what.contains("through the hub"), "{}", found[0].what);
+        // The person logged in here goes through the hub too.
+        let found = at("@ed", &b).unwrap();
+        assert_eq!((found[0].pane.as_str(), found[0].remote), ("agent:ed", true));
+    }
+
+    #[test]
+    fn at_a_name_with_no_login_is_refused_naming_wsp_login() {
+        let why = at("@jesper", &book()).unwrap_err();
+        assert!(why.contains("wsp login"), "{why}");
+        let why = at("@jesper", &Book { login: Some("  ".into()), ..book() }).unwrap_err();
+        assert!(why.contains("wsp login"), "a login naming nobody is no login: {why}");
+        assert!(at("@", &logged_in("ed")).unwrap_err().contains("names nobody"));
+    }
+
+    #[test]
+    fn agent_of_another_user_is_remote_and_of_this_user_is_refused() {
+        assert_eq!(parse("agent:jesper"), Some(Address::Agent("jesper".into())));
+        let b = logged_in("ed");
+        let found = at("agent:jesper", &b).unwrap();
+        assert_eq!((found[0].pane.as_str(), found[0].remote), ("agent:jesper", true));
+        let why = at("agent:ed", &b).unwrap_err();
+        assert!(why.contains("no agent seat here"), "{why}");
+        assert!(at("agent:jesper", &book()).unwrap_err().contains("wsp login"));
+    }
+
+    #[test]
+    fn a_bare_word_is_still_no_address() {
+        for word in ["cpd-1", "jesper", "m-1", "w1:p6"] {
+            assert_eq!(parse(word), None, "{word}");
+        }
     }
 
     #[test]

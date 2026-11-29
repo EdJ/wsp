@@ -252,7 +252,7 @@ pub fn hub_tell(
 
 /// Core's message for another user's wsp as the hub's `msg.send` carries it.
 pub fn msg_send(m: wsp_engine::addon::Outgoing) -> MsgSend {
-    MsgSend { to: m.to, from: m.from, seat: m.seat, text: m.text, re: m.re }
+    MsgSend::tell(m.to, m.from, m.seat, m.text, m.re)
 }
 
 /// A message the hub delivered as core's `cmd_message::receive` takes it: the

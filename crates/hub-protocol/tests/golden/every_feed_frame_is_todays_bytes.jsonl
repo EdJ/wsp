@@ -8,3 +8,5 @@
 {"type":"feed","event":{"id":403,"at":1763400000403,"principal":{"person":"ann"},"kind":"order.queued","subject":{"user":"bo"},"workspace":"shared:team","payload":{"id":"hm-1","user":"bo"}}}
 {"type":"feed","event":{"id":404,"at":1763400000404,"principal":{"person":"ann"},"kind":"hub.token.revoked","subject":{"credential":"t-bo"},"payload":null}}
 {"type":"feed","event":{"id":405,"at":1763400000405,"principal":{"person":"ann"},"kind":"hub.member.set","subject":{"member":{"workspace":"team","user":"bo"}},"payload":{"member":true}}}
+{"type":"feed","event":{"id":415,"at":1763400000415,"principal":{"person":"bo"},"kind":"msg.leg","subject":{"user":"ann"},"payload":{"id":"hm-1","leg":"shown"}}}
+{"type":"feed","event":{"id":415,"at":1763400000415,"principal":{"person":"bo"},"kind":"msg.leg","subject":{"user":"bo"},"payload":{"id":"hm-1","leg":"shown"}}}

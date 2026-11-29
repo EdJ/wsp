@@ -88,6 +88,7 @@ pub mod retro_yours;
 pub mod room;
 pub mod scope;
 pub mod scratch;
+pub mod sender;
 pub mod sent;
 pub mod size_check;
 pub mod split;
