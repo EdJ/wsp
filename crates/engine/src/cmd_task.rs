@@ -2340,25 +2340,11 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
     }
     // A `## Checks` line that cannot start would be replayed at the landing and
     // fail there; it is refused here, where its author is.
-    if let Some(t) = args.rest.first().and_then(|n| store.find_task(n)) {
-        let bad = crate::check::malformed_in(&crate::check::task_steps(&t));
-        if !bad.is_empty() {
-            eprintln!("wsp: {} not moved to review — its ## Checks has line(s) that cannot start under `sh`:", t.id);
-            for b in &bad {
-                eprintln!("  - {b}");
-            }
-            eprintln!("  fix them with `wsp check {} --set --why \"…\" -` (a note after the command goes outside its backticks)", t.id);
-            return 2;
+    if let Some(lines) = args.rest.first().and_then(|n| store.find_task(n)).and_then(|t| checks_refusal(&t)) {
+        for line in lines {
+            eprintln!("{line}");
         }
-        let calls = crate::check::calls_itself_in(&t.id, &crate::check::task_steps(&t));
-        if !calls.is_empty() {
-            eprintln!("wsp: {} not moved to review — its ## Checks has line(s) that call its own check:", t.id);
-            for b in &calls {
-                eprintln!("  - {b}");
-            }
-            eprintln!("  fix them with `wsp check {} --set --why \"…\" -`", t.id);
-            return 2;
-        }
+        return 2;
     }
     // The rule steps the row's own diff calls for (layering, readonly, help),
     // run in the member's seat at the commit it is ready at (`wsp-858`): a red
@@ -2454,6 +2440,29 @@ fn done_when_of(t: &Task) -> String {
     let overview = t.section("Overview").unwrap_or_default();
     let at = overview.lines().position(|l| l.trim_start_matches(['#', ' ']).to_lowercase().starts_with("done when"));
     at.map(|n| overview.lines().skip(n).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
+/// What [`accept`] says to a row whose `## Checks` it will not take — a line
+/// that cannot start under `sh`, else one that calls its own check — a line each
+/// as printed. `wsp submit --dry-run` asks it of the section the exit would
+/// write, so the two cannot differ (`wsp-957`).
+pub fn checks_refusal(t: &Task) -> Option<Vec<String>> {
+    let steps = crate::check::task_steps(t);
+    let id = &t.id;
+    let mut bad = crate::check::malformed_in(&steps);
+    let (what, note) = if bad.is_empty() {
+        bad = crate::check::calls_itself_in(id, &steps);
+        ("call its own check", "")
+    } else {
+        ("cannot start under `sh`", " (a note after the command goes outside its backticks)")
+    };
+    if bad.is_empty() {
+        return None;
+    }
+    let mut out = vec![format!("wsp: {id} not moved to review — its ## Checks has line(s) that {what}:")];
+    out.extend(bad.iter().map(|b| format!("  - {b}")));
+    out.push(format!("  fix them with `wsp check {id} --set --why \"…\" -`{note}"));
+    Some(out)
 }
 
 /// The newest pass on the row when it is a block read at `tip`: the commit a

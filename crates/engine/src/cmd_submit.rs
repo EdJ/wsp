@@ -35,7 +35,9 @@
 //! ask that asks nothing is filed as a note and said so), the summary and the
 //! account (V6) and what is owed (V7). Each refusal names its line, its
 //! section and the text to write; nothing moves until there are none, and
-//! `--dry-run` stops there with what it would do.
+//! `--dry-run` stops there with what it would do, or with the review core's
+//! refusal of the `## Checks` the exit would write
+//! ([`crate::cmd_task::checks_refusal`]).
 //!
 //! # The full suite is the project's to allow (D4)
 //!
@@ -209,6 +211,12 @@ pub fn submit_from(store: &Store, args: &Args, kind: Option<&str>, me: Option<St
         }
     }
     if args.has("dry-run") {
+        if let Some(lines) = core_checks_refusal(&t, exit) {
+            for line in lines {
+                eprintln!("{line}");
+            }
+            return 2;
+        }
         for line in plan_lines(&t, &checked, exit) {
             println!("{line}");
         }
@@ -347,11 +355,34 @@ pub fn dry_run(store: &Store, kind: closing::Kind, key: &str, text: &str) -> Res
         closing::Kind::Member => {
             let Some(t) = store.find_task(key) else { return Err(vec![format!("wsp: no row {key}")]) };
             let c = validate(store, &t, text, None);
-            if c.refusals.is_empty() { Ok(()) } else { Err(refusal_lines(&c)) }
+            if !c.refusals.is_empty() {
+                return Err(refusal_lines(&c));
+            }
+            c.exit.as_ref().and_then(|e| core_checks_refusal(&t, e)).map_or(Ok(()), Err)
         }
         closing::Kind::Verifier => verifier_rules(text).map(|_| ()).map_err(|rs| printed(&rs)),
         closing::Kind::Check => check_rules_of(text).map(|_| ()).map_err(|rs| printed(&rs)),
     }
+}
+
+/// An exit's `checks:` as the row's `## Checks` holds them.
+fn checks_section(e: &Exit) -> String {
+    let lines: String = e.checks.iter().map(|l| format!("- {} ({}): {}\n", l.label, member_limit(&l.time), l.command)).collect();
+    lines.trim_end().to_string()
+}
+
+/// The review core's refusal of the `## Checks` that `e` would leave on `t`,
+/// met by a dry run, which writes nothing (`wsp-957`). A blocking exit never
+/// reaches that core.
+fn core_checks_refusal(t: &Task, e: &Exit) -> Option<Vec<String>> {
+    if matches!(e.outcome(), Outcome::Blocked(_)) {
+        return None;
+    }
+    let mut t = t.clone();
+    if !e.checks.is_empty() {
+        crate::model::set_section_in(&mut t.body, crate::check::SECTION, &checks_section(e));
+    }
+    crate::cmd_task::checks_refusal(&t)
 }
 
 /// V0–V7 over `text` for row `t`, keeping every refusal.
@@ -898,11 +929,11 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     // gates on, so it is written first and put back if the submit is refused.
     let mut before: Option<String> = None;
     if !e.checks.is_empty() {
-        let lines: String = e.checks.iter().map(|l| format!("- {} ({}): {}\n", l.label, member_limit(&l.time), l.command)).collect();
+        let lines = checks_section(e);
         let ok = store.locked(|| {
             let Some(mut t) = store.find_task(&id) else { return false };
             before = Some(t.section(crate::check::SECTION).unwrap_or_default());
-            crate::model::set_section_in(&mut t.body, crate::check::SECTION, lines.trim_end());
+            crate::model::set_section_in(&mut t.body, crate::check::SECTION, &lines);
             store.save_task(&t).is_ok()
         });
         if !ok {
@@ -1905,6 +1936,38 @@ mod tests {
         let log = t.section("Log").unwrap();
         assert!(log.contains(&format!("review: {}", fold(&text))), "the file whole is the account: {log}");
         assert!(log.contains("note: the next row can start"), "{log}");
+    }
+
+    /// `wsp-957`: the check lines the review core refuses once they are written
+    /// are refused by `--dry-run` too, in its words, and nothing moves. The
+    /// malformed one is a label inside backticks: `sh -n` reads it as the exit
+    /// writes it, and `## Checks` strips the backticks.
+    #[test]
+    fn a_dry_run_refuses_the_check_lines_the_submit_would_refuse() {
+        let (env, store, _tree) = member("submit-dry-checks", ARTEFACTS);
+        for (line, said) in [
+            ("- own (1m): ./wsp check wsp-101\n", "call its own check"),
+            ("- later (1m): `later words: run it`\n", "cannot start under `sh`"),
+        ] {
+            let text = exit_with(line, "- note: fine\n");
+            let t = store.task("wsp-101").unwrap();
+            assert!(validate(&store, &t, &text, None).refusals.is_empty(), "only the review core refuses {line}");
+            let dry = dry_run(&store, closing::Kind::Member, "wsp-101", &text).unwrap_err();
+            assert!(dry[0].starts_with("wsp: wsp-101 not moved to review — its ## Checks") && dry[0].contains(said), "{dry:#?}");
+            assert_eq!(run(&env, &store, &text, &["--dry-run"]), 2);
+            let after = store.task("wsp-101").unwrap();
+            assert_eq!((after.status(), after.body), (Status::Doing, t.body.clone()), "a dry run moves nothing");
+            // The submit refuses the same section with the same lines.
+            assert_eq!(run(&env, &store, &text, &[]), 2);
+            let mut written = store.task("wsp-101").unwrap();
+            let e = Exit::parse(Kind::Member, &text).unwrap();
+            crate::model::set_section_in(&mut written.body, crate::check::SECTION, &checks_section(&e));
+            assert_eq!(crate::cmd_task::checks_refusal(&written), Some(dry));
+        }
+        let good = exit_with("- unit (1m): true\n", "- note: fine\n");
+        assert_eq!(dry_run(&store, closing::Kind::Member, "wsp-101", &good), Ok(()));
+        assert_eq!(run(&env, &store, &good, &["--dry-run"]), 0);
+        assert_eq!(store.task("wsp-101").unwrap().status(), Status::Doing);
     }
 
     /// `wsp-412`: seat A's claim expires and is released; seat B takes the row.
