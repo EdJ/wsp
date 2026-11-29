@@ -301,6 +301,9 @@ pub fn tick(store: &Store, pass: &mut Pass, source: &mut dyn Source, at: i64) ->
     let gone = |s: &Signal| orphaned(store, &claims, s);
     now.retain(|s| !gone(s));
     ledger.drop_where(&gone);
+    // A row's own `blocked` has the key of its [`unready`] level, and neither
+    // may take the other's age: [`flag_unready`] names a wait by it.
+    ledger.drop_where(&|s| s.kind == Kind::Blocked && s.detail.starts_with(UNREADY) != unready.iter().any(|u| u.subject == s.subject));
     // Priming on the first pass ever, for `Ledger::prime`'s reason: a
     // subscription is to changes from now, and a daemon started on a machine
     // with six standing stalls must not announce six things that have been true
@@ -637,6 +640,9 @@ pub fn stand_down(store: &Store) {
 /// The start of the id of the person's item about such a row.
 const UNREADY_ITEM: &str = "m-unready-";
 
+/// How the detail of such a row's level starts, which no other level's does.
+const UNREADY: &str = "at review and not recorded ready";
+
 /// A level for each row a running list verifies that sits at `review`, ahead of
 /// the trunk, with no ready line for its tip: no verifier is ever started on it,
 /// so it waits until somebody is told what records it.
@@ -672,7 +678,7 @@ fn unready(store: &Store) -> Vec<Signal> {
             store.allocated_to(&t.id).as_deref(),
         )
         .map_or_else(|| crate::watch_levels::EVERYONE.to_string(), |seat| seat.scope);
-        let detail = format!("at review and not recorded ready, so no verifier starts · {}", records_ready(&t.id));
+        let detail = format!("{UNREADY}, so no verifier starts · {}", records_ready(&t.id));
         out.push(Signal::new(Kind::Blocked, &t.id, &detail).to(&to).settling());
     }
     out
@@ -685,8 +691,12 @@ fn records_ready(id: &str) -> String {
 
 /// The person's item for an [`unready`] row with no seat left, neither its own
 /// nor a governor's: a level addressed to everyone reaches only a hook. Raised
-/// once the level has been said, once per wait (the id counts the row's ready
-/// lines), and acknowledged when the row stops being unready.
+/// once the level has been said, and acknowledged when the row stops being
+/// unready.
+///
+/// Once per wait: the id carries when the level went up, so a row that stays
+/// unready keeps an item the person dismissed, and one that left and came back,
+/// with or without a ready line between, is raised again.
 fn flag_unready(store: &Store, ledger: &Ledger, unready: &[Signal]) {
     use crate::message::{self, About, Message, Party};
     let over: Vec<String> = store
@@ -699,24 +709,30 @@ fn flag_unready(store: &Store, ledger: &Ledger, unready: &[Signal]) {
     for id in over {
         let _ = message::acknowledge(store, &id, &Party::wsp());
     }
+    let levels = ledger.json();
     for s in unready {
+        let level = &levels[s.key()];
+        let Some(since) = level["since"].as_i64() else { continue };
+        // The second half of the last test: a ledger that was lost starts every
+        // age again, and an item still open is the one to keep.
         if s.to != crate::watch_levels::EVERYONE
-            || !ledger.told().any(|told| told.key() == s.key())
+            || level["told"] != true
             || !store.panes_for_task(&s.subject).is_empty()
+            || store.messages_shared().values().any(|m| {
+                m.id.starts_with(UNREADY_ITEM) && m.needs_attention() && m.about.task() == Some(s.subject.as_str())
+            })
         {
             continue;
         }
-        let Some(t) = store.find_task(&s.subject) else { continue };
-        let waits = t.section("Log").unwrap_or_default().matches(crate::repair::READY).count();
         let text = format!(
-            "{id}: at review and not recorded ready, so no verifier starts\n\n\
+            "{id}: {UNREADY}, so no verifier starts\n\n\
              No seat is left to record it. Run {fix}.",
-            id = t.id,
-            fix = records_ready(&t.id),
+            id = s.subject,
+            fix = records_ready(&s.subject),
         );
-        let mut m = Message::new(Party::wsp(), crate::message::Kind::Note, &text).about(About::Task(t.id.clone()));
+        let mut m = Message::new(Party::wsp(), crate::message::Kind::Note, &text).about(About::Task(s.subject.clone()));
         // The shape of a message id: it ends in a `p…` segment.
-        m.id = format!("{UNREADY_ITEM}{}-p{waits}", t.id);
+        m.id = format!("{UNREADY_ITEM}{}-p{since}", s.subject);
         let _ = message::raise(store, &m);
     }
 }
@@ -1188,30 +1204,25 @@ mod tests {
         assert_eq!(store.events_of("attention-raised")[0]["to"], "tonight");
     }
 
-    /// **`wsp-980`: a run's row at review with no ready line is never silent.**
-    /// Its governor is told the commands; with no seat left at all, the person
-    /// is; and the item goes once the row is recorded ready.
-    #[test]
-    fn a_row_at_review_not_recorded_ready_is_raised_with_its_fix() {
-        let (env, store) = store("unready");
-        // Primed on a quiet machine, so what appears afterwards is news.
-        let mut pass = Pass::new();
-        tick(&store, &mut pass, &mut Fake(&store, vec![]), 0);
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// `a-1` at review in a running list, its tree one commit ahead of the
+    /// trunk with no ready line and no seat. The tree.
+    fn unready_row(env: &util::Isolated, store: &Store) -> std::path::PathBuf {
         let repo = env.path("repo");
         std::fs::create_dir_all(&repo).unwrap();
         crate::testkit::repo(&repo);
-        let git = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .env_remove("GIT_INDEX_FILE")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
         git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
         let tree = repo.join(".worktrees").join("a-1");
         git(&repo, &["worktree", "add", "--quiet", "-b", "a-1", &tree.display().to_string()]);
@@ -1227,8 +1238,25 @@ mod tests {
         w.set_status(WorklistStatus::Running);
         w.set_groups(&[Group { members: vec!["a-1".into()], agent: "claude".into(), ..Default::default() }]);
         store.save_worklist(&w).unwrap();
+        tree
+    }
 
-        let items = || crate::message::raised(&store).into_iter().filter(|m| m.id.starts_with(UNREADY_ITEM)).collect::<Vec<_>>();
+    /// The person's open items about unready rows.
+    fn unready_items(store: &Store) -> Vec<crate::message::Message> {
+        crate::message::raised(store).into_iter().filter(|m| m.id.starts_with(UNREADY_ITEM)).collect()
+    }
+
+    /// **`wsp-980`: a run's row at review with no ready line is never silent.**
+    /// Its governor is told the commands; with no seat left at all, the person
+    /// is; and the item goes once the row is recorded ready.
+    #[test]
+    fn a_row_at_review_not_recorded_ready_is_raised_with_its_fix() {
+        let (env, store) = store("unready");
+        // Primed on a quiet machine, so what appears afterwards is news.
+        let mut pass = Pass::new();
+        tick(&store, &mut pass, &mut Fake(&store, vec![]), 0);
+        let tree = unready_row(&env, &store);
+        let items = || unready_items(&store);
         tick(&store, &mut pass, &mut Fake(&store, vec![]), 60);
         assert!(items().is_empty(), "not while it settles");
         let out = tick(&store, &mut pass, &mut Fake(&store, vec![]), 60 + SETTLE);
@@ -1248,6 +1276,48 @@ mod tests {
         tick(&store, &mut pass, &mut Fake(&store, vec![]), SETTLE + 120);
         assert!(unready(&store).is_empty(), "recorded ready: a verifier is owed");
         assert!(items().is_empty(), "and the person's item is gone");
+    }
+
+    /// **`wsp-980`: wsp closing the item does not use up the row's one raise.**
+    /// A row that leaves and comes back with no ready line has an item again; one
+    /// the person dismissed stays dismissed only while the row never left.
+    #[test]
+    fn a_row_unready_again_without_a_ready_line_is_raised_again() {
+        let (env, store) = store("unready-again");
+        let mut pass = Pass::new();
+        tick(&store, &mut pass, &mut Fake(&store, vec![]), 0);
+        unready_row(&env, &store);
+        let mut at = 0;
+        let mut after = |secs: i64, said: Vec<Signal>| {
+            at += secs;
+            tick(&store, &mut pass, &mut Fake(&store, said), at);
+            unready_items(&store)
+        };
+        let status = |word: &str| {
+            let mut t = store.find_task("a-1").unwrap();
+            t.status_raw = word.into();
+            store.save_task(&t).unwrap();
+        };
+        after(60, vec![]);
+        assert_eq!(after(SETTLE, vec![]).len(), 1);
+
+        // `blocked` is also a level of the source's, under the same key.
+        for (word, said) in [("doing", vec![]), ("blocked", vec![Signal::new(Kind::Blocked, "a-1", "asks")])] {
+            status(word);
+            assert!(after(60, said).is_empty(), "{word}: wsp closes its item");
+            status("review");
+            assert!(after(60, vec![]).is_empty(), "{word}: it settles again");
+            assert_eq!(after(SETTLE, vec![]).len(), 1, "{word}: and is raised again");
+        }
+
+        let id = unready_items(&store)[0].id.clone();
+        crate::message::acknowledge(&store, &id, &crate::message::Party::wsp()).unwrap();
+        assert!(after(SETTLE, vec![]).is_empty(), "dismissed, and the row never left");
+        status("doing");
+        after(60, vec![]);
+        status("review");
+        after(60, vec![]);
+        assert_eq!(after(SETTLE, vec![]).len(), 1, "a new wait");
     }
 
     /// **The sink, driven rather than described.** `wsp-095` Part 5 says the
