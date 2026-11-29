@@ -44,11 +44,13 @@ pub mod conn;
 mod identity;
 mod info;
 pub mod principal;
+mod stats;
 pub mod sync;
 
 pub use conn::{ConnError, Connection, MAX_LINE};
 pub use identity::{IdentityCommand, COMMAND_VERBS};
 pub use info::{HubInfo, HubLogin, HubQuotas, WorkspaceUsage};
+pub use stats::{CodeCount, HubStats, MinuteCount, PeerConnections, StatsConnections, StatsDatabase, StatsRefusals, StatsRequests, StatsSweep};
 pub use sync::{
     AgentTurn, AgentUsage, Blob, HubMessage, IdsAlloc, LeaseHold, LeaseRelease, LeaseTake, Move, MsgBlocks, MsgBox, MsgLeg, MsgList, MsgPeer,
     MsgReport, MsgSend, RefMove, RefRetire, Report, SyncCall, FENCE_TOKEN, MAX_IDS, MAX_PAST, SYNC_VERBS,
@@ -77,7 +79,7 @@ pub const MAX_EVENTS: u32 = 1000;
 pub const MAX_EVENTS_BYTES: usize = MAX_LINE / 2;
 
 /// The read verbs a hub answers, as [`Verb`] names them on the wire.
-pub const READ_VERBS: &[&str] = &["state", "events", "subscribe", "whoami", "hub.info", "hub.reports"];
+pub const READ_VERBS: &[&str] = &["state", "events", "subscribe", "whoami", "hub.info", "hub.reports", "hub.stats"];
 
 // ---------------------------------------------------------------- identities
 
@@ -321,6 +323,13 @@ pub enum Verb {
     /// `unsupported`.
     #[serde(rename = "hub.reports")]
     HubReports(#[serde(default)] HubReports),
+    /// How the hub itself is doing: its connections, uptime, requests and
+    /// refusals of the last hour, database size and last sweep, counted in
+    /// memory since it started. Answered [`Answer::Stats`]. An admin's
+    /// (anyone else is `forbidden`); added after `hub.info`, so a hub older
+    /// than it answers `unsupported`.
+    #[serde(rename = "hub.stats")]
+    HubStats(#[serde(default)] NoArgs),
 }
 
 /// `hub.reports`' `args`: read from `{ after? }`, `null` or no `args` at
@@ -488,6 +497,9 @@ pub enum Answer {
     /// `agent.usage` and `agent.usage.read`: the user's agent usage for the
     /// day and the hub's caps.
     Usage(AgentUsage),
+    /// `hub.stats`: how the hub itself is doing. Only `hub.stats` answers
+    /// it, which an older client never sends.
+    Stats(HubStats),
 }
 
 /// What `err` carries: `{ code, text }`, the contract's refusal whole when
