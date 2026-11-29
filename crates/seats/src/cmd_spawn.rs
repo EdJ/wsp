@@ -3526,6 +3526,15 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         // A by-merge member opens its own PR (`wsp-1013`): the seat that
         // submits the row, so no verifier, check, piece or earlier leg.
         let submits = !verifying && checking.is_none() && piece_rec.is_none() && (leg_name.is_none() || leg_last);
+        // A leg's order is its own text: what was sent back since and reached
+        // no seat goes after it (`wsp-1042`).
+        let order = match (&work.task, leg_name.as_deref()) {
+            (Some(t), Some(l)) if !verifying => {
+                back = store.find_task(t).and_then(|t| crate::cycle::leg_sent_back_order(&t, l)).unwrap_or_default();
+                order.map(|o| o + &back)
+            }
+            _ => order,
+        };
         let order = match &work.task {
             Some(t) if submits => order.map(|o| crate::by_merge::member_order(store, t, o)),
             _ => order,
@@ -3735,7 +3744,10 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     }
 
     if let Some(t) = work.task.as_deref().filter(|_| told && !back.is_empty()) {
-        crate::cycle::sent_back_order_taken(store, t, &back);
+        match leg_name.as_deref() {
+            Some(l) => crate::cycle::leg_sent_back_order_taken(store, t, l, &back),
+            None => crate::cycle::sent_back_order_taken(store, t, &back),
+        }
     }
     drop(starting);
 
@@ -11992,6 +12004,46 @@ mod tests {
         assert!(owed().is_none(), "{log}");
         assert!(held > 0 && bare == 0, "held {held}, bare {bare}: {log}");
         assert!(!crate::repair::first_order_pending(&store, "p-1"), "let go");
+        let place = crate::place_compound::Compound::chosen(env!("CARGO_PKG_VERSION")).unwrap();
+        for r in m.seats() {
+            let _ = crate::place::Place::stop(&place, &crate::place::Seat::new(&r.seat.0));
+        }
+        m.stop();
+    }
+
+    /// `wsp-1042`: a rework leg's seat is told, in its order, what was sent back
+    /// after the verdict the leg carries.
+    #[test]
+    fn a_leg_spawn_records_the_send_back_its_order_carried() {
+        use crate::repair::tests::Inproc;
+        let env = util::isolated("spawn-leg-owed");
+        for k in ["WSP_BACKEND_WORKSPACE_ID", "WSP_BACKEND_PANE_ID", "WSP_SEAT_ID"] {
+            std::env::remove_var(k);
+        }
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let _inproc = Inproc;
+        rooted(&store, "p");
+        let mut t = Task::new("p-1", "p-1");
+        t.project = Some("p".into());
+        t.set_status(crate::model::Status::Doing);
+        let old = [crate::legs::Leg { state: crate::legs::State::Done, ..crate::legs::Leg::pending("build", "x") }];
+        crate::legs::write(&mut t, &old);
+        for text in ["the first thing owed", "the second thing owed"] {
+            crate::verification::send_back(&mut t, crate::util::now_iso(), "the verifier blocked", None, text, None);
+            store.save_task(&t).unwrap();
+            crate::verification::deliver_unless_reworked(&store, "p-1", text);
+            t = store.find_task("p-1").unwrap();
+        }
+        let owed = || crate::repair::undelivered_reason(&store.find_task("p-1").unwrap());
+        assert!(owed().is_some_and(|o| o.contains("the second thing owed")), "{:?}", owed());
+
+        let (code, m) = on_a_fake_manager(&env, &store, |_| {
+            spawn(&store, &Args::synth("spawn", &["p-1"], &[("agent", "true"), ("leg", "rework"), ("no-tree", "true")]))
+        });
+        let log = store.find_task("p-1").unwrap().section("Log").unwrap_or_default();
+        assert_eq!(code, 0, "{log}");
+        assert!(owed().is_none(), "{log}");
         let place = crate::place_compound::Compound::chosen(env!("CARGO_PKG_VERSION")).unwrap();
         for r in m.seats() {
             let _ = crate::place::Place::stop(&place, &crate::place::Seat::new(&r.seat.0));

@@ -536,7 +536,9 @@ anything.
   order is the verdict. It may add legs downstream of itself like any seated leg, so a
   rework that splits into parallel fixes can. The member goes back to
   `doing` and the step starts it. A row that has hit the 8-leg cap goes to
-  its governor.
+  its governor. A send-back while that rework is still open appends no leg
+  (`wsp-1042`): it is typed to the row's seat, or, with none, goes after the
+  next leg's order.
 - **Barrier.** Unchanged. It reads `wsp show`, which renders the leg table.
 
 ## Measured

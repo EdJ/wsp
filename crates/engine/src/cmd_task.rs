@@ -1874,13 +1874,14 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 /// the same sentence (`wsp-1040`).
 ///
 /// With no pane nothing is typed, so the reason is owed to the next seat's first
-/// order (`wsp-1041`) — unless a rework carries it and nothing older is owed.
+/// order (`wsp-1041`) — unless a rework leg or piece carries it and nothing older
+/// is owed.
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     let mut reasons = store.find_task(id).map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
     let carried = !reasons.is_empty();
     if store.panes_for_task(id).is_empty() {
         let reworked = store.find_task(id).is_some_and(|t| {
-            crate::legs::rework_open(&crate::legs::legs(&t)) || !crate::pieces::record(&t).pieces.is_empty()
+            crate::verification::leg_carries_newest(&t) || !crate::pieces::record(&t).pieces.is_empty()
         });
         if carried || !reworked {
             crate::repair::note_tell_pending(store, id);

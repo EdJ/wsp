@@ -2114,6 +2114,16 @@ pub(crate) fn undelivered_before_newest(t: &Task) -> Vec<String> {
     send_backs_owed(t).0
 }
 
+/// What is owed that a leg's order does not already say: all of
+/// [`undelivered_reason`], less the newest where `carried`.
+pub(crate) fn undelivered_beside(t: &Task, carried: bool) -> Option<String> {
+    let (mut owed, newest, pending) = send_backs_owed(t);
+    if pending && !carried {
+        owed.extend(newest);
+    }
+    (!owed.is_empty()).then(|| in_order(&owed))
+}
+
 /// Several reasons as the one sentence a pane is typed, so they arrive together
 /// and in order, or not at all.
 pub(crate) fn in_order(reasons: &[String]) -> String {
@@ -5676,6 +5686,77 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert!(told[0].1.find("the first thing owed").unwrap() < told[0].1.find("the second thing owed").unwrap(), "{told:?}");
         retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
         assert!(member_told().is_empty(), "once");
+    }
+
+    /// `m-1` as legs with its one leg done, and the send-back as a verdict
+    /// makes it: the move, then the delivery.
+    fn legs_row(tag: &str) -> (util::Isolated, Store) {
+        let (env, store) = scratch(tag);
+        member(&store, "m-1", Status::Doing);
+        let mut t = store.find_task("m-1").unwrap();
+        let old = [crate::legs::Leg { state: crate::legs::State::Done, ..crate::legs::Leg::pending("build", "x") }];
+        crate::legs::write(&mut t, &old);
+        store.save_task(&t).unwrap();
+        (env, store)
+    }
+
+    fn blocked_with(store: &Store, text: &str) {
+        let mut t = store.find_task("m-1").unwrap();
+        crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+        store.save_task(&t).unwrap();
+        crate::verification::deliver_unless_reworked(store, "m-1", text);
+    }
+
+    /// `wsp-1042`: a second verdict while the first one's rework leg is open is
+    /// in no leg's order, so it is typed to the leg's seat, after what that seat
+    /// refused, and once.
+    #[test]
+    fn a_second_verdict_while_a_rework_leg_is_open_is_typed_to_its_seat_once() {
+        let (_env, store) = legs_row("secondverdict");
+        let _ = member_told();
+        blocked_with(&store, "the first thing owed");
+        assert!(crate::legs::rework_open(&crate::legs::legs(&store.find_task("m-1").unwrap())));
+        assert!(member_told().is_empty(), "the leg carries it");
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+
+        blocked_with(&store, "the second thing owed");
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("the second thing owed") && !told[0].1.contains("the first thing owed"), "{told:?}");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty(), "and the idle retry types nothing");
+
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(true));
+        blocked_with(&store, "the third thing owed");
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(false));
+        blocked_with(&store, "the fourth thing owed");
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.find("the third thing owed").unwrap() < told[0].1.find("the fourth thing owed").unwrap(), "{told:?}");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+    }
+
+    /// `wsp-1042`: with no seat on the open rework leg, the second verdict is
+    /// owed to the order the leg's seat starts with, which does not repeat the
+    /// first; once that is taken the idle retry types nothing.
+    #[test]
+    fn a_second_verdict_with_no_seat_is_carried_by_the_rework_legs_order() {
+        let (_env, store) = legs_row("secondnoseat");
+        blocked_with(&store, "the first thing owed");
+        let order = || crate::cycle::leg_sent_back_order(&store.find_task("m-1").unwrap(), "rework");
+        assert_eq!(order(), None, "the leg's own order has the first verdict");
+        blocked_with(&store, "the second thing owed");
+        let said = order().expect("owed to the next order");
+        assert!(said.contains("the second thing owed") && !said.contains("the first thing owed"), "{said}");
+
+        crate::cycle::leg_sent_back_order_taken(&store, "m-1", "rework", &said);
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        let _ = member_told();
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty());
+        assert_eq!(order(), None, "once");
     }
 
     /// `wsp-658`, fixed in `wsp-659`: compounding-695 and -671 sat idle at an

@@ -4354,6 +4354,29 @@ pub fn sent_back_order_taken(store: &Store, id: &str, said: &str) {
     }
 }
 
+/// What leg `leg`'s order says besides its own text: the send-backs no seat was
+/// typed (`wsp-1042`), without the one the order of that rework leg already is.
+/// `None` when nothing is owed. One ASCII line.
+pub fn leg_sent_back_order(t: &Task, leg: &str) -> Option<String> {
+    if t.status() != Status::Doing {
+        return None;
+    }
+    let own = crate::legs::legs(t).last().is_some_and(|l| l.name == leg) && crate::verification::leg_carries_newest(t);
+    let reason = crate::repair::undelivered_beside(t, own)?;
+    Some(ascii_line(&format!(
+        " {id} was also sent back with this, which no seat has been told: {reason}. Fix it too (`wsp show {id}`).",
+        id = t.id,
+    )))
+}
+
+/// [`sent_back_order_taken`] for a leg's seat and its [`leg_sent_back_order`].
+pub fn leg_sent_back_order_taken(store: &Store, id: &str, leg: &str, said: &str) {
+    let Some(t) = store.find_task(id) else { return };
+    if leg_sent_back_order(&t, leg).as_deref() == Some(said) {
+        crate::repair::note_tell_delivered(store, id);
+    }
+}
+
 fn ascii_line(s: &str) -> String {
     s.chars()
         .map(|c| match c {
