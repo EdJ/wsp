@@ -702,6 +702,7 @@ fn bring_back(store: &Store, place: &dyn Place, via: cmd_spawn::Chosen, t: &Thre
             order: None,
             resume: Some(&t.session),
             brief: None,
+            profile: None,
         };
     let agent = Agent { kind: kind.clone(), name: name.clone(), args: how.args(&spawn), key: None };
     place

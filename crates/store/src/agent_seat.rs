@@ -28,11 +28,14 @@ use crate::util;
 /// The state file the record lives in.
 pub const FILE: &str = "agent_seat.json";
 
-/// This wsp's agent seat: the pane it is in and when it was seated.
+/// This wsp's agent seat: the pane it is in, when it was seated, and the
+/// harness profile it was started under, in one line (wsp-1072). A seat
+/// started before profiles existed has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSeat {
     pub pane: String,
     pub since: String,
+    pub profile: Option<String>,
 }
 
 /// The agent seat, if one is recorded. A record naming no pane is none.
@@ -49,6 +52,7 @@ pub fn of(v: &Value) -> Option<AgentSeat> {
     Some(AgentSeat {
         pane: pane.to_string(),
         since: v.get("since").and_then(Value::as_str).unwrap_or_default().to_string(),
+        profile: v.get("profile").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string),
     })
 }
 
@@ -56,14 +60,27 @@ pub fn of(v: &Value) -> Option<AgentSeat> {
 /// start that opened it. The same pane again keeps its `since`, so a keep-alive
 /// that re-asserts it every pass does not move when it was seated.
 pub fn seat(store: &Store, pane: &str) {
+    seat_under(store, pane, None);
+}
+
+/// [`seat`], saying the harness profile the seat was started under
+/// (wsp-1072). `None` keeps the one recorded for the same pane, so the
+/// keep-alive's re-assertion does not drop it.
+pub fn seat_under(store: &Store, pane: &str, profile: Option<&str>) {
     store.locked(|| {
         let v = store.read_json_shared(FILE);
-        let since = match of(&v) {
-            Some(s) if s.pane == pane && v.get("claim").is_none() => return,
-            Some(s) if s.pane == pane && !s.since.is_empty() => s.since,
+        let was = of(&v).filter(|s| s.pane == pane);
+        let profile = profile.map(str::to_string).or_else(|| was.as_ref().and_then(|s| s.profile.clone()));
+        let since = match was {
+            Some(s) if v.get("claim").is_none() && s.profile == profile => return,
+            Some(s) if !s.since.is_empty() => s.since,
             _ => util::now_iso(),
         };
-        let _ = write(store, &json!({ "pane": pane, "since": since }));
+        let mut rec = json!({ "pane": pane, "since": since });
+        if let Some(p) = profile {
+            rec["profile"] = json!(p);
+        }
+        let _ = write(store, &rec);
     });
 }
 
@@ -303,6 +320,18 @@ mod tests {
         assert_eq!(read(&store), None);
         assert!(!clear(&store));
         assert_eq!(of(&json!({ "pane": "", "since": "x" })), None);
+    }
+
+    #[test]
+    fn the_profile_a_seat_was_started_under_is_kept_by_a_reassert() {
+        let store = crate::testkit::store("agent-seat-profile");
+        seat_under(&store, "cpd-1", Some("reads and writes only /s, runs only wsp"));
+        let first = read(&store).expect("seated");
+        assert_eq!(first.profile.as_deref(), Some("reads and writes only /s, runs only wsp"));
+        seat(&store, "cpd-1");
+        assert_eq!(read(&store), Some(first), "the keep-alive's re-assert keeps the profile and the since");
+        seat(&store, "cpd-2");
+        assert_eq!(read(&store).and_then(|s| s.profile), None, "another pane is not the seat that profile was for");
     }
 
     #[test]

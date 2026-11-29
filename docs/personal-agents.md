@@ -283,6 +283,28 @@ A tree, a transcript or a secret is never shareable. No mark and no topic names 
 
 **Confirmed by the person on 2026-11-29:** `availability` and `working_on` are the first two topics and are derived, and the verb is `wsp agent mandate`.
 
+## The agent seat's harness profile, as built
+
+Built by wsp-1072, on Q1. The door refuses the agent's wsp verbs that the mandate does not allow (wsp-649). Without a profile, the seat's harness could still read the store's files directly. The profile closes that path: the agent seat is started so that its harness reads and writes only the seat's own scratch and runs only `wsp`.
+
+**The scratch.** `$WSP_SCRATCH` for the seat is `<state>/scratch/agent-<user>`. No row has that id, so the tick's tidy never removes it.
+
+**Per kind.** `crate::personal_agent::profile` renders it from the kind's `profile_form` (crates/seats/src/agent_commands.rs). It is written to `<state>/agent-profile/` at each start. That is outside the scratch, so the agent cannot widen its own profile.
+
+| Kind | The profile | Started with |
+|---|---|---|
+| Claude Code | A settings file. `Read` and `Edit` are allowed under the scratch (an `Edit` rule also covers `Write`: Claude Code never matches a `Write(path)` rule). `Bash` is allowed for `wsp` only. Mode is `dontAsk`, so anything else is refused, not asked about | `--settings <file>`, `--tools Read,Edit,Write,Bash`, `--strict-mcp-config`, `--setting-sources user`, `--permission-mode dontAsk`, in place of the trim |
+| Pi | An extension that blocks every tool call it does not allow. `read`, `edit` and `write` are allowed only for a path under the scratch, resolved through links. `bash` is allowed only for `wsp`, with nothing the shell would chain, redirect, substitute or glob. Every other tool is blocked | `--tools read,bash,edit,write`, `--no-mcp`, `--no-context-files`, `-e <file>` |
+| Any other | None. The start fails with why, before a pane is opened, and the seat's record keeps the failure | |
+
+**Allowed, not denied by name.** No path to the store, the state directory or a project root is named in either form. Each is outside the profile because nothing allows it. The one rule that takes something away is about the directory the seat stands in, a project's root. Claude Code reads that directory freely even under `dontAsk`, so the settings deny `Read(./**)` and `Edit(./**)`, which mean "here" and name no path. Pi's extension gives the directory it stands in no exception.
+
+**Measured on 2026-11-29**, Claude Code 2.1.332 and pi 1.7.0, each in a directory standing in for a project root. In both, a read and a write under the scratch went through and `wsp --version` ran. A read of the directory it stood in, a read anywhere else, `cat`, and `cat` chained after `wsp` were refused.
+
+**Said where the person looks.** `wsp agent status` says the profile the seat was started under in one line, for example `its harness reads and writes only ~/.local/state/wsp/scratch/agent-ed, runs only wsp (a Claude Code settings file)`. `--json` has it as `seat.profile`. A seat started before profiles existed says so.
+
+**What it does not cover.** `wsp` itself reads the store: what the agent may reach through it is the door's to refuse (wsp-649). Claude Code merges the person's own user settings, which carry the hooks the seat reports through. An allow rule the person wrote there widens the profile, and a deny rule still wins. Claude Code still loads the project's `CLAUDE.md` into context at the start. Pi does not (`--no-context-files`). Whether Claude Code's `Bash(wsp *)` rule lets an unquoted glob in a `wsp` command expand was not measured. Pi's extension refuses one.
+
 ## Open questions
 
 - [ ] Does `@Ed` always go to Ed's agent, or to Ed himself when he is online? Proposed answer (see Asynchronous by default): always to his agent, which hands it to Ed when he is active.

@@ -3571,6 +3571,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
             // there would be silence in pi, and `route` has already sent that
             // spawn the old way.
             brief: brief_at.as_deref().filter(|_| laid == Laid::Written),
+            profile: None,
         };
         let mut spawn_args = how.args(&spawn);
         // The primary seat and each governor get a settings file of their own
@@ -4260,10 +4261,28 @@ fn seat_agent_on(
     };
     let kind = policy.kind.clone();
     let label = format!("agent:{user}");
+    let name = format!("agent-{user}");
+    // Its harness profile (wsp-1072): it reads and writes only its scratch and
+    // runs only `wsp`. Settled before a pane is opened, so a kind that cannot
+    // hold one opens nothing, and written outside the scratch it allows, so
+    // the agent cannot widen it.
+    let scratch = crate::scratch::path(store, &name);
+    let profile = match crate::personal_agent::profile(&kind, &scratch) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let profile_at = profile.path(&store.state);
+    let written = std::fs::create_dir_all(&scratch)
+        .and_then(|()| std::fs::create_dir_all(profile_at.parent().unwrap_or(&store.state)))
+        .and_then(|()| crate::store::write_atomic(&profile_at, &profile.text));
+    if let Err(e) = written {
+        return fail(format!("its profile could not be written to {}: {e}", profile_at.display()));
+    }
     let work = Work { task: None, project: None, list: None, primary: false, label: label.clone() };
     let outside = reach(store, None, None, Some(cwd.as_str()));
     let occupant = Occupant { kind: &kind, brief: None, reach: &outside, packet: false };
-    let open_order = order(&work, Some(cwd.as_str()), None, false, Some(occupant), true);
+    let mut open_order = order(&work, Some(cwd.as_str()), None, false, Some(occupant), true);
+    open_order.env.insert("WSP_SCRATCH".into(), scratch.display().to_string());
     let seat = match place.open(&open_order) {
         Ok(seat) => seat,
         Err(e) => return fail(format!("no seat could be opened: {e}")),
@@ -4277,7 +4296,6 @@ fn seat_agent_on(
     let how = agent_commands::of(&kind);
     let text = agent_order(user);
     let in_args = how.order_in_args();
-    let name = format!("agent-{user}");
     let spawn = crate::agent_commands::Spawn {
         full: false,
         subagents: false,
@@ -4289,6 +4307,7 @@ fn seat_agent_on(
         order: in_args.then_some(text.as_str()),
         resume: None,
         brief: None,
+        profile: Some(&profile_at),
     };
     // No row: its key is its seat's own, as a governor's is (see `seat_key`).
     let agent = Agent { kind: kind.clone(), name: name.clone(), args: how.args(&spawn), key: Some(seat_key(&seat)) };
@@ -4311,7 +4330,7 @@ fn seat_agent_on(
         let _ = place.stop(&seat);
         return fail(why);
     }
-    wsp_store::agent_seat::seat(store, seat.as_str());
+    wsp_store::agent_seat::seat_under(store, seat.as_str(), Some(&profile.line()));
     crate::repair::stamp(store, &format!("{label} seated in {seat} on {}", policy_line(policy)));
     println!("{label} seated in {seat}");
     0
@@ -4633,6 +4652,7 @@ fn rotate_as(
         },
         resume: None,
         brief: None,
+        profile: None,
     };
     let mut spawn_args = how.args(&spawn);
     add_before_order(&mut spawn_args, crate::cmd_role::settings_args(&kind, Some(&scope), work.primary));
@@ -7909,7 +7929,7 @@ mod tests {
         clock: &util::Dial,
     ) -> Result<(), String> {
         let spawn =
-            crate::agent_commands::Spawn { full: false, subagents: false, packet: false, name: "t-260817-010", seat, model: None, effort: None, order: None, resume: None, brief: None };
+            crate::agent_commands::Spawn { full: false, subagents: false, packet: false, name: "t-260817-010", seat, model: None, effort: None, order: None, resume: None, brief: None, profile: None };
         // The retry fields come from `retrying` because this test is about a
         // single attempt: a literal here would have to be updated every time the
         // retry's numbers move, for a wait that never reads them.
@@ -7988,7 +8008,7 @@ mod tests {
 
     fn starting(place: &dyn Place, how: &dyn agent_commands::Kind, seat: &Seat, wait: &Patience) -> Result<(), String> {
         let spawn =
-            crate::agent_commands::Spawn { full: false, subagents: false, packet: false, name: "robustness-080", seat, model: None, effort: None, order: None, resume: None, brief: None };
+            crate::agent_commands::Spawn { full: false, subagents: false, packet: false, name: "robustness-080", seat, model: None, effort: None, order: None, resume: None, brief: None, profile: None };
         let agent = Agent { kind: "claude".into(), name: "robustness-080".into(), args: Vec::new(), key: None };
         start_agent(place, how, &spawn, &agent, "claude", wait)
     }
@@ -8497,6 +8517,7 @@ mod tests {
             order: None,
             resume: None,
             brief: None,
+            profile: None,
         };
         // The retry fields come from `retrying` because this test is about a
         // single attempt: a literal here would have to be updated every time the
@@ -8679,6 +8700,7 @@ mod tests {
             order: None,
             resume: None,
             brief: None,
+            profile: None,
         };
         let wait = Patience { ready: READY, taken: TAKEN, nudges: PRESSES, poll: STEP, gone: GRACE, clock: &dial, ..retrying(&dial) };
         let place = Composer { reads: Some(true), ..Composer::of(None, true) };
@@ -8778,6 +8800,7 @@ mod tests {
             order: None,
             resume: None,
             brief: None,
+            profile: None,
         };
         let key = crate::place::Key { row: crate::place::RowId("wsp-026".into()), attempt: 0 };
         let agent = Agent { kind: "claude".into(), name: "wsp-026".into(), args: vec![], key: Some(key) };
@@ -11067,6 +11090,85 @@ mod tests {
         // A replay of the same start reads the record and opens nothing.
         assert_eq!(seat_agent(&store, &key), 0);
         assert_eq!(place.opened.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// wsp-1072: the agent seat starts under its harness profile. The
+    /// settings file is in the spawn's arguments, written outside the scratch
+    /// it allows, the seat's `$WSP_SCRATCH` is that scratch, and the record
+    /// says the profile in one line. A governor's spawn and a member's carry
+    /// none of it.
+    #[test]
+    fn the_agent_seat_starts_under_its_profile_and_a_governor_and_a_member_do_not() {
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("agent-seat-profile");
+        rooted(&store, PRIMARY_STANDS_IN);
+        let key = wsp_store::agent_seat::claim(&store).unwrap();
+        assert!(wsp_store::agent_seat::begin(&store, &key));
+        let dial = util::Dial::new();
+        let place = Seats::of(vec![Ok(State::Idle), Ok(State::Working)]);
+        let policy = crate::model::Policy::parse("claude").unwrap();
+        assert_eq!(seat_agent_on(&place, &store, &key, "jesper", &policy, &handover_wait(&dial)), 0);
+
+        let scratch = crate::scratch::path(&store, "agent-jesper");
+        let file = store.state.join("agent-profile").join("claude-settings.json");
+        let agent = place.agents.borrow()[0].clone();
+        assert!(agent.contains(&format!("--settings {}", file.display())), "the profile is in its arguments: {agent}");
+        assert!(agent.contains("--permission-mode dontAsk") && agent.contains("--tools Read,Edit,Write,Bash"), "{agent}");
+        let text = std::fs::read_to_string(&file).expect("the profile is written before the start");
+        assert!(text.contains(&format!("Read(/{}/**)", scratch.display())), "{text}");
+        assert!(!file.starts_with(&scratch), "and not where the agent may edit it");
+        assert!(scratch.is_dir(), "its scratch is there to be used");
+        let opened = place.opened.borrow()[0].clone();
+        assert_eq!(opened.env.get("WSP_SCRATCH"), Some(&scratch.display().to_string()), "{:?}", opened.env);
+        let rec = wsp_store::agent_seat::read(&store).expect("seated");
+        assert_eq!(rec.profile, Some(format!("reads and writes only {}, runs only wsp (a Claude Code settings file)", scratch.display())));
+
+        // A governor's spawn, through the same kind.
+        rooted(&store, "core");
+        let place = Seats::of(vec![Ok(State::Idle), Ok(State::Working)]);
+        let flags = [("project", "core"), ("govern", "true"), ("kind", "claude")];
+        assert_eq!(place_work(&place, &store, &Args::synth("spawn", &[], &flags)), 0);
+        let governor = place.agents.borrow()[0].clone();
+        assert!(!governor.contains("agent-profile") && !governor.contains("dontAsk"), "a governor has no profile: {governor}");
+
+        // A member's.
+        let mut t = crate::model::Task::new("a row", "t-1");
+        t.project = Some("core".into());
+        t.body = "## Overview\nthe work\n".into();
+        store.save_task(&t).unwrap();
+        let place = Seats::of(vec![Ok(State::Idle), Ok(State::Working)]);
+        let flags = [("agent", "true"), ("kind", "claude"), ("no-tree", "true")];
+        assert_eq!(place_work(&place, &store, &Args::synth("spawn", &["t-1"], &flags)), 0);
+        let member = place.agents.borrow()[0].clone();
+        assert!(!member.contains("agent-profile") && !member.contains("dontAsk"), "a member has no profile: {member}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// wsp-1072: a kind with no way to hold the profile fails the start with
+    /// why, before a pane is opened, and the record keeps the failure.
+    #[test]
+    fn a_kind_that_cannot_hold_the_profile_fails_the_agent_seats_start_with_why() {
+        let _guard = no_backend();
+        let store = seat("agent-seat-no-profile");
+        rooted(&store, PRIMARY_STANDS_IN);
+        let key = wsp_store::agent_seat::claim(&store).unwrap();
+        assert!(wsp_store::agent_seat::begin(&store, &key));
+        let dial = util::Dial::new();
+        let place = Seats::of(vec![Ok(State::Idle), Ok(State::Working)]);
+        let policy = crate::model::Policy::parse("codex").unwrap();
+        assert_eq!(seat_agent_on(&place, &store, &key, "jesper", &policy, &handover_wait(&dial)), 1);
+        assert!(place.opened.borrow().is_empty(), "no pane was opened");
+        assert_eq!(place.started.get(), 0);
+        let start = wsp_store::agent_seat::start(&store).expect("the claim is kept");
+        assert!(
+            start.failed.as_ref().is_some_and(|(_, why)| why.contains("codex, which has no way to hold the seat's profile")),
+            "the record keeps why: {start:?}"
+        );
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        assert!(log.contains("no way to hold the seat's profile"), "{log}");
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
