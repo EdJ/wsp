@@ -6960,6 +6960,9 @@ pub mod tests {
         /// Set, and a member's seat answers every tell "delivery still pending" on this
         /// thread (`deliver_as` is `Pending`), ahead of [`TELL_REFUSED`].
         pub static TELL_PENDING_BACKEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Set, and a tell without `--anyway` to a member's seat is only held in its
+        /// spool on this thread (`deliver_as` is `Held`).
+        pub static TELL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The barrier checks whose ending a verb arranged on this thread
         /// (`wsp-230`) — a launched process each, which a test cannot run.
         pub static CHECKS_ENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };

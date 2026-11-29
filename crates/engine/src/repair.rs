@@ -2280,6 +2280,35 @@ pub(crate) fn note_tell_delivered(store: &Store, id: &str, through: Option<usize
     });
 }
 
+/// The row whose send-back `said` is, worded as
+/// [`crate::cmd_task::deliver_reason`] and the idle retry type it.
+pub fn send_back_row(store: &Store, said: &str) -> Option<Task> {
+    let (id, _) = said.strip_prefix("wsp sent ")?.split_once(" back: ")?;
+    store.find_task(id)
+}
+
+/// A send-back held in a seat's spool has now been typed to it: delivered as
+/// far down the row's send-backs as `said` carries (`wsp-1056`).
+pub fn held_send_back_typed(store: &Store, said: &str) {
+    let Some(t) = send_back_row(store, said) else { return };
+    let log = t.section("Log").unwrap_or_default();
+    // The log has a reason's first line, and `said` all of it.
+    let carried = |reason: &str| {
+        let reason = util::said_plainly(reason.trim());
+        [" back: ", "; then: "].iter().any(|lead| {
+            let part = format!("{lead}{reason}");
+            said.match_indices(&part).any(|(at, _)| {
+                let after = &said[at + part.len()..];
+                after.is_empty() || after.starts_with('\n') || after.starts_with("; then: ")
+            })
+        })
+    };
+    let reasons: Vec<&str> = log.lines().filter_map(|l| l.split(crate::cycle::SENT_BACK).nth(1)).collect();
+    if let Some(n) = reasons.iter().rposition(|r| carried(r)) {
+        note_tell_delivered(store, &t.id, Some(n + 1));
+    }
+}
+
 /// Held by `wsp spawn` from before it puts a new seat on a row until that
 /// seat's first order is recorded (`wsp-1043`): the order carries what is owed,
 /// so neither the idle retry nor [`crate::cmd_task::deliver_reason`]
@@ -2347,6 +2376,10 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         // The seat went since this pass read it: the send-back stays owed to
         // the next one (`wsp-1053`), and there is nothing to end.
         if told == crate::cmd_task::Told::NoPane {
+            continue;
+        }
+        // In the seat's spool, and owed until typed (`wsp-1056`).
+        if told == crate::cmd_task::Told::Held {
             continue;
         }
         if told == crate::cmd_task::Told::Yes {
@@ -6046,6 +6079,53 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         retry_undelivered_tells(&store, &Fake::new(&[("cpd-2", Some(State::Idle))]));
         let told = member_told();
         assert!(told.len() == 1 && told[0].1.contains("the thing owed"), "{told:?}");
+    }
+
+    /// `wsp-1056`: a send-back `wsp tell` only holds in a seat's spool is not
+    /// delivered, so it is still owed when that seat ends, and the next one is
+    /// typed it.
+    #[test]
+    fn a_send_back_held_in_a_seats_spool_is_owed_when_the_seat_ends() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("heldthengone");
+        let mut t = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut t, "sent back: the first thing").unwrap();
+        note_tell_pending(&store, "m-1");
+        crate::log::note(&store, &mut store.find_task("m-1").unwrap(), "sent back: the second thing").unwrap();
+        let _ = (member_told(), ended());
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+
+        TELL_HELD.with(|r| r.set(true));
+        crate::cmd_task::deliver_reason(&store, "m-1", "the second thing");
+        TELL_HELD.with(|r| r.set(false));
+        assert_eq!(owed().as_deref(), Some("the first thing; then: the second thing"));
+
+        store.clear_binding("cpd-1");
+        store.set_binding("cpd-2", serde_json::json!({ "task_id": "m-1" }));
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-2", Some(State::Idle))]));
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1.contains("the first thing; then: the second thing"), "{told:?}");
+        assert!(ended().is_empty());
+        assert_eq!(owed(), None);
+    }
+
+    /// `wsp-1056`: the spool typing a held send-back is what delivers it, as far
+    /// as the sentence carries: one sent since stays owed.
+    #[test]
+    fn a_held_send_back_once_typed_is_owed_no_longer_and_a_later_one_still_is() {
+        let (_env, store) = in_flight("heldtyped");
+        let back = |reason: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut t, &format!("sent back: {reason}")).unwrap();
+            note_tell_pending(&store, "m-1");
+        };
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+        back("the check is red\nthe whole output");
+        back("red");
+        held_send_back_typed(&store, "wsp sent m-1 back: the check is red\nthe whole output");
+        assert_eq!(owed().as_deref(), Some("red"));
+        held_send_back_typed(&store, "wsp sent m-1 back: red");
+        assert_eq!(owed(), None);
     }
 
     /// `wsp-658`, fixed in `wsp-659`: compounding-695 and -671 sat idle at an

@@ -1896,7 +1896,7 @@ pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     }
     reasons.push(reason.to_string());
     match deliver_as(store, id, &format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons))) {
-        Told::Pending | Told::No | Told::NoPane => crate::repair::note_tell_pending(store, id),
+        Told::Pending | Told::No | Told::NoPane | Told::Held => crate::repair::note_tell_pending(store, id),
         Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
         Told::Yes | Told::Unsayable => {}
     }
@@ -1921,6 +1921,9 @@ pub enum Told {
     Yes,
     /// There was no pane, so nothing was typed (`wsp-1053`).
     NoPane,
+    /// `wsp tell` holds it in the seat's spool: typed at its next idle, and
+    /// never if the seat ends first (`wsp-1056`).
+    Held,
     /// The backend did not finish in time and will be asked again under the
     /// same id: not a refusal, and the seat is not at fault.
     Pending,
@@ -1951,6 +1954,10 @@ pub fn deliver_insisting(store: &Store, id: &str, line: &str) -> Told {
     deliver_with(store, id, line, true)
 }
 
+/// The key `wsp tell --json` sets true on the receipt of a tell it only holds
+/// in the seat's spool (`wsp-1056`).
+pub const HELD_IN_SPOOL: &str = "spool";
+
 fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
     // Nothing to tell: a row nobody is holding has no pane, and saying so
     // would be noise on every reopen of finished work.
@@ -1966,6 +1973,9 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         {
             if crate::cycle::tests::TELL_PENDING_BACKEND.with(|r| r.get()) {
                 return Told::Pending;
+            }
+            if !anyway && crate::cycle::tests::TELL_HELD.with(|r| r.get()) {
+                return Told::Held;
             }
             if crate::cycle::tests::TELL_REFUSED.with(|r| r.get()) {
                 return Told::No;
@@ -1985,14 +1995,14 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         return Told::Yes;
     }
     let Ok(exe) = wsp_base::util::self_exe() else { return Told::No };
-    let mut argv = vec!["tell", id, "-"];
+    let mut argv = vec!["tell", id, "-", "--json"];
     if anyway {
         argv.push("--anyway");
     }
     let mut child = match wsp_base::calls::Command::new(exe)
         .args(&argv)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
     {
@@ -2007,7 +2017,12 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         let _ = writeln!(to, "{line}");
     }
     let (told, said) = match child.wait_with_output() {
-        Ok(o) if o.status.success() => (Told::Yes, "it has the sentence".to_string()),
+        Ok(o) if o.status.success() => match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+            Ok(receipt) if receipt[HELD_IN_SPOOL] == true => {
+                (Told::Held, "held in its spool, owed until its seat is typed it".to_string())
+            }
+            _ => (Told::Yes, "it has the sentence".to_string()),
+        },
         Ok(o) if String::from_utf8_lossy(&o.stderr).contains(util::TERMINAL_OUTPUT) => {
             return unsayable(store, id, util::fold(&String::from_utf8_lossy(&o.stderr)).as_str());
         }
@@ -2019,7 +2034,7 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
         Err(e) => (Told::No, format!("not delivered — {e}")),
     };
     crate::store::log_line(store, &format!("tell {id}: {said}"));
-    if told != Told::Yes {
+    if !matches!(told, Told::Yes | Told::Held) {
         crate::store::log_line(store, &format!(
             "{id} is at doing with the reason on its row, but its pane did not get it — wsp retries when its seat reads idle, or `wsp tell {id} --anyway -`"
         ));

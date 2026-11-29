@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::cmd_govern;
-use crate::cmd_task;
+use crate::cmd_task::{self, HELD_IN_SPOOL};
 use crate::message::{self, About, Ask, Hand, Kind, Message, Party, Shape, Waiting};
 use crate::model::{Status, Task};
 use crate::place::{Delivery, Place, Refusal, State};
@@ -1370,7 +1370,7 @@ fn tell_seat(
         );
         let word = format!("{what} is {why} — held ({n} waiting), delivered when the link is back and the seat is ready");
         match args.json() {
-            true => println!("{}", json!({ "held": true, "pane": seat, "waiting": n })),
+            true => println!("{}", json!({ "held": true, (HELD_IN_SPOOL): true, "pane": seat, "waiting": n })),
             false => println!("{} {word}", p.yellow("…")),
         }
         0
@@ -1445,7 +1445,7 @@ fn tell_seat(
             match args.json() {
                 true => println!(
                     "{}",
-                    json!({ "held": true, "queued": true, "pane": seat, "waiting": queued, "already": true })
+                    json!({ "held": true, "queued": true, (HELD_IN_SPOOL): true, "pane": seat, "waiting": queued, "already": true })
                 ),
                 false => println!(
                     "{} {what} has that sentence queued already ({queued} waiting) — not queued twice; `--again` queues it anyway",
@@ -1475,7 +1475,7 @@ fn tell_seat(
             row.state.as_str()
         );
         match args.json() {
-            true => println!("{}", json!({ "held": true, "queued": true, "pane": seat, "waiting": n })),
+            true => println!("{}", json!({ "held": true, "queued": true, (HELD_IN_SPOOL): true, "pane": seat, "waiting": n })),
             false => println!("{} {word}", p.yellow("…")),
         }
         return 0;
@@ -1516,7 +1516,13 @@ fn tell_seat(
         // The host went silent between the census and the order: held, as a
         // seat found unreachable is, and asked again under the same order id.
         Err(Refusal::Unreachable(_)) => held("unreachable"),
-        outcome => delivered(store, outcome, &sent),
+        outcome => {
+            let code = delivered(store, outcome, &sent);
+            if code == 0 && args.has("anyway") {
+                crate::wake::drop_held_send_back(store, &seat, text);
+            }
+            code
+        }
     }
 }
 
