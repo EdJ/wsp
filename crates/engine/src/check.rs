@@ -813,67 +813,28 @@ pub fn help_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> O
 pub const VIEW_TEST_FILE: &str = "tests/view_golden.rs";
 pub const VIEW_COMMAND: &str = "cargo test -p wsp --test view_golden";
 
-/// The paths that can move what [`VIEW_TEST_FILE`] records: the projections,
-/// the code that reads their inputs and builds a recorded value, and the record
-/// itself. A new reader that the recording shows belongs here.
-///
-/// Readers left out on purpose (`wsp-1047`):
-/// - `crates/engine/src/cmd_task.rs` (`ls`, `show`): most rows of the engine
-///   touch it, and what it draws with is in `crates/view`.
-/// - `pieces.rs`, `did.rs`, `attempt.rs`, `auto_close.rs`, `retro_yours.rs`,
-///   `follow_up.rs`, `room.rs`, `pickup.rs`, `stuck.rs`, `split.rs`: the seeded
-///   store gives them nothing, so their keys are recorded empty, null or 0.
-///   One that the seed starts to fill moves in.
-/// - `src/timeline.rs`: `spend` asks it only about a pane two rows shared, and
-///   the seed has none.
-/// - `src/daemon.rs`, `src/main.rs`, `crates/wire`, `crates/base`, the store's
-///   reading and resolving: plumbing under every verb, not what draws a value.
-pub const VIEW_GLOBS: &[&str] = &[
-    "crates/view/**",
-    "src/readings.rs",
-    // `spend`, and what it places its ledger lines by.
-    "src/spend.rs",
-    "src/cmd_attempts.rs",
-    "src/cmd_burn.rs",
-    "src/cmd_cost.rs",
-    // `ls` and `show`: the record, its caption, stage, legs and passes.
-    "crates/store/src/caption.rs",
-    "crates/store/src/message.rs",
-    "crates/store/src/model.rs",
-    "crates/engine/src/legs.rs",
-    "crates/engine/src/stage.rs",
-    "crates/engine/src/verification.rs",
-    // `worklist ls` and `show`.
-    "crates/engine/src/cmd_worklist.rs",
-    "crates/engine/src/outputs.rs",
-    "crates/engine/src/waits.rs",
-    "crates/engine/src/worklist.rs",
-    // `wip`.
-    "crates/engine/src/classify.rs",
-    "crates/engine/src/fold.rs",
-    "crates/engine/src/waiting.rs",
-    "crates/seats/src/cmd_agent.rs",
-    "crates/seats/src/memory.rs",
-    // `yours`, `flag`, `machine ls`, `throttle`.
-    "crates/engine/src/cmd_message.rs",
-    "crates/engine/src/mirror.rs",
-    "crates/seats/src/cmd_machine.rs",
-    "crates/trees/src/throttle.rs",
-    "tests/fixtures/view/**",
-    "tests/view_seed/**",
-    VIEW_TEST_FILE,
-];
+/// The paths that can move what [`VIEW_TEST_FILE`] records: every source of
+/// the binary and its crates, and the record itself. Not a list of the readers:
+/// one picked by hand missed files that build a recorded value, and a new file
+/// is covered without an edit here. A run too many costs seconds, a run too
+/// few a stale recording.
+pub const VIEW_GLOBS: &[&str] = &["src/**", "crates/**", "tests/fixtures/view/**", "tests/view_seed/**", VIEW_TEST_FILE];
 
-/// The view snapshot test, when a path the landing changed is one of
-/// [`VIEW_GLOBS`] and the repository keeps the test (`wsp-1047`). Two rows
-/// added a `--json` key and landed with the recorded bytes stale: their checks
-/// ran their own modules' tests, and nothing ran this one until an install's
-/// full verify.
+/// The one source left out (`wsp-1047`): most rows of the engine touch it. It
+/// gathers what `ls` and `show` print, so a change there alone that moves
+/// their bytes is not caught by this rule.
+pub const VIEW_UNWATCHED: &str = "crates/engine/src/cmd_task.rs";
+
+/// The view snapshot test, when a path the landing changed is under
+/// [`VIEW_GLOBS`], other than [`VIEW_UNWATCHED`], and the repository keeps the
+/// test (`wsp-1047`). Two rows added a `--json` key and landed with the recorded
+/// bytes stale: their checks ran their own modules' tests, and nothing ran this
+/// one until an install's full verify.
 ///
 /// `read` gives a path's content at the commit under check.
 pub fn view_step(read: &dyn Fn(&str) -> Option<String>, changed: &[String]) -> Option<Step> {
     read(VIEW_TEST_FILE)?;
-    let on: Vec<String> = changed.iter().filter(|p| VIEW_GLOBS.iter().any(|g| captures(g, p).is_some())).cloned().collect();
+    let on: Vec<String> = changed.iter().filter(|p| *p != VIEW_UNWATCHED && VIEW_GLOBS.iter().any(|g| captures(g, p).is_some())).cloned().collect();
     if on.is_empty() {
         return None;
     }
@@ -5962,7 +5923,7 @@ exit 101
     }
 
     #[test]
-    fn a_projection_source_in_the_diff_adds_the_view_golden_test_and_cmd_task_alone_does_not() {
+    fn a_source_in_the_diff_adds_the_view_golden_test_and_cmd_task_alone_does_not() {
         let (env, store, _) = world("view-step", "- ok: true", "exit 0\n");
         let repo = env.path("repo");
         let t = store.find_task("pj-001").unwrap();
@@ -5972,7 +5933,7 @@ exit 101
             plan(&store, &t, &tg, Some(sha)).steps.into_iter().map(|s| s.command).collect::<Vec<_>>()
         };
         let mut at = kept;
-        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/verification.rs", true), ("tests/fixtures/view/yours.json", true), ("crates/engine/src/cmd_task.rs", false)] {
+        for (path, runs) in [("src/spend.rs", true), ("crates/view/src/spend.rs", true), ("crates/engine/src/stage.rs", true), ("crates/engine/src/legs.rs", true), ("crates/engine/src/after.rs", true), ("crates/engine/src/history.rs", true), ("tests/fixtures/view/yours.json", true), ("docs/notes.md", false), ("crates/engine/src/cmd_task.rs", false)] {
             let sha = commit_files(&repo, &[(path, "// changed\n")]);
             let steps = commands(&at, &sha);
             assert_eq!(steps.iter().any(|c| c == VIEW_COMMAND), runs, "{path}: {steps:?}");
