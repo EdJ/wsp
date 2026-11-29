@@ -15,6 +15,12 @@
 //! the newest one. An entry is *shared* only where its seat was still in a
 //! session already counted when it opened.
 //!
+//! **A session that took two rows is split by the windows the claims were open**
+//! (`wsp-956`): where nothing says when the session started, and an earlier row
+//! on the seat has only its release line's window, the later row is not given
+//! the whole session. It counts its own release line's window, and is
+//! unmeasured until it has one.
+//!
 //! **A governor counts in full toward the group the run stood at when it was
 //! seated** (wsp-264): one plus the highest `passed` of the list's earlier
 //! `worklist-go` events. A pass short of the end rotates in a fresh seat, so
@@ -132,12 +138,15 @@ pub(crate) struct Sessions {
     uses: Vec<Use>,
     /// Each governor's seating, as `(epoch, pane, project)`.
     seated: Vec<(i64, String, String)>,
+    /// The attempts that logged what their own window spent, as `(pane, epoch)`.
+    windowed: Vec<(String, i64)>,
 }
 
 impl Sessions {
     pub(crate) fn of(store: &Store) -> Sessions {
         let mut uses: Vec<Use> = Vec::new();
         let mut seated = Vec::new();
+        let mut windowed = Vec::new();
         let mut put = |at: &str, pane: &str, holder: Option<String>| uses.push(Use { at: util::epoch_of(at), pane: pane.to_string(), holder });
         for c in store.worklists().iter().flat_map(|w| w.groups()).flat_map(|g| g.checks) {
             if let Some(pane) = c.pane.as_deref() {
@@ -149,6 +158,9 @@ impl Sessions {
         for t in store.tasks().into_iter().chain(store.archived_tasks()) {
             for a in attempts_of(&t) {
                 put(&a.at, &a.pane, Some(format!("row:{}", t.id)));
+                if !a.spend.nothing() {
+                    windowed.push((a.pane.clone(), util::epoch_of(&a.at)));
+                }
             }
             for p in crate::verification::passes(&t) {
                 if let Some(pane) = p.pane.as_deref() {
@@ -171,7 +183,7 @@ impl Sessions {
                 put(at, pane, None);
             }
         }
-        let mut s = Sessions { state: store.state.clone(), uses, seated };
+        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed };
         // What a governor's seat claims or verifies while it lives is the
         // governor's own use of its id, not a reuse.
         let theirs: Vec<(usize, String)> = s
@@ -207,10 +219,26 @@ impl Sessions {
             .min()
     }
 
-    /// Why [`reading`](Self::reading) found nothing for this entry.
+    /// Whether the session on `pane` at `opened` may be one that already held
+    /// another row: the last use of the id by another holder was an attempt
+    /// with a window of its own, and no session of the id ended since.
+    fn took_an_earlier_row(&self, pane: &str, opened: i64) -> bool {
+        let own: Vec<&Option<String>> = self.uses.iter().filter(|u| u.pane == pane && u.at == opened).map(|u| &u.holder).collect();
+        let earlier = self.uses.iter().filter(|u| u.pane == pane && u.at < opened && !own.contains(&&u.holder)).map(|u| u.at).max();
+        earlier.is_some_and(|at| {
+            self.windowed.iter().any(|w| w.0 == pane && w.1 == at)
+                && !crate::cmd_burn::ledger_lines(&self.state, pane).iter().any(|l| (at..=opened).contains(&ended_of(l).unwrap_or(0)))
+        })
+    }
+
+    /// Why [`reading`](Self::reading) found nothing for this entry, or why what
+    /// it found was not counted for it.
     fn unread_why(&self, pane: &str, opened: i64) -> &'static str {
         if pane.is_empty() {
             return "no seat is recorded for it";
+        }
+        if self.reading(pane, opened).is_some() {
+            return "its seat's session took an earlier row, and no line says which part is its own";
         }
         let next = self.next_use(pane, opened);
         if crate::cmd_burn::garbled_stamps(&self.state, pane).iter().any(|&t| t >= opened && next.is_none_or(|n| t <= n)) {
@@ -250,7 +278,9 @@ struct Counted(BTreeMap<String, Vec<(i64, i64)>>);
 
 impl Counted {
     /// The reading for `e`, opened at `opened`; marks it shared, and reads
-    /// nothing, where its seat was still in a session already counted.
+    /// nothing, where its seat was still in a session already counted. A row's
+    /// attempt also reads nothing where the session found may hold an earlier
+    /// row's window.
     fn read(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
         let seen = self.0.entry(e.seat.clone()).or_default();
         if seen.iter().any(|&(from, to)| from <= opened && opened < to) {
@@ -258,6 +288,9 @@ impl Counted {
             return None;
         }
         let r = sessions.reading(&e.seat, opened)?;
+        if matches!(e.role, "worker" | "rework") && session_start(&r).is_none() && sessions.took_an_earlier_row(&e.seat, opened) {
+            return None;
+        }
         seen.push((opened, ended_of(&r).unwrap_or(i64::MAX)));
         Some(r)
     }
@@ -1144,6 +1177,35 @@ mod tests {
         assert_eq!(read_as(&es, "governor"), [own("cpd-1", 100)]);
         assert_eq!(read_as(&es, "verifier"), [own("cpd-1", 200)]);
         assert_eq!(read_as(&es, "barrier"), [own("cpd-2", 300), own("cpd-2", 400)]);
+    }
+
+    /// `wsp-956`: one seat releases a row and claims a second, and banks one
+    /// line that names no transcript, so nothing says when it started.
+    #[test]
+    fn a_session_that_took_two_rows_is_counted_once_by_their_windows() {
+        let (env, store) = fixture("cost-two-rows");
+        let row = |id: &str, from: &str, to: &str, tokens: &str| {
+            let mut t = store.find_task(id).unwrap();
+            t.body = format!("## Log\n- {from} claimed by pane cpd-7\n- {to} released after 30m · ran opus-5-5/high · 3 turns · 1M cache {tokens} in {tokens} out\n");
+            store.save_task(&t).unwrap();
+        };
+        row("m-1", "2026-10-18T01:00:00Z", "2026-10-18T01:30:00Z", "1k");
+        row("m-2", "2026-10-18T02:00:00Z", "2026-10-18T02:30:00Z", "2k");
+        ledger(&env.state(), &[spent("cpd-7", "2026-10-18T03:00:00Z", 6, 900)]);
+        let es = entries(&store, "run").unwrap();
+        let outputs: Vec<_> = es.iter().map(|e| (e.member.as_deref().unwrap(), e.fig.output, e.fig.exact)).collect();
+        assert_eq!(outputs, [("m-1", Some(1_000), false), ("m-2", Some(2_000), false)]);
+        assert_eq!(Sum::of(es.iter()).output, 3_000, "each window once, and not the whole session beside them");
+
+        // The second row still open: nothing says which part of the line is its.
+        claims_at(&store, "m-2", "2026-10-18T02:00:00Z", "cpd-7");
+        let es = entries(&store, "run").unwrap();
+        assert_eq!((es[1].fig.measured, Sum::of(es.iter()).output), (false, 1_000), "{es:?}");
+        assert!(es[1].why.unwrap().starts_with("its seat's session took an earlier row"), "{es:?}");
+
+        // The id swept between them: the line is the second row's own session.
+        std::fs::write(env.state().join("cycle.log"), "2026-10-18T01:45:00Z sweep: forgot 1 gone seat(s) with nothing to say: cpd-7\n").unwrap();
+        assert_eq!(Sum::of(entries(&store, "run").unwrap().iter()).output, 1_000 + 2);
     }
 
     /// One session that took its row twice is counted once.
