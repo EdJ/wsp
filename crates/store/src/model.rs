@@ -228,6 +228,10 @@ pub struct Project {
     /// this, so the schema is not bumped. A product holds no tasks by
     /// convention; nothing refuses one.
     pub kind: String,
+    /// `auto_start:` — `on` where wsp starts a loose row by itself once every
+    /// row it waits on (`wsp after`) has landed (wsp-853); empty is the default,
+    /// and then it tells the project's governor instead.
+    pub auto_start: String,
     /// Highest number this project has handed out — a hint, not the truth.
     ///
     /// [`crate::store::Store::alloc_task_id`] reads it to skip the directory
@@ -293,6 +297,7 @@ impl Project {
             light: doc.opt("light").unwrap_or_default(),
             lands: doc.opt("lands").map(|l| l.trim().to_string()).unwrap_or_default(),
             kind: doc.opt("kind").unwrap_or_default(),
+            auto_start: doc.opt("auto_start").unwrap_or_default(),
             seq: doc.opt("seq").and_then(|s| s.parse().ok()).unwrap_or(0),
             workspace: workspace_of_doc(doc),
             remote_raw: doc.opt("remote").unwrap_or_default(),
@@ -337,6 +342,9 @@ impl Project {
         }
         if !self.kind.trim().is_empty() {
             d.set_str("kind", &self.kind);
+        }
+        if !self.auto_start.trim().is_empty() {
+            d.set_str("auto_start", &self.auto_start);
         }
         if !self.remote_raw.trim().is_empty() {
             d.set_str("remote", &self.remote_raw);

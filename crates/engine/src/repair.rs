@@ -349,6 +349,15 @@ pub fn tick(store: &Store, seats: &dyn Seats, pass: &mut Pass) {
     if !owed.is_empty() {
         stamp(store, &format!("legs or pieces owed on rows no list runs, started: {}", owed.join(" ")));
     }
+    // And a loose row whose `after` rows have all landed (`wsp-853`): started, or
+    // its governor told, once.
+    wsp_base::calls::phase("loose-waits");
+    for act in crate::loose_waits::tick(store, seats) {
+        match act {
+            crate::loose_waits::Act::Started(id) => stamp(store, &format!("{id}: its waits have cleared — started")),
+            crate::loose_waits::Act::Told(id) => stamp(store, &format!("{id}: its waits have cleared — its governor is told")),
+        }
+    }
     // And every barrier check whose verdict is in (`wsp-230`): it holds no
     // claim either, so the claim-keyed ending above never sees one.
     wsp_base::calls::phase("ending:checks");

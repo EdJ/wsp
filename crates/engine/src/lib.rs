@@ -66,6 +66,7 @@ pub mod leg_seat;
 pub mod leg_tree;
 pub mod legs;
 pub mod list_sweep;
+pub mod loose_waits;
 pub mod liveness;
 pub mod local_trust;
 pub mod merge_row;

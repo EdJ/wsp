@@ -911,8 +911,18 @@ pub fn set(store: &Store, args: &Args) -> i32 {
                     return 2;
                 }
             },
+            // wsp-853: `on` lets the run start a loose row whose `after` rows
+            // have landed; empty or `off` tells the governor instead.
+            "auto_start" => match v.trim().to_ascii_lowercase().as_str() {
+                "" | "off" | "no" => proj.auto_start.clear(),
+                "on" | "yes" => proj.auto_start = "on".into(),
+                _ => {
+                    eprintln!("wsp: auto_start: `{v}` is not on or off");
+                    return 2;
+                }
+            },
             other => {
-                eprintln!("wsp: cannot set `{other}` (name|brief|status|parent|tags|roots|at_stop|at_review|light|lands)");
+                eprintln!("wsp: cannot set `{other}` (name|brief|status|parent|tags|roots|at_stop|at_review|light|lands|auto_start)");
                 return 2;
             }
         }

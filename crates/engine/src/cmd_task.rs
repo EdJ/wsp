@@ -2920,6 +2920,26 @@ pub fn decide(store: &Store, args: &Args) -> i32 {
         // reopens the member, so it is asked now and not at the next tick.
         if code == 0 && blocked {
             crate::cycle::poke_task(store, &t.id, "decided");
+            // A loose row has no run to reopen it (wsp-853): the decision is
+            // its answer all the same, so it is sent back here, as `wsp
+            // reopen` would, and a seat is started as it ran. Not a row an
+            // open list holds, nor one a person-ask still holds blocked.
+            let held = crate::worklist::open_list_of(&store.worklists(), &t.id).is_some();
+            if !held {
+                if let Some(row) = store.find_task(&t.id).filter(|r| r.status() == Status::Blocked) {
+                    if let Some(d) = crate::cycle::answer_since_block(&row) {
+                        let reason = format!(
+                            "{} {}: {}",
+                            crate::cycle::ANSWERED_BY,
+                            d.id,
+                            util::truncate(&util::fold(&d.text), 400)
+                        );
+                        let again = Args::synth("reopen", &[t.id.as_str(), reason.as_str()], &[]);
+                        crate::store::log_line(store, &format!("{}: blocked on no list and decision {} answers it — reopened", t.id, d.id));
+                        return reopen_keeping(store, &again, false);
+                    }
+                }
+            }
         }
         return code;
     }

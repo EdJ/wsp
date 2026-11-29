@@ -2937,6 +2937,17 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // does not list is refused now (`main::unknown_flags`), and a project seat
     // never reaches this arm, so asking down one branch only would refuse the
     // word on the other.
+    // The claim's own status refusals (done, blocked), asked before anything is
+    // opened: the claim runs after `place.open`, so a refused one left a pane
+    // behind (wsp-853). A leg, a piece, a verifier and a check claim nothing.
+    if let Some(t) = work.task.as_deref().filter(|_| {
+        !verifying && leg_name.is_none() && piece_rec.is_none() && checking.is_none() && !args.has("force") && !args.has("govern")
+    }) {
+        if let Some(why) = store.find_task(t).and_then(|row| crate::cmd_agent::status_refusal(&row)) {
+            eprintln!("wsp: not starting it: {t} is {why}; nothing was opened (`wsp claim {t} --force` takes it anyway)");
+            return 1;
+        }
+    }
     let no_tree = args.has("no-tree");
     // Work that builds waits while the disk is nearly full (`wsp-373`): a
     // build that fails halfway costs more than the wait. A governor, a bare
@@ -7386,6 +7397,32 @@ mod tests {
         let flags = [("project", "batch"), ("govern", "true"), ("kind", "opencode")];
         assert_eq!(place_work(&place, &store, &Args::synth("spawn", &[], &flags)), 2);
         assert!(place.1.borrow().is_empty(), "a seat was opened for an agent with nowhere to stand");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// wsp-853: a spawn onto a blocked or finished row is refused before a
+    /// seat is opened, so a refused claim leaves no empty pane behind (two were
+    /// opened on compounding-894 before the claim refused it).
+    #[test]
+    fn a_spawn_onto_a_blocked_or_done_row_opens_no_seat() {
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("spawn-refused-status");
+        let root = rooted(&store, "core");
+        for status in [crate::model::Status::Blocked, crate::model::Status::Done] {
+            let mut t = crate::model::Task::new("a row", "core-1");
+            t.project = Some("core".into());
+            t.set_status(status);
+            if status == crate::model::Status::Blocked {
+                t.log("blocked: which way?");
+            }
+            store.save_task(&t).unwrap();
+            let place = Started(std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+            let flags = [("agent", "true"), ("kind", "opencode"), ("cwd", root.as_str())];
+            assert_eq!(place_work(&place, &store, &Args::synth("spawn", &["core-1"], &flags)), 1, "{status:?}");
+            assert!(place.1.borrow().is_empty(), "{status:?}: a seat was opened for a claim that is refused");
+        }
         let _ = std::fs::remove_dir_all(&store.root);
     }
 

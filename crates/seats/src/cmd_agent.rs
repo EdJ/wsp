@@ -2241,6 +2241,23 @@ fn done_reason(t: &Task) -> String {
     format!("already {} — claiming it would reopen it", t.status_raw)
 }
 
+/// Why a claim of `t` is refused on its status alone, with no `--force`: the
+/// two refusals [`claim`] makes before it reads a census. `spawn` asks it
+/// before it opens a pane, so a refused claim leaves no empty workspace behind
+/// (wsp-853: two were opened on compounding-894 before the claim refused it).
+pub fn status_refusal(t: &Task) -> Option<String> {
+    if !t.status().is_open() {
+        return Some(done_reason(t));
+    }
+    if t.status() == Status::Blocked {
+        return Some(match blocked_question(t) {
+            Some(q) => format!("blocked, waiting on an answer: {q}"),
+            None => "blocked — a decision is owed before it is worked".into(),
+        });
+    }
+    None
+}
+
 pub fn claim(store: &Store, args: &Args) -> i32 {
     let Some(needle) = args.rest.first().cloned() else {
         eprintln!("usage: wsp claim <id>   (inside a seat)");

@@ -5158,14 +5158,20 @@ fn start(store: &Store, id: &str, policy: &Policy, owned: (&str, &str), verify: 
         .stdin(Stdio::null())
         // The run this start belongs to, so the row records its owner and a
         // later pass can end everything the group opened. `wsp-158`.
-        .env(crate::cycle::OWNED_LIST, owned.0)
-        .env(crate::cycle::OWNED_GROUP, owned.1)
+        .envs((!owned.0.is_empty()).then_some((crate::cycle::OWNED_LIST, owned.0)))
+        .envs((!owned.0.is_empty()).then_some((crate::cycle::OWNED_GROUP, owned.1)))
         .output();
     match child {
         Ok(o) if o.status.success() => None,
         Ok(o) => Some(why_not(&String::from_utf8_lossy(&o.stderr))),
         Err(e) => Some(e.to_string()),
     }
+}
+
+/// Start a loose row's agent (`wsp-853`): no list owns it, so no owner is
+/// recorded. `Some` is why it did not start.
+pub fn start_loose(store: &Store, id: &str, policy: &Policy) -> Option<String> {
+    start(store, id, policy, ("", ""), false)
 }
 
 /// Start the check on group `at`'s barrier: `wsp spawn <list> --agent --check
@@ -13789,5 +13795,99 @@ mod order_tests {
         tell_seat(&store, "cpd-9", "the group moved", "the group moved under it", "barrier:run:3");
         assert_eq!(orders(), 2, "another group is another order");
         assert!(tests::MEMBER_TOLD.with(|t| t.borrow().is_empty()), "no `wsp tell` past the orders machine");
+    }
+
+    // ---- wsp-853: a loose row's waits, and a decision on a blocked loose row ----
+
+    use super::tests::{scratch, spawned, task};
+
+    fn landed_row(store: &Store, id: &str) {
+        let mut t = Task::new(id, id);
+        t.set_status(Status::Review);
+        t.log(&format!("{} 1234567abc on master", crate::repair::LANDED));
+        store.save_task(&t).unwrap();
+    }
+
+    fn loose_after(store: &Store, id: &str, on: &str, project: &str, auto: bool) {
+        let mut p = crate::model::Project::new(project);
+        if auto {
+            p.auto_start = "on".into();
+        }
+        store.save_project(&p).unwrap();
+        let mut t = Task::new(id, id);
+        t.project = Some(project.into());
+        t.after = vec![on.into()];
+        store.save_task(&t).unwrap();
+    }
+
+    #[test]
+    fn a_loose_row_whose_waits_have_landed_is_started_where_the_project_allows_it_and_only_once() {
+        let (_env, store) = scratch("loose-auto");
+        spawned();
+        task(&store, "a-1", Status::Doing);
+        loose_after(&store, "b-1", "a-1", "p", true);
+        crate::repair::tick(&store, &install_tests::Double, &mut crate::repair::Pass::new());
+        assert!(spawned().is_empty(), "a-1 has not landed: b-1 waits");
+        landed_row(&store, "a-1");
+        crate::repair::tick(&store, &install_tests::Double, &mut crate::repair::Pass::new());
+        assert_eq!(spawned().iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["b-1"]);
+        let log = store.find_task("b-1").unwrap().section("Log").unwrap_or_default().to_string();
+        assert!(log.contains(crate::loose_waits::CLEARED) && log.contains("started by the run"), "{log}");
+        crate::repair::tick(&store, &install_tests::Double, &mut crate::repair::Pass::new());
+        assert!(spawned().is_empty(), "said and started once");
+    }
+
+    #[test]
+    fn a_loose_row_whose_waits_have_landed_tells_the_governor_where_the_project_does_not_start_it() {
+        let (_env, store) = scratch("loose-told");
+        spawned();
+        install_tests::SAID_TO.with(|s| s.borrow_mut().clear());
+        task(&store, "a-1", Status::Doing);
+        loose_after(&store, "b-1", "a-1", "p", false);
+        landed_row(&store, "a-1");
+        crate::repair::tick(&store, &install_tests::Double, &mut crate::repair::Pass::new());
+        crate::repair::tick(&store, &install_tests::Double, &mut crate::repair::Pass::new());
+        assert!(spawned().is_empty(), "no auto_start: nothing started");
+        let said = install_tests::SAID_TO.with(|s| s.borrow().clone());
+        assert_eq!(said.len(), 1, "told once: {said:?}");
+        assert_eq!(said[0].0, "p");
+        assert!(said[0].1.contains("b-1's waits have cleared") && said[0].1.contains("put it on a list"), "{}", said[0].1);
+        let log = store.find_task("b-1").unwrap().section("Log").unwrap_or_default().to_string();
+        assert!(log.contains("governor is told"), "{log}");
+    }
+
+    #[test]
+    fn a_row_on_a_list_is_left_to_the_list() {
+        let (_env, store) = scratch("loose-listed");
+        spawned();
+        task(&store, "a-1", Status::Doing);
+        landed_row(&store, "a-1");
+        loose_after(&store, "b-1", "a-1", "p", true);
+        let mut w = Worklist::new("held-run", "held-run");
+        w.set_status(WorklistStatus::Held);
+        w.set_groups(&[Group { members: vec!["b-1".into()], agent: "claude".into(), ..Group::default() }]);
+        store.save_worklist(&w).unwrap();
+        assert!(crate::loose_waits::tick(&store, &install_tests::Double).is_empty());
+        assert!(spawned().is_empty());
+    }
+
+    #[test]
+    fn a_decision_on_a_blocked_loose_row_reopens_and_reseats_it() {
+        let (_env, store) = scratch("loose-decided");
+        crate::cmd_task::tests::reseated();
+        let mut t = Task::new("b-1", "b-1");
+        t.log("claimed by pane cpd-1 · spawned at sonnet/medium");
+        t.set_status(Status::Blocked);
+        t.log("blocked: which way?");
+        store.save_task(&t).unwrap();
+        let args = Args::synth("decide", &["b-1", "the second way"], &[]);
+        assert_eq!(crate::cmd_task::decide(&store, &args), 0);
+        let row = store.find_task("b-1").unwrap();
+        assert_eq!(row.status(), Status::Doing, "a decision is its answer");
+        let log = row.section("Log").unwrap_or_default().to_string();
+        assert!(log.contains(ANSWERED_BY), "{log}");
+        let argv = crate::cmd_task::tests::reseated();
+        assert_eq!(argv.len(), 1, "one seat started: {argv:?}");
+        assert_eq!(argv[0][..2], ["spawn".to_string(), "b-1".to_string()]);
     }
 }
