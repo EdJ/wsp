@@ -16,6 +16,13 @@
 //! 5. it has sat quiet for the project's period — 24 hours unless
 //!    `wsp review --auto-close off|<hours>` says otherwise.
 //!
+//! **The row's own seat does not keep it, and is ended first** (`wsp-1069`).
+//! A member or verifier seat left standing after the verdict is ended as `wsp
+//! done` ends one, where it reads idle and no turn has begun at it inside the
+//! quiet period; wsp's own notice that it was left running is not something
+//! owed. A seat mid-turn, unreadable, on a prompt, behind its own ask or
+//! holding a governor post is left, and the row waits.
+//!
 //! Anything else stays at review for a person. A row the person marked keep —
 //! a flag on it, or `wsp review <id> … --hold-review` — never closes itself.
 //! `wsp reopen` undoes either kind of close.
@@ -25,7 +32,11 @@
 //! the state directory, and `wsp yours` counts the lines since the person last
 //! looked (`wsp yours --closed`).
 
+use crate::cmd_task::{standing_as, Standing};
+use crate::cycle::Seats;
+use crate::message::{Message, Party};
 use crate::model::{Status, Task, WorklistStatus};
+use crate::place::State;
 use crate::store::Store;
 use crate::util;
 use crate::worklist::Repos;
@@ -123,17 +134,140 @@ fn due_in(store: &Store, tasks: &[Task], pass: &mut Pass, t: &Task, now: i64) ->
         None => {}
     }
     let open = pass.open_about.get_or_insert_with(|| {
-        store.messages().into_values().filter(|m| m.is_open()).filter_map(|m| m.about.task().map(str::to_string)).collect()
+        let owed = store.messages().into_values().filter(|m| m.is_open() && !says_left(m));
+        owed.filter_map(|m| m.about.task().map(str::to_string)).collect()
     });
     if open.contains(&t.id) {
         // Named as the message is, which a row asked alone finds by id.
-        let id = crate::message::about_task(store, &t.id).into_iter().find(|m| m.is_open()).map(|m| m.id).unwrap_or_default();
+        let owed = crate::message::about_task(store, &t.id).into_iter().find(|m| m.is_open() && !says_left(m));
+        let id = owed.map(|m| m.id).unwrap_or_default();
         return Err(format!("{id} is open about it"));
     }
     if !crate::after::landed(store, &mut pass.repos, &t.id) {
         return Err("its branch has commits the trunk lacks".into());
     }
     Ok(())
+}
+
+/// wsp's notice, filed on a row, that the row's **own** member or verifier
+/// seat is left running ([`crate::ending`]'s two sentences). It reports the
+/// seat this pass ends, so it is nothing owed on the row.
+fn says_left(m: &Message) -> bool {
+    let Some(id) = m.about.task() else { return false };
+    let member = m.text.contains(&format!("{id}: ")) && m.text.contains(", and its agent (");
+    let verifier = m.text.contains(&format!("The verifier of {id} in "));
+    m.from == Party::wsp() && (member || verifier) && m.text.contains(" is left running: ")
+}
+
+/// A seat of the row's own that is still standing.
+struct Own {
+    seat: String,
+    verifier: bool,
+}
+
+/// The row's own member and verifier seats that are still there, or why one of
+/// them keeps the row: it is not idle as `wsp done` reads it, a turn began at
+/// it since `since`, it waits behind its own ask, or it governs. A leg's seat
+/// is the tick's, and a seat bound to another row is that row's.
+fn own_seats(store: &Store, seats: &dyn Seats, t: &Task, since: i64) -> Result<Vec<Own>, String> {
+    let bindings = store.bindings();
+    let elsewhere = |s: &str| bindings.get(s).and_then(|b| b["task_id"].as_str()).is_some_and(|id| id != t.id);
+    let there = |s: &str| !elsewhere(s) && !seats.absent(s);
+    let mut members: std::collections::BTreeSet<String> =
+        crate::cmd_task::standing_on(store, &t.id, &there).into_iter().collect();
+    members.extend(crate::ending::seat_of(store, &t.id).filter(|s| there(s)));
+    let mut own: Vec<Own> = members.into_iter().map(|seat| Own { seat, verifier: false }).collect();
+    for p in crate::verification::passes(t) {
+        let Some(seat) = p.pane.clone().filter(|s| p.standing() && there(s)) else { continue };
+        if !own.iter().any(|o| o.seat == seat) {
+            own.push(Own { seat, verifier: true });
+        }
+    }
+    if own.is_empty() {
+        return Ok(own);
+    }
+    let asks = crate::waiting::Asks::read(store);
+    let governors = store.governors();
+    for Own { seat, .. } in &own {
+        if let Some(scope) = crate::place::governs(&governors, &crate::place::Seat::new(seat.as_str())) {
+            return Err(format!("{seat} governs {scope}"));
+        }
+        if standing_as(seats, seat) != Standing::Idle {
+            return Err(format!("{seat} is not idle"));
+        }
+        if crate::waiting::reading(seats.state(seat), &asks, &Default::default(), seat, &t.id).is_some() {
+            return Err(format!("{seat} is waiting on an answer"));
+        }
+        // A backend that cannot say does not hold it: the seat reads idle and
+        // the row has been quiet for the whole period.
+        if seats.state(seat) == Some(State::Idle) && seats.turn_began_since(store, seat, since) == Some(true) {
+            return Err(format!("a turn began at {seat} inside the quiet period"));
+        }
+    }
+    Ok(own)
+}
+
+/// End a due row's leftover seats and say which. `false` keeps the row: a seat
+/// of its own is in use, or ending one failed — said on the row, which starts
+/// the quiet period again before it is tried once more.
+fn end_leftovers(store: &Store, seats: &dyn Seats, id: &str, now: i64) -> bool {
+    let Some(t) = store.task(id) else { return false };
+    let hours = hours(store, t.project.as_deref()).unwrap_or(DEFAULT_HOURS);
+    let Ok(own) = own_seats(store, seats, &t, now - hours * 3600) else { return false };
+    let mut ended = Vec::new();
+    let mut failed = Vec::new();
+    for Own { seat, verifier } in own {
+        // A verifier's goes through its pass, so the pass is written ended.
+        let ending = match verifier {
+            true => crate::ending::verifier_ended(store, seats, &seat, id),
+            false => {
+                let why = format!("auto-close of {id}: its verification holds and the seat is idle");
+                crate::cycle::despawn_seat_because(&seat, &why)
+            }
+        };
+        match ending {
+            Ok(()) => {
+                crate::ending::forget_exit(store, &seat);
+                let kind = if verifier { "verifier" } else { "member" };
+                ended.push(format!("{seat} ({kind})"));
+            }
+            Err(why) => failed.push(format!("{seat} — {}", util::truncate(&crate::ending::why_not_ended(why.trim()), 200))),
+        }
+    }
+    let mut lines = Vec::new();
+    if !ended.is_empty() {
+        lines.push(format!("wsp: auto-close ended {}, idle past {hours}h", ended.join(", ")));
+    }
+    if !failed.is_empty() {
+        lines.push(format!("wsp: auto-close could not end {}, so the row stays at review", failed.join("; ")));
+    }
+    if !lines.is_empty() {
+        // Read again: a real despawn writes its release on the row.
+        store.locked(|| {
+            let Some(mut t) = store.task(id) else { return };
+            for line in &lines {
+                t.log(line);
+            }
+            if !failed.is_empty() {
+                t.touch();
+            }
+            let _ = store.save_task(&t);
+        });
+        for line in &lines {
+            crate::store::log_line(store, &format!("{id}: {}", line.trim_start_matches("wsp: ")));
+        }
+    }
+    failed.is_empty()
+}
+
+/// Let go of what still names a closed row's seats, as `wsp done` does.
+fn release(store: &Store, seats: &dyn Seats, id: &str) {
+    for seat in crate::cmd_task::standing_on(store, id, &|_| true) {
+        store.clear_binding(&seat);
+    }
+    if store.claims().contains_key(id) {
+        seats.hand_off(store, id, None, "done");
+    }
 }
 
 /// Every row [`due`] at `now`, in id order.
@@ -149,10 +283,20 @@ pub fn rows_due(store: &Store, now: i64) -> Vec<String> {
     out
 }
 
-/// Close the rows [`rows_due`] names: each written, the store committed once,
-/// the trees swept as `wsp done` does, and the batch recorded. Returns the ids.
+/// Close the rows [`rows_due`] names: each one's leftover seats ended
+/// ([`end_leftovers`]), each written, the store committed once, the trees swept
+/// as `wsp done` does, and the batch recorded. Returns the ids.
 pub fn close_due(store: &Store, now: i64) -> Vec<String> {
     let rows = rows_due(store, now);
+    if rows.is_empty() {
+        return rows;
+    }
+    close_rows(store, crate::cycle::seats(), rows, now)
+}
+
+fn close_rows(store: &Store, seats: &dyn Seats, mut rows: Vec<String>, now: i64) -> Vec<String> {
+    // Outside the lock: a despawn is a process of its own that takes it.
+    rows.retain(|id| end_leftovers(store, seats, id, now));
     if rows.is_empty() {
         return rows;
     }
@@ -174,6 +318,9 @@ pub fn close_due(store: &Store, now: i64) -> Vec<String> {
     });
     if closed.is_empty() {
         return closed;
+    }
+    for id in &closed {
+        release(store, seats, id);
     }
     store.git_commit(&format!("wsp: {} row(s) at review closed by the run: {}", closed.len(), closed.join(" ")));
     record(store, &closed);
@@ -429,7 +576,7 @@ mod tests {
 
     #[test]
     fn an_open_item_about_the_row_holds_it() {
-        use crate::message::{About, Kind, Message, Party, Waiting};
+        use crate::message::{About, Kind, Waiting};
         let (_env, store) = at_review("owed");
         assert_eq!(why(&store), Ok(()));
         let q = Message::question(Party::seat("worklist"), Kind::Note, "is this right?", Waiting::new("", "p-001"))
@@ -575,5 +722,105 @@ mod tests {
         let args = crate::base::args::Args::synth("yours", &[], &[("closed", "true")]);
         assert_eq!(crate::cmd_message::yours(&store, &args), 0);
         assert!(unseen(&store).is_empty(), "listing them is looking");
+    }
+
+    /// One seat state for every seat, and whether a turn began in the period.
+    struct Scripted {
+        state: crate::place::State,
+        turned: bool,
+    }
+
+    const IDLE: Scripted = Scripted { state: crate::place::State::Idle, turned: false };
+
+    impl Seats for Scripted {
+        fn state(&self, _seat: &str) -> Option<crate::place::State> {
+            Some(self.state)
+        }
+        fn turn_began_since(&self, _store: &Store, _seat: &str, _since: i64) -> Option<bool> {
+            Some(self.turned)
+        }
+        fn pids(&self, _seat: &str) -> Option<Vec<u32>> {
+            Some(vec![101])
+        }
+        fn running(&self, _pids: &[u32]) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+
+    /// `p-001` landed on a finished list, its verification holding, its member
+    /// still bound to `cpd-1` and its verifier's pass still standing in `cpd-2`.
+    fn held_with_seats(name: &str) -> (util::Isolated, Store) {
+        let (env, store) = at_review(name);
+        on_list(&store, WorklistStatus::Done);
+        let mut t = row(&store);
+        let updated = t.updated.clone();
+        let mut p = Pass::opened(None, None);
+        p.state = State::Holds;
+        p.pane = Some("cpd-2".into());
+        verification::write(&mut t, &[p]);
+        t.updated = updated;
+        store.save_task(&t).unwrap();
+        store.set_claim("p-001", serde_json::json!({ "workspace": "cpd-1" }));
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "p-001" }));
+        crate::cycle::tests::ENDED.with(|e| e.borrow_mut().clear());
+        (env, store)
+    }
+
+    fn close(store: &Store, seats: &Scripted) -> Vec<String> {
+        let now = util::epoch_secs();
+        close_rows(store, seats, rows_due(store, now), now)
+    }
+
+    fn despawned() -> Vec<String> {
+        crate::cycle::tests::ENDED.with(|e| e.borrow_mut().drain(..).collect())
+    }
+
+    #[test]
+    fn an_idle_leftover_seat_is_ended_and_the_row_closed_after_the_window() {
+        let (_env, store) = held_with_seats("leftover");
+        let mut t = row(&store);
+        t.updated = util::iso_at(util::epoch_secs() - 3600);
+        store.save_task(&t).unwrap();
+        assert!(close(&store, &IDLE).is_empty());
+        assert!(despawned().is_empty(), "nothing is ended inside the window");
+
+        t.updated = util::iso_at(util::epoch_secs() - 3 * DAY);
+        store.save_task(&t).unwrap();
+        assert_eq!(close(&store, &IDLE), ["p-001"]);
+        assert_eq!(despawned(), ["cpd-1", "cpd-2"]);
+        let t = row(&store);
+        assert_eq!(t.status(), Status::Done);
+        assert!(t.body.contains("auto-close ended cpd-1 (member), cpd-2 (verifier), idle past 24h"), "{}", t.body);
+        assert!(!verification::passes(&t)[0].standing(), "the pass says its seat was ended");
+        assert!(!store.bindings().contains_key("cpd-1"));
+    }
+
+    #[test]
+    fn a_seat_in_use_keeps_the_row_open() {
+        let (_env, store) = held_with_seats("in-use");
+        let working = Scripted { state: crate::place::State::Working, turned: false };
+        assert!(close(&store, &working).is_empty(), "mid-turn");
+        let turned = Scripted { turned: true, ..IDLE };
+        assert!(close(&store, &turned).is_empty(), "a turn inside the period");
+        assert!(despawned().is_empty());
+        assert_eq!(row(&store).status(), Status::Review);
+        assert!(store.bindings().contains_key("cpd-1"));
+    }
+
+    /// The sentences are `ending`'s, filed on the row where no seat takes them.
+    #[test]
+    fn the_notice_that_the_rows_own_seat_is_left_running_owes_nothing() {
+        use crate::message::{About, Kind};
+        let (_env, store) = at_review("left-notice");
+        let notice = |text: &str| {
+            let mut m = Message::new(Party::wsp(), Kind::Note, text);
+            m.about = About::Task("p-001".into());
+            crate::message::raise(&store, &m).unwrap();
+        };
+        notice("p-001: verification holds at abc1234, and its agent (cpd-1) is left running: a turn began.");
+        notice("The verifier of p-001 in cpd-2 is left running: its seat governs x. `wsp despawn --pane cpd-2` is the hand version.");
+        assert_eq!(why(&store), Ok(()));
+        notice("p-002: verification holds at abc1234, and its agent (cpd-3) is left running: a turn began.");
+        assert!(why(&store).unwrap_err().contains("open about it"), "another row's seat is not this one's");
     }
 }

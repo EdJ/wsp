@@ -1321,7 +1321,7 @@ fn still_standing(store: &Store, seat: &str, row: &str, kind: &str) -> bool {
 
 /// A verifier's exit, ended through the pass's own ending so its end, spend,
 /// runs and work are written on it — the tree kept.
-fn verifier_ended(store: &Store, seats: &dyn Seats, seat: &str, row: &str) -> Result<(), String> {
+pub(crate) fn verifier_ended(store: &Store, seats: &dyn Seats, seat: &str, row: &str) -> Result<(), String> {
     crate::cycle::end_passes_keeping(store, seats, row, true, |p| p.pane.as_deref() == Some(seat));
     let ending = store
         .find_task(row)
