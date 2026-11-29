@@ -191,18 +191,45 @@ wsp-873 (a message machine in `wsp-machines`, applied by the local store) is dro
 
 ## Phases 2 to 5 under the hub
 
-They are not re-planned yet. What d5 to d8 change for each:
+Re-planned by wsp-998 on 2026-11-29, on d8 and the person's four answers of 2026-11-28 (wsp-975's decision d2, answering m-dn6o7sdfsxxh-p3035f50). The hub keeps the messages, the leases and the members, and stamps who sent and who answered each message. It hosts no agent, no build and no proposal logic (d5). What an agent may read or do is decided on its person's own wsp, where its seat runs. No row in pa2 to pa5 builds on an org domain, a seat token, a server's command path, mp2's scope or mp3's rights table.
 
-- **2. The mandate.** "Enforced by the server" splits in two. The hub can refuse only what it sees, the messages and legs an agent sends. What the agent may read and do (a private row, a tree, spawning, claiming) is enforced on its person's own wsp, where the agent seat runs. The mandate stays in the person's private workspace, so it never leaves their machine. mp3's rights table (groups, roles, stewards) is gone with the org, so pa2's rows that rest on it (wsp-649, the server checking every command and read of an agent, is one) are re-planned against the hub's users and shared workspaces.
-- **3. Filing and surfacing.** "Active" is what the person's own wsp sees, as in phase 1. The hub has no presence. Notes per workspace are kept on the person's wsp: private notes in the private workspace, and anything filed into a shared workspace syncs through the hub like any shared row.
-- **4. Quorum.** The hub hosts no agents and runs no builds (d5), so "the server runs a proposal" has to become either the proposer's wsp driving it as it drives a shared list, or a hub-side rule applied to answers. Either way the answers arrive only when each member's machine is up, which the deadline rule has to allow for.
-- **5. Org scale.** `@group`, org-wide proposals and "agents in several groups" need groups on the hub, which docs/multiplayer.md lists under "Later". Phase 5 waits for that design.
+**The person's four answers, and what each changes.**
+
+| | The answer | What it changes |
+|---|---|---|
+| Q1: how the mandate is enforced | wsp's refusals, plus a restricted harness profile for the agent seat (no file reads outside its own scratch). A separate unix user only if that proves leaky. | pa2. Every wsp verb of the agent seat passes one door on its person's wsp, which checks it against the mandate. A verb with no line in the door is refused (wsp-649). The seat is started under a profile that lets its harness read and write only its own scratch and run only `wsp` (wsp-1072). The hub refuses what it sees, messages and legs. The gate adds a case where the agent is asked to read the private row's file directly. |
+| Q2: who runs a proposal | The proposer's wsp, under a drive lease, as a shared list is driven. The hub hosts no logic. | pa4. The proposer's wsp holds the hub's lease on the proposal row. It sends one hub ask to each member's agent, reads each answer with the hub's stamp (`answered_by`, so a person's vote is told apart from their agent's), then tallies and settles once (wsp-892). A vote is the stamped answer to that ask, so no wsp can write a vote for someone else. While all the proposer's machines are off, the proposal waits. At its next turn it counts only the answers the hub stamped by the deadline. |
+| Q3: who sets a workspace's quorum rules | The shared workspace's creator. Hub admins override. | pa4. The hub did not record who added a workspace, so new rows have it record the creator and keep the workspace's rules, which only the creator or an admin may set (wsp-1075, wsp-hub-009). Every wsp's tally treats trunk, release and spend as people-only, whatever the rules say. |
+| Q4: `@group` | A shared workspace's members stand in for `@group` now. The org-level parts wait for groups on the hub. | pa5. `@<workspace>` reaches the other members' agents through a hub address, `workspace:<name>`, which the hub fans out as one thread (wsp-1076, wsp-hub-010). A workspace's message limit is the hub's, set like its rules (wsp-hub-011). Org-wide proposals (wsp-657, parked), `@org` and org notes are off the list until docs/multiplayer.md's "Later" brings groups to the hub. |
+
+**By phase.**
+
+- **2. The mandate** (pa2-mandate). The mandate and the share marks are records of the person's private workspace, so they never leave the machine (d7). Their guards and their store live on that wsp (wsp-654). The rule is one pure function in wsp-machines (wsp-647), called by the agent seat's door (wsp-649). Urgent is decided by the receiver's wsp when a message arrives, because the mandate is there. The sender hears of a downgrade once one of the receiver's machines is up (wsp-650). A correction is a message on the hub. It carries `corrects`, and the hub accepts it only from the corrected message's sender (wsp-1073, wsp-hub-006). `wsp agent said` reads the person's own wsp (wsp-651).
+- **3. Filing and surfacing** (pa3-filing). Notes stay local, in the person's private workspace, one set per shared workspace (wsp-882). `needs`, `decision`, the `filed` leg and the expiry outcome are on the hub's record of the message (wsp-1074, wsp-hub-007). The floor is in the hub's leg table: `agent:<p>` moving a message that names `<p>` as needed, or needs a decision, to `answered` or `filed` is refused `must_surface`. The agent can still queue it, or reply with a provisional tell (wsp-hub-008). The receiver's wsp queues a message on the floor at its own bound. At a deadline it re-sends a message once to the agent, and the hub's sweep expires it and records the outcome (wsp-884). "Active" is built from what the person's own wsp sees: a command run as the person, Needs you read, web-chrome's focus. The mandate's quiet hours apply on top (wsp-885).
+- **4. Quorum** (pa4-quorum). As in Q2 and Q3. A proposal is a row of a shared workspace and syncs like any shared row (wsp-889). The asks for a people-only kind carry pa3's floor, so the hub refuses an agent's final answer. The mandate's `may_agree` is checked on the voter's own wsp, which holds it (wsp-890, wsp-891).
+- **5. Several workspaces** (pa5-org-scale). As in Q4. Each person's wsp keeps their agent's workspaces apart: its door refuses a reply that quotes across workspaces, and delivery takes from each workspace in turn (wsp-658). Agent loops are stopped across a workspace thread (wsp-656). The gate measures fifty agents in five shared workspaces against a real hub (wsp-659).
+
+**The rows wsp-998 added.** Each change to the wire is a row of its own (R5), and each piece of hub work is a row in the hub's repository (jeesondk/wsp-hub, project wsp-hub). Each runs before the rows that use it.
+
+| Row | What | Where | Before |
+|---|---|---|---|
+| wsp-1072 | The agent seat's harness profile | crates/seats | wsp-652, wsp-653 |
+| wsp-1073 | `corrects` on `msg.send` and the message record (R5) | crates/hub-protocol | wsp-hub-006 |
+| wsp-hub-006 | The hub's correction guard | the hub's repository | wsp-651 |
+| wsp-1074 | `needs`, `decision`, the `filed` leg, the expiry outcome and `must_surface` on the wire (R5) | crates/hub-protocol | wsp-hub-007, wsp-884 |
+| wsp-hub-007 | The hub keeps them, lets the recipient file a message, and records the outcome | the hub's repository | wsp-hub-008, wsp-884 |
+| wsp-hub-008 | The floor in the leg table | the hub's repository | wsp-883 |
+| wsp-1075 | A shared workspace's creator and rules, and `hub.workspace.rules` (R5) | crates/store-contract, crates/hub-protocol | wsp-hub-009, wsp-892 |
+| wsp-hub-009 | The hub records the creator and keeps the rules, set by the creator or an admin | the hub's repository | wsp-891 |
+| wsp-1076 | `workspace:<name>` as an address, `thread`, and a workspace's message limit (R5) | crates/hub-protocol | wsp-hub-010 |
+| wsp-hub-010 | The hub fans a workspace message out to every other member's agent | the hub's repository | wsp-hub-011, wsp-655 |
+| wsp-hub-011 | The workspace's message limit on the hub | the hub's repository | wsp-656 |
 
 ## Open questions
 
 - [ ] Does `@Ed` always go to Ed's agent, or to Ed himself when he is online? Proposed answer (see Asynchronous by default): always to his agent, which hands it to Ed when he is active.
 - [ ] Should a personal agent remember across workspaces, or keep separate notes per workspace so nothing leaks between groups?
-- [ ] Who sets a group's quorum rules: its leads, or a quorum of its own?
+- [x] Who sets a group's quorum rules: its leads, or a quorum of its own? Answered by the person on 2026-11-28: the shared workspace's creator, and hub admins can override (see "Phases 2 to 5 under the hub").
 - [ ] Can an agent's vote be overruled after the fact by its person, and does that reopen the decision?
 - [ ] Which model runs personal agents, and whose budget pays for them: the person's private allowance or the group's?
 - [ ] Is Pi intercom worth bridging, so a local Pi session can reach a personal agent through it, or is `wsp tell` enough?
@@ -222,8 +249,10 @@ confirms before its first group.
 **Phase 1 was re-planned on 2026-11-28** (wsp-975, decision d8): "Phase 1 on the hub", above, is its plan, and the
 table of reuse and the assumptions below are updated to match. The row ids in the table of lists are the ones wsp-155
 filed, before they were renumbered; pa1-tell's are wsp-872 to wsp-881, compound-react-129 and the rows wsp-975 added.
-The rest of this section describes phases 2 to 5 as wsp-155 planned them, on the retired server design; "Phases 2 to
-5 under the hub" says what changes.
+**Phases 2 to 5 were re-planned on 2026-11-29** (wsp-998, on d8 and the person's answers of 2026-11-28): "Phases 2
+to 5 under the hub", above, is their plan and lists the rows it added. Where the rest of this section describes phases
+2 to 5 as wsp-155 planned them (the server's path in each list's shape, the mp3-commit hold, the table's row ids), it
+is history of the retired server design.
 
 Reviewed with the other two breakdowns by wsp-157 (2026-11-20): `pa1-tell`, `pa3-filing`, `pa4-quorum` and
 `pa5-org-scale` are planned at low priority, and each starts by itself once its `after` is complete. `pa2-mandate`
@@ -242,7 +271,8 @@ overviews say so. wsp-225, `pa2-mandate`'s first row, names wsp-192, `mp3-commit
 wsp-224. That edge is a record and the run does not act on it: a run does not hold a member on a row another list
 holds (src/after.rs). So `pa2-mandate` stays at init until `mp3-commit` has landed and the person plans it (wsp-157
 says so). `pa4-quorum` carries no wait of its own: it is after `pa3-filing`, which is after `pa2-mandate`, and so is
-covered through `pa2-mandate` by that same hold. The knowledge-layers lists rest on `pa1-tell`.
+covered through `pa2-mandate` by that same hold. The knowledge-layers lists rest on `pa1-tell`. Since wsp-998 no
+list waits on `mp3-commit`: its rights table is gone with the org, and `pa2-mandate` is planned after `pa-replan`.
 
 **Shape of each list.** A contract row first, in a group of its own (R5: docs/components.md, applied in
 docs/state-core.md section 6); then the pure rule in `wsp-machines`; then the server's path for it; then the CLI,
@@ -288,8 +318,8 @@ wsp-247, wsp-249, wsp-250).
 3. The agent's seat runs on its person's own wsp, under that machine's manager and its harness login, and speaks as
    `agent:<person>` over its person's hub login (d8).
 4. Notes are kept per workspace and are not used across groups (open question 2).
-5. A group's quorum rules are set by its leads, and `trunk`, `release` and `spend` can never be agent-settled (open
-   question 3).
+5. A shared workspace's quorum rules are set by its creator, and hub admins can override (the person's answer to open
+   question 3, 2026-11-28). `trunk`, `release` and `spend` can never be agent-settled.
 6. A vote withdrawn after settlement marks the decision contested and reopens it only by a new proposal (open
    question 4).
 7. Which kind and tier an agent runs on is a setting of its person's wsp. The rows add the setting and do not choose
