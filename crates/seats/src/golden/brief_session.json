@@ -1,0 +1,145 @@
+{
+  "binds": [],
+  "body": "## Overview\nWhat this row is for, in two lines.\nAnd the second of them.\n\n## Details\nHow else to read it.\n",
+  "brief": "the control plane",
+  "custodian": null,
+  "decisions": [
+    {
+      "date": "2026-08-16",
+      "text": "the store is the only writer"
+    }
+  ],
+  "handbook": [],
+  "here": [
+    {
+      "agent": true,
+      "cwd": "/home/ed/claude/wsp",
+      "near": true,
+      "needs_you": false,
+      "pane": "w2:p1",
+      "project": "wsp",
+      "relation": "same tree",
+      "since": null,
+      "state": "working",
+      "task": {
+        "after": [],
+        "caption": {
+          "from": "title",
+          "text": "somebody else's"
+        },
+        "created": "2026-08-25T10:00:00Z",
+        "id": "t-002",
+        "parent": null,
+        "priority": "normal",
+        "project": "wsp",
+        "refs": [],
+        "status": "doing",
+        "tags": [],
+        "title": "somebody else's",
+        "updated": "2026-08-25T10:00:00Z"
+      },
+      "title": "somebody else",
+      "workspace": "theirs"
+    }
+  ],
+  "mandate": "wsp",
+  "names": [],
+  "open": [
+    {
+      "after": [],
+      "caption": {
+        "from": "title",
+        "text": "somebody else's"
+      },
+      "created": "2026-08-25T10:00:00Z",
+      "id": "t-002",
+      "parent": null,
+      "priority": "normal",
+      "project": "wsp",
+      "refs": [],
+      "status": "doing",
+      "tags": [],
+      "title": "somebody else's",
+      "updated": "2026-08-25T10:00:00Z"
+    },
+    {
+      "after": [],
+      "caption": {
+        "from": "title",
+        "text": "next up"
+      },
+      "created": "2026-08-25T10:00:00Z",
+      "id": "t-003",
+      "parent": null,
+      "priority": "normal",
+      "project": "robustness",
+      "refs": [],
+      "status": "todo",
+      "tags": [],
+      "title": "next up",
+      "updated": "2026-08-25T10:00:00Z"
+    },
+    {
+      "after": [],
+      "caption": {
+        "from": "title",
+        "text": "and after that"
+      },
+      "created": "2026-08-25T10:00:00Z",
+      "id": "t-004",
+      "parent": null,
+      "priority": "normal",
+      "project": "wsp",
+      "refs": [],
+      "status": "todo",
+      "tags": [],
+      "title": "and after that",
+      "updated": "2026-08-25T10:00:00Z"
+    }
+  ],
+  "others": [
+    {
+      "agent": false,
+      "cwd": "/home/ed/music",
+      "near": false,
+      "needs_you": false,
+      "pane": "w9:p1",
+      "project": null,
+      "relation": "elsewhere",
+      "since": null,
+      "state": "",
+      "task": null,
+      "title": "zsh",
+      "workspace": "music"
+    }
+  ],
+  "pane": "w1:p1",
+  "path": [
+    "wsp"
+  ],
+  "project": "wsp",
+  "rules": "commit through your own index",
+  "seat": null,
+  "tags": [
+    "rust"
+  ],
+  "task": {
+    "after": [],
+    "caption": {
+      "from": "title",
+      "text": "the task in hand"
+    },
+    "created": "2026-08-25T10:00:00Z",
+    "id": "t-001",
+    "parent": null,
+    "priority": "normal",
+    "project": "wsp",
+    "refs": [],
+    "status": "doing",
+    "tags": [],
+    "title": "the task in hand",
+    "updated": "2026-08-25T10:00:00Z"
+  },
+  "tree": null,
+  "workspace": "w1"
+}

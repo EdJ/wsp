@@ -22,6 +22,8 @@ wsp-server = { path = "../server" }
 wsp-api = { path = "../api" }
 wsp-client = { path = "../client" }
 wsp-view = { path = "../view" }
+# The knowledge formats (wsp-660): the session brief cuts each scope's Layer 1 to its budget (cmd_brief, wsp-666).
+wsp-knowledge = { path = "../knowledge" }
 
 [dev-dependencies]
 # Engine's fixtures and recorders, and its `base::under_test` (wsp-544).
