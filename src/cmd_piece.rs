@@ -487,7 +487,7 @@ pub(crate) fn cmd_done(store: &Store, args: &Args, pane: Option<&str>) -> i32 {
 /// governor is told once, with the piece's id. **`submit` is refused**, naming `piece
 /// done`: the packet in a piece's brief ends with it, and the exit it reads is the whole
 /// row's, which is no piece's note (`wsp-954`). It is here and not in `cmd_task` because
-/// the words that read an account and the end line's clauses are above the engine.
+/// the end line's clauses and the governor's `ask` are above the engine.
 pub(crate) fn from_a_piece(store: &Store, args: &Args) -> Option<i32> {
     from_a_piece_in(store, args, crate::place::my_pane())
 }
@@ -509,7 +509,10 @@ fn from_a_piece_in(store: &Store, args: &Args, pane: Option<String>) -> Option<i
         );
         return Some(1);
     }
-    let account = match crate::cmd_agent::prose(args, 1) {
+    // The row verbs' own reader: past the row `--from FILE` is two positionals
+    // (`LITERAL_AFTER`), which reading the line would record as the account (`wsp-1029`).
+    let usage = format!("wsp {} <row> \"…\"   (or `--from FILE`, or `-` to read it from stdin)", args.cmd);
+    let account = match crate::cmd_task::prose_kept(args, &usage) {
         Ok(a) => a,
         Err(code) => return Some(code),
     };
@@ -929,28 +932,55 @@ mod tests {
         assert_eq!(record(&store.find_task("m-1").unwrap()).pieces[0].state, State::Running, "the piece is still open");
     }
 
-    /// `wsp-958`: `review` and `block` stop reading flags after the row, so `--from FILE`
-    /// is two words of the line and both are taken from a piece's seat.
+    /// `wsp-958`, `wsp-1029`: `review` and `block` stop reading flags after the row, so
+    /// `--from FILE` is two words of the line. Both are taken from a piece's seat, and
+    /// the file's or the stream's text is the note and the reason, not those words.
     #[test]
-    fn review_and_block_from_a_file_in_a_pieces_pane_leave_the_row_where_it_is() {
-        let (env, store) = scratch("from-file");
-        let overview = file(&env, "overview.md", "Do it.");
-        let add = |title: &str, batch: &str| run(&store, &parse(&["piece", "add", "m-1", title, "--batch", batch, "--overview", &overview, "--done-when", "d"]), None);
-        assert_eq!(add("one", "next"), 0);
-        assert_eq!(add("two", "1"), 0);
-        let cwd = env.home().display().to_string();
-        for (n, pane) in [(1, "cpd-1"), (2, "cpd-2")] {
-            crate::piece_seat::open(&store, "m-1", n).unwrap();
-            let stand = crate::piece_seat::Standing { room: None, cwd: Some(&cwd), kind: "claude", spawned: "" };
-            assert!(crate::piece_seat::attach(&store, "m-1", n, pane, &stand));
+    fn review_and_block_from_a_file_or_stdin_in_a_pieces_pane_record_its_text() {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn dup(fd: i32) -> i32;
+            fn dup2(from: i32, to: i32) -> i32;
+            fn close(fd: i32) -> i32;
         }
-        let prose = file(&env, "prose.md", "Did it. Nothing left.");
-        for (n, verb, pane, state) in [(1, "review", "cpd-1", State::Done), (2, "block", "cpd-2", State::Blocked)] {
-            let line = parse(&[verb, "m-1", "--from", &prose]);
-            assert_eq!(from_a_piece_in(&store, &line, Some(pane.into())), Some(0), "{verb}");
+        let text = "Did it.\nNothing left.";
+        for form in ["--from FILE", "--from=FILE", "--from -", "--from", "-"] {
+            let (env, store) = scratch("from-file");
+            let overview = file(&env, "overview.md", "Do it.");
+            let add = |title: &str, batch: &str| run(&store, &parse(&["piece", "add", "m-1", title, "--batch", batch, "--overview", &overview, "--done-when", "d"]), None);
+            assert_eq!(add("one", "next"), 0);
+            assert_eq!(add("two", "1"), 0);
+            let cwd = env.home().display().to_string();
+            for (n, pane) in [(1, "cpd-1"), (2, "cpd-2")] {
+                crate::piece_seat::open(&store, "m-1", n).unwrap();
+                let stand = crate::piece_seat::Standing { room: None, cwd: Some(&cwd), kind: "claude", spawned: "" };
+                assert!(crate::piece_seat::attach(&store, "m-1", n, pane, &stand));
+            }
+            let prose = file(&env, "prose.md", &format!("{text}\n"));
+            let words: Vec<String> = form.replace("FILE", &prose).split(' ').map(str::to_string).collect();
+            for (verb, pane) in [("review", "cpd-1"), ("block", "cpd-2")] {
+                let mut line = vec![verb, "m-1"];
+                line.extend(words.iter().map(String::as_str));
+                let line = parse(&line);
+                // The prose file stands on fd 0, for the forms that name the stream.
+                let stream = std::fs::File::open(&prose).unwrap();
+                let kept = unsafe { dup(0) };
+                assert!(unsafe { dup2(stream.as_raw_fd(), 0) } == 0);
+                let code = from_a_piece_in(&store, &line, Some(pane.into()));
+                unsafe {
+                    dup2(kept, 0);
+                    close(kept);
+                }
+                assert_eq!(code, Some(0), "{verb} {form}");
+            }
             let row = store.find_task("m-1").unwrap();
-            assert_eq!(record(&row).pieces[n - 1].state, state, "{verb}");
-            assert_eq!(row.status(), Status::Doing, "{verb} did not move the row");
+            let rec = record(&row);
+            assert_eq!(rec.pieces[0].state, State::Done, "{form}");
+            assert_eq!(rec.pieces[0].note.trim(), text, "{form}");
+            assert_eq!(rec.pieces[1].state, State::Blocked, "{form}");
+            let log = row.section("Log").unwrap();
+            assert!(log.contains("piece 2 blocked: Did it. Nothing left."), "{form}: {log}");
+            assert_eq!(row.status(), Status::Doing, "{form} did not move the row");
         }
     }
 
