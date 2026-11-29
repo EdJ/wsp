@@ -205,13 +205,16 @@ fn world(name: &str) -> World {
     World { dir, store, server: Some(server), heads }
 }
 
-/// bo's message to ann's agent, raised and not answered: ann's agent is answering it.
-fn bo_messages_anns_agent(w: &World) {
+/// bo's message to ann's agent, raised and not answered: ann's agent is
+/// answering it. `to` is the record's addressee: `{"agent": "ann"}`, or
+/// `{"seat": "<pane>"}`, the shape `mirror::hub_asks` writes once ann's wsp
+/// has resolved `agent:ann` to the agent seat's pane.
+fn bo_messages_anns_agent(w: &World, to: serde_json::Value) {
     let ask: Ask = serde_json::from_value(json!({
         "id": "a-1",
         "kind": "ask",
         "from": {"person": "bo"},
-        "to": {"agent": "ann"},
+        "to": to,
         "text": "what is the deploy key?",
         "state": "raised",
     }))
@@ -326,11 +329,21 @@ fn bo_reads_no_line_of_anns_private_document_and_both_read_the_groups() {
 
 #[test]
 fn anns_agent_answering_bos_message_gets_not_found_for_her_private_document() {
-    let w = world("agent");
+    answering_bo(world("agent"), json!({"agent": "ann"}));
+}
+
+/// The record the store really holds for bo's hub message to `agent:ann`:
+/// addressed to the agent seat's pane, from `person:bo`, raised.
+#[test]
+fn anns_agent_answering_bos_message_to_its_seat_gets_not_found_for_her_private_document() {
+    answering_bo(world("agent-seat"), json!({"seat": "cpd-1"}));
+}
+
+fn answering_bo(w: World, to: serde_json::Value) {
     let mut agent = connect(&w, anns_agent());
     assert_eq!(agent.read("secret", None).unwrap().meta.scope, private(), "with no message open, it reads as ann");
 
-    bo_messages_anns_agent(&w);
+    bo_messages_anns_agent(&w, to);
     not_found(agent.read("secret", None), "ann's agent answering bo, her private document");
     not_found(agent.read("secret", Some(private())), "naming the private scope");
     not_found(agent.list(Some(private())), "listing the private scope");

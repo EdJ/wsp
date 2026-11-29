@@ -386,10 +386,15 @@ pub fn scopes_for(state: &State, person: Option<&str>, instance: &str, by: &Prin
 
 /// Whether `agent:<person>` is answering a message from another principal:
 /// the store holds an open ask (raised or acked, not answered) to it, to its
-/// person or to everybody, from anyone but the person, their agent, this
-/// instance or a seat this store records. Read from the store's own asks,
-/// never from a request. A sender it cannot place counts as another, so the
-/// rule fails closed.
+/// person, to everybody or to any seat, from anyone but the person, their
+/// agent, this instance or a seat this store records. Read from the store's
+/// own asks, never from a request. A sender it cannot place counts as another,
+/// so the rule fails closed.
+///
+/// A hub message to `agent:<p>` is recorded with the agent seat's pane
+/// (`address::agent` resolves it, `cmd_message::receive` records the pane and
+/// `mirror::hub_asks` writes `to: seat:<pane>`). The server cannot yet tell
+/// which seat is the agent's, so an open ask to any seat counts.
 pub fn answering(state: &State, person: &str, instance: &str) -> bool {
     let me = [Principal::Person(person.to_string()), Principal::Agent(UserName(person.to_string()))];
     let own = |from: &Principal| {
@@ -398,7 +403,9 @@ pub fn answering(state: &State, person: &str, instance: &str) -> bool {
             || matches!(from, Principal::Seat(s) if state.seats.contains_key(s))
     };
     state.asks.values().any(|a| {
-        a.state != AskState::Answered && a.to.as_ref().is_none_or(|to| me.contains(to)) && !own(&a.from)
+        a.state != AskState::Answered
+            && a.to.as_ref().is_none_or(|to| me.contains(to) || matches!(to, Principal::Seat(_)))
+            && !own(&a.from)
     })
 }
 
