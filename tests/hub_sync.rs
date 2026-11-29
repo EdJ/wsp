@@ -1,6 +1,10 @@
 //! Spoke mode's sync worker as processes (wsp-464): a `wsp daemon` in a `--fake`
 //! sandbox whose home holds a login, and a real hub run as an external program
-//! (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`). Between them a tap
+//! (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`; `wsp check` runs a
+//! step with every `WSP_*` variable unset, so the row's check line names the
+//! hub itself, `WSP_HUB_BIN=<a wsp-hub with msg.leg> WSP_HUB_REQUIRED=1 cargo
+//! test --test hub_sync`, and case 3 needs a hub at wsp-hub 9da870b or later,
+//! which takes `agent:` addresses). Between them a tap
 //! that records every line both ways in the clear, so a frame is read as the
 //! wire carried it, and that lets the hub be stopped and started again behind
 //! one address.
