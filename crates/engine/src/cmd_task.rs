@@ -1896,7 +1896,7 @@ pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     }
     reasons.push(reason.to_string());
     match deliver_as(store, id, &format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons))) {
-        Told::Pending | Told::No => crate::repair::note_tell_pending(store, id),
+        Told::Pending | Told::No | Told::NoPane => crate::repair::note_tell_pending(store, id),
         Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
         Told::Yes | Told::Unsayable => {}
     }
@@ -1911,14 +1911,16 @@ pub fn deliver_notice(store: &Store, id: &str, text: &str) {
 /// Types `line` to the member's pane. `false` only when there was a pane and it
 /// did not get it; no pane is nothing owed.
 pub fn deliver(store: &Store, id: &str, line: &str) -> bool {
-    deliver_as(store, id, line) == Told::Yes
+    matches!(deliver_as(store, id, line), Told::Yes | Told::NoPane)
 }
 
 /// What typing a sentence to a member's pane came to (`wsp-469`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told {
-    /// The pane has the sentence, or there was no pane and nothing is owed.
+    /// The pane has the sentence.
     Yes,
+    /// There was no pane, so nothing was typed (`wsp-1053`).
+    NoPane,
     /// The backend did not finish in time and will be asked again under the
     /// same id: not a refusal, and the seat is not at fault.
     Pending,
@@ -1953,7 +1955,7 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool) -> Told {
     // Nothing to tell: a row nobody is holding has no pane, and saying so
     // would be noise on every reopen of finished work.
     if store.panes_for_task(id).is_empty() {
-        return Told::Yes;
+        return Told::NoPane;
     }
     // A reason built from a command's output (a rebase, a land, a check) carries
     // what `wsp tell` refuses (`wsp-846`).

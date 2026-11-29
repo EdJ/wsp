@@ -2344,6 +2344,11 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         if told == crate::cmd_task::Told::Unsayable {
             continue;
         }
+        // The seat went since this pass read it: the send-back stays owed to
+        // the next one (`wsp-1053`), and there is nothing to end.
+        if told == crate::cmd_task::Told::NoPane {
+            continue;
+        }
         if told == crate::cmd_task::Told::Yes {
             note_tell_delivered(store, &t.id, Some(through));
             stamp(store, &format!("{}: the send-back that did not reach {seat} was typed to it, now it reads idle", t.id));
@@ -6008,6 +6013,39 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
             let owed = undelivered_reason(&store.find_task("m-1").unwrap());
             assert_eq!(owed.as_deref(), Some("the second thing owed"), "written before the read: {written}");
         }
+    }
+
+    /// `wsp-1053`: a seat gone between the retry's read and its tell was typed
+    /// nothing, so the send-back stays owed and the next seat gets it.
+    #[test]
+    fn a_seat_gone_between_the_idle_retrys_read_and_its_tell_is_still_owed_the_send_back() {
+        /// Idle, and gone at the look the retry takes before it types.
+        struct Leaves<'a>(&'a Store);
+        impl Seats for Leaves<'_> {
+            fn state(&self, _seat: &str) -> Option<State> {
+                Some(State::Idle)
+            }
+            fn shells(&self, _seats: &[&str]) -> crate::waiting::Shells {
+                self.0.clear_binding("cpd-1");
+                Default::default()
+            }
+        }
+        let (_env, store) = in_flight("gonemidretry");
+        let mut t = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut t, "sent back: the thing owed").unwrap();
+        note_tell_pending(&store, "m-1");
+        let _ = (member_told(), ended());
+
+        retry_undelivered_tells(&store, &Leaves(&store));
+        assert!(member_told().is_empty());
+        assert!(ended().is_empty());
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap());
+        assert_eq!(owed.as_deref(), Some("the thing owed"));
+
+        store.set_binding("cpd-2", serde_json::json!({ "task_id": "m-1" }));
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-2", Some(State::Idle))]));
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1.contains("the thing owed"), "{told:?}");
     }
 
     /// `wsp-658`, fixed in `wsp-659`: compounding-695 and -671 sat idle at an
