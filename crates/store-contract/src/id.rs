@@ -166,6 +166,76 @@ impl<'de> Deserialize<'de> for WorkspaceId {
     }
 }
 
+/// The scope a knowledge document lives in (docs/knowledge-layers.md): a
+/// person's private one, a group's (a shared workspace), or the org's.
+///
+/// Its text form, which serde writes, is wsp-knowledge's `Scope`'s (wsp-660):
+/// `private`, `shared:<name>` or `org`. The first two are spelled as
+/// [`WorkspaceId`] spells them; `org` is no workspace, and [`WorkspaceId`] is
+/// not changed for it (docs/knowledge-layers.md, assumption 1). Any string is
+/// a group's name, as in [`SharedName`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KnowledgeScope {
+    /// A person's own scope (`private`). It names no person, as the private
+    /// workspace names none.
+    Private,
+    /// A group's scope, the shared workspace of that name (`shared:<name>`).
+    Shared(SharedName),
+    /// The org's scope (`org`).
+    Org,
+}
+
+impl std::fmt::Display for KnowledgeScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KnowledgeScope::Private => f.write_str("private"),
+            KnowledgeScope::Shared(n) => write!(f, "shared:{}", n.0),
+            KnowledgeScope::Org => f.write_str("org"),
+        }
+    }
+}
+
+impl std::str::FromStr for KnowledgeScope {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "private" => Ok(KnowledgeScope::Private),
+            "org" => Ok(KnowledgeScope::Org),
+            _ => match s.strip_prefix("shared:") {
+                Some(n) => Ok(KnowledgeScope::Shared(SharedName(n.to_string()))),
+                None => Err(format!("not a scope: `{s}` (`private`, `shared:<name>` or `org`)")),
+            },
+        }
+    }
+}
+
+impl Serialize for KnowledgeScope {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for KnowledgeScope {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let t = String::deserialize(d)?;
+        t.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A knowledge document's id, its front matter's `id` (wsp-660), unique in its
+/// scope. Any string is an id here, and the text form is the string itself.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocId(pub String);
+
+/// A knowledge document's version, its front matter's `version`: a whole
+/// number from 1 up, which only rises (wsp-660). Nothing here checks it.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct DocVersion(pub u64);
+
 /// A lease's name: `tick`, `barrier:<list>/<g>`, `sweep:<kind>`,
 /// `deliver:<seat>`, `claim:<row>`, `verify:<row>` (2.1). A claim is the lease
 /// `claim:<row>`.

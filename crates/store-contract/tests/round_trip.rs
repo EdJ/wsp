@@ -69,7 +69,7 @@ fn ed() -> Principal {
     Principal::Person("ed".into())
 }
 
-const COMMANDS: usize = 38;
+const COMMANDS: usize = 40;
 
 fn command(c: &Command) -> (usize, &'static str) {
     match c {
@@ -111,6 +111,8 @@ fn command(c: &Command) -> (usize, &'static str) {
         Command::AskExpire { .. } => (35, "ask.expire"),
         Command::MandateSet { .. } => (36, "mandate.set"),
         Command::ShareMark { .. } => (37, "share.mark"),
+        Command::KnowledgeRepoSet { .. } => (38, "knowledge.repo.set"),
+        Command::KnowledgeMoved { .. } => (39, "knowledge.moved"),
     }
 }
 
@@ -299,6 +301,14 @@ fn commands() -> Vec<Command> {
             subject: Subject::Row(row()),
             on: false,
         },
+        Command::KnowledgeRepoSet {
+            scope: KnowledgeScope::Shared(SharedName("acme".into())),
+            root: "/srv/knowledge/acme".into(),
+        },
+        Command::KnowledgeMoved {
+            scope: KnowledgeScope::Org,
+            head: "ab".repeat(20),
+        },
     ]
 }
 
@@ -342,7 +352,7 @@ fn every_command_round_trips_under_its_verb() {
     });
 }
 
-const EVENT_KINDS: usize = 69;
+const EVENT_KINDS: usize = 71;
 
 fn event_kind(k: &EventKind) -> (usize, &'static str) {
     use EventKind::*;
@@ -416,6 +426,8 @@ fn event_kind(k: &EventKind) -> (usize, &'static str) {
         MandateSet => (66, "mandate.set"),
         ShareMarked => (67, "share.marked"),
         MandateRefused => (68, "mandate.refused"),
+        KnowledgeRepoSet => (69, "knowledge.repo.set"),
+        KnowledgeMoved => (70, "knowledge.moved"),
     }
 }
 
@@ -492,6 +504,8 @@ fn every_event_kind_round_trips_under_its_name() {
         MandateSet,
         ShareMarked,
         MandateRefused,
+        KnowledgeRepoSet,
+        KnowledgeMoved,
     ];
     table(&kinds, EVENT_KINDS, event_kind, as_str);
     // A newer writer's kind reads as Unknown.
@@ -902,6 +916,14 @@ fn state() -> State {
             expires: At(2_000),
         },
     );
+    s.knowledge.insert(
+        KnowledgeScope::Org,
+        KnowledgeRepo {
+            scope: KnowledgeScope::Org,
+            root: "/srv/knowledge/org".into(),
+            head: Some("ab".repeat(20)),
+        },
+    );
     s
 }
 
@@ -1047,6 +1069,11 @@ fn the_whole_state_events_and_feed_round_trip() {
             workspace: SharedName("acme".into()),
             user: UserName("ann".into()),
         },
+        Subject::Doc {
+            scope: KnowledgeScope::Shared(SharedName("acme".into())),
+            id: DocId("deploys".into()),
+        },
+        Subject::KnowledgeRepo(KnowledgeScope::Private),
     ];
     for sub in &subjects {
         trip(sub);
@@ -1055,6 +1082,8 @@ fn the_whole_state_events_and_feed_round_trip() {
     assert_eq!(trip(&subjects[12]), json!({"credential": "t-1"}));
     assert_eq!(trip(&subjects[13]), json!({"workspace": "acme"}));
     assert_eq!(trip(&subjects[14]), json!({"member": {"workspace": "acme", "user": "ann"}}));
+    assert_eq!(trip(&subjects[15]), json!({"doc": {"scope": "shared:acme", "id": "deploys"}}));
+    assert_eq!(trip(&subjects[16]), json!({"knowledge_repo": "private"}));
     let e = Event {
         workspace: Default::default(),
         id: EventId(12),
@@ -1303,7 +1332,7 @@ fn a_split_state_absorbs_back_to_itself_and_each_piece_keeps_to_its_budget() {
     assert_eq!(State::default().split(10), vec![State::default()]);
     // An entity over the budget is a piece alone.
     assert!(big.clone().split(1).iter().all(|p| p.rows.len() + p.runs.len() + p.lists.len() + p.seats.len()
-        + p.claims.len() + p.orders.len() + p.asks.len() + p.machines.len() + p.leases.len() == 1));
+        + p.claims.len() + p.orders.len() + p.asks.len() + p.machines.len() + p.leases.len() + p.knowledge.len() == 1));
 }
 
 /// The hub's identity (wsp-158): both entities round-trip in their wire form,
@@ -1682,4 +1711,110 @@ fn an_ask_that_corrects_another_carries_it() {
     assert_eq!(trip(&ask)["corrects"], json!("m-1"));
     let plain = Ask { corrects: None, ..ask };
     assert!(trip(&plain).get("corrects").is_none(), "none is written without the field");
+}
+
+// ------------------------------------------------------------ knowledge (wsp-661)
+
+fn scopes() -> Vec<KnowledgeScope> {
+    let mut out = vec![KnowledgeScope::Private, KnowledgeScope::Org];
+    for name in ["acme", "", "a:b", "a/b", "%", "%2F", "a%25/b%2Fc", "shared:x", "ünï😀", "/"] {
+        out.push(KnowledgeScope::Shared(SharedName(name.into())));
+    }
+    out
+}
+
+/// A scope is `private`, `shared:<name>` or `org` by its text, on the wire as
+/// a bare string, as wsp-knowledge's `Scope` writes it (wsp-660).
+#[test]
+fn a_knowledge_scope_is_private_shared_or_org_by_its_text() {
+    assert_eq!(trip(&KnowledgeScope::Private), json!("private"));
+    assert_eq!(trip(&KnowledgeScope::Org), json!("org"));
+    assert_eq!(trip(&KnowledgeScope::Shared(SharedName("acme".into()))), json!("shared:acme"));
+    for s in scopes() {
+        assert_eq!(s.to_string().parse::<KnowledgeScope>(), Ok(s.clone()));
+        assert_eq!(trip(&s), json!(s.to_string()));
+    }
+    for bad in ["", "shared", "group:acme", "Org", "private:ed"] {
+        assert!(serde_json::from_value::<KnowledgeScope>(json!(bad)).is_err(), "{bad}");
+    }
+}
+
+/// A document's id is any string and its version a bare number, each its own
+/// text on the wire.
+#[test]
+fn doc_ids_and_versions_round_trip_bare() {
+    for text in ["", "deploys", "a/b", "doc:x/y", "ünï😀", "%2F"] {
+        assert_eq!(trip(&DocId(text.into())), json!(text));
+    }
+    assert_eq!(trip(&DocVersion(3)), json!(3));
+    assert_eq!(trip(&DocVersion::default()), json!(0));
+}
+
+/// `Subject::Doc`'s text form is total: every scope and id has one, it starts
+/// `doc:`, and it reads back to the same subject. A scope's `/` and `%` are
+/// escaped, so the first `/` ends the scope whatever the id holds.
+#[test]
+fn a_doc_subjects_text_form_is_total() {
+    let ids = ["", "deploys", "a/b", "/", "doc:x/y", "%2F", "ünï😀", "a b"];
+    for scope in scopes() {
+        for id in ids {
+            let id = DocId(id.into());
+            let text = Subject::doc_text(&scope, &id);
+            assert!(text.starts_with("doc:"), "{text}");
+            assert_eq!(
+                Subject::from_doc_text(&text),
+                Some(Subject::Doc { scope: scope.clone(), id: id.clone() }),
+                "{text}"
+            );
+        }
+    }
+    let acme = KnowledgeScope::Shared(SharedName("acme".into()));
+    assert_eq!(Subject::doc_text(&acme, &DocId("deploys".into())), "doc:shared:acme/deploys");
+    assert_eq!(Subject::doc_text(&KnowledgeScope::Org, &DocId("x".into())), "doc:org/x");
+    let odd = KnowledgeScope::Shared(SharedName("a/b%".into()));
+    assert_eq!(Subject::doc_text(&odd, &DocId("c/d".into())), "doc:shared:a%2Fb%25/c/d");
+    for bad in ["", "doc:", "doc:org", "row:wsp-1", "doc:group:x/y", "doc:shared:a%2/y", "doc:shared:%zz/y"] {
+        assert_eq!(Subject::from_doc_text(bad), None, "{bad}");
+    }
+}
+
+/// A scope's repo in its wire form: no `head` before the first move, and a
+/// frame without one decodes. A state without the map decodes to an empty one
+/// and writes none, so a state from before it keeps its bytes.
+#[test]
+fn a_knowledge_repo_round_trips_in_its_wire_form() {
+    let repo = KnowledgeRepo {
+        scope: KnowledgeScope::Shared(SharedName("acme".into())),
+        root: "/srv/knowledge/acme".into(),
+        head: None,
+    };
+    assert_eq!(trip(&repo), json!({"scope": "shared:acme", "root": "/srv/knowledge/acme"}));
+    let moved = KnowledgeRepo { head: Some("ab".repeat(20)), ..repo };
+    assert_eq!(
+        trip(&moved),
+        json!({"scope": "shared:acme", "root": "/srv/knowledge/acme", "head": "ab".repeat(20)})
+    );
+    let mut s = State::default();
+    assert!(trip(&s).get("knowledge").is_none());
+    s.knowledge.insert(moved.scope.clone(), moved.clone());
+    assert_eq!(trip(&s)["knowledge"], json!({"shared:acme": trip(&moved)}));
+    let old: State = serde_json::from_value(json!({})).unwrap();
+    assert!(old.knowledge.is_empty());
+}
+
+/// The two commands in their wire form: neither is fenced.
+#[test]
+fn the_knowledge_commands_round_trip_in_their_wire_form() {
+    let set = Command::KnowledgeRepoSet { scope: KnowledgeScope::Private, root: "/k".into() };
+    assert_eq!(
+        trip(&set),
+        json!({"verb": "knowledge.repo.set", "args": {"scope": "private", "root": "/k"}})
+    );
+    let moved = Command::KnowledgeMoved { scope: KnowledgeScope::Org, head: "c0ffee".into() };
+    assert_eq!(
+        trip(&moved),
+        json!({"verb": "knowledge.moved", "args": {"scope": "org", "head": "c0ffee"}})
+    );
+    assert!(!FENCED_VERBS.contains(&"knowledge.repo.set"));
+    assert!(!FENCED_VERBS.contains(&"knowledge.moved"));
 }

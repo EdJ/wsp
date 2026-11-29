@@ -61,7 +61,7 @@ impl State {
     /// snapshot are put back together. Runs are appended, so pieces taken in
     /// the order they were sent keep the runs' order.
     pub fn absorb(&mut self, other: State) {
-        let State { rows, lists, seats, claims, orders, asks, mut runs, machines, leases, users, credentials, workspaces, members } = other;
+        let State { rows, lists, seats, claims, orders, asks, mut runs, machines, leases, users, credentials, workspaces, members, knowledge } = other;
         self.rows.extend(rows);
         self.lists.extend(lists);
         self.seats.extend(seats);
@@ -75,6 +75,7 @@ impl State {
         self.credentials.extend(credentials);
         self.workspaces.extend(workspaces);
         self.members.extend(members);
+        self.knowledge.extend(knowledge);
     }
 
     /// The length of this state's JSON, counted without writing it out.
@@ -121,6 +122,7 @@ impl State {
         take!(credentials);
         take!(workspaces);
         take!(members);
+        take!(knowledge);
         pieces.push(cur);
         pieces
     }

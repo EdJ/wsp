@@ -57,6 +57,8 @@ pub fn subject(s: &Subject) -> String {
         Subject::Credential(t) => format!("token record {}", t.0),
         Subject::Workspace(w) => format!("shared workspace {}", w.0),
         Subject::Member { workspace, user } => format!("{}'s membership of {}", user.0, workspace.0),
+        Subject::Doc { scope, id } => format!("document {} in scope {scope}", id.0),
+        Subject::KnowledgeRepo(scope) => format!("the knowledge repo of scope {scope}"),
     }
 }
 

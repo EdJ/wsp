@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use wsp_api::*;
 use wsp_store_contract::{
-    AgentMandate, At, Block, Claim, Entity, EventKind, Fence, GroupId, LeaseName, ListState, MachineName,
+    AgentMandate, At, Block, Claim, Entity, EventKind, Fence, GroupId, KnowledgeScope, LeaseName, ListState, MachineName,
     ProjectId, ReleaseTo, Rev, RowState, SeatState, SharedName, Subject, Token, TokenId, Transport, UserName, Verdict,
 };
 
@@ -286,7 +286,7 @@ fn every_frame_type_round_trips() {
 
 /// Read verbs, then the contract's commands, then the unknown verb.
 const VERBS: usize = 18;
-const COMMANDS: usize = 38;
+const COMMANDS: usize = 40;
 const CALLS: usize = VERBS + COMMANDS + 1;
 
 fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
@@ -352,6 +352,8 @@ fn command_ordinal(c: &Command) -> (usize, &'static str) {
         Command::AskExpire { .. } => (35, "ask.expire"),
         Command::MandateSet { .. } => (36, "mandate.set"),
         Command::ShareMark { .. } => (37, "share.mark"),
+        Command::KnowledgeRepoSet { .. } => (38, "knowledge.repo.set"),
+        Command::KnowledgeMoved { .. } => (39, "knowledge.moved"),
     }
 }
 
@@ -573,6 +575,11 @@ fn requests() -> Vec<Frame> {
             subject: Subject::Row(row_id()),
             on: true,
         },
+        Command::KnowledgeRepoSet {
+            scope: KnowledgeScope::Shared(SharedName("acme".into())),
+            root: "/srv/knowledge/acme".into(),
+        },
+        Command::KnowledgeMoved { scope: KnowledgeScope::Org, head: "ab".repeat(20) },
     ];
     let mut out: Vec<Call> = vec![];
     out.extend(verbs.into_iter().map(Call::Verb));

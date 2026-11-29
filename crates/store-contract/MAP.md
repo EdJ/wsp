@@ -11,14 +11,14 @@ state core's types yet (wsp-046): the conformance suite (wsp-047) and `wsp-store
   unchanged; the modules below, re-exported at the root
 - `src/id.rs` — 2.1's keys and 2.2's values: `EventId` (monotonic), `IdempotencyKey`, `Token` (per lease name),
   `Rev`, `At` (Unix ms), the ids (`RowId`, `ListId`, `GroupId`, `SeatId`, `OrderId`, `AskId`, `MachineName`,
-  `LeaseName`, with `LeaseName::deliver(&SeatId)` naming `deliver:<seat>`, `ProjectId`, `RunKey`, and the hub's `UserName`, `TokenId` and `SharedName`: any string, text form the string itself; `WorkspaceId`, wsp-168), and `Principal` (person, seat, manager, executor, `wsp:<instance>`, and `agent:<person>`, wsp-872)
+  `LeaseName`, with `LeaseName::deliver(&SeatId)` naming `deliver:<seat>`, `ProjectId`, `RunKey`, and the hub's `UserName`, `TokenId` and `SharedName`: any string, text form the string itself; `WorkspaceId`, wsp-168; `KnowledgeScope`, `DocId` and `DocVersion`, wsp-661), and `Principal` (person, seat, manager, executor, `wsp:<instance>`, and `agent:<person>`, wsp-872)
 - `src/entity.rs` — 2.1's entities with section 3's states as enums: `Row`/`RowState` (3.3), `List`, `Group` and
   their shared `ListState` (3.4), `Seat`/`SeatState` (3.2), `Order`/`OrderState` (3.1), `Claim`, `Ask` (kind
   ask/note/flag/tell, with its two legs: `Deliver`, `Leg`, `answered_by`, `re`, wsp-872, and `corrects`, wsp-646), the agent's mandate (`AgentMandate`, `MayShare`, `ShareTopic`, `ProposalKind`, `Urgent`, `Sender`, `Quiet`, `QuietHours`, wsp-646, below), `Run`, `Machine`/`Transport`, `Lease`, and the hub's `User` and `Credential` with `IdentityState` (wsp-158); `State`, the whole domain as `snapshot()` returns it;
-  `Entity`, one of row, list, seat, claim, order, ask, machine, whole, as `mirror` puts it (wsp-070). `Row`,
+  `KnowledgeRepo` (wsp-661, below); `Entity`, one of row, list, seat, claim, order, ask, machine, whole, as `mirror` puts it (wsp-070). `Row`,
   `List`, `Group`, `Seat` and `Ask` carry `fields` (name → value), `Machine` its `facts`
 - `src/event.rs` — `Event` (2.1: id, at, principal, kind, subject, payload), `EventKind` (the kinds section 3's
-  machines write, by wire name: `seat.started`, `order.acknowledged`, ...), `Subject` (with `User` and `Credential`), the hub's four `hub.*` kinds, and `Draft` (an event
+  machines write, by wire name: `seat.started`, `order.acknowledged`, ...), `Subject` (with `User` and `Credential`, and `Doc` with its text form `doc:<scope>/<id>` and `KnowledgeRepo`, wsp-661), the hub's four `hub.*` kinds, and `Draft` (an event
   before the backend stamps its id and moment); `mirror.put` and `mirror.gone` (step 1's, below)
 - `src/command.rs` — `Command`, one variant per command verb of 4.2, tagged `verb` with `args` as 4.1's envelope
   carries them, `Mirror { put, gone }` (wire `mirror`, step 1's), and step 2's orders verbs (below); `Fence { lease, token }` (2.2) and `FENCED_VERBS`; `Applied` (the new events' ids); `Block`,
@@ -38,7 +38,7 @@ state core's types yet (wsp-046): the conformance suite (wsp-047) and `wsp-store
   `State` of every entity, with `fields`; frames from before the `fields` maps, and an `order.send` and `Order` from
   before `first` and `why`, decode; an `Ask` and an `ask.raise` from before the legs decode and keep their bytes;
   the agent's mandate in its pinned wire form, every `ShareTopic`, and an absent mandate reading as the empty one;
-  `Ask.corrects`; `LeaseName::deliver`'s spelling; a trivial `Store` and `Domain`
+  `Ask.corrects`; a `KnowledgeScope`'s text, `DocId`, `DocVersion`, `KnowledgeRepo` and the knowledge commands in their wire form, and `Subject::Doc`'s text form read back for every scope and id; `LeaseName::deliver`'s spelling; a trivial `Store` and `Domain`
 
 ## Contract
 
@@ -203,6 +203,32 @@ and the mandate's home on the person's wsp, wsp-647 the rule that reads it, wsp-
   bytes. Who may correct is the hub's guard (wsp-hub-006), not this record's. `ask.raise` does not carry it.
 - **Who refuses the commands today**: `TestDomain` (`invalid`, as its ask verbs) and the server's `mirror::Mirror`
   (`illegal`, state `mirrored`, subject the mandate's user or the marked record).
+
+## Knowledge: a scope's repo and a document as a subject (wsp-661)
+
+docs/knowledge-layers.md, phase 1 (`kl1-files`), as types only (R2); the knowledge domain decides the commands, and
+nothing in the root crate names them yet. Documents stay files in git (docs/state-core.md 2.5, option C: prose people
+write stays Markdown); the store holds only where a scope's repo is and which commit it is at.
+
+- **`KnowledgeScope`**: `Private` (`private`), `Shared(SharedName)` (`shared:<name>`, a group's) or `Org` (`org`), on
+  the wire as that string: wsp-knowledge's `Scope`'s text (wsp-660), which does not link the contract. `WorkspaceId`
+  is not changed for the org (docs/knowledge-layers.md, assumption 1), so this is a type of its own.
+- **`DocId`** (the front matter's `id`, any string) and **`DocVersion`** (its `version`, a bare `u64`; nothing here
+  checks it is 1 or more).
+- **`Subject::Doc { scope, id }`**: a document's event stream, where kl4 and kl5 write the knowledge log, in the
+  store's one event table and under its principals (state-core 2.1). No second log. Its text form is
+  `doc:<scope>/<id>` (`Subject::doc_text`, read back by `Subject::from_doc_text`), and it is total: in the scope a `%`
+  is written `%25` and a `/` `%2F`, so the first `/` ends the scope whatever a group's name or the id holds.
+- **`Subject::KnowledgeRepo(scope)`**: what the two commands and their events are about, a repo being keyed by its
+  scope. Not in the packet's list; a command needs a subject to be refused under, and no other subject names a scope.
+- **Entity**: `KnowledgeRepo { scope, root, head }`, `head` an `Option` (none before the first move). `State` holds
+  them as `knowledge`, by scope, written only when not empty, so a snapshot from before it keeps its bytes. Not in
+  `Entity`: the mirror puts none.
+- **Commands**: `knowledge.repo.set { scope, root }` and `knowledge.moved { scope, head }`, neither fenced. Events of
+  the same names, subject `KnowledgeRepo(scope)`: `knowledge.repo.set`'s payload the `KnowledgeRepo` as it is now,
+  `knowledge.moved`'s `{"head"}`.
+- **Who refuses them today**: `TestDomain` (`illegal`, state `""`) and the server's `mirror::Mirror` (`illegal`,
+  state `mirrored`), each naming `KnowledgeRepo(scope)`. Only the knowledge domain accepts them.
 
 ## What a backend and a domain must agree on (wsp-065)
 

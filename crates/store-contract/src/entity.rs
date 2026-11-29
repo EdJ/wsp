@@ -607,4 +607,21 @@ pub struct State {
     /// Each shared workspace's members: the users `hub.member.set` made so.
     #[serde(default)]
     pub members: BTreeMap<SharedName, BTreeSet<UserName>>,
+    /// Each scope's knowledge repo, by scope (wsp-661). Written only when not
+    /// empty, so a state from before it keeps its bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub knowledge: BTreeMap<KnowledgeScope, KnowledgeRepo>,
+}
+
+/// Where a scope's knowledge documents are, and the commit they are at
+/// (wsp-661). The documents themselves stay files in git (docs/state-core.md
+/// 2.5, option C): the store holds no document, only this.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeRepo {
+    pub scope: KnowledgeScope,
+    /// The repo of record: a checkout on the store's host, or a folder in one.
+    pub root: String,
+    /// The commit it is at, as `knowledge.moved` last said; none before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }

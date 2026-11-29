@@ -295,6 +295,16 @@ pub enum Command {
     /// wsp-654's. Not fenced.
     #[serde(rename = "share.mark")]
     ShareMark { subject: Subject, on: bool },
+    /// Say where a scope's knowledge repo is: `root`, a checkout on the
+    /// store's host (a folder in one is a valid root). The documents stay
+    /// files in git; the store holds where they are. Only the knowledge domain
+    /// decides it (wsp-661); not fenced.
+    #[serde(rename = "knowledge.repo.set")]
+    KnowledgeRepoSet { scope: KnowledgeScope, root: String },
+    /// Say a scope's knowledge repo is now at commit `head`. Only the
+    /// knowledge domain decides it (wsp-661); not fenced.
+    #[serde(rename = "knowledge.moved")]
+    KnowledgeMoved { scope: KnowledgeScope, head: String },
     /// Step 1's projection (the module docs): each of `put` is now this, and
     /// each of `gone` is no more. Not fenced; only the mirror domain decides it.
     #[serde(rename = "mirror")]

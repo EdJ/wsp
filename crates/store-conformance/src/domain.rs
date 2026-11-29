@@ -353,6 +353,13 @@ impl Domain for TestDomain {
                     verb: verb(cmd),
                 });
             }
+            Command::KnowledgeRepoSet { scope, .. } | Command::KnowledgeMoved { scope, .. } => {
+                return Err(Refusal::Illegal {
+                    subject: Subject::KnowledgeRepo(scope.clone()),
+                    state: String::new(),
+                    verb: verb(cmd),
+                });
+            }
             Command::ListGo { .. }
             | Command::ListHold { .. }
             | Command::ListRelease { .. }
@@ -565,6 +572,28 @@ mod tests {
                     verb: verb(cmd)
                 })
             );
+        }
+    }
+
+    /// The knowledge repo's two verbs (wsp-661) are refused `illegal`, naming
+    /// the scope's repo: only the knowledge domain decides them.
+    #[test]
+    fn the_knowledge_verbs_are_refused_as_illegal() {
+        let ed = Principal::Person("ed".into());
+        for scope in [KnowledgeScope::Private, KnowledgeScope::Shared(SharedName("acme".into())), KnowledgeScope::Org] {
+            for (cmd, word) in [
+                (Command::KnowledgeRepoSet { scope: scope.clone(), root: "/srv/knowledge".into() }, "knowledge.repo.set"),
+                (Command::KnowledgeMoved { scope: scope.clone(), head: "ab".repeat(20) }, "knowledge.moved"),
+            ] {
+                assert_eq!(
+                    TestDomain.decide(&State::default(), &cmd, &ed),
+                    Err(Refusal::Illegal {
+                        subject: Subject::KnowledgeRepo(scope.clone()),
+                        state: "".into(),
+                        verb: word.into()
+                    })
+                );
+            }
         }
     }
 
