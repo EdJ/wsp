@@ -14,7 +14,10 @@ shared-work add-on interface (`addon`), which the add-on fills (it is in `wsp-sp
 is never named here), `room` (cycle and waits use `room::Gate`), `watch_levels`, `sent`, `claims`, `prose`, `disk`.
 `agent_mandate` (wsp-654) keeps the person's agent mandate and share marks in the state file `agent_mandate.json`
 (never synced), writes only what `wsp_machines::mandate::decide` drafts, and records each accepted `mandate.set` and
-`share.marked` with its principal and time (`said`).
+`share.marked` with its principal and time (`said`). `agent_gate` (wsp-649) is the agent seat's door: the root calls `door` once
+before dispatch, and a call that `speaks_as` the agent seat is checked against the person's mandate by
+`wsp_machines::mandate::{may_do, may_read}` through its verb table (`LINES`; a verb with no line is refused), each
+refusal recorded as `mandate.refused` in `agent_mandate.json`; `cmd_task`'s list filter reads its lens (`listable`).
 
 ## Does not hold
 

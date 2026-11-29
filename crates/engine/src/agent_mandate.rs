@@ -14,7 +14,9 @@
 //! Each accepted command is recorded as the event the guard drafted, stamped
 //! with its principal and time, so the person can read what was set and by
 //! whom ([`said`]: `mandate.set`, `share.marked`), which `wsp agent said`
-//! (wsp-651) lists. A refusal writes nothing.
+//! (wsp-651) lists. A refusal of these commands writes nothing. What the agent
+//! seat's door refuses (wsp-649, `agent_gate`) is recorded beside them as
+//! `mandate.refused` ([`refused`]), so the person reads what their agent tried.
 //!
 //! The file: `{"mandates": {<user>: AgentMandate}, "marks": [Subject],
 //! "said": [Event]}`. A wsp has one person, so `mandates` holds one entry in
@@ -53,8 +55,8 @@ pub fn is_marked(store: &Store, subject: &Subject) -> bool {
     marked(store).contains(subject)
 }
 
-/// Every accepted `mandate.set` and `share.mark`, oldest first, each with who
-/// issued it and when.
+/// Every accepted `mandate.set` and `share.mark`, and every `mandate.refused`
+/// the agent seat's door wrote, oldest first, each with who issued it and when.
 pub fn said(store: &Store) -> Vec<Event> {
     said_in(&store.read_json_shared(FILE))
 }
@@ -125,6 +127,36 @@ pub fn apply_at(store: &Store, user: &UserName, by: &Principal, cmd: &Command, a
         write_atomic(&store.state_file(FILE), &text)
             .map_err(|e| Refusal::Invalid { reason: format!("{FILE} could not be written: {e}") })?;
         Ok(written)
+    })
+}
+
+/// Record that `agent:<user>` was refused `verb` with `why` by its door
+/// (wsp-649): `mandate.refused`, subject `user:<user>`, payload `{"verb",
+/// "why"}`, stamped `agent:<user>` and now, after the events in [`said`].
+pub fn refused(store: &Store, user: &UserName, verb: &str, why: &str) -> Result<Event, String> {
+    refused_at(store, user, verb, why, now())
+}
+
+/// [`refused`] at a stated moment.
+pub fn refused_at(store: &Store, user: &UserName, verb: &str, why: &str, at: At) -> Result<Event, String> {
+    store.locked(|| {
+        let mut file = match (*store.read_json_shared(FILE)).clone() {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        let mut said = said_in(&Value::Object(file.clone()));
+        let draft = Draft {
+            kind: EventKind::MandateRefused,
+            subject: Subject::User(user.clone()),
+            workspace: WorkspaceId::Private,
+            payload: json!({ "verb": verb, "why": why }),
+        };
+        let e = stamp(draft, EventId(said.len() as u64 + 1), at, &Principal::Agent(user.clone()));
+        said.push(e.clone());
+        file.insert("said".into(), serde_json::to_value(&said).unwrap_or_else(|_| json!([])));
+        let text = serde_json::to_string_pretty(&Value::Object(file)).unwrap_or_default();
+        write_atomic(&store.state_file(FILE), &text).map_err(|e| format!("{FILE} could not be written: {e}"))?;
+        Ok(e)
     })
 }
 

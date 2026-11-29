@@ -310,6 +310,8 @@ fn keep(tasks: Vec<Task>, args: &Args, index: &Index, scope: Option<String>) -> 
 
     let mut out: Vec<Task> = tasks
         .into_iter()
+        // The agent seat's lens (wsp-649): a row its mandate does not let it read is left out.
+        .filter(crate::agent_gate::listable)
         .filter(|t| match &want_status {
             Some(s) => t.status() == *s,
             None => show_all || t.status().is_open(),
@@ -4297,7 +4299,8 @@ const LS_READ: std::time::Duration = std::time::Duration::from_secs(2);
 /// reading does not tell of the rows the heads do.
 fn ls_all_api(store: &Store, args: &Args) -> Option<String> {
     let filtered = ["project", "status", "tag"].iter().any(|k| args.has(k));
-    if !args.has("all") || filtered || std::env::var("WSP_READ").is_ok_and(|v| v.trim() == "files") {
+    // The agent seat's lens (wsp-649) is applied to the files' rows, never the daemon's.
+    if !args.has("all") || filtered || crate::agent_gate::lensed() || std::env::var("WSP_READ").is_ok_and(|v| v.trim() == "files") {
         return None;
     }
     if !store.state.join(wsp_api::LISTEN_FILE).exists() {
