@@ -3447,6 +3447,8 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     let mut started: Option<String> = None;
     let mut told = false;
     let mut ordered = false;
+    // The sent-back reasons the work order carries, recorded once it is taken.
+    let mut back = String::new();
     if args.has("agent") || governing.is_some() {
         let name = subject.clone();
         let how = agent_commands::of(&kind);
@@ -3489,11 +3491,11 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
             }
             (Some(t), _) if packet_start => Some(match leg_name.as_deref() {
                 Some(l) => crate::packet::leg_order(t, l, leg_last),
-                None => format!(
-                    "{}{}",
-                    crate::packet::order_in(store, t, crate::cmd_checkout::Flow::of_task(store, t)),
-                    sent_back_note(store, t)
-                ) + &crate::duplicate::moved_note(store, t, cwd.as_deref()),
+                None => {
+                    back = sent_back_note(store, t);
+                    format!("{}{back}", crate::packet::order_in(store, t, crate::cmd_checkout::Flow::of_task(store, t)))
+                        + &crate::duplicate::moved_note(store, t, cwd.as_deref())
+                }
             }),
             (Some(t), _) if piece_rec.is_some() => Some(crate::piece_seat::order_line(
                 t,
@@ -3506,12 +3508,14 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
                 route(how, laid) == Route::Fetch,
                 leg_last,
             )),
-            (Some(t), _) => Some(format!(
-                "{}{}{}",
-                handover(t, Handover::Spawned, route(how, laid)),
-                inherited(t, cwd.as_deref()),
-                sent_back_note(store, t)
-            ) + &crate::duplicate::moved_note(store, t, cwd.as_deref())),
+            (Some(t), _) => {
+                back = sent_back_note(store, t);
+                Some(format!(
+                    "{}{}{back}",
+                    handover(t, Handover::Spawned, route(how, laid)),
+                    inherited(t, cwd.as_deref()),
+                ) + &crate::duplicate::moved_note(store, t, cwd.as_deref()))
+            }
             (None, Some(p)) => Some(handover(p, Handover::of_seat(p), route(how, laid))),
             (None, None) => None,
         };
@@ -3724,6 +3728,10 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
                     .map(|r| (r.seat.as_str(), r.session.as_str(), r.agent.kind.as_str())),
             );
         }
+    }
+
+    if let Some(t) = work.task.as_deref().filter(|_| told && !back.is_empty()) {
+        crate::cycle::sent_back_order_taken(store, t, &back);
     }
 
     if args.json() {
@@ -11871,30 +11879,11 @@ mod tests {
 
     // ---- wsp-041: under the manager, a rotation is the manager's seat -------
 
-    /// **`wsp-041`: both rotations open the successor through the Host `wsp
-    /// spawn` does.** `wsp-036` moved a governor reseat onto [`spawn_backend`];
-    /// `rotate` and the run's rotation still named [`backend`], so under
-    /// `WSP_HOST=manager` a rotated governor's successor started on the
-    /// in-process host, out of the manager's journal and out of `wip`. Here a
-    /// governor is seated through a loopback manager (`wsp spawn --govern`),
-    /// the run's rotation replaces it, and then the verb, run from that
-    /// successor's own seat, replaces the successor: each successor is the
-    /// manager's `seat.spawn`, run by it, and read by `wip`'s census. Modelled
-    /// on repair's
-    /// `a_governor_reseat_under_the_manager_is_its_seat_spawn_and_reads_in_wips_census`,
-    /// whose fake compound-sup it runs.
-    #[test]
-    fn a_rotated_governors_successor_under_the_manager_is_its_seat_spawn_and_reads_in_wips_census() {
-        use crate::repair::tests::{Inproc, FAKE_SUP};
-        let env = util::isolated("rotate-mgr");
-        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
-        std::env::remove_var("WSP_BACKEND_PANE_ID");
-        std::env::remove_var("WSP_SEAT_ID");
-        let store = Store::at(env.home(), env.state());
-        store.ensure_dirs().unwrap();
-        let _inproc = Inproc;
-        rooted(&store, "p");
-
+    /// Runs `run` against a loopback `wsp-manager` over a fake `compound-sup`
+    /// (nothing starts claude), with Claude Code's hook played for every seat.
+    /// The caller stops the manager it gets back.
+    fn on_a_fake_manager<T>(env: &util::Isolated, store: &Store, run: impl FnOnce(&wsp_manager::Manager) -> T) -> (T, wsp_manager::Manager) {
+        use crate::repair::tests::FAKE_SUP;
         let exec = env.path("x");
         std::fs::create_dir_all(&exec).unwrap();
         let sup = env.path("sup");
@@ -11913,20 +11902,14 @@ mod tests {
         crate::manager::write_record(&store.state, &local, token.trim()).unwrap();
         std::env::set_var(wsp_wire::host_tcp::ENV, "manager");
 
-        let ended = std::cell::RefCell::new(Vec::<String>::new());
-        let end = |scope: &str| -> Result<(), String> {
-            ended.borrow_mut().push(scope.to_string());
-            Ok(())
-        };
-        let pane = || store.governors()["p"]["pane"].as_str().unwrap_or_default().to_string();
         // Claude Code's hook, played, as repair's test plays it: every seat
         // with an agent on its record has its turn posted to the manager at
         // the epoch the manager started it under, once per epoch.
         let done = std::sync::atomic::AtomicBool::new(false);
         let dial = wsp_host::hooks::Dial::Manager { addr: m.addrs()[0], token_file: exec.join(wsp_manager::TOKEN_FILE) };
-        let (first, behalf, own) = std::thread::scope(|s| {
+        let seats = store.state.join(crate::place_compound::SEATS);
+        let out = std::thread::scope(|s| {
             s.spawn(|| {
-                let seats = store.state.join(crate::place_compound::SEATS);
                 let mut posted = std::collections::BTreeSet::new();
                 while !done.load(std::sync::atomic::Ordering::SeqCst) {
                     for dir in std::fs::read_dir(&seats).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -11943,29 +11926,98 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
             });
-            let run = || {
-                // The governor the rotations replace, seated through the manager.
-                let code = spawn(&store, &Args::synth("spawn", &[], &[("project", "p"), ("govern", "true")]));
-                let first = (code, pane());
-                if code != 0 || first.1.is_empty() {
-                    return (first, (1, String::new()), (1, String::new()));
-                }
-                // The run's rotation, at a barrier: the predecessor off the record.
-                let code = rotate_on_behalf_ending(&store, "p", &end);
-                let behalf = (code, pane());
-                if code != 0 {
-                    return (first, behalf, (1, String::new()));
-                }
-                // The verb, from the seat it hands over.
-                std::env::set_var("WSP_SEAT_ID", &behalf.1);
-                let code = rotate_ending(&store, &Args::synth("govern", &["p"], &[("rotate", "true")]), &end);
-                std::env::remove_var("WSP_SEAT_ID");
-                (first, behalf, (code, pane()))
-            };
-            let out = run();
+            let out = run(&m);
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             out
         });
+        (out, m)
+    }
+
+    /// `wsp-1041`: the seat that takes a sent-back row's order records its
+    /// reasons as delivered, so the idle retry does not type them again.
+    #[test]
+    fn a_spawn_records_the_sent_back_reasons_its_order_carried() {
+        use crate::repair::tests::Inproc;
+        let env = util::isolated("spawn-owed");
+        for k in ["WSP_BACKEND_WORKSPACE_ID", "WSP_BACKEND_PANE_ID", "WSP_SEAT_ID"] {
+            std::env::remove_var(k);
+        }
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let _inproc = Inproc;
+        rooted(&store, "p");
+        let mut t = Task::new("p-1", "p-1");
+        t.project = Some("p".into());
+        t.set_status(crate::model::Status::Doing);
+        t.log("sent back: the first thing owed");
+        store.save_task(&t).unwrap();
+        crate::repair::note_tell_pending(&store, "p-1");
+        let owed = || crate::repair::undelivered_reason(&store.find_task("p-1").unwrap());
+        assert!(owed().is_some());
+
+        let (code, m) = on_a_fake_manager(&env, &store, |_| {
+            spawn(&store, &Args::synth("spawn", &["p-1"], &[("agent", "true"), ("no-tree", "true")]))
+        });
+        let log = store.find_task("p-1").unwrap().section("Log").unwrap_or_default();
+        assert_eq!(code, 0, "{log}");
+        assert!(owed().is_none(), "{log}");
+        let place = crate::place_compound::Compound::chosen(env!("CARGO_PKG_VERSION")).unwrap();
+        for r in m.seats() {
+            let _ = crate::place::Place::stop(&place, &crate::place::Seat::new(&r.seat.0));
+        }
+        m.stop();
+    }
+
+    /// **`wsp-041`: both rotations open the successor through the Host `wsp
+    /// spawn` does.** `wsp-036` moved a governor reseat onto [`spawn_backend`];
+    /// `rotate` and the run's rotation still named [`backend`], so under
+    /// `WSP_HOST=manager` a rotated governor's successor started on the
+    /// in-process host, out of the manager's journal and out of `wip`. Here a
+    /// governor is seated through a loopback manager (`wsp spawn --govern`),
+    /// the run's rotation replaces it, and then the verb, run from that
+    /// successor's own seat, replaces the successor: each successor is the
+    /// manager's `seat.spawn`, run by it, and read by `wip`'s census. Modelled
+    /// on repair's
+    /// `a_governor_reseat_under_the_manager_is_its_seat_spawn_and_reads_in_wips_census`,
+    /// whose fake compound-sup it runs.
+    #[test]
+    fn a_rotated_governors_successor_under_the_manager_is_its_seat_spawn_and_reads_in_wips_census() {
+        use crate::repair::tests::Inproc;
+        let env = util::isolated("rotate-mgr");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_SEAT_ID");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let _inproc = Inproc;
+        rooted(&store, "p");
+
+        let ended = std::cell::RefCell::new(Vec::<String>::new());
+        let end = |scope: &str| -> Result<(), String> {
+            ended.borrow_mut().push(scope.to_string());
+            Ok(())
+        };
+        let pane = || store.governors()["p"]["pane"].as_str().unwrap_or_default().to_string();
+        let ((first, behalf, own), m) = on_a_fake_manager(&env, &store, |_| {
+            // The governor the rotations replace, seated through the manager.
+            let code = spawn(&store, &Args::synth("spawn", &[], &[("project", "p"), ("govern", "true")]));
+            let first = (code, pane());
+            if code != 0 || first.1.is_empty() {
+                return (first, (1, String::new()), (1, String::new()));
+            }
+            // The run's rotation, at a barrier: the predecessor off the record.
+            let code = rotate_on_behalf_ending(&store, "p", &end);
+            let behalf = (code, pane());
+            if code != 0 {
+                return (first, behalf, (1, String::new()));
+            }
+            // The verb, from the seat it hands over.
+            std::env::set_var("WSP_SEAT_ID", &behalf.1);
+            let code = rotate_ending(&store, &Args::synth("govern", &["p"], &[("rotate", "true")]), &end);
+            std::env::remove_var("WSP_SEAT_ID");
+            (first, behalf, (code, pane()))
+        });
+        let exec = env.path("x");
         let said = || {
             let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default();
             format!("handover.log:\n{}\nmanager.log:\n{}", read(store.handover_log()), read(m.log_path()))

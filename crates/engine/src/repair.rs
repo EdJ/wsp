@@ -5543,6 +5543,80 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert!(member_told().iter().all(|(_, t)| !t.contains("sent m-1 back")), "delivered once, not every tick");
     }
 
+    /// `wsp-1041`: a row sent back twice while no seat held it. The seat that
+    /// then starts is told both, the earlier one first.
+    #[test]
+    fn the_first_order_carries_every_send_back_no_seat_was_typed() {
+        let (_env, store) = scratch("firstorderowed");
+        member(&store, "m-1", Status::Review);
+        for reason in ["the first thing owed", "the second thing owed"] {
+            let args = crate::base::args::Args::synth("reopen", &["m-1", reason], &[("no-seat", "true")]);
+            assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        }
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        let first = said.find("the first thing owed").unwrap_or_else(|| panic!("{said}"));
+        assert!(first < said.find("the second thing owed").unwrap(), "{said}");
+
+        // The seat takes that order, and its first idle tick types nothing.
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        let _ = member_told();
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty());
+        assert!(undelivered_reason(&store.find_task("m-1").unwrap()).is_none());
+    }
+
+    /// `wsp-1041`: an order composed before a newer send-back records nothing,
+    /// so what is owed is still typed.
+    #[test]
+    fn an_order_older_than_the_newest_send_back_is_not_recorded_as_delivering() {
+        let (_env, store) = scratch("staleorder");
+        member(&store, "m-1", Status::Review);
+        let reopen = |reason: &str| {
+            let args = crate::base::args::Args::synth("reopen", &["m-1", reason], &[("no-seat", "true")]);
+            assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        };
+        reopen("the first thing owed");
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        reopen("the second thing owed");
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        let owed = undelivered_reason(&store.find_task("m-1").unwrap()).expect("still owed");
+        assert!(owed.find("the first thing owed").unwrap() < owed.find("the second thing owed").unwrap(), "{owed}");
+    }
+
+    /// `wsp-1041`: a newer send-back that goes to no pane, here to a rework leg,
+    /// is owed after the older one the pane refused, not overtaken by it.
+    #[test]
+    fn a_send_back_a_rework_leg_carries_is_typed_after_the_older_one_still_owed() {
+        let (_env, store) = scratch("reworkowed");
+        member(&store, "m-1", Status::Doing);
+        let send_back = |text: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", None, text, None);
+            store.save_task(&t).unwrap();
+            crate::verification::deliver_unless_reworked(&store, "m-1", text);
+        };
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": "m-1" }));
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(true));
+        send_back("the first thing owed");
+        crate::cycle::tests::TELL_REFUSED.with(|r| r.set(false));
+        let mut t = store.find_task("m-1").unwrap();
+        let old = [crate::legs::Leg { state: crate::legs::State::Done, ..crate::legs::Leg::pending("build", "x") }];
+        crate::legs::write(&mut t, &old);
+        store.save_task(&t).unwrap();
+        let _ = member_told();
+        send_back("the second thing owed");
+        assert!(crate::legs::rework_open(&crate::legs::legs(&store.find_task("m-1").unwrap())));
+        assert!(member_told().is_empty(), "the leg carries it");
+
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        let told = member_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.find("the first thing owed").unwrap() < told[0].1.find("the second thing owed").unwrap(), "{told:?}");
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty(), "once");
+    }
+
     /// `wsp-658`, fixed in `wsp-659`: compounding-695 and -671 sat idle at an
     /// empty prompt for 5-10 minutes after a rebase send-back, the run reading
     /// them idle and `wsp tell` refusing them as unable to vouch for a prompt;

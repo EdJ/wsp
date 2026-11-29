@@ -1316,11 +1316,15 @@ pub fn owed(text: &str, checked: &[crate::did::Checked]) -> String {
 }
 
 /// A blocking verdict's reason, told to the member's pane unless a rework leg
-/// carries it.
+/// carries it. The leg carries only this one: where an older reason is still
+/// owed, this one is owed after it, so the two are typed in order (`wsp-1041`).
 pub fn deliver_unless_reworked(store: &Store, member: &str, text: &str) {
-    let reworked = store.find_task(member).is_some_and(|t| crate::legs::rework_open(&crate::legs::legs(&t)));
+    let t = store.find_task(member);
+    let reworked = t.as_ref().is_some_and(|t| crate::legs::rework_open(&crate::legs::legs(t)));
     if !reworked {
         crate::cmd_task::deliver_reason(store, member, text.trim());
+    } else if t.is_some_and(|t| !crate::repair::undelivered_before_newest(&t).is_empty()) {
+        crate::repair::note_tell_pending(store, member);
     }
     tell_if_capped(store, member, text);
 }

@@ -4299,6 +4299,7 @@ pub fn verdict_head(text: &str) -> String {
 ///
 /// The newest `sent back:` with no `review:` below it, and not "the newest log
 /// line", because the claim that seats the agent writes its own line first.
+/// Earlier reasons no seat was typed go ahead of it, oldest first (`wsp-1041`).
 /// `None` for a row that was not sent back, or has gone back to review since.
 /// One ASCII line, as every work order is.
 pub fn sent_back_order(t: &Task) -> Option<String> {
@@ -4318,8 +4319,10 @@ pub fn sent_back_order(t: &Task) -> Option<String> {
     if heads[back + 1..].iter().any(|h| h.starts_with("review:") || *h == "→ review") {
         return None;
     }
-    let reason = heads[back].trim_start_matches(SENT_BACK).trim();
-    if reason.starts_with(ANSWERED_BY) {
+    let mut reasons = crate::repair::undelivered_before_newest(t);
+    reasons.push(heads[back].trim_start_matches(SENT_BACK).trim().to_string());
+    let reason = crate::repair::in_order(&reasons);
+    if reasons.iter().all(|r| r.starts_with(ANSWERED_BY)) {
         // Not a verdict: the member asked, and was answered (`wsp-635`).
         return Some(ascii_line(&format!(
             " {id} was blocked on a question and the run reopened it, so it is yours to carry on: {reason}. \
@@ -4338,6 +4341,17 @@ pub fn sent_back_order(t: &Task) -> Option<String> {
         id = t.id,
     );
     Some(ascii_line(&text))
+}
+
+/// A seat took `said`, its first order's [`sent_back_order`]: what that carried
+/// is owed no longer, so the idle retry does not type it again (`wsp-1041`).
+/// Nothing is recorded where the row was sent back again while the seat started,
+/// since `said` has not got that reason.
+pub fn sent_back_order_taken(store: &Store, id: &str, said: &str) {
+    let Some(t) = store.find_task(id) else { return };
+    if crate::repair::undelivered_reason(&t).is_some() && sent_back_order(&t).as_deref() == Some(said) {
+        crate::repair::note_tell_delivered(store, id);
+    }
 }
 
 fn ascii_line(s: &str) -> String {
