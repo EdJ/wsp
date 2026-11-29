@@ -23,8 +23,13 @@
 //! replay, then the head followed through `wait_for`, with a beat. The
 //! carrier is [`tcp::Tcp`].
 //!
-//! It goes through `Store` only, and links `wsp-api`, `wsp-store-contract` and
-//! `wsp-machines` alone of the workspace (never the sqlite crate: section 6).
+//! **Knowledge** ([`knowledge`], wsp-1093): `Repos`, the scopes' repos of
+//! record's reader, which runs `git` for a verb; the daemon's watch reads a
+//! head through its `head_of`.
+//!
+//! It goes through `Store` only, and links `wsp-api`, `wsp-store-contract`,
+//! `wsp-machines` and the pure `wsp-knowledge` and `wsp-base` alone of the
+//! workspace (never the sqlite crate: section 6).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -43,6 +48,7 @@ use wsp_store_contract::{At, Store};
 
 mod conn;
 pub mod domain;
+pub mod knowledge;
 pub mod mirror;
 mod subscribe;
 pub mod tcp;

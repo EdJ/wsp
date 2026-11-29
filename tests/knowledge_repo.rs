@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use knowledge::{At, Repos};
+use wsp_server::knowledge::{self as reader, At, Repos};
 use wsp_server::{Composed, Mode, SharedStore};
 use wsp_store::store::Store;
 use wsp_store_contract::*;
@@ -192,19 +192,19 @@ fn a_head_is_read_through_loose_and_packed_refs_and_a_folder_inside_a_repo() {
     let repo = dir.0.join("r");
     std::fs::create_dir_all(repo.join("knowledge")).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
-    assert_eq!(knowledge::head_of(&repo), None, "no commit yet");
+    assert_eq!(reader::head_of(&repo), None, "no commit yet");
     let head = commit(&repo, 1, "x");
-    assert_eq!(knowledge::head_of(&repo).as_deref(), Some(head.as_str()), "a loose ref");
+    assert_eq!(reader::head_of(&repo).as_deref(), Some(head.as_str()), "a loose ref");
     git(&repo, &["pack-refs", "--all"]);
     assert!(!repo.join(".git/refs/heads/main").exists(), "the ref is packed");
-    assert_eq!(knowledge::head_of(&repo).as_deref(), Some(head.as_str()), "a packed ref");
-    assert_eq!(knowledge::head_of(&repo.join("knowledge")).as_deref(), Some(head.as_str()), "a folder in a repo");
+    assert_eq!(reader::head_of(&repo).as_deref(), Some(head.as_str()), "a packed ref");
+    assert_eq!(reader::head_of(&repo.join("knowledge")).as_deref(), Some(head.as_str()), "a folder in a repo");
 }
 
 #[test]
 fn a_scope_is_a_path_safe_directory_under_wsp_knowledge() {
-    assert_eq!(knowledge::dir_name(&KnowledgeScope::Workspace(WorkspaceId::Private)), "private");
-    assert_eq!(knowledge::dir_name(&KnowledgeScope::Org), "org");
+    assert_eq!(reader::dir_name(&KnowledgeScope::Workspace(WorkspaceId::Private)), "private");
+    assert_eq!(reader::dir_name(&KnowledgeScope::Org), "org");
     let shared = KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("team a".into())));
-    assert_eq!(knowledge::dir_name(&shared), "shared-team-a");
+    assert_eq!(reader::dir_name(&shared), "shared-team-a");
 }

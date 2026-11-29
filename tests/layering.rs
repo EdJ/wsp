@@ -1054,19 +1054,22 @@ fn the_knowledge_formats_link_the_base_alone_and_do_no_io() {
 /// step 2 (wsp-121), `wsp-machines` (the pure machines it composes beside the mirror), and with
 /// its tests it reaches only those and `wsp-store-conformance` (for `MemStore`) of the workspace,
 /// so nothing that does OS or store-file work: never `wsp-store-sqlite` ("not the sqlite crate,
-/// except in main"), `wsp-store`, `wsp-wire`, `wsp-host` or `wsp-manager`. Its one external
-/// dependency is `serde_json`: it serves no hub, and so no TLS.
+/// except in main"), `wsp-store`, `wsp-wire`, `wsp-host` or `wsp-manager`. Since wsp-1093 it
+/// also links the pure `wsp-knowledge` and `wsp-base` (for the repos of record's reader,
+/// `src/knowledge.rs`). Its one external dependency is `serde_json`: it serves no hub, and so
+/// no TLS.
 #[test]
 fn the_server_links_the_api_and_the_contract_and_nothing_that_does_os_or_store_file_work() {
     let dir = root().join("crates/server");
     let normal: Vec<String> = path_deps(&dir.join("Cargo.toml"), false).into_keys().collect();
     assert_eq!(
         normal,
-        ["wsp-api", "wsp-machines", "wsp-store-contract"],
-        "wsp-server's normal dependencies are the api, the machines and the contract"
+        ["wsp-api", "wsp-base", "wsp-knowledge", "wsp-machines", "wsp-store-contract"],
+        "wsp-server's normal dependencies are the api, the base, the knowledge formats, the machines and the contract"
     );
 
-    const MAY: &[&str] = &["wsp-api", "wsp-store-contract", "wsp-machines", "wsp-store-conformance"];
+    const MAY: &[&str] =
+        &["wsp-api", "wsp-base", "wsp-knowledge", "wsp-store-contract", "wsp-machines", "wsp-store-conformance"];
     let bad = beyond(&reached_from(&dir, "wsp-server"), MAY);
     assert!(
         bad.is_empty(),
@@ -1078,10 +1081,22 @@ fn the_server_links_the_api_and_the_contract_and_nothing_that_does_os_or_store_f
         .iter()
         .filter(|d| {
             // `wsp-server` itself: the dev-dependency that turns its own `test-support` on in its tests.
-            !["serde_json", "wsp-api", "wsp-store-contract", "wsp-machines", "wsp-store-conformance"].contains(&d.as_str())
+            ![
+                "serde_json",
+                "wsp-api",
+                "wsp-base",
+                "wsp-knowledge",
+                "wsp-store-contract",
+                "wsp-machines",
+                "wsp-store-conformance",
+            ]
+            .contains(&d.as_str())
         })
         .collect();
-    assert!(extra.is_empty(), "wsp-server depends on serde_json, the api, the machines and the contract alone, not {extra:?}");
+    assert!(
+        extra.is_empty(),
+        "wsp-server depends on serde_json, the api, the base, the knowledge formats, the machines and the contract alone, not {extra:?}"
+    );
 }
 
 /// `wsp-client`, the state core's client, speaks the protocol and nothing else: its normal
@@ -1100,9 +1115,17 @@ fn the_client_links_the_api_and_the_contract_only_and_the_server_in_tests_alone(
         "wsp-client's normal dependencies are the api and the contract"
     );
 
-    // `wsp-machines` comes with the server its tests start (wsp-121), never as a dependency of its own.
-    const MAY: &[&str] =
-        &["wsp-api", "wsp-store-contract", "wsp-server", "wsp-machines", "wsp-store-conformance"];
+    // `wsp-machines` comes with the server its tests start (wsp-121), and `wsp-knowledge` with
+    // `wsp-base` with its repos of record's reader (wsp-1093), never as dependencies of its own.
+    const MAY: &[&str] = &[
+        "wsp-api",
+        "wsp-store-contract",
+        "wsp-server",
+        "wsp-machines",
+        "wsp-knowledge",
+        "wsp-base",
+        "wsp-store-conformance",
+    ];
     let bad = beyond(&reached_from(&dir, "wsp-client"), MAY);
     assert!(
         bad.is_empty(),
