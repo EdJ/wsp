@@ -1343,10 +1343,18 @@ where
 /// event, the commit, and the poke a review or a block owes a run.
 pub fn write_task(store: &Store, t: &Task, verb: &str, caller: &crate::cmd_message::Caller) -> std::io::Result<()> {
     store.save_task(t)?;
-    store.log_event(
-        &format!("task-{verb}"),
-        json!({ "id": t.id, "project": t.project, "status": t.status().as_str(), "title": t.title, "by": caller.by }),
-    );
+    task_written(store, t, verb, caller, &[]);
+    Ok(())
+}
+
+/// [`write_task`] after its save, for a caller that saved `t` under its own
+/// lock. `asks`, the questions a block stands on, goes on the event.
+pub fn task_written(store: &Store, t: &Task, verb: &str, caller: &crate::cmd_message::Caller, asks: &[String]) {
+    let mut data = json!({ "id": t.id, "project": t.project, "status": t.status().as_str(), "title": t.title, "by": caller.by });
+    if !asks.is_empty() {
+        data["asks"] = json!(asks);
+    }
+    store.log_event(&format!("task-{verb}"), data);
     store.git_commit(&format!("wsp: {verb} {} — {}", t.id, t.title));
     // A shared row's lease that no claim holds (`wsp start`'s) goes back once
     // its work is over: the add-on decides.
@@ -1355,7 +1363,6 @@ pub fn write_task(store: &Store, t: &Task, verb: &str, caller: &crate::cmd_messa
     if matches!(verb, "review" | "blocked") {
         crate::cycle::poke_task(store, &t.id, verb);
     }
-    Ok(())
 }
 
 /// A status move, logged: `→ <status>`, and for a caller from the hub

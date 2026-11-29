@@ -925,9 +925,13 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     match &outcome {
         Outcome::Blocked(asks) => {
             let mut raised = Vec::new();
+            let mut ids = Vec::new();
             for a in asks {
                 match raise(store, t, a) {
-                    Ok(q) => raised.push(format!("asked ({}): {} · {q}", a.to.word(), fold(&a.text))),
+                    Ok(q) => {
+                        raised.push(format!("asked ({}): {} · {q}", a.to.word(), fold(&a.text)));
+                        ids.push(q);
+                    }
                     Err(why) => {
                         eprintln!("wsp: {id}: could not raise the ask: {why}");
                         put_back();
@@ -936,8 +940,8 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
                 }
             }
             let first = asks.first().map(|a| fold(&a.text)).unwrap_or_default();
-            let ok = store.locked(|| {
-                let Some(mut t) = store.find_task(&id) else { return false };
+            let wrote = store.locked(|| {
+                let mut t = store.find_task(&id)?;
                 t.set_status(Status::Blocked);
                 t.log(&format!("blocked: {first}"));
                 for r in &raised {
@@ -945,15 +949,16 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
                 }
                 t.log(&format!("submit: the exit, whole: {}", fold(text)));
                 t.touch();
-                store.save_task(&t).is_ok()
+                store.save_task(&t).ok()?;
+                Some(t)
             });
-            if !ok {
+            let Some(wrote) = wrote else {
                 eprintln!("wsp: {id}: write failed");
                 put_back();
                 return 1;
-            }
-            store.git_commit(&format!("wsp: blocked {id} — {}", t.title));
-            crate::cycle::poke_task(store, &id, "blocked");
+            };
+            // The event every block leaves, as `wsp block`'s (`wsp-918`).
+            crate::cmd_task::task_written(store, &wrote, "blocked", &crate::cmd_message::Caller::here(store), &ids);
         }
         _ => {
             let flags: Vec<(&str, String)> = args.get("anyway").map(|w| vec![("anyway", w)]).unwrap_or_default();
@@ -1957,6 +1962,25 @@ mod tests {
         let t = store.task("wsp-101").unwrap();
         assert_eq!(t.status_raw, "blocked");
         assert_eq!(crate::message::raised_to_the_person(&store).len(), 1);
+    }
+
+    /// `wsp-918`: the exit's road to blocked leaves the `task-blocked` event
+    /// `wsp block` leaves, once, naming its ask — from a member and from a leg.
+    #[test]
+    fn a_blocking_exit_writes_one_task_blocked_event_naming_its_ask() {
+        for (kind, seat) in [("member", "cpd-925"), ("leg", "cpd-926")] {
+            let (env, store, _tree) = member(&format!("submit-blocked-event-{kind}"), ARTEFACTS);
+            if kind == "leg" {
+                legged(&store, seat);
+            }
+            let text = "summary: half done\n\nThe UI half needs a call.\n\ndone-when:\n- not held: the work — the UI half\n\nasks:\n- person: Either keep the old panel or drop it?\n\nowed:\n- the UI half\n";
+            assert_eq!(submit_in(&env, &store, text, kind, seat), 0, "{}", log(&store));
+            let events = std::fs::read_to_string(env.state().join("events.jsonl")).unwrap();
+            let blocked: Vec<serde_json::Value> = events.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["kind"] == "task-blocked").collect();
+            assert_eq!(blocked.len(), 1, "{kind}: {events}");
+            let asks: Vec<String> = crate::message::raised_to_the_person(&store).into_iter().map(|m| m.id).collect();
+            assert_eq!((&blocked[0]["data"]["id"], &blocked[0]["data"]["asks"]), (&serde_json::json!("wsp-101"), &serde_json::json!(asks)), "{kind}");
+        }
     }
 
     /// D3 (`wsp-615`): the answer to a `not held` exit's decision ask reopens
