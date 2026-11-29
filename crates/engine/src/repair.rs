@@ -2152,16 +2152,43 @@ pub(crate) fn note_tell_delivered(store: &Store, id: &str) {
     });
 }
 
+/// Held by `wsp spawn` from before it puts a new seat on a row until that
+/// seat's first order is recorded (`wsp-1043`): the order carries what is owed,
+/// so the idle retry types the row's seat nothing meanwhile. A lock on a file,
+/// so a spawn that dies lets go of it.
+pub fn hold_for_first_order(store: &Store, id: &str) -> Option<std::fs::File> {
+    let path = first_order_lock(store, id);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+/// Whether a spawn holds [`hold_for_first_order`] on this row.
+pub fn first_order_pending(store: &Store, id: &str) -> bool {
+    std::fs::File::open(first_order_lock(store, id))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+fn first_order_lock(store: &Store, id: &str) -> std::path::PathBuf {
+    store.state.join("first-order").join(format!("{id}.lock"))
+}
+
 /// Every row at `doing` whose send-back did not reach its pane, typed to the
 /// pane once its seat reads idle at a prompt nobody is answering.
 fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
     let mut asks = None;
     for t in store.tasks_shared().iter().filter(|t| t.status() == Status::Doing) {
-        let Some(reason) = undelivered_reason(t) else { continue };
-        let Some(seat) = store.panes_for_task(&t.id).into_iter().next() else { continue };
-        if seats.state(&seat) != Some(State::Idle) {
+        if undelivered_reason(t).is_none() {
             continue;
         }
+        let Some(seat) = store.panes_for_task(&t.id).into_iter().next() else { continue };
+        if first_order_pending(store, &t.id) || seats.state(&seat) != Some(State::Idle) {
+            continue;
+        }
+        // Read after that look: a first order may have been recorded since
+        // this pass read the rows.
+        let Some(reason) = store.find_task(&t.id).as_ref().and_then(undelivered_reason) else { continue };
         let asks = asks.get_or_insert_with(|| crate::waiting::Asks::read(store));
         if crate::waiting::reading(Some(State::Idle), asks, &seats.shells(&[&seat]), &seat, &t.id).is_some() {
             continue;
@@ -5564,6 +5591,40 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
         assert!(member_told().is_empty());
         assert!(undelivered_reason(&store.find_task("m-1").unwrap()).is_none());
+    }
+
+    /// `wsp-1043`: between a new seat's claim and the record of its first
+    /// order, the idle retry types it nothing, and the order carries each once.
+    #[test]
+    fn an_idle_retry_leaves_a_seat_alone_until_its_first_order_is_recorded() {
+        let (_env, store) = scratch("startingseat");
+        member(&store, "m-1", Status::Review);
+        let args = crate::base::args::Args::synth("reopen", &["m-1", "the thing owed"], &[("no-seat", "true")]);
+        assert_eq!(crate::cmd_task::reopen(&store, &args), 0);
+        let _ = member_told();
+        let idle = Fake::new(&[("cpd-1", Some(State::Idle))]);
+
+        // The spawn: held from before the claim, the order composed after it.
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        claim(&store, "m-1", "cpd-1");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+        let said = crate::cycle::sent_back_order(&store.find_task("m-1").unwrap()).unwrap();
+        assert_eq!(said.matches("the thing owed").count(), 1, "{said}");
+
+        crate::cycle::sent_back_order_taken(&store, "m-1", &said);
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+
+        // A spawn that ends with its order not taken: the retry types it.
+        let starting = hold_for_first_order(&store, "m-1").expect("held");
+        note_tell_pending(&store, "m-1");
+        retry_undelivered_tells(&store, &idle);
+        assert!(member_told().is_empty());
+        drop(starting);
+        retry_undelivered_tells(&store, &idle);
+        assert_eq!(member_told().len(), 1);
     }
 
     /// `wsp-1041`: an order composed before a newer send-back records nothing,

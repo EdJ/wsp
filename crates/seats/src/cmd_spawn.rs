@@ -3243,6 +3243,10 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         true => None,
         false => spawn_key(store, work.task.as_deref()),
     };
+    // From before the claim binds the seat to the row until its first order is
+    // recorded, the idle retry leaves the seat to that order (`wsp-1043`). A
+    // verifier binds nothing, so it holds nothing back.
+    let starting = work.task.as_deref().filter(|_| !verifying).and_then(|t| crate::repair::hold_for_first_order(store, t));
     let claimed = match &work.task {
         // No claim: the member's own claim is its agent's, and a verifier is
         // somebody else. The pass is the record, and it gets the seat now —
@@ -3733,6 +3737,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     if let Some(t) = work.task.as_deref().filter(|_| told && !back.is_empty()) {
         crate::cycle::sent_back_order_taken(store, t, &back);
     }
+    drop(starting);
 
     if args.json() {
         println!(
@@ -11955,12 +11960,38 @@ mod tests {
         let owed = || crate::repair::undelivered_reason(&store.find_task("p-1").unwrap());
         assert!(owed().is_some());
 
-        let (code, m) = on_a_fake_manager(&env, &store, |_| {
-            spawn(&store, &Args::synth("spawn", &["p-1"], &[("agent", "true"), ("no-tree", "true")]))
+        // `wsp-1043`: watched from beside the spawn, a seat bound to the row
+        // with the reasons still owed is always one the idle retry leaves alone.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (home, state) = (env.home(), env.state());
+        let ((code, held, bare), m) = on_a_fake_manager(&env, &store, |_| {
+            std::thread::scope(|s| {
+                let watch = s.spawn(|| {
+                    let store = Store::at(home, state);
+                    let (mut held, mut bare) = (0, 0);
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        if !store.panes_for_task("p-1").is_empty() {
+                            if crate::repair::first_order_pending(&store, "p-1") {
+                                held += 1;
+                            } else if store.find_task("p-1").and_then(|t| crate::repair::undelivered_reason(&t)).is_some() {
+                                bare += 1;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    (held, bare)
+                });
+                let code = spawn(&store, &Args::synth("spawn", &["p-1"], &[("agent", "true"), ("no-tree", "true")]));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (held, bare) = watch.join().unwrap();
+                (code, held, bare)
+            })
         });
         let log = store.find_task("p-1").unwrap().section("Log").unwrap_or_default();
         assert_eq!(code, 0, "{log}");
         assert!(owed().is_none(), "{log}");
+        assert!(held > 0 && bare == 0, "held {held}, bare {bare}: {log}");
+        assert!(!crate::repair::first_order_pending(&store, "p-1"), "let go");
         let place = crate::place_compound::Compound::chosen(env!("CARGO_PKG_VERSION")).unwrap();
         for r in m.seats() {
             let _ = crate::place::Place::stop(&place, &crate::place::Seat::new(&r.seat.0));
