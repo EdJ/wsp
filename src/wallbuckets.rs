@@ -136,6 +136,9 @@ pub(crate) struct MemberIn {
     pub spans: Vec<Span>,
     pub active: Vec<(i64, i64)>,
     pub blocked: Vec<(i64, i64)>,
+    /// `(from, to, words)`: the ask a blocked stretch waited on, where its
+    /// event named one (`wsp-1035`).
+    pub blocked_on: Vec<(i64, i64, String)>,
     pub measured: bool,
     /// `(epoch, reason)`, sorted: what the row's log says it was waiting on from
     /// that moment (`wsp-559`). The seat idle is named by the latest one.
@@ -259,7 +262,9 @@ fn state(m: &MemberIn, t: i64, first: i64, last: i64) -> State {
     // Blocked first: a row blocked on a person waits from the moment it blocks,
     // even when its seat is sat in one long tool call.
     if m.blocked.iter().any(|(a, b)| t >= *a && t < *b) {
-        return State::Waiting(0, "blocked (the row stood blocked, on a person or a fix)".into());
+        let why = "blocked (the row stood blocked, on a person or a fix)";
+        let on = m.blocked_on.iter().find(|(a, b, _)| t >= *a && t < *b);
+        return State::Waiting(0, on.map_or_else(|| why.to_string(), |(_, _, ask)| format!("{why} — {ask}")));
     }
     if within(&m.active, t) {
         return State::Working;
@@ -447,6 +452,7 @@ mod tests {
             spans: vec![Span { start: a, end: a + 10, class: Class::Start }, Span { start: a + 10, end: b, class: Class::Seat }],
             active: active.to_vec(),
             blocked: blocked.to_vec(),
+            blocked_on: Vec::new(),
             measured: true,
             markers: Vec::new(),
             shells: Vec::new(),

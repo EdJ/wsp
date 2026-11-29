@@ -2461,6 +2461,8 @@ pub(crate) struct RowFigures {
     pub spans: Vec<crate::wallbuckets::Span>,
     pub active: Vec<(i64, i64)>,
     pub blocked: Vec<(i64, i64)>,
+    /// The blocked stretches that name an ask ([`blocked_on`]).
+    pub blocked_on: Vec<(i64, i64, String)>,
     /// Every transcript the seat's calls come from was found: where one was
     /// not, its seat time cannot be told from idle and is not called waiting.
     pub measured: bool,
@@ -2681,12 +2683,33 @@ fn blocks(i: &Inputs, end: i64) -> Vec<(i64, i64, Vec<String>)> {
     out
 }
 
+/// The ask a block is named by, of those its events name: the person's where
+/// one is, else the first the log has the raising of. `(raised, id, its event,
+/// the person's)`.
+fn named_ask<'a>(i: &'a Inputs, asks: &'a [String]) -> Option<(i64, &'a str, &'a Value, bool)> {
+    let raised = |m: &str| i.events.iter().find(|(_, k, d)| k == "message-raised" && d["id"] == m);
+    let asked: Vec<_> = asks.iter().filter_map(|m| raised(m).map(|(t, _, d)| (*t, m.as_str(), d, for_the_person(&d["for"])))).collect();
+    asked.iter().find(|a| a.3).or_else(|| asked.first()).copied()
+}
+
+/// Each blocked stretch whose `task-blocked` names an ask, `(from, to, words)`:
+/// the ask's id and its question's first line, for the wall buckets
+/// (`wsp-1035`). The id alone where the log has no raising of it.
+pub(crate) fn blocked_on(i: &Inputs, end: i64) -> Vec<(i64, i64, String)> {
+    let words = |asks: &[String]| match named_ask(i, asks) {
+        Some((_, mid, d, _)) => Some(match d["title"].as_str().filter(|t| !t.is_empty()) {
+            Some(title) => format!("{mid}: {}", cut_at_word(title, 160)),
+            None => mid.to_string(),
+        }),
+        None => asks.first().cloned(),
+    };
+    blocks(i, end).into_iter().filter_map(|(from, to, asks)| Some((from, to, words(&asks)?))).collect()
+}
+
 /// What a block that began at `from` and ran to `to` waited on: the person's
 /// step where one of its asks is the person's, else the block, naming its ask.
 fn block_cause(i: &Inputs, from: i64, to: i64, asks: &[String]) -> String {
-    let raised = |m: &str| i.events.iter().find(|(_, k, d)| k == "message-raised" && d["id"] == m);
-    let asked: Vec<(i64, &str, bool)> = asks.iter().filter_map(|m| raised(m).map(|(t, _, d)| (*t, m.as_str(), for_the_person(&d["for"])))).collect();
-    let Some(&(t, mid, person)) = asked.iter().find(|a| a.2).or_else(|| asked.first()) else {
+    let Some((t, mid, _, person)) = named_ask(i, asks) else {
         return format!("{BLOCKED_CAUSE} — on a person or a fix, from {}", clock(from));
     };
     let (cause, whom) = if person { (PERSON_STEP_CAUSE, "person") } else { (BLOCKED_CAUSE, "governor") };
@@ -2803,6 +2826,7 @@ pub(crate) fn row_figures(store: &Store, id: &str) -> RowFigures {
     let seat = seat_report(&i, &phases, &run, &transcript_ref);
     let mut f = figures_of(&phases, &seat);
     f.blocked = blocked_spans(&i, f.end);
+    f.blocked_on = blocked_on(&i, f.end);
     f.markers = idle_markers(&i);
     f.shells = own_shells(&i);
     (f.spawn_to_first, f.verifier_spawn_to_first, f.verifier_test_secs, f.verdict_to_despawn) = fixed_of(&i, &phases);
