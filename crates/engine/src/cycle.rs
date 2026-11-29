@@ -2414,8 +2414,8 @@ fn escalate_the_blocked(store: &Store, w: &Worklist, at: usize, pos: &worklist::
         let _ = crate::message::raise(store, &m);
         tell(store, w, &format!(
             "{} ({}) has been blocked for {mins} min and the {} run waits on it; the person is flagged. \
-             It is waiting on: {question} — `wsp decide {} \"…\"` (the run reopens the row), an answer to that (`wsp tell {}`) or `wsp reopen {} \"what is owed\"` is what unblocks it.{}",
-            t.id, util::truncate(&t.title, 60), w.id, t.id, t.id, t.id, cut_line(&w.id, &t.id)
+             It is waiting on: {question} — `wsp decide {} \"…\"` (the run reopens the row), an answer to that (`wsp tell {}`) or `wsp reopen {} \"what is owed\"` is what unblocks it. If you cannot answer it, do not end your turn on it: `wsp ask {} --person \"needs the person: <why>\"` hands it on.{}",
+            t.id, util::truncate(&t.title, 60), w.id, t.id, t.id, t.id, t.id, cut_line(&w.id, &t.id)
         ));
     }
 }
@@ -10665,6 +10665,7 @@ fn only_a_working_screen_is_ever_overruled() {
         let told = drained(&TOLD);
         assert!(told.len() == 1 && told[0].contains("which one?") && told[0].contains("25 min"), "{told:?}");
         assert!(told[0].contains("wsp worklist cut run m-1 --why"), "the held line names the move: {told:?}");
+        assert!(told[0].contains("wsp decide m-1") && told[0].contains("wsp ask m-1 --person \"needs the person"), "decide and the hand-on: {told:?}");
         assert!(flags[0].text.contains("wsp worklist cut run m-1 --why"), "{:?}", flags[0].text);
         assert!(store.find_task("m-1").unwrap().section("Log").unwrap().contains(ESCALATED));
         step(&store, &w, &Blind);

@@ -383,9 +383,12 @@ fn verb_of(cmd: &Command) -> String {
 /// itself or a manager. Any other command, nobody.
 pub(crate) fn may_command(instance: &str, by: &Principal, cmd: &Command) -> bool {
     match cmd {
-        Command::OrderSend { .. } | Command::OrderCancel { .. } => {
-            matches!(by, Principal::Person(_) | Principal::Seat(_))
+        // The daemon's own tell about a member's block is an order it sends
+        // itself (wsp-842): refused the first time, it sat a minute unsent.
+        Command::OrderSend { .. } => {
+            matches!(by, Principal::Person(_) | Principal::Seat(_)) || matches!(by, Principal::Wsp(i) if i == instance)
         }
+        Command::OrderCancel { .. } => matches!(by, Principal::Person(_) | Principal::Seat(_)),
         c if Orders::owns(c) => match by {
             Principal::Wsp(i) => i == instance,
             Principal::Manager(_) => true,
@@ -573,6 +576,8 @@ mod tests {
             assert!(may_command("wsp", by, &send) && may_command("wsp", by, &cancel), "{by:?} sends and cancels");
             assert!(!may_command("wsp", by, &acked) && !may_command("wsp", by, &done), "{by:?} answers nothing");
         }
+        assert!(may_command("wsp", &me, &send), "the daemon's own tell is sent the first time");
+        assert!(!may_command("wsp", &other, &send) && !may_command("wsp", &me, &cancel));
         for by in [&me, &manager] {
             assert!(may_command("wsp", by, &acked) && may_command("wsp", by, &done), "{by:?} answers");
         }

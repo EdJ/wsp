@@ -1147,6 +1147,7 @@ fn preamble(scope: &str) -> String {
     format!(
         "wsp · nobody typed this. You are the custodian of `{scope}`, and wsp's attention pass judged the lines\n\
          below worth a read of your context. No reply is expected — act on them, or don't, then stop.\n\
+         A blocked row is answered with `wsp decide <row> -` (the run reopens it on a decision made since the block); if you cannot answer it, hand it on before you stop: `wsp ask <row> --person \"needs the person: <why>\"`.\n\
          `wsp watch --drain` prints what else is held for this seat · `wsp govern {scope} --clear` stands the\n\
          seat down and stops the wakes."
     )

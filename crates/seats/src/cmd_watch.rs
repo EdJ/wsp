@@ -1572,7 +1572,7 @@ impl Source for Poll<'_> {
                 Status::Blocked => out.push(Signal::new(
                     Kind::Blocked,
                     &t.id,
-                    "stopped on a question — wsp show <id> has it",
+                    "stopped on a question — wsp show <id> has it · answer it with wsp decide <id> - · if you cannot, wsp ask <id> --person \"needs the person: why\"",
                 )),
                 // Sent back at the leg (or piece) cap: no rework could be
                 // added, so the run starts nothing and seats nobody — a level
