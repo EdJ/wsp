@@ -216,7 +216,8 @@ fn dry_run(args: &Args) -> (bool, String) {
         // nobody (wsp-733); `plan show` is a read and has nothing to preview.
         "initiative" => named(sub == "plan" && args.rest.get(1).map(String::as_str) != Some("show")),
         "machine" | "machines" => named(false),
-        "agent" => named(true),
+        // `enable` and `disable` write the setting and have no preview.
+        "agent" => named(!matches!(sub, "enable" | "disable")),
         // The shared-work add-on's disconnect: `hub disable` parks rows, ends
         // agents and gives leases back, and `logout` does that disable before
         // it removes the login, a set computed from the rows in flight that no

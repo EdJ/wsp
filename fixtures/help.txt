@@ -439,6 +439,13 @@ AGENTS
   wsp agent seat-hook               the seat hook (claude-code/wsp-session.sh) this
                                     binary carries, which `wsp install` writes to
                                     ~/.claude/hooks for every seat's kill guard
+  wsp agent enable [--kind K] [--model M] [--effort E]
+                                    your own agent on this wsp, which speaks as
+                                    agent:<you>; needs `wsp login`. The flags set
+                                    what it runs on, and without them that stays
+  wsp agent disable                 turn your agent off on this wsp
+  wsp agent status [--json]         whether it is enabled here, what it runs on
+                                    and the seat it is in
   wsp wip [--json]                  everything in flight, with agents
   wsp stamp [--headless] [--json]   has anything changed? Three opaque tokens
                                     for a separate process polling on an

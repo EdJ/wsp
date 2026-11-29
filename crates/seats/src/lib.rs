@@ -49,5 +49,6 @@ pub mod cmd_watch;
 pub mod kind_attention;
 pub mod kind_data;
 pub mod memory;
+pub mod personal_agent;
 pub mod seat_block;
 pub mod wake;

@@ -3338,9 +3338,11 @@ fn where_lines(at: &Located, p: &Paint) -> Vec<String> {
 ///
 /// Any other name `--kind` is given is still passed to the backend, which
 /// judges it; the text says so and the JSON carries it as `passthrough`.
-pub fn agent(_store: &Store, args: &Args) -> i32 {
+pub fn agent(store: &Store, args: &Args) -> i32 {
     match args.rest.first().map(String::as_str) {
         Some("kinds") => kinds(args),
+        // The person's own agent on this wsp (wsp-878).
+        Some("enable" | "disable" | "status") => crate::personal_agent::run(store, args),
         // The pi extension this binary carries, printed as is. `wsp install`
         // asks the binary it has just installed for it, rather than writing
         // its own copy, because the process doing the installing is the old one.
@@ -3356,7 +3358,7 @@ pub fn agent(_store: &Store, args: &Args) -> i32 {
         other => {
             match other {
                 Some(w) => eprintln!("wsp agent: unknown subcommand `{w}`"),
-                None => eprintln!("wsp agent: usage: wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
+                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
             }
             2
         }
@@ -6882,6 +6884,25 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 text: r##"  wsp agent seat-hook               the seat hook (claude-code/wsp-session.sh) this
                                     binary carries, which `wsp install` writes to
                                     ~/.claude/hooks for every seat's kill guard"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 502,
+                text: r##"  wsp agent enable [--kind K] [--model M] [--effort E]
+                                    your own agent on this wsp, which speaks as
+                                    agent:<you>; needs `wsp login`. The flags set
+                                    what it runs on, and without them that stays"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 503,
+                text: r##"  wsp agent disable                 turn your agent off on this wsp"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 504,
+                text: r##"  wsp agent status [--json]         whether it is enabled here, what it runs on
+                                    and the seat it is in"##,
             },
         ],
     },

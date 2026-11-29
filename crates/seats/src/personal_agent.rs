@@ -1,0 +1,269 @@
+//! `wsp agent enable|disable|status`: the person's side of their own agent on
+//! this wsp (docs/personal-agents.md, "Phase 1 on the hub"; wsp-878).
+//!
+//! These write and read the setting ([`wsp_store::agent_seat::Setting`], beside
+//! the seat's record so the engine's reconciler can read both) and seat
+//! nothing: the seat is the keep-alive's. `status` only reads the record, so
+//! it says what was seated, not whether that pane still answers.
+
+use serde_json::json;
+use wsp_store::agent_seat::{self, AgentSeat, Setting};
+
+use crate::base::args::Args;
+use crate::store::Store;
+
+const USAGE: &str = "usage: wsp agent enable [--kind K] [--model M] [--effort E] | wsp agent disable | wsp agent status [--json]";
+
+/// What a verb says and the code it exits with: stdout for 0, stderr otherwise.
+type Said = (String, i32);
+
+/// The three verbs, `args.rest` still starting with the one asked for.
+pub fn run(store: &Store, args: &Args) -> i32 {
+    let (text, code) = answer(store, args);
+    match code {
+        0 => println!("{text}"),
+        _ => eprintln!("{text}"),
+    }
+    code
+}
+
+fn answer(store: &Store, args: &Args) -> Said {
+    let verb = args.rest.first().map(String::as_str).unwrap_or_default();
+    if let Some(extra) = args.rest.get(1) {
+        return (format!("wsp agent {verb}: unexpected `{extra}` — {USAGE}"), 2);
+    }
+    match verb {
+        "enable" => enable(store, args),
+        "disable" => disable(store),
+        "status" => status(store, args.json()),
+        _ => (format!("wsp agent: {USAGE}"), 2),
+    }
+}
+
+/// The policy line `--kind`, `--model` and `--effort` name, or `None` where
+/// none was given. Any one of them replaces the whole choice, so a model never
+/// outlives the kind it was named for; the kind left unsaid is the default's.
+fn chosen(args: &Args) -> Result<Option<String>, String> {
+    let (kind, model, effort) = (args.get("kind"), args.get("model"), args.get("effort"));
+    if kind.is_none() && model.is_none() && effort.is_none() {
+        return Ok(None);
+    }
+    for (flag, value) in [("kind", &kind), ("model", &model), ("effort", &effort)] {
+        if value.as_deref().is_some_and(|v| v.is_empty() || v.contains(char::is_whitespace)) {
+            return Err(format!("--{flag} takes one word"));
+        }
+    }
+    let kind = kind.unwrap_or_else(|| Setting::default().policy().kind);
+    if kind == crate::model::MANUAL {
+        return Err(format!("--kind {kind} runs nothing — `wsp agent disable` turns the agent off"));
+    }
+    let efforts = crate::agent_kind::efforts_of(&kind);
+    if let Some(e) = effort.as_deref().filter(|e| !efforts.contains(e)) {
+        return Err(match efforts.is_empty() {
+            true => format!("kind `{kind}` takes no --effort"),
+            false => format!("--effort {e}: kind `{kind}` takes {}", efforts.join("|")),
+        });
+    }
+    // The line is read back by word: an effort word there is the effort.
+    if let Some(m) = model.as_deref().filter(|m| efforts.contains(m)) {
+        return Err(format!("--model {m} is an effort of `{kind}` — pass it as --effort"));
+    }
+    Ok(Some([Some(kind), model, effort].into_iter().flatten().collect::<Vec<_>>().join(" ")))
+}
+
+fn enable(store: &Store, args: &Args) -> Said {
+    let chosen = match chosen(args) {
+        Ok(c) => c,
+        Err(why) => return (format!("wsp agent enable: {why}"), 2),
+    };
+    let Some(user) = crate::address::logged_in_user() else {
+        return ("wsp agent enable: not logged in to a hub, and the agent speaks as your login — `wsp login` first".into(), 1);
+    };
+    let written = agent_seat::update_setting(store, |s| {
+        s.enabled = true;
+        if chosen.is_some() {
+            s.agent = chosen;
+        }
+    });
+    match written {
+        Ok(s) => (format!("agent:{user} enabled on this wsp, runs on {}", runs_on(&s)), 0),
+        Err(e) => (format!("wsp agent enable: the setting was not written: {e}"), 1),
+    }
+}
+
+fn disable(store: &Store) -> Said {
+    if !agent_seat::setting(store).enabled {
+        return ("the agent is already disabled on this wsp".into(), 0);
+    }
+    match agent_seat::update_setting(store, |s| s.enabled = false) {
+        Ok(_) => ("the agent is disabled on this wsp".into(), 0),
+        Err(e) => (format!("wsp agent disable: the setting was not written: {e}"), 1),
+    }
+}
+
+fn runs_on(s: &Setting) -> String {
+    match s.agent {
+        Some(_) => s.line().to_string(),
+        None => format!("{} (default)", s.line()),
+    }
+}
+
+/// What `status` is told from: the setting, the seat's record, the login and
+/// whether the hub connection is on.
+struct State {
+    setting: Setting,
+    seat: Option<AgentSeat>,
+    user: Option<String>,
+    connected: bool,
+}
+
+fn status(store: &Store, json: bool) -> Said {
+    let state = State {
+        setting: agent_seat::setting(store),
+        seat: agent_seat::read(store),
+        user: crate::address::logged_in_user(),
+        connected: crate::addon::get().active(store),
+    };
+    match json {
+        true => (status_json(&state).to_string(), 0),
+        false => (status_text(&state), 0),
+    }
+}
+
+fn status_json(s: &State) -> serde_json::Value {
+    json!({
+        "enabled": s.setting.enabled,
+        "agent": s.setting.line(),
+        "default": s.setting.agent.is_none(),
+        "user": s.user,
+        "connected": s.connected,
+        "seat": s.seat.as_ref().map(|seat| json!({ "pane": seat.pane, "since": seat.since })),
+    })
+}
+
+fn status_text(s: &State) -> String {
+    let on = if s.setting.enabled { "enabled" } else { "disabled" };
+    let seat = match &s.seat {
+        Some(seat) => format!(", seat {} since {}", seat.pane, seat.since),
+        None if s.setting.enabled => ", no seat".into(),
+        None => String::new(),
+    };
+    let mut out = format!("{on}{seat}\nruns on {}", runs_on(&s.setting));
+    if s.setting.enabled {
+        match (&s.user, s.connected) {
+            (None, _) => out.push_str("\nnot logged in to a hub: no seat is owed until `wsp login`"),
+            (Some(_), false) => out.push_str("\nthe hub connection is off: no seat is owed until `wsp hub enable`"),
+            (Some(user), true) => out.push_str(&format!("\nspeaks as agent:{user}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::addon::{self, SharedWork};
+
+    struct LoggedIn {
+        connected: bool,
+    }
+
+    impl SharedWork for LoggedIn {
+        fn user(&self) -> Option<String> {
+            Some("jesper".into())
+        }
+        fn active(&self, _: &Store) -> bool {
+            self.connected
+        }
+    }
+
+    fn login() -> addon::Scoped {
+        addon::scoped(Arc::new(LoggedIn { connected: true }))
+    }
+
+    fn go(store: &Store, rest: &[&str], flags: &[(&str, &str)]) -> Said {
+        answer(store, &Args::synth("agent", rest, flags))
+    }
+
+    fn json_status(store: &Store) -> serde_json::Value {
+        serde_json::from_str(&go(store, &["status"], &[("json", "true")]).0).expect("json")
+    }
+
+    #[test]
+    fn enable_with_no_login_is_refused_naming_wsp_login_and_writes_nothing() {
+        let store = crate::testkit::store("pa-nologin");
+        let (why, code) = go(&store, &["enable"], &[]);
+        assert_eq!(code, 1);
+        assert!(why.contains("`wsp login`"), "{why}");
+        assert!(!store.state_file(agent_seat::SETTING_FILE).exists());
+    }
+
+    #[test]
+    fn enable_status_and_disable_and_status_names_the_recorded_seat() {
+        let store = crate::testkit::store("pa-verbs");
+        let _hub = login();
+        assert_eq!(go(&store, &["status"], &[]).0, "disabled\nruns on claude (default)");
+
+        let (said, code) = go(&store, &["enable"], &[]);
+        assert_eq!((said.as_str(), code), ("agent:jesper enabled on this wsp, runs on claude (default)", 0));
+        assert_eq!(go(&store, &["status"], &[]).0, "enabled, no seat\nruns on claude (default)\nspeaks as agent:jesper");
+        let v = json_status(&store);
+        assert_eq!((v["enabled"].as_bool(), v["agent"].as_str(), v["seat"].is_null()), (Some(true), Some("claude"), true));
+        assert_eq!((v["user"].as_str(), v["default"].as_bool(), v["connected"].as_bool()), (Some("jesper"), Some(true), Some(true)));
+
+        agent_seat::seat(&store, "cpd-7");
+        let said = go(&store, &["status"], &[]).0;
+        assert!(said.starts_with("enabled, seat cpd-7 since "), "{said}");
+        assert_eq!(json_status(&store)["seat"]["pane"], "cpd-7");
+
+        assert_eq!(go(&store, &["disable"], &[]).1, 0);
+        assert!(!agent_seat::setting(&store).enabled);
+        // The record is the keep-alive's to clear, and a seat still up is said.
+        let said = go(&store, &["status"], &[]).0;
+        assert!(said.starts_with("disabled, seat cpd-7 "), "{said}");
+        assert!(go(&store, &["disable"], &[]).0.contains("already disabled"));
+    }
+
+    #[test]
+    fn status_says_why_no_seat_is_owed() {
+        let store = crate::testkit::store("pa-why");
+        agent_seat::update_setting(&store, |s| s.enabled = true).unwrap();
+        assert!(go(&store, &["status"], &[]).0.contains("`wsp login`"));
+        let _off = addon::scoped(Arc::new(LoggedIn { connected: false }));
+        assert!(go(&store, &["status"], &[]).0.contains("`wsp hub enable`"));
+    }
+
+    #[test]
+    fn the_flags_choose_what_it_runs_on_and_a_bare_enable_keeps_it() {
+        let store = crate::testkit::store("pa-choice");
+        let _hub = login();
+        assert_eq!(go(&store, &["enable"], &[("model", "opus"), ("effort", "high")]).1, 0);
+        assert_eq!(agent_seat::setting(&store).line(), "claude opus high");
+        go(&store, &["disable"], &[]);
+        go(&store, &["enable"], &[]);
+        let s = agent_seat::setting(&store);
+        assert_eq!(s.policy().spawn_flags(), ["--kind", "claude", "--model", "opus", "--effort", "high"]);
+        go(&store, &["enable"], &[("kind", "pi")]);
+        assert_eq!(agent_seat::setting(&store).line(), "pi", "a new kind drops the old model");
+    }
+
+    #[test]
+    fn a_bad_command_line_is_refused_before_anything_is_written() {
+        let store = crate::testkit::store("pa-bad");
+        let _hub = login();
+        for flags in [
+            &[("effort", "huge")][..],
+            &[("kind", "codex"), ("effort", "high")],
+            &[("kind", "manual")],
+            &[("model", "high")],
+            &[("model", "two words")],
+        ] {
+            assert_eq!(go(&store, &["enable"], flags).1, 2, "{flags:?}");
+        }
+        assert_eq!(go(&store, &["enable", "now"], &[]).1, 2);
+        assert_eq!(go(&store, &["status", "x"], &[]).1, 2);
+        assert!(!store.state_file(agent_seat::SETTING_FILE).exists());
+    }
+}

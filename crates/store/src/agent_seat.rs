@@ -13,6 +13,7 @@
 
 use serde_json::{json, Value};
 
+use crate::model::Policy;
 use crate::store::{write_atomic, Store};
 use crate::util;
 
@@ -64,6 +65,57 @@ pub fn clear(store: &Store) -> bool {
         let was = read(store).is_some();
         let _ = std::fs::remove_file(store.state_file(FILE));
         was
+    })
+}
+
+/// The state file the person's setting lives in: whether this wsp's agent is
+/// enabled, and what it runs on. Per wsp, so each machine enables its own.
+/// Kept apart from [`FILE`], which is cleared with the seat.
+pub const SETTING_FILE: &str = "personal_agent.json";
+
+/// What the agent runs on where its person named nothing, as a policy line
+/// (`kind [model] [effort]`). It names a kind and no model or tier: which model
+/// runs personal agents is open question 5 of docs/personal-agents.md.
+pub const DEFAULT_AGENT: &str = "claude";
+
+/// Whether the agent is enabled on this wsp, and the policy its person chose.
+/// No file reads as disabled with nothing chosen.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Setting {
+    pub enabled: bool,
+    /// The chosen policy line; `None` follows [`DEFAULT_AGENT`].
+    pub agent: Option<String>,
+}
+
+impl Setting {
+    /// The policy line the agent runs on: the chosen one, or [`DEFAULT_AGENT`].
+    pub fn line(&self) -> &str {
+        self.agent.as_deref().unwrap_or(DEFAULT_AGENT)
+    }
+
+    /// [`Setting::line`], read: what the seat's start takes its flags from.
+    pub fn policy(&self) -> Policy {
+        Policy::parse(self.line()).or_else(|| Policy::parse(DEFAULT_AGENT)).expect("the default is a policy")
+    }
+}
+
+pub fn setting(store: &Store) -> Setting {
+    let v = store.read_json_shared(SETTING_FILE);
+    Setting {
+        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        agent: v.get("agent").and_then(Value::as_str).filter(|a| Policy::parse(a).is_some()).map(str::to_string),
+    }
+}
+
+/// Change the setting under the state lock. An error is the write's.
+pub fn update_setting(store: &Store, f: impl FnOnce(&mut Setting)) -> std::io::Result<Setting> {
+    store.locked(|| {
+        let mut s = setting(store);
+        f(&mut s);
+        std::fs::create_dir_all(store.state_file(""))?;
+        let rec = json!({ "enabled": s.enabled, "agent": s.agent });
+        write_atomic(&store.state_file(SETTING_FILE), &rec.to_string())?;
+        Ok(s)
     })
 }
 
