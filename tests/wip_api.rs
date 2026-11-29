@@ -386,13 +386,17 @@ fn counting_listener() -> (String, Arc<AtomicUsize>) {
 /// a pass), no child under api on any try, and the throttle line, idle
 /// seconds masked, the same on both paths and naming the live build.
 fn same_both_ways(sb: &Sandbox, mode: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // A read whose census dial the loaded box answered past 1s reads no agents
+    // and says "unreachable" (wsp-848): not a reading of the seats, so it is
+    // read again, and the mirror gets a minute to catch up under load.
+    let heard = |o: &Output| serde_json::from_slice::<Value>(&o.stdout).is_ok_and(|j| j["unreachable"].is_null());
+    let deadline = Instant::now() + Duration::from_secs(60);
     let (api, files) = loop {
         let (api, _, children) = sb.wip("api");
         let (files, _, _) = sb.wip("files");
         assert_eq!(ran(&children), Vec::<String>::new(), "wip under api with the throttle {mode} ran {children}");
         assert!(api.stderr.is_empty(), "wip under api fell back: {}", String::from_utf8_lossy(&api.stderr));
-        if masked(&api) == masked(&files) || Instant::now() > deadline {
+        if (heard(&api) && heard(&files) && masked(&api) == masked(&files)) || Instant::now() > deadline {
             break (api, files);
         }
         std::thread::sleep(Duration::from_millis(500));
