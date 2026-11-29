@@ -669,17 +669,26 @@ pub fn judge_among(
 /// [`judge_among`], except that while a check of this row runs (`ours` not
 /// empty) nothing standing in its tree is stopped, whatever its ancestry
 /// (`wsp-833`: a cargo below a process spared by working directory was still
-/// TERMed, exit 143). The tree is swept on a later cycle, once no check runs.
+/// TERMed, exit 143), save a seat's leftover: one of `seated`, whose
+/// environment names a seat ([`seat_ids`]), that descends from none of `ours`
+/// (`wsp-1054`). A check's step runs with wsp's environment taken off
+/// (`env -u WSP_…`, the check's job), so nothing a check runs (its cargo, the
+/// test binary, a hub that test started, detached or not) names a seat; what
+/// a seat's agent left behind still does, and it is judged as ever. The rest
+/// of the tree is swept on a later cycle, once no check runs.
 pub fn judge_row(
     pid: u32,
     tree: &Path,
     in_tree: &[u32],
     ours: &[u32],
+    seated: &[u32],
     table: &[(u32, u32, String)],
     orphans: bool,
 ) -> Verdict {
     if let Some(run) = ours.first() {
-        return Verdict::Spare(format!("it is in the tree of a row whose check is running, pid {run}: running check's tree is left alone"));
+        if !seated.contains(&pid) || runner_above(pid, ours, table).is_some() {
+            return Verdict::Spare(format!("it is in the tree of a row whose check is running, pid {run}: running check's tree is left alone"));
+        }
     }
     judge_among(pid, tree, in_tree, ours, table, orphans)
 }
@@ -691,23 +700,40 @@ pub fn sorted(lsof: &str, lefts: Vec<Left>, table: &[(u32, u32, String)]) -> Vec
 }
 
 /// [`sorted`], judging the trees of the rows `orphans` names with
-/// [`judge`]'s `orphans` set.
+/// [`judge`]'s `orphans` set. What both of wsp's tree stops sort with: the
+/// finished-row sweep ([`left_in_finished`]) and the despawn's and submit's
+/// stop ([`left_among`]).
 pub fn sorted_with(lsof: &str, lefts: Vec<Left>, table: &[(u32, u32, String)], orphans: &dyn Fn(&str) -> bool) -> Vec<Left> {
-    // The check runners are asked once, and only where there is a tree to sort.
-    let mut running: Option<Vec<(u32, String)>> = None;
+    sorted_among(lsof, lefts, table, orphans, &|| runners(table, &commands, &manager_jobs()), &seat_ids)
+}
+
+/// [`sorted_with`] over the check runners `running` gives ([`runners`]), asked
+/// once and only where there is a tree to sort, and the seat ids `seated`
+/// reads off the environments of a tree's pids ([`seat_ids`]), asked only for
+/// a tree whose row's check is running ([`judge_row`]).
+pub fn sorted_among(
+    lsof: &str,
+    lefts: Vec<Left>,
+    table: &[(u32, u32, String)],
+    orphans: &dyn Fn(&str) -> bool,
+    running: &dyn Fn() -> Vec<(u32, String)>,
+    seated: &dyn Fn(&[u32]) -> BTreeMap<u32, String>,
+) -> Vec<Left> {
+    let mut all: Option<Vec<(u32, String)>> = None;
     lefts
         .into_iter()
         .filter_map(|mut l| {
             let in_tree = pids_in(lsof, Path::new(&l.tree));
             let (mut stop, mut spare) = (Vec::new(), Vec::new());
             let orphans = orphans(&l.row);
-            let all = running.get_or_insert_with(|| runners(table, &commands, &manager_jobs()));
+            let all = all.get_or_insert_with(running);
             // Only a check on this row spares what stands in its tree: a check
             // elsewhere (a seat's suite run, whose tests start processes in
             // trees of their own) does not.
             let ours: Vec<u32> = all.iter().filter(|(_, row)| *row == l.row).map(|r| r.0).collect();
+            let seats: Vec<u32> = if ours.is_empty() { Vec::new() } else { seated(&l.pids).into_keys().collect() };
             for p in std::mem::take(&mut l.pids) {
-                match judge_row(p, Path::new(&l.tree), &in_tree, &ours, table, orphans) {
+                match judge_row(p, Path::new(&l.tree), &in_tree, &ours, &seats, table, orphans) {
                     Verdict::Stop => stop.push(p),
                     Verdict::Spare(why) => spare.push((p, why)),
                 }
@@ -1818,10 +1844,65 @@ mod tests {
         ];
         let in_tree = [82, 83, 84, 90];
         for pid in [82, 83, 84, 90] {
-            let v = judge_row(pid, tree, &in_tree, &[81], &table, true);
+            let v = judge_row(pid, tree, &in_tree, &[81], &[], &table, true);
             assert!(matches!(v, Verdict::Spare(_)), "{pid}: {v:?}");
         }
-        assert_eq!(judge_row(90, tree, &in_tree, &[], &table, true), Verdict::Stop);
+        assert_eq!(judge_row(90, tree, &in_tree, &[], &[], &table, true), Verdict::Stop);
+    }
+
+    /// `wsp-1054`: wsp-996's `spoke` step (`cargo test -p wsp-spoke`) ran in
+    /// its finished tree under the gate's `wsp check`, and the stop TERMed its
+    /// cargo, test binary and the test hubs it had started (exit 143). Beside
+    /// that check stands what the row's seat left: a `cargo run` adopted by
+    /// `systemd --user` and the server it built, each still naming the seat in
+    /// its environment. Whichever stop sorts the tree, the finished-row sweep
+    /// (a done row's `orphans` unset, one at review or just ended set) or the
+    /// despawn's (set), ends the seat's leftover and never the check's: not its
+    /// cargo, its test binary, the hub that binary runs, or the one it
+    /// detached, none of which names a seat (the check's job takes `WSP_…` off).
+    #[test]
+    fn a_seats_leftover_beside_a_running_check_is_stopped_and_the_checks_tree_never() {
+        let tree = "/r/.worktrees/w-1";
+        let table = [
+            proc(1399, 1, "systemd"),
+            // The gate's `wsp check`, standing outside the tree, its step's job
+            // leader, and what the step runs in the tree.
+            proc(200, 1399, "/home/e/.local/bin/wsp"),
+            proc(201, 200, "sh"),
+            proc(202, 201, "cargo"),
+            proc(203, 202, "/r/.worktrees/w-1/target/debug/deps/wsp_spoke-5f31"),
+            proc(204, 203, "/r/.worktrees/w-1/target/debug/wsp-testhub"),
+            // A hub the test detached: adopted, and descending from no check.
+            proc(205, 1399, "/r/.worktrees/w-1/target/debug/wsp-testhub"),
+            // The seat's leftovers.
+            proc(301, 1399, "cargo"),
+            proc(302, 301, "/r/.worktrees/w-1/target/debug/wsp-hub"),
+        ];
+        let check = [202, 203, 204, 205];
+        let seat = [301, 302];
+        let lsof: String = check.iter().chain(&seat).map(|p| format!("p{p}\nn{tree}/crates/spoke\n")).collect();
+        let by_command = |pids: &[u32]| -> Vec<(u32, String)> {
+            let line = |p: u32| if p == 200 { "wsp check w-1 --auto --run 2026-11-29T11:49:00Z" } else { "(gone)" };
+            pids.iter().map(|p| (*p, line(*p).to_string())).collect()
+        };
+        let running = || runners(&table, &by_command, &[]);
+        assert_eq!(running(), vec![(200, "w-1".to_string()), (200, "2026-11-29T11:49:00Z".to_string())]);
+        let seated = |pids: &[u32]| -> BTreeMap<u32, String> {
+            pids.iter().filter(|p| seat.contains(p)).map(|p| (*p, "cpd-1".to_string())).collect()
+        };
+        for (stop, orphans) in [("the sweep of a done row", false), ("the sweep at review or just ended", true), ("the despawn's stop", true)] {
+            let left = Left { row: "w-1".into(), tree: tree.into(), pids: check.iter().chain(&seat).copied().collect(), spared: Vec::new() };
+            let sorted = sorted_among(&lsof, vec![left], &table, &|_| orphans, &running, &seated);
+            let [l] = &sorted[..] else { panic!("{stop}: {sorted:?}") };
+            assert_eq!(l.pids, seat, "{stop}: the seat's leftover goes, and nothing else: {l:?}");
+            let spared: Vec<u32> = l.spared.iter().map(|s| s.0).collect();
+            assert_eq!(spared, check, "{stop}: the check's tree is spared whole: {l:?}");
+            assert!(l.spared.iter().all(|(_, why)| why.contains("check is running, pid 200")), "{stop}: {l:?}");
+        }
+        // Once no check runs, the tree is the row's and what it built goes.
+        let left = Left { row: "w-1".into(), tree: tree.into(), pids: check.iter().chain(&seat).copied().collect(), spared: Vec::new() };
+        let sorted = sorted_among(&lsof, vec![left], &table, &|_| true, &Vec::new, &seated);
+        assert_eq!(sorted[0].pids, [202, 203, 204, 205, 301, 302]);
     }
 
     /// `wsp-834`: check root -> wsp -> a process spared by cwd alone -> nextest.
