@@ -1488,6 +1488,35 @@ mod tests {
         assert_eq!(read, [(Some(1), Some(150.0)), (Some(2), Some(400.0))], "each check's own minute, not the other's: {seats:?}");
     }
 
+    /// `wsp-932`: a barrier run again on a pane id handed out again days later:
+    /// each check entry of the group reads its own session's memory.
+    #[test]
+    fn a_check_seats_memory_stops_with_its_own_session_on_a_reused_id() {
+        let (_env, store, mut w) = list("reused", &["r-1"]);
+        let (t0, later) = (util::epoch_of("2026-11-17T10:00:00Z"), util::epoch_of("2026-11-23T10:00:00Z"));
+        let mut gs = w.groups();
+        for at in [t0, later] {
+            let mut c = crate::barrier::Check::opened(None, None);
+            c.at = util::iso_at(at);
+            c.pane = Some("cpd-7".into());
+            gs[0].checks.push(c);
+        }
+        w.set_groups(&gs);
+        store.save_worklist(&w).unwrap();
+        let line = |ended: i64, turns: u64| json!({ "seat": "cpd-7", "ended": util::iso_at(ended), "session_id": "", "turns": turns, "cost": turns }).to_string();
+        std::fs::write(store.state_file("spent.jsonl"), format!("{}\n{}\n", line(t0 + 600, 2), line(later + 600, 9))).unwrap();
+        let mut mem = Value::Null;
+        for (from, kb) in [(t0 + 10, 100 * 1024), (later + 10, 900 * 1024)] {
+            mem = crate::memory::fold(mem, &[("cpd-7".into(), kb)], from);
+            mem = crate::memory::fold(mem, &[("cpd-7".into(), kb)], from + 60);
+        }
+        std::fs::write(store.state_file(crate::memory::SEAT_MEMORY_FILE), mem.to_string()).unwrap();
+        let cost = crate::cmd_cost::cost_json("reused", &crate::cmd_cost::entries(&store, "reused").unwrap(), gs.len());
+        let seats = standing_seats(&store, &w, &cost);
+        let mbm: Vec<Value> = seats["seats"].as_array().unwrap().iter().map(|s| s["memory"]["mb_minutes"].clone()).collect();
+        assert_eq!(mbm, [json!(100.0), json!(900.0)], "{seats}");
+    }
+
     /// cr-sync (`compound-react-124`): the barrier check's `--anyway` line is
     /// prose after the ids, and was read as forty rows.
     #[test]
