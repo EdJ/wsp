@@ -615,6 +615,37 @@ mod tests {
     }
 
     #[test]
+    fn an_increments_last_list_completing_starts_its_showcase_pass_with_no_hand_step() {
+        let (_env, store) = setup("showcase-start");
+        let mut prod = crate::model::Project::new("compound");
+        prod.kind = "product".into();
+        store.save_project(&prod).unwrap();
+        let init = |rest: &[&str], flags: &[(&str, &str)]| crate::cmd_initiative::initiative(&store, &Args::synth("initiative", rest, flags));
+        assert_eq!(init(&["add", "Plan"], &[("product", "compound")]), 0);
+        for (slug, m) in [("n1", "g-1"), ("n2", "g-2")] {
+            member(&store, m);
+            assert_eq!(wl(&store, &["new", slug, slug]), 0);
+            assert_eq!(wl(&store, &["add", slug, m]), 0);
+        }
+        assert_eq!(init(&["increment", "add", "init-1", "One"], &[("list", "n1")]), 0);
+        assert_eq!(init(&["increment", "add", "init-1", "Two"], &[("list", "n2")]), 0);
+        assert_eq!(init(&["set", "init-1", "state=planned"], &[]), 0);
+        assert_eq!(init(&["approve", "init-1", "go"], &[]), 0);
+        let mut n1 = store.worklist("n1").unwrap();
+        n1.status_raw = "done".into();
+        store.save_worklist(&n1).unwrap();
+        tick_on(&store, room(8));
+        let i = crate::cmd_initiative::find(&store, "init-1").unwrap();
+        let row = i.increments()[0].pass_row.clone();
+        assert!(!row.is_empty(), "the pass row is filed");
+        let slug = format!("showcase-{row}");
+        assert_eq!(word(&store, &slug), "executing", "its list is started by the tick");
+        let a = crate::cmd_initiative::align_json(&store, &i, &i.increments()[0]);
+        assert_eq!(a["showcase_pass"]["state"], serde_json::json!("running"), "{a}");
+        assert_eq!(word(&store, "n2"), "planned", "the next increment still waits on the align");
+    }
+
+    #[test]
     fn a_list_of_the_next_increment_is_not_picked_while_the_one_before_stands_at_its_align() {
         let (_env, store) = setup("align");
         let mut prod = crate::model::Project::new("compound");

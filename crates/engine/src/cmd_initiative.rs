@@ -1850,7 +1850,9 @@ fn pass_json(store: &Store, inc: &Increment) -> serde_json::Value {
         return json!({ "row": null, "state": "none" });
     }
     let done = inc.design_check.is_some() || store.task(&inc.pass_row).is_some_and(|t| t.status_raw == "done");
-    json!({ "row": inc.pass_row, "state": if done { "done" } else { "pending" } })
+    let list = store.worklist(&pass_list_slug(&inc.pass_row));
+    let running = list.as_ref().is_some_and(|w| !w.is_planned() && w.status() != crate::model::WorklistStatus::Draft);
+    json!({ "row": inc.pass_row, "state": if done { "done" } else if running { "running" } else { "pending" } })
 }
 
 const PASS_DOC: &str = include_str!("../../../docs/showcase-pass.md");
@@ -1866,6 +1868,34 @@ pub fn pass_order(i: &Initiative, inc: &Increment) -> String {
     }
     o.push_str(&format!("\nRecord the design check with `wsp initiative align design {} {} clean|differences [--items JSON]`.\n", i.id, inc.id));
     o
+}
+
+/// The slug of the one-row list a pass row runs on.
+fn pass_list_slug(row: &str) -> String {
+    util::slugify(&format!("showcase-{row}"))
+}
+
+/// Put a pass row on a list of its own, planned, so the pickup's next tick
+/// starts it with no hand step (`wsp-867`). The list is on no initiative's
+/// increment, so no align holds it.
+fn seat_pass_row(store: &Store, row: &str, title: &str, project: Option<&str>) {
+    let slug = pass_list_slug(row);
+    if store.worklist(&slug).is_some() {
+        return;
+    }
+    let wl = |argv: &[&str]| crate::cmd_worklist::dispatch(store, &Args::synth("worklist", argv, &[]));
+    if wl(&["new", &slug, title]) != 0 || wl(&["add", &slug, row]) != 0 {
+        return;
+    }
+    if let Some(mut w) = store.worklist(&slug) {
+        if w.project.is_none() {
+            w.project = project.map(String::from);
+        }
+        w.set_planned();
+        w.log("status draft → planned — the showcase pass of an increment that stands at its align");
+        let _ = store.save_worklist(&w);
+        store.git_commit(&format!("wsp: {slug} planned"));
+    }
 }
 
 /// File one showcase-pass row for each increment of a building initiative that
@@ -1900,6 +1930,7 @@ pub fn file_showcase_passes(store: &Store) -> Vec<String> {
             }
             incs[k].pass_row = id.clone();
             changed = true;
+            seat_pass_row(store, &id, &t.title, project.as_deref());
             filed.push(id);
         }
         if changed {
