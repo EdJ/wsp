@@ -8,8 +8,8 @@
 use std::collections::{HashMap, HashSet};
 
 pub(crate) use wsp_trees::{at_stop, check_tree, cmd_checkout, cmd_verify, gc, greens, guard, overlap, throttle, treecopy, warm};
-pub(crate) use wsp_engine::{addon, address, affected, after, artefact, attempt, attention, auto_close, barrier, barrier_replay, barrier_run, build_output, by_merge, check, classify, closing, cmd_initiative, cmd_mandate, cmd_message, cmd_migrate, cmd_submit, cmd_task, cmd_whoami, cmd_worklist, cold, cycle, deliver, did, disk, door, duplicate, ending, exit, fold, follow_up, history, hold, hold_close, inner, leg_seat, leg_tree, legs, list_sweep, liveness, local_trust, mirror, orders, outputs, owed, packet, packet_gen, pickup, piece_close, piece_seat, pieces, record_workspace, refusals, repair, retro_yours, room, scope, scratch, size_check, split, stage, stand_down, starts, stepping, stuck, tell_log, untaken, verification, verifier_packet, waiting, waits, worklist};
-pub(crate) use wsp_seats::{agent_commands, cmd_agent, cmd_attend, cmd_brief, cmd_govern, cmd_install, cmd_machine, cmd_project, cmd_resume, cmd_role, cmd_sandbox, cmd_spawn, cmd_stamp, cmd_watch, kind_attention, kind_data, memory, wake};
+pub(crate) use wsp_engine::{addon, address, agent_gate, affected, after, artefact, attempt, attention, auto_close, barrier, barrier_replay, barrier_run, build_output, by_merge, check, classify, closing, cmd_initiative, cmd_mandate, cmd_message, cmd_migrate, cmd_submit, cmd_task, cmd_whoami, cmd_worklist, cold, cycle, deliver, did, disk, door, duplicate, ending, exit, fold, follow_up, history, hold, hold_close, inner, leg_seat, leg_tree, legs, list_sweep, liveness, local_trust, mirror, orders, outputs, owed, packet, packet_gen, pickup, piece_close, piece_seat, pieces, record_workspace, refusals, repair, retro_yours, room, scope, scratch, size_check, split, stage, stand_down, starts, stepping, stuck, tell_log, untaken, verification, verifier_packet, waiting, waits, worklist};
+pub(crate) use wsp_seats::{agent_commands, cmd_agent, cmd_agent_mandate, cmd_attend, cmd_brief, cmd_govern, cmd_install, cmd_machine, cmd_project, cmd_resume, cmd_role, cmd_sandbox, cmd_spawn, cmd_stamp, cmd_watch, kind_attention, kind_data, memory, wake};
 // The shared-work add-on, in its own crate (neither the engine nor the seats name it); re-exported at the old paths.
 pub(crate) use wsp_spoke::{cmd_allocate, cmd_hub, cmd_login, cmd_publish, cmd_safeguards, hub_cache, hub_journal, hub_lease, hub_members, hub_switch, hub_sync, reconcile, spoke};
 mod base;
@@ -25,10 +25,12 @@ mod cmd_attempts;
 mod cmd_burn;
 mod cmd_calls;
 mod cmd_cost;
+mod cmd_knowledge;
 mod cmd_report;
 mod cmd_verifications;
 mod cmd_piece;
 mod daemon;
+mod knowledge;
 mod readings;
 mod detail;
 mod draw;
@@ -575,6 +577,14 @@ fn main() {
             }
         }
         None => {}
+    }
+
+    // The agent seat's door (wsp-649): its verbs are checked against its
+    // person's mandate before anything runs, the hub's safeguards included.
+    // Every other caller passes it untouched.
+    let verb = registry::find(&args.cmd).and_then(|v| v.names.first().copied()).unwrap_or(args.cmd.as_str());
+    if let Some(code) = agent_gate::door(&store, &args, verb) {
+        wsp_base::calls::exit(code);
     }
 
     // `wsp block @name` and `wsp report <message> "why"` are the person's
@@ -1899,6 +1909,24 @@ mod tests {
         let a = args(&["project", "add", "--name", "N", "--", "-x"]);
         assert_eq!(a.rest, vec!["add", "-x"]);
         assert_eq!(a.get("name").as_deref(), Some("N"));
+    }
+
+    /// The agent seat's door (wsp-649) keys its lines by a verb's first name;
+    /// a line under a word nothing dispatches would never be read, and a verb
+    /// it reads as a read must be one src/readonly.rs says writes nothing (or
+    /// `who` and `ask <id>`, the reads the brief names among the actions).
+    #[test]
+    fn every_line_of_the_agent_door_is_a_verb_and_its_reads_are_read_only() {
+        let firsts: Vec<&str> = crate::registry::ALL.iter().flat_map(|vs| vs.iter()).map(|v| v.names[0]).collect();
+        for (verb, _) in crate::agent_gate::LINES {
+            assert!(firsts.contains(verb), "the agent door has a line for `{verb}`, which is no verb's first name");
+        }
+        for verb in ["show", "ls", "find", "pending", "whoami"] {
+            assert!(crate::readonly::is_read_only(verb, ""), "`{verb}` is a read in the agent door but writes");
+        }
+        for verb in ["peek", "timeline", "wip", "start", "spawn", "claim", "land"] {
+            assert!(crate::agent_gate::line(verb).is_none() || !crate::readonly::is_read_only(verb, ""), "{verb}");
+        }
     }
 
     fn args(argv: &[&str]) -> super::Args {

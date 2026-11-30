@@ -1001,10 +1001,13 @@ impl Addressed {
 /// Whether `needle` is a piece id: `Ok(None)` when it is not shaped like one or
 /// names no row (so the caller goes on as it always did), `Err` when it names a
 /// row that has no such piece, and the row with its piece, or its folded line,
-/// when it does.
+/// when it does. Under the agent seat's lens (wsp-649) the row half resolves
+/// as `show` resolves a needle ([`crate::agent_gate::lensed_found`]): a title
+/// or suffix that finds only a row the agent may not read names no row, so
+/// `Ok(None)`, and the caller's "no such task" names neither its id nor title.
 pub fn addressed(store: &crate::store::Store, needle: &str) -> Result<Option<Addressed>, String> {
     let Some((row, n)) = crate::store::split_piece_id(needle) else { return Ok(None) };
-    let (task, archived) = match store.resolve_task(row) {
+    let (task, archived) = match crate::agent_gate::lensed_found(store, row, store.resolve_task(row)) {
         crate::store::Found::One(t) => (*t, None),
         crate::store::Found::Archived(t, path) => (*t, Some(path)),
         _ => return Ok(None),

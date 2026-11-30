@@ -4,6 +4,7 @@
 //!
 //! **Routing.** A command [`Orders::owns`] (the seven `order.*` verbs) goes to
 //! the orders machine or the mirror by [`Mode`]; `mirror` goes to [`Mirror`];
+//! the two knowledge verbs go to [`Knowledge`] under either mode (wsp-662);
 //! every other verb is [`Mirror`]'s, which refuses it `illegal`, state
 //! `mirrored` (steps 3 and 4 bring their machines).
 //!
@@ -17,13 +18,14 @@
 //!   mirror's as before: the seats the orders machine reads are still
 //!   mirrored.
 //!
-//! **`evolve`** folds every event through both parts, [`Mirror`] first: the
-//! mirror's kinds and the store's own, then the `order.*` kinds. The two
-//! overlap only on `lease.taken` and `lease.released`, which both fold the
-//! same way, so the fold does not depend on the mode and a log written under
-//! one mode folds the same under the other.
+//! **`evolve`** folds every event through every part, [`Mirror`] first: the
+//! mirror's kinds and the store's own, then the `order.*` kinds, then the
+//! `knowledge.*` kinds. The mirror and the orders machine overlap only on
+//! `lease.taken` and `lease.released`, which both fold the same way, and the
+//! knowledge machine folds only its own two kinds, so the fold does not depend
+//! on the mode and a log written under one mode folds the same under the other.
 
-use wsp_machines::Orders;
+use wsp_machines::{Knowledge, Orders};
 use wsp_store_contract::{Command, Domain, Draft, Entity, Event, Principal, Refusal, State, Subject};
 
 #[cfg(doc)]
@@ -46,7 +48,8 @@ pub enum Mode {
     Owned,
 }
 
-/// The mirror and the orders machine, as one domain, under a [`Mode`].
+/// The mirror, the orders machine and the knowledge machine, as one domain,
+/// under a [`Mode`] (which says who decides orders alone).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Composed {
     pub mode: Mode,
@@ -71,6 +74,7 @@ fn order_named(put: &[Entity], gone: &[Subject]) -> Option<Subject> {
 impl Domain for Composed {
     fn decide(&self, state: &State, cmd: &Command, by: &Principal) -> Result<Vec<Draft>, Refusal> {
         match (self.mode, cmd) {
+            (_, c) if Knowledge::owns(c) => Knowledge.decide(state, cmd, by),
             (Mode::Owned, c) if Orders::owns(c) => Orders.decide(state, cmd, by),
             (Mode::Owned, Command::Mirror { put, gone }) => match order_named(put, gone) {
                 Some(subject) => Err(Refusal::Illegal { subject, state: OWNED.into(), verb: "mirror".into() }),
@@ -81,7 +85,7 @@ impl Domain for Composed {
     }
 
     fn evolve(&self, state: State, event: &Event) -> State {
-        Orders.evolve(Mirror.evolve(state, event), event)
+        Knowledge.evolve(Orders.evolve(Mirror.evolve(state, event), event), event)
     }
 }
 
@@ -195,5 +199,26 @@ mod tests {
         let cancel = Command::OrderCancel { order: id.clone() };
         let state = fold(&d, state.clone(), d.decide(&state, &cancel, &ed()).unwrap());
         assert_eq!(state.orders[&id].state, OrderState::Cancelled);
+    }
+
+    #[test]
+    fn the_knowledge_machine_decides_its_verbs_under_either_mode() {
+        use wsp_store_contract::{KnowledgeScope, WorkspaceId};
+        let scope = KnowledgeScope::Workspace(WorkspaceId::Private);
+        for mode in [Mode::Mirrored, Mode::Owned] {
+            let d = Composed::new(mode);
+            let set = Command::KnowledgeRepoSet { scope: scope.clone(), root: "/k".into() };
+            let state = fold(&d, State::default(), d.decide(&State::default(), &set, &ed()).unwrap());
+            assert_eq!(state.knowledge[&scope].root, "/k", "{mode:?}: evolve folds the machine's events");
+            let moved = Command::KnowledgeMoved { scope: scope.clone(), head: "c1".into() };
+            assert_eq!(
+                d.decide(&state, &moved, &ed()),
+                Err(Refusal::Illegal {
+                    subject: Subject::KnowledgeRepo(scope.clone()),
+                    state: wsp_machines::knowledge::NOT_INSTANCE.into(),
+                    verb: "knowledge.moved".into()
+                })
+            );
+        }
     }
 }

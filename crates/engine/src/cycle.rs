@@ -2666,7 +2666,12 @@ fn take_member(
         if !gated && !gate.admits(&id) {
             return None;
         }
-        let policy = store.worklist(list)?.groups().get(at - 1)?.policy_for(&id)?;
+        // And still a member: `worklist rm` takes one out of the running group
+        // under this lock (`wsp-979`).
+        let groups = store.worklist(list)?.groups();
+        let renamed = store.renamed_ids();
+        let g = groups.get(at - 1).filter(|g| g.members.iter().any(|m| renamed.get(m).unwrap_or(m) == &id))?;
+        let policy = g.policy_for(&id)?;
         // The start's own mark, which only one pick can take (`wsp-607`): a
         // second pick of this row inside the spawn window — this tick's next
         // pass, or an `advance` beside the daemon's tick, with the store lock
@@ -4904,8 +4909,9 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str, live: bool) -
              these in place of `go` or `hold`:\n\
              - it passes, with follow-ups: `wsp worklist followup {list} <id>… --next --from FILE --caption \"…\"`. The rows \
              become the next group, ahead of anything planned, on this group's agent line;\n\
-             - it holds, pending follow-ups: `wsp worklist followup {list} <id>… --blocking --from FILE --caption \"…\"`. The \
-             rows join this group, and a fresh check reads it again once they land.\n\
+             - it holds, pending follow-ups: `wsp worklist followup {list} <id>… --blocking --start-now --from FILE --caption \"…\"`. The \
+             rows join this group, wsp starts them, and a fresh check reads it again once they land. Leave out \
+             `--start-now` for a row somebody should read before it runs, such as a design question: the list is held until a `go`.\n\
              At most four rows, and one round: a follow-up group cannot add its own. Anything larger, or \
              anything that needs a design call, is `wsp ask {list} -`, not a follow-up.",
             list = w.id,
@@ -4930,7 +4936,7 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str, live: bool) -
          - it passes: `wsp worklist go {list} --from FILE --caption \"…\"`. wsp starts the next group and \
          rotates the governor;\n\
          - it does not: `wsp worklist hold {list} --from FILE --caption \"…\"`, saying what has to happen. \
-         The governor is told. A hold that owes work attaches it with `wsp worklist followup {list} <id>… --blocking`, \
+         The governor is told. A hold that owes work attaches it with `wsp worklist followup {list} <id>… --blocking --start-now`, \
          and never leaves it in prose: a row named only in the reason stands on no list, and nothing starts it.{tail}\n\n\
          {caption}\n\n\
          A question for the governor before you decide is `wsp ask {list} -`; its answer comes back here.\n\n\
@@ -7305,14 +7311,14 @@ pub mod tests {
             "the check is told it can attach what it finds: {order}"
         );
         assert!(
-            order.contains("A hold that owes work attaches it with `wsp worklist followup run <id>… --blocking`, and never leaves it in prose"),
+            order.contains("A hold that owes work attaches it with `wsp worklist followup run <id>… --blocking --start-now`, and never leaves it in prose"),
             "the check is told a hold never leaves its owed work in prose: {order}"
         );
 
         let from = env.home().join("verdict");
         std::fs::write(&from, "m-1 does not yet meet the done-when; m-2 closes it").unwrap();
         let from = from.display().to_string();
-        let args = Args::synth("worklist", &["followup", "run", "m-2"], &[("blocking", "true"), ("from", &from)]);
+        let args = Args::synth("worklist", &["followup", "run", "m-2"], &[("blocking", "true"), ("start-now", "true"), ("from", &from)]);
         assert_eq!(crate::cmd_worklist::followup_by(&store, &args, &[check.clone()]), 0);
         let w = store.worklist("run").unwrap();
         assert_eq!(w.groups()[0].members, vec!["m-1", "m-2"], "the row joins the group being run");
@@ -13438,6 +13444,83 @@ fn only_a_working_screen_is_ever_overruled() {
             step(&store, &w, &Blind);
             assert_eq!(spawned(), vec![("m-1".into(), "claude".into())], "{on}: finished, so seated again");
         }
+    }
+
+    /// `wsp-979`: a row added to the running group without `--start-now` gets
+    /// no seat (it is a group after it), one added with it does, and a member
+    /// nobody has started leaves the group while a started one does not.
+    #[test]
+    fn a_row_added_to_a_running_group_starts_only_with_start_now_and_an_unstarted_one_can_leave() {
+        let (_env, store) = scratch("add-running");
+        for id in ["m-1", "m-2", "m-3", "m-4"] {
+            task(&store, id, Status::Todo);
+        }
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("m-1".into(), "claude".into())]);
+        store.set_claim("m-1", serde_json::json!({ "workspace_id": "cpd-9" }));
+        let wl = |argv: &[&str], flags: &[(&str, &str)]| crate::cmd_worklist::dispatch(&store, &Args::synth("worklist", argv, flags));
+        let members = || store.worklist("run").unwrap().groups().into_iter().map(|g| g.members).collect::<Vec<_>>();
+
+        assert_eq!(wl(&["add", "run", "m-2"], &[("group", "1")]), 0);
+        assert_eq!(members(), [vec!["m-1"], vec!["m-2"]], "a group after the one being run");
+        step(&store, &store.worklist("run").unwrap(), &Blind);
+        assert!(spawned().is_empty(), "no seat without the flag");
+
+        assert_eq!(wl(&["add", "run", "m-3"], &[("group", "2"), ("start-now", "true")]), 2, "only the group being run");
+        assert_eq!(wl(&["add", "run", "m-3"], &[("start-now", "true")]), 0);
+        assert_eq!(wl(&["add", "run", "m-4"], &[("start-now", "true")]), 0);
+        assert_eq!(members()[0], ["m-1", "m-3", "m-4"]);
+
+        assert_eq!(wl(&["rm", "run", "m-1"], &[]), 1, "m-1 has started");
+        assert_eq!(wl(&["rm", "run", "m-4"], &[]), 0, "m-4 has not");
+        assert_eq!(members()[0], ["m-1", "m-3"]);
+        step(&store, &store.worklist("run").unwrap(), &Blind);
+        assert_eq!(spawned(), vec![("m-3".into(), "claude".into())], "the flagged row, and not the removed one");
+        assert_eq!(wl(&["rm", "run", "m-3"], &[]), 1, "and now it has started");
+    }
+
+    /// `wsp-979`: `followup --blocking` without `--start-now` attaches the rows
+    /// and holds the list, so nothing starts them until `go`; one nobody wants
+    /// run can be dropped first.
+    #[test]
+    fn a_blocking_follow_up_without_start_now_waits_for_a_go() {
+        let (_env, store) = scratch("followup-waits");
+        for id in ["m-1", "m-2", "m-3"] {
+            task(&store, id, Status::Todo);
+        }
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        let mut m = store.find_task("m-1").unwrap();
+        m.set_status(Status::Review);
+        m.log(&format!("{} 1234567abc on master", crate::repair::LANDED));
+        store.save_task(&m).unwrap();
+        step(&store, &w, &Blind);
+        hold_all(&store);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        check_seated(&store, 1, "cpd-chk");
+
+        let from = _env.home().join("verdict");
+        std::fs::write(&from, "m-2 and m-3 are owed").unwrap();
+        let from = from.display().to_string();
+        let args = Args::synth("worklist", &["followup", "run", "m-2", "m-3"], &[("blocking", "true"), ("from", &from)]);
+        assert_eq!(crate::cmd_worklist::followup_by(&store, &args, &["cpd-chk".to_string()]), 0);
+        let w = store.worklist("run").unwrap();
+        assert_eq!(w.groups()[0].members, vec!["m-1", "m-2", "m-3"]);
+        assert_eq!(w.status(), WorklistStatus::Held);
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "nothing starts them");
+
+        assert_eq!(crate::cmd_worklist::dispatch(&store, &Args::synth("worklist", &["rm", "run", "m-3"], &[])), 0);
+        let go = Args::synth("worklist", &["go", "run", "run", "it"], &[("caption", "run it")]);
+        assert_eq!(crate::cmd_worklist::dispatch(&store, &go), 0);
+        let w = store.worklist("run").unwrap();
+        assert_eq!(w.status(), WorklistStatus::Running);
+        assert!(w.groups()[0].verdict.is_empty(), "the go passed nothing");
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("m-2".into(), "claude".into())]);
     }
 
     /// compound-react-127: a trunk red's row joins the group being run and

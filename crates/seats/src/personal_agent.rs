@@ -20,10 +20,20 @@
 //! ([`crate::cmd_message::HOP_LIMIT`]), and the day's turns and spend against
 //! their caps, read through [`crate::addon::SharedWork::agent_usage`] (the
 //! person's count across their machines, or this machine's standalone).
+//!
+//! The seat is started under a harness profile (wsp-1072; docs/personal-agents.md,
+//! Q1): its harness may read and write only the seat's own scratch and run
+//! only `wsp`, so the store, the state directory and every project root are
+//! outside it by not being allowed, and wsp's refusals of what the mandate
+//! does not allow (wsp-649) are the only way it reaches a row. [`profile`]
+//! renders it for the seat's kind; `status` says the one it was started under.
+
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wsp_store::agent_seat::{self, AgentSeat, Setting};
 
+use crate::agent_commands::ProfileForm;
 use crate::base::args::Args;
 use crate::store::Store;
 
@@ -155,6 +165,187 @@ fn disable(store: &Store, seats: &dyn crate::cycle::Seats) -> Said {
 }
 
 /// The bound on an unanswered ask, as `status` says it.
+/// The agent seat's harness profile: what its kind's runtime is started with
+/// so that the harness reads and writes only `scratch` and runs only `wsp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub form: ProfileForm,
+    /// The one directory the harness may read and write: the seat's
+    /// `$WSP_SCRATCH`.
+    pub scratch: PathBuf,
+    /// The file's contents, in the kind's own form.
+    pub text: String,
+}
+
+impl Profile {
+    /// The file it is written to, under the state directory and so outside
+    /// what it allows: a profile in the scratch would be one the agent could
+    /// edit.
+    pub fn path(&self, state: &Path) -> PathBuf {
+        let file = match self.form {
+            ProfileForm::ClaudeSettings => "claude-settings.json",
+            ProfileForm::PiExtension => "pi-extension.ts",
+        };
+        state.join("agent-profile").join(file)
+    }
+
+    /// The one line `wsp agent status` says it in.
+    pub fn line(&self) -> String {
+        let form = match self.form {
+            ProfileForm::ClaudeSettings => "a Claude Code settings file",
+            ProfileForm::PiExtension => "a pi extension",
+        };
+        format!("reads and writes only {}, runs only wsp ({form})", self.scratch.display())
+    }
+}
+
+/// The profile the agent seat of `kind` is started under, or why that kind
+/// cannot run the agent: it has no way to hold one
+/// ([`crate::agent_commands::Kind::profile_form`]).
+///
+/// **Allowed, never denied by name.** Each form says what the harness may do
+/// and refuses the rest, so the store, the state directory (which holds the
+/// scratch, one level down) and every project root are outside it without
+/// being named. The one thing either form takes away by rule is the directory
+/// the seat stands in, a project's root, which each runtime would otherwise
+/// read freely; it is said as "here" (`./**`), not by its path.
+pub fn profile(kind: &str, scratch: &Path) -> Result<Profile, String> {
+    let form = crate::agent_commands::of(kind).profile_form().ok_or_else(|| {
+        format!(
+            "the agent runs on {kind}, which has no way to hold the seat's profile \
+             (read and write only its scratch, run only wsp) - `wsp agent enable --kind claude` or `--kind pi`"
+        )
+    })?;
+    let text = match form {
+        ProfileForm::ClaudeSettings => claude_settings(scratch),
+        ProfileForm::PiExtension => pi_extension(scratch),
+    };
+    Ok(Profile { form, scratch: scratch.to_path_buf(), text })
+}
+
+/// Claude Code's form: permission rules, under `dontAsk` so a tool call they
+/// do not allow is refused rather than asked about at a pane nobody watches.
+///
+/// Measured against Claude Code 2.1.332 on 2026-11-29 (`claude -p --settings`
+/// with [`crate::agent_commands::CLAUDE_PROFILE`]), in a directory standing
+/// for the project root: a read and a write under the scratch went through,
+/// a read and a write anywhere else were refused, `wsp --version` ran, and
+/// `cat`, alone or after `wsp … &&`, was refused. Two findings shaped it:
+///
+/// - **`dontAsk` still reads where it stands.** Without the deny, the
+///   directory the session started in read freely. `Read(./**)` and
+///   `Edit(./**)` close it, and a deny beats every allow.
+/// - **`Write(path)` is never matched**: Claude Code says so at the start and
+///   names `Edit(path)`, which covers every tool that writes a file. So the
+///   `Edit` rule is what lets `Write` write in the scratch.
+fn claude_settings(scratch: &Path) -> String {
+    // An absolute path is `//path` in a rule; `/path` is the settings file's.
+    let under = format!("/{}/**", scratch.display());
+    let rules = json!({
+        "permissions": {
+            "defaultMode": "dontAsk",
+            "disableBypassPermissionsMode": "disable",
+            "allow": [format!("Read({under})"), format!("Edit({under})"), "Bash(wsp)", "Bash(wsp *)"],
+            "deny": ["Read(./**)", "Edit(./**)"],
+        }
+    });
+    format!("{rules:#}\n")
+}
+
+/// pi's form: an extension that blocks every tool call the profile does not
+/// allow, since pi asks nothing before a call (its `docs/security.md`). With
+/// [`crate::agent_commands::PI_PROFILE`] only `read`, `edit`, `write` and
+/// `bash` exist; this lets the first three touch only paths under the scratch
+/// (resolved through links, from the directory pi stands in) and the fourth
+/// run only `wsp`, with nothing the shell would expand or chain.
+///
+/// Measured against pi 1.7.0 on 2026-11-29 (`pi -p` with
+/// [`crate::agent_commands::PI_PROFILE`] and this file as `-e`, on
+/// `mistral/mistral-small-latest`): a read and a write under the scratch went
+/// through, `wsp --version` ran, and a read of the directory it stood in, a
+/// read elsewhere, `cat`, and `wsp --version; cat …` were each blocked with
+/// the reason below. The gate's decisions were also driven directly, through
+/// a link out of the scratch, `..`, `~`, an `@` prefix and `$(…)` in quotes.
+fn pi_extension(scratch: &Path) -> String {
+    let at = serde_json::to_string(&scratch.display().to_string()).unwrap_or_default();
+    PI_EXTENSION.replace("__SCRATCH__", &at)
+}
+
+/// [`pi_extension`]'s text, with the scratch's path as a JSON string for
+/// `__SCRATCH__`.
+const PI_EXTENSION: &str = r#"// written by wsp at each start of the agent seat (wsp-1072); edits are lost.
+// @ts-nocheck
+//
+// The agent seat's harness profile: read and write only the scratch, run only
+// `wsp`. Every other tool call is blocked.
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
+
+const SCRATCH = __SCRATCH__;
+const FILES = new Set(["read", "edit", "write"]);
+
+// The nearest existing ancestor through its links, with the rest appended.
+function real(p) {
+  const rest = [];
+  let at = p;
+  for (;;) {
+    try {
+      return join(realpathSync(at), ...rest);
+    } catch {}
+    const up = dirname(at);
+    if (up === at) return p;
+    rest.unshift(basename(at));
+    at = up;
+  }
+}
+
+function inScratch(path, cwd) {
+  let p = String(path).replace(/^@/, "");
+  if (p === "~" || p.startsWith("~/")) p = homedir() + p.slice(1);
+  const root = real(resolve(SCRATCH));
+  const here = real(resolve(cwd, p));
+  return here === root || here.startsWith(root + sep);
+}
+
+// `wsp` and its words: nothing the shell would chain, redirect, substitute or
+// glob outside quotes, and no expansion inside double quotes.
+function onlyWsp(command) {
+  const c = String(command).trim();
+  if (!/^wsp(\s|$)/.test(c) || /[\n\r]/.test(c)) return false;
+  let quote = "";
+  for (const ch of c) {
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+    } else if (quote === '"') {
+      if (ch === '"') quote = "";
+      else if (ch === "$" || ch === "`" || ch === "\\") return false;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (";&|<>()$`\\*?[]{}".includes(ch)) {
+      return false;
+    }
+  }
+  return quote === "";
+}
+
+export default function (pi) {
+  pi.on("tool_call", async (event, ctx) => {
+    const input = event.input || {};
+    if (FILES.has(event.toolName)) {
+      const path = input.path ?? input.file_path;
+      if (typeof path === "string" && inScratch(path, ctx.cwd || process.cwd())) return;
+      return { block: true, reason: `the agent seat reads and writes only under ${SCRATCH}` };
+    }
+    if (event.toolName === "bash") {
+      if (onlyWsp(input.command)) return;
+      return { block: true, reason: "the agent seat runs only `wsp`, with no pipe, redirection, substitution or glob" };
+    }
+    return { block: true, reason: `the agent seat has no ${event.toolName} tool: it reads and writes its scratch and runs wsp` };
+  });
+}
+"#;
+
 fn asks_after(s: &Setting) -> String {
     match s.ask_after {
         Some(n) => format!("{n}s"),
@@ -201,7 +392,7 @@ fn status_json(s: &State) -> serde_json::Value {
         "ask_after": s.setting.ask_bound(),
         "user": s.user,
         "connected": s.connected,
-        "seat": s.seat.as_ref().map(|seat| json!({ "pane": seat.pane, "since": seat.since })),
+        "seat": s.seat.as_ref().map(|seat| json!({ "pane": seat.pane, "since": seat.since, "profile": seat.profile })),
         "hop_limit": crate::cmd_message::HOP_LIMIT,
         "usage": usage_json(&s.usage),
     })
@@ -237,6 +428,14 @@ fn safeguard_lines(u: &crate::addon::AgentUsage) -> String {
     )
 }
 
+/// The profile the recorded seat was started under (wsp-1072), in one line.
+fn profile_line(seat: &AgentSeat) -> String {
+    match &seat.profile {
+        Some(p) => format!("\nits harness {p}"),
+        None => "\nits harness was started under no profile: it was seated before profiles, and the next seat is".into(),
+    }
+}
+
 fn status_text(s: &State) -> String {
     let on = if s.setting.enabled { "enabled" } else { "disabled" };
     let seat = match &s.seat {
@@ -245,6 +444,9 @@ fn status_text(s: &State) -> String {
         None => String::new(),
     };
     let mut out = format!("{on}{seat}\nruns on {}", runs_on(&s.setting));
+    if let Some(seat) = &s.seat {
+        out.push_str(&profile_line(seat));
+    }
     if s.setting.enabled {
         out.push_str(&format!("\nan unanswered ask is queued for you after {}", asks_after(&s.setting)));
         out.push_str(&safeguard_lines(&s.usage));
@@ -335,6 +537,16 @@ mod tests {
         assert!(said.starts_with("enabled, seat cpd-7 since "), "{said}");
         assert_eq!(json_status(&store)["seat"]["pane"], "cpd-7");
 
+        assert!(said.contains("\nits harness was started under no profile"), "a seat from before profiles says so: {said}");
+
+        agent_seat::seat_under(&store, "cpd-7", Some("reads and writes only /s/agent-jesper, runs only wsp (a Claude Code settings file)"));
+        let said = go(&store, &["status"], &[]).0;
+        assert!(
+            said.contains("\nruns on claude (default)\nits harness reads and writes only /s/agent-jesper, runs only wsp (a Claude Code settings file)\n"),
+            "the profile the seat was started under, in one line: {said}"
+        );
+        assert_eq!(json_status(&store)["seat"]["profile"], "reads and writes only /s/agent-jesper, runs only wsp (a Claude Code settings file)");
+
         let ended = Ended::default();
         let (said, code) = disable(&store, &ended);
         assert_eq!((said.as_str(), code), ("the agent is disabled on this wsp; its seat cpd-7 ends at its next idle", 0));
@@ -342,6 +554,82 @@ mod tests {
         assert_eq!(*ended.0.borrow(), vec!["cpd-7".to_string()], "the seat is ended at its next idle");
         assert_eq!(go(&store, &["status"], &[]).0, "disabled\nruns on claude (default)", "and its record cleared");
         assert!(go(&store, &["disable"], &[]).0.contains("already disabled"));
+    }
+
+    /// The places the profile must keep the harness out of, laid out the way
+    /// a wsp lays them out: the store, the state directory holding the
+    /// scratch, and a project root the seat stands in.
+    struct Layout {
+        store: PathBuf,
+        state: PathBuf,
+        project: PathBuf,
+        scratch: PathBuf,
+    }
+
+    fn layout() -> Layout {
+        let home = PathBuf::from("/home/p");
+        let state = home.join(".local/state/wsp");
+        Layout { store: home.join("wsp"), scratch: state.join("scratch/agent-p"), state, project: home.join("src/proj") }
+    }
+
+    /// wsp-1072: Claude Code's profile allows reads and writes under the
+    /// scratch and `wsp` as its only command, refuses the rest unasked, and
+    /// names neither the store, the state directory nor a project root.
+    #[test]
+    fn the_claude_profile_allows_the_scratch_and_wsp_and_nothing_else() {
+        let l = layout();
+        let p = profile("claude", &l.scratch).expect("claude holds a profile");
+        assert_eq!(p.form, ProfileForm::ClaudeSettings);
+        let v: serde_json::Value = serde_json::from_str(&p.text).expect("a settings file is JSON");
+        let perms = &v["permissions"];
+        assert_eq!(perms["defaultMode"], "dontAsk", "what is not allowed is refused, not asked about");
+        let allow: Vec<&str> = perms["allow"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+        let under = format!("/{}/**", l.scratch.display());
+        assert_eq!(allow, [format!("Read({under})").as_str(), &format!("Edit({under})"), "Bash(wsp)", "Bash(wsp *)"]);
+        for rule in &allow {
+            let (tool, arg) = rule.split_once('(').unwrap();
+            match tool {
+                "Read" | "Edit" => assert!(arg.starts_with(&format!("/{}/", l.scratch.display())), "{rule} is under the scratch"),
+                "Bash" => assert!(arg == "wsp)" || arg == "wsp *)", "{rule} runs only wsp"),
+                _ => panic!("{rule}: no other tool is allowed"),
+            }
+        }
+        let deny: Vec<&str> = perms["deny"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+        assert_eq!(deny, ["Read(./**)", "Edit(./**)"], "the directory it stands in, said as here and by no path");
+        for outside in [&l.store, &l.state, &l.project] {
+            let named = outside.display().to_string();
+            let rules: Vec<&str> = allow.iter().chain(&deny).copied().filter(|r| r.contains(&format!("{named}/**")) || r.ends_with(&format!("{named})"))).collect();
+            assert!(rules.is_empty(), "{named} is outside it by not being allowed, not by a rule: {rules:?}");
+        }
+        assert!(!p.path(&l.state).starts_with(&l.scratch), "the profile is not where the agent may edit it");
+    }
+
+    /// wsp-1072: pi's profile is the same restriction as an extension: the
+    /// file tools only under the scratch, `bash` only for `wsp`, every other
+    /// tool blocked.
+    #[test]
+    fn the_pi_profile_allows_the_scratch_and_wsp_and_nothing_else() {
+        let l = layout();
+        let p = profile("pi", &l.scratch).expect("pi holds a profile");
+        assert_eq!(p.form, ProfileForm::PiExtension);
+        assert!(p.text.contains(&format!("const SCRATCH = \"{}\";", l.scratch.display())), "{}", p.text);
+        assert!(!p.text.contains("__SCRATCH__"));
+        assert!(p.text.contains(r#"const FILES = new Set(["read", "edit", "write"]);"#));
+        assert!(p.text.contains("if (onlyWsp(input.command)) return;"), "bash runs only wsp");
+        assert!(p.text.contains("the agent seat has no ${event.toolName} tool"), "any other tool is blocked");
+        for outside in [&l.store, &l.state, &l.project] {
+            assert!(!p.text.contains(&format!("\"{}\"", outside.display())), "{} is not named", outside.display());
+        }
+        assert!(p.path(&l.state).ends_with("agent-profile/pi-extension.ts"));
+        assert!(!p.path(&l.state).starts_with(&l.scratch));
+    }
+
+    /// A kind with no way to hold the profile cannot run the agent, and says
+    /// why.
+    #[test]
+    fn a_kind_that_cannot_hold_the_profile_is_refused_with_why() {
+        let e = profile("codex", &layout().scratch).expect_err("codex has no form for it");
+        assert!(e.contains("codex, which has no way to hold the seat's profile"), "{e}");
     }
 
     #[test]

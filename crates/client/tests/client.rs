@@ -141,6 +141,7 @@ fn everything() -> Vec<Entity> {
             leg: Default::default(),
             answered_by: None,
             re: None,
+            corrects: None,
             fields: Default::default(),
         }),
         Entity::Machine(Machine {

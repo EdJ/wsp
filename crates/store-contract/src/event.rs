@@ -56,6 +56,55 @@ pub enum Subject {
     Credential(TokenId),
     Workspace(SharedName),
     Member { workspace: SharedName, user: UserName },
+    /// A knowledge document (wsp-661): its stream is the knowledge log, in
+    /// this one event table and under these principals (kl4, kl5). The text
+    /// form is `doc:<scope>/<id>` ([`Subject::doc_text`]).
+    Doc { scope: KnowledgeScope, id: DocId },
+    /// A scope's knowledge repo, the [`KnowledgeRepo`](crate::KnowledgeRepo)
+    /// keyed by its scope: what `knowledge.repo.set` and `knowledge.moved` are about.
+    KnowledgeRepo(KnowledgeScope),
+}
+
+impl Subject {
+    /// The text form of [`Subject::Doc`]: `doc:<scope>/<id>`. Total: every
+    /// scope and id has one, and [`Subject::from_doc_text`] reads it back to
+    /// the same two. The id is written as it is; in the scope, which ends at
+    /// the first `/`, a `%` is written `%25` and a `/` is written `%2F`, so a
+    /// group's name may hold either. Only a group's name can.
+    pub fn doc_text(scope: &KnowledgeScope, id: &DocId) -> String {
+        let mut out = String::from("doc:");
+        for c in scope.to_string().chars() {
+            match c {
+                '%' => out.push_str("%25"),
+                '/' => out.push_str("%2F"),
+                c => out.push(c),
+            }
+        }
+        out.push('/');
+        out.push_str(&id.0);
+        out
+    }
+
+    /// Reads [`Subject::doc_text`]'s form back into a [`Subject::Doc`]; `None`
+    /// for a text no `doc_text` writes.
+    pub fn from_doc_text(text: &str) -> Option<Subject> {
+        let (scope, id) = text.strip_prefix("doc:")?.split_once('/')?;
+        let mut plain = String::new();
+        let mut rest = scope;
+        while let Some(at) = rest.find('%') {
+            plain.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            let (c, t) = match tail.strip_prefix("%25") {
+                Some(t) => ('%', t),
+                None => ('/', tail.strip_prefix("%2F")?),
+            };
+            plain.push(c);
+            rest = t;
+        }
+        plain.push_str(rest);
+        let scope = plain.parse().ok()?;
+        Some(Subject::Doc { scope, id: DocId(id.to_string()) })
+    }
 }
 
 /// The kinds of event the machines write (section 3), by their wire names.
@@ -235,6 +284,37 @@ pub enum EventKind {
     // principal the admin, the payload `{"purged"}`: how many were dropped.
     #[serde(rename = "hub.messages.purged")]
     HubMessagesPurged,
+    // The agent's mandate (wsp-646), on the person's own wsp and nowhere
+    // else. A reader that does not know one reads it as `Unknown`.
+    //
+    // The person set their mandate (`mandate.set`). The subject is the user
+    // whose it is, the workspace private, the principal the person, the
+    // payload the `AgentMandate` as stored, with its new `rev`.
+    #[serde(rename = "mandate.set")]
+    MandateSet,
+    // The person set or cleared a share mark (`share.mark`). The subject is
+    // the record marked, the workspace private, the principal the person, the
+    // payload `{"on"}`: whether it carries the mark now.
+    #[serde(rename = "share.marked")]
+    ShareMarked,
+    // The agent seat was refused `outside_mandate` (wsp-649). The subject is
+    // the user whose agent it is, the workspace private, the principal
+    // `agent:<user>`, the payload `{"verb", "why"}`: what it tried, and the
+    // refusal's `why`.
+    #[serde(rename = "mandate.refused")]
+    MandateRefused,
+    // A scope's knowledge repo (wsp-661). The documents stay files in git
+    // (2.5, option C); the store holds only where a scope's repo is and the
+    // commit it is at. A reader that does not know one reads it as `Unknown`.
+    //
+    // The repo of a scope was set (`knowledge.repo.set`). The subject is
+    // `KnowledgeRepo(scope)`, the payload the `KnowledgeRepo` as it is now.
+    #[serde(rename = "knowledge.repo.set")]
+    KnowledgeRepoSet,
+    // A scope's repo moved to a new commit (`knowledge.moved`). The subject is
+    // `KnowledgeRepo(scope)`, the payload `{"head"}`: the commit it is at now.
+    #[serde(rename = "knowledge.moved")]
+    KnowledgeMoved,
     // Text (2.5).
     #[serde(rename = "text.set")]
     TextSet,

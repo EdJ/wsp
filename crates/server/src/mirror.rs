@@ -114,7 +114,9 @@ pub(crate) fn entity_at(state: &State, subject: &Subject) -> Option<Entity> {
         | Subject::User(_)
         | Subject::Credential(_)
         | Subject::Workspace(_)
-        | Subject::Member { .. } => None,
+        | Subject::Member { .. }
+        | Subject::Doc { .. }
+        | Subject::KnowledgeRepo(_) => None,
     }
 }
 
@@ -186,7 +188,9 @@ fn remove(state: &mut State, subject: &Subject) {
         | Subject::User(_)
         | Subject::Credential(_)
         | Subject::Workspace(_)
-        | Subject::Member { .. } => {}
+        | Subject::Member { .. }
+        | Subject::Doc { .. }
+        | Subject::KnowledgeRepo(_) => {}
     }
 }
 
@@ -234,6 +238,11 @@ fn about(cmd: &Command) -> Subject {
         Command::HubWorkspaceAdd { name } => Subject::Workspace(name.clone()),
         Command::HubMemberSet { workspace, user, .. } => {
             Subject::Member { workspace: workspace.clone(), user: user.clone() }
+        }
+        Command::MandateSet { mandate, .. } => Subject::User(mandate.user.clone()),
+        Command::ShareMark { subject, .. } => subject.clone(),
+        Command::KnowledgeRepoSet { scope, .. } | Command::KnowledgeMoved { scope, .. } => {
+            Subject::KnowledgeRepo(scope.clone())
         }
         Command::SeatSpawn { row: None, .. } | Command::AskRaise { about: None, .. } | Command::Mirror { .. } => {
             Subject::Project(ProjectId(String::new()))
@@ -439,6 +448,28 @@ mod tests {
                 Mirror.decide(&State::default(), &cmd, &ed()),
                 Err(Refusal::Illegal { subject, state: MIRRORED.into(), verb: verb(&cmd) })
             );
+        }
+    }
+
+    /// The knowledge repo's verbs (wsp-661) are refused `illegal`, state
+    /// `mirrored`, naming the scope's repo: only the knowledge domain decides them.
+    #[test]
+    fn the_knowledge_verbs_are_refused_mirrored() {
+        use wsp_store_contract::{KnowledgeScope, SharedName, WorkspaceId};
+        for scope in [KnowledgeScope::Workspace(WorkspaceId::Private), KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))), KnowledgeScope::Org] {
+            for cmd in [
+                Command::KnowledgeRepoSet { scope: scope.clone(), root: "/srv/knowledge".into() },
+                Command::KnowledgeMoved { scope: scope.clone(), head: "ab".repeat(20) },
+            ] {
+                assert_eq!(
+                    Mirror.decide(&State::default(), &cmd, &ed()),
+                    Err(Refusal::Illegal {
+                        subject: Subject::KnowledgeRepo(scope.clone()),
+                        state: MIRRORED.into(),
+                        verb: verb(&cmd)
+                    })
+                );
+            }
         }
     }
 

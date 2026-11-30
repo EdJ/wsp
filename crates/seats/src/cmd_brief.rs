@@ -12,6 +12,7 @@
 //! error. A hook that errors on a fresh machine is a hook people delete.
 
 use serde_json::json;
+use wsp_store_contract::{KnowledgeScope, Principal, SeatId, WorkspaceId};
 
 use crate::cmd_agent::{self, current_project};
 use crate::cmd_govern;
@@ -366,6 +367,12 @@ pub struct Briefing {
     /// first. Read here because `compose` reads nothing outside this struct;
     /// it is one small state file, and empty on most nights.
     pub yours: Vec<(Option<String>, String)>,
+    /// The Layer 1 blocks a session brief prints (wsp-666), read through the
+    /// API's `knowledge.load` because `compose` reads nothing outside this
+    /// struct. Read only for a session ([`Briefing::at`], and
+    /// [`Briefing::live`] under `--session`); empty otherwise, and empty for
+    /// every scope with no repo, so a brief with none is the brief it was.
+    pub layer1: Vec<Layer1>,
 }
 
 /// What the seat line says is wrong with the machine: no daemon (`wsp-145`), and
@@ -457,6 +464,7 @@ impl Briefing {
             cwd: seat.cwd.map(|c| util::contract(&util::expand(c))),
             daemon: seat_faults(&store),
             yours: crate::cmd_message::census(store),
+            layer1: layer1_for(store, &world, seat.pane, seat.workspace),
             world,
         }
     }
@@ -485,6 +493,11 @@ impl Briefing {
             .and_then(|scope| crate::worklist::running_position(store, &scope));
         let agent = pane.as_deref().and_then(|p| store.agent_in_seat(p));
         let checking = pane.as_deref().and_then(|p| crate::barrier::seat_of(store, p));
+        // Only the hook's call pays for a dial: `Normal` does not grow.
+        let layer1 = match Depth::of(args).session() {
+            true => layer1_for(store, &world, pane.as_deref(), None),
+            false => Vec::new(),
+        };
         Briefing {
             by_merge: lands_by_merge(store, &world, pane.as_deref(), None),
             checking,
@@ -515,6 +528,7 @@ impl Briefing {
             cwd: std::env::current_dir().ok().map(|c| util::contract(&c)),
             daemon: seat_faults(&store),
             yours: crate::cmd_message::census(store),
+            layer1,
             world,
         }
     }
@@ -683,6 +697,8 @@ pub struct Brief {
     /// Siblings named by id in the payload above, with what they are and how
     /// far along they got.
     pub refs: Vec<Task>,
+    /// [`Briefing::layer1`]: org, group, person, each cut to its budget.
+    pub layer1: Vec<Layer1>,
 }
 
 /// Work out the whole brief. Pure: everything it reads is in `b`.
@@ -898,6 +914,7 @@ pub fn compose(b: &Briefing) -> Brief {
         parent_decided,
         mine_log,
         refs,
+        layer1: b.layer1.clone(),
         // A briefing under a mandate, with nothing in hand, *is* an agent going
         // looking: the mandate is the permission and the list below is the
         // backlog, so this session's next move is to pick something out of it.
@@ -1038,6 +1055,10 @@ fn brief_json(b: &Briefing, r: &Brief, depth: Depth) -> serde_json::Value {
             .into();
         v["names"] = r.refs.iter().map(|t| t.json()).collect::<Vec<_>>().into();
         v["body"] = r.mine.as_ref().map(|t| t.body.clone()).into();
+        // Written in only when a scope printed, for the rule `list` follows.
+        if !r.layer1.is_empty() {
+            v["layer1"] = r.layer1.iter().map(Layer1::json).collect::<Vec<_>>().into();
+        }
     }
     v
 }
@@ -1210,6 +1231,13 @@ fn session_lines(r: &Brief, p: &Paint) -> Vec<String> {
             p.dim(&util::pad(if r.mine.is_none() { "" } else { "read" }, 6)),
             p.dim(&format!("handbook of {} · wsp project show <p> --handbook", all.join(", ")))
         ));
+    }
+
+    // Layer 1 across scopes, after the project's own reading: what the
+    // principal always loads, org first, as docs/knowledge-layers.md orders it.
+    for b in &r.layer1 {
+        out.push(String::new());
+        out.extend(b.lines(p));
     }
     out
 }
@@ -1830,6 +1858,166 @@ pub fn session_text(b: &Briefing) -> String {
     brief_lines(&compose(b), &Paint::plain(), Depth::Session).join("\n")
 }
 
+// ---- Layer 1 across scopes (wsp-666) ---------------------------------------
+
+/// How long the brief waits for the API's `hello`, and then for each
+/// `knowledge.load`. The brief never fails and a session start is not held: a
+/// daemon that is not answering is a brief without Layer 1, the brief it was.
+const LAYER1_DIAL: std::time::Duration = std::time::Duration::from_secs(2);
+const LAYER1_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One scope's Layer 1 as a session brief prints it (docs/knowledge-layers.md,
+/// "Loading Layer 1 across scopes"): its premises, then its routing card, cut
+/// to the method's budget, [`wsp_knowledge::PREMISES_WORDS`] words and
+/// [`wsp_knowledge::CARD_ROWS`] rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layer1 {
+    pub scope: KnowledgeScope,
+    /// The premises' body, its first [`wsp_knowledge::PREMISES_WORDS`] words.
+    pub premises: String,
+    /// The routing card's first [`wsp_knowledge::CARD_ROWS`] rows.
+    pub card: wsp_knowledge::Card,
+    /// Either was cut: the block ends `over budget: wsp knowledge lint <scope>`.
+    pub over: bool,
+}
+
+impl Layer1 {
+    /// The block's lines: the scope's name, then its premises and its card,
+    /// each line under the label column.
+    fn lines(&self, p: &Paint) -> Vec<String> {
+        let mut out = vec![format!("{} {}", p.dim(&util::pad("layer1", 6)), self.scope)];
+        let mut under = |l: &str| {
+            out.push(match l.trim_end() {
+                "" => String::new(),
+                l => format!("{} {l}", util::pad("", 6)),
+            })
+        };
+        for l in self.premises.lines() {
+            under(l);
+        }
+        if !self.card.rows.is_empty() {
+            if !self.premises.is_empty() {
+                under("");
+            }
+            for l in self.card.render().lines() {
+                under(l);
+            }
+        }
+        if self.over {
+            out.push(format!("{} {}", util::pad("", 6), p.dim(&format!("over budget: wsp knowledge lint {}", self.scope))));
+        }
+        out
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let routes: Vec<serde_json::Value> = self
+            .card
+            .rows
+            .iter()
+            .map(|r| json!({ "kind": r.kind, "source": r.source, "authority": r.authority, "trust": r.trust }))
+            .collect();
+        json!({ "scope": self.scope.to_string(), "premises": self.premises, "routes": routes, "over": self.over })
+    }
+}
+
+/// The scopes a session brief loads, in the order it prints them: the org's,
+/// the group's (the shared workspace of the row in hand; a private row has
+/// none), then the person's.
+pub fn layer1_scopes(group: Option<&WorkspaceId>) -> Vec<KnowledgeScope> {
+    let mut out = vec![KnowledgeScope::Org];
+    if let Some(g @ WorkspaceId::Shared(_)) = group {
+        out.push(KnowledgeScope::Workspace(g.clone()));
+    }
+    out.push(KnowledgeScope::Workspace(WorkspaceId::Private));
+    out
+}
+
+/// `text`'s first `n` words as [`wsp_knowledge::words`] counts them, its
+/// lines kept, and whether anything was cut.
+fn first_words(text: &str, n: usize) -> (&str, bool) {
+    let mut counted = 0;
+    let mut start: Option<usize> = None;
+    let mut word = false;
+    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if c.is_whitespace() {
+            if let (Some(_), true) = (start.take(), std::mem::take(&mut word)) {
+                counted += 1;
+                if counted == n {
+                    let rest = &text[i..];
+                    let cut = wsp_knowledge::words(rest) > 0;
+                    return (if cut { text[..i].trim_end() } else { text }, cut);
+                }
+            }
+        } else {
+            start.get_or_insert(i);
+            word |= c.is_alphanumeric();
+        }
+    }
+    (text, false)
+}
+
+/// One scope's block from what `knowledge.load { layer: 1 }` answered for it,
+/// as `(path, text)`: `premises.md` and `routing.md` (at the root, else the
+/// first of that name), each cut to its budget. `None` when the scope holds
+/// neither, which prints nothing.
+pub fn layer1_block(scope: &KnowledgeScope, docs: &[(String, String)]) -> Option<Layer1> {
+    let named = |name: &str| {
+        docs.iter()
+            .find(|(path, _)| path == name)
+            .or_else(|| docs.iter().find(|(path, _)| path.rsplit('/').next() == Some(name)))
+            .map(|(_, text)| wsp_knowledge::Doc::parse(text))
+    };
+    let premises = named(wsp_knowledge::PREMISES);
+    let routing = named(wsp_knowledge::ROUTING);
+    let (premises, words_cut) = match &premises {
+        Some(d) => {
+            let (kept, cut) = first_words(d.body().trim(), wsp_knowledge::PREMISES_WORDS);
+            (kept.to_string(), cut)
+        }
+        None => (String::new(), false),
+    };
+    let mut card = routing.map(|d| wsp_knowledge::Card::parse(d.body())).unwrap_or_default();
+    let rows_cut = card.rows.len() > wsp_knowledge::CARD_ROWS;
+    card.rows.truncate(wsp_knowledge::CARD_ROWS);
+    if premises.is_empty() && card.rows.is_empty() {
+        return None;
+    }
+    Some(Layer1 { scope: scope.clone(), premises, card, over: words_cut || rows_cut })
+}
+
+/// Who a seat's brief reads Layer 1 as: the person's agent (`agent:<p>`, by
+/// `wsp whoami`'s rule: the agent seat's record names this pane and there is
+/// a login), else the seat. `None` with no seat, which loads nothing.
+fn layer1_principal(store: &Store, pane: Option<&str>) -> Option<Principal> {
+    let pane = pane.filter(|p| !p.is_empty())?;
+    let record = wsp_store::agent_seat::read(store);
+    let login = crate::address::logged_in_user();
+    // The pane is this process's own, or the one `spawn` is about to start: alive.
+    crate::cmd_whoami::speaks_as(record.as_ref(), Some(pane), login.as_deref().map(str::trim), |_| true)
+        .or_else(|| Some(Principal::Seat(SeatId(pane.to_string()))))
+}
+
+/// The Layer 1 blocks for the seat in `pane`: each scope of
+/// [`layer1_scopes`] loaded through the API as the seat's principal, which
+/// picks what it may read (`wsp_server::knowledge::scopes_for`). A scope it
+/// refuses, or with no repo, prints nothing; no API, nothing at all.
+fn layer1_for(store: &Store, world: &overlap::World, pane: Option<&str>, workspace: Option<&str>) -> Vec<Layer1> {
+    let Some(by) = layer1_principal(store, pane) else { return Vec::new() };
+    let group = cmd_agent::task_in_hand(&world.bindings, &world.claims, pane, workspace)
+        .and_then(|id| world.tasks.iter().find(|t| t.id == id))
+        .map(|t| t.workspace.clone());
+    let Ok(mut client) = wsp_client::Client::dial(&store.state, by, LAYER1_DIAL) else { return Vec::new() };
+    client.set_timeout(LAYER1_WAIT);
+    layer1_scopes(group.as_ref())
+        .into_iter()
+        .filter_map(|scope| {
+            let (docs, _, _) = client.knowledge_load(scope.clone(), 1).ok()?;
+            let docs: Vec<(String, String)> = docs.into_iter().filter_map(|d| Some((d.path, d.text?))).collect();
+            layer1_block(&scope, &docs)
+        })
+        .collect()
+}
+
 pub fn brief(store: &Store, args: &Args) -> i32 {
     let b = Briefing::live(store, args);
     let r = compose(&b);
@@ -1981,6 +2169,8 @@ mod tests {
             incoming: None,
             ending_failed: None,
             cwd: Some("/home/ed/claude/wsp".into()),
+            // No Layer 1: no API, or no scope with a repo (wsp-666).
+            layer1: Vec::new(),
         }
     }
 
@@ -2560,6 +2750,7 @@ mod tests {
             incoming: None,
             ending_failed: None,
             cwd: None,
+            layer1: Vec::new(),
         };
         let r = compose(&b);
         let out = brief_lines(&r, &plain(), Depth::Normal);
@@ -3232,5 +3423,146 @@ mod tests {
         store.set_machine_live("mb2", &crate::store::MachineLive { reachable: false, heard: ago(240), ..Default::default() });
         let said = seat_faults(&store).expect("silent: said");
         assert!(said.contains("unreachable: mb2 (unreachable 4m)"), "{said}");
+    }
+
+    /// The fixture the golden brief is written from: [`briefing`], its task in
+    /// hand carrying an overview and details, as a claimed seat's does.
+    fn golden_briefing() -> Briefing {
+        let mut b = briefing();
+        // Pinned: `Task::new` stamps the clock, and the `--json` golden names them.
+        for t in b.world.tasks.iter_mut() {
+            (t.created, t.updated) = ("2026-08-25T10:00:00Z".into(), "2026-08-25T10:00:00Z".into());
+        }
+        let t = b.world.tasks.iter_mut().find(|t| t.id == "t-001").unwrap();
+        t.body = "## Overview\nWhat this row is for, in two lines.\nAnd the second of them.\n\n## Details\nHow else to read it.\n".into();
+        b
+    }
+
+    /// wsp-666's bar: **with no Layer 1 the session brief is byte for byte the
+    /// one before wsp-666.** `golden/brief_session.*` were written from this
+    /// fixture by the code before it, text and `--json` both.
+    #[test]
+    fn with_no_layer1_the_session_brief_is_byte_identical_to_the_one_before() {
+        let b = golden_briefing();
+        assert!(b.layer1.is_empty());
+        assert_eq!(session_text(&b), include_str!("golden/brief_session.txt"));
+        let json = serde_json::to_string_pretty(&brief_json(&b, &compose(&b), Depth::Session)).unwrap();
+        assert_eq!(json, include_str!("golden/brief_session.json"));
+    }
+
+    /// A Layer 1 document with its front matter.
+    fn layer1_doc(id: &str, scope: &str, body: &str) -> String {
+        format!("---\nid: {id}\ntitle: {id}\nscope: {scope}\nlayer: 1\ndate: 2026-11-29\nversion: 1\nsummary: {id}.\nstatus: accepted\n---\n\n{body}\n")
+    }
+
+    /// `n` words of premises: a `# Premises` heading (one word), then `n - 1`
+    /// over lines of ten, each naming `tag` and its place.
+    fn premises_of(tag: &str, n: usize) -> String {
+        let words: Vec<String> = (0..n - 1).map(|i| format!("{tag}{i}")).collect();
+        let mut text = String::from("# Premises\n\n");
+        for line in words.chunks(10) {
+            text.push_str(&line.join(" "));
+            text.push('\n');
+        }
+        text
+    }
+
+    /// A routing card of `n` rows.
+    fn card_of(tag: &str, n: usize) -> String {
+        let mut text = String::from("| Kind of question | Source | Authority | Trust |\n| --- | --- | --- | --- |\n");
+        for i in 0..n {
+            text.push_str(&format!("| {tag} question {i} | {tag}-doc-{i} | org | 1.0 |\n"));
+        }
+        text
+    }
+
+    fn scope_docs(scope: &str, words: usize, rows: usize) -> Vec<(String, String)> {
+        vec![
+            ("premises.md".into(), layer1_doc("premises", scope, &premises_of(&scope.replace(':', "-"), words))),
+            ("routing.md".into(), layer1_doc("routing", scope, &card_of(scope, rows))),
+        ]
+    }
+
+    fn shared(name: &str) -> KnowledgeScope {
+        KnowledgeScope::Workspace(WorkspaceId::Shared(wsp_store_contract::SharedName(name.into())))
+    }
+
+    fn private() -> KnowledgeScope {
+        KnowledgeScope::Workspace(WorkspaceId::Private)
+    }
+
+    #[test]
+    fn a_seat_loads_the_org_then_its_rows_group_then_its_person() {
+        let team = WorkspaceId::Shared(wsp_store_contract::SharedName("team".into()));
+        assert_eq!(layer1_scopes(Some(&team)), vec![KnowledgeScope::Org, shared("team"), private()]);
+        assert_eq!(layer1_scopes(Some(&WorkspaceId::Private)), vec![KnowledgeScope::Org, private()], "a private row has no group");
+        assert_eq!(layer1_scopes(None), vec![KnowledgeScope::Org, private()], "nothing in hand, no group");
+    }
+
+    /// The method's budget across three scopes: each at budget prints whole,
+    /// at most 1,800 words of premises and 45 rows in all; one over is cut to
+    /// its 600 and 15 and carries the line, and the others do not.
+    #[test]
+    fn three_scopes_at_budget_print_whole_and_one_over_is_cut_and_says_so() {
+        let mut b = golden_briefing();
+        let scopes = [(KnowledgeScope::Org, "org"), (shared("team"), "shared:team"), (private(), "private")];
+        b.layer1 = scopes.iter().map(|(s, name)| layer1_block(s, &scope_docs(name, 600, 15)).unwrap()).collect();
+        let text = session_text(&b);
+        let premise_words: usize = b.layer1.iter().map(|l| wsp_knowledge::words(&l.premises)).sum();
+        let rows: usize = b.layer1.iter().map(|l| l.card.rows.len()).sum();
+        assert_eq!((premise_words, rows), (1800, 45));
+        assert!(b.layer1.iter().all(|l| !l.over), "{:?}", b.layer1);
+        assert!(!text.contains("over budget"), "{text}");
+        for tag in ["org598", "shared-team598", "private598", "| org question 14 |", "| shared:team question 14 |", "| private question 14 |"] {
+            assert!(text.contains(tag), "{tag} missing:\n{text}");
+        }
+        // Org, then group, then person, each under its name, and after the rest of the brief.
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} missing:\n{text}"));
+        assert!(at("verbs ") < at("layer1 org") || at("details") < at("layer1 org"));
+        assert!(at("layer1 org") < at("layer1 shared:team") && at("layer1 shared:team") < at("layer1 private"), "{text}");
+        assert!(at("org0 ") < at("| org question 0 |"), "premises, then the card");
+
+        // The group over budget on both counts: cut, with the line, and the other two untouched.
+        let over = layer1_block(&shared("team"), &scope_docs("shared:team", 700, 20)).unwrap();
+        assert!(over.over);
+        assert_eq!(wsp_knowledge::words(&over.premises), 600, "its first 600 words, the heading among them");
+        assert!(over.premises.ends_with("shared-team598"), "{}", over.premises);
+        assert_eq!(over.card.rows.len(), 15);
+        assert_eq!(over.card.rows[14].kind, "shared:team question 14");
+        b.layer1[1] = over;
+        let text = session_text(&b);
+        assert_eq!(text.matches("over budget: wsp knowledge lint").count(), 1, "{text}");
+        let group = &text[text.find("layer1 shared:team").unwrap()..text.find("layer1 private").unwrap()];
+        assert!(group.trim_end().ends_with("over budget: wsp knowledge lint shared:team"), "{group}");
+        assert!(!group.contains("shared-team599") && !group.contains("question 15"), "{group}");
+        assert!(text.contains("org598") && text.contains("private598"), "the others whole:\n{text}");
+        let json = brief_json(&b, &compose(&b), Depth::Session);
+        assert_eq!(json["layer1"].as_array().map(Vec::len), Some(3), "{json}");
+        assert_eq!(json["layer1"][1]["over"], true);
+        assert_eq!(json["layer1"][1]["routes"].as_array().map(Vec::len), Some(15));
+        // Not in a brief that is not a session's: `Normal` does not grow.
+        assert!(!brief_lines(&compose(&b), &plain(), Depth::Normal).join("\n").contains("layer1"));
+        assert!(brief_json(&b, &compose(&b), Depth::Normal).get("layer1").is_none());
+    }
+
+    #[test]
+    fn a_scope_without_premises_or_card_prints_nothing_and_one_alone_prints_alone() {
+        assert_eq!(layer1_block(&KnowledgeScope::Org, &[]), None);
+        let other = vec![("notes.md".to_string(), layer1_doc("notes", "org", "Not Layer 1's files."))];
+        assert_eq!(layer1_block(&KnowledgeScope::Org, &other), None);
+        let card = vec![("sub/routing.md".to_string(), layer1_doc("routing", "org", &card_of("org", 2)))];
+        let b = layer1_block(&KnowledgeScope::Org, &card).unwrap();
+        assert_eq!((b.premises.as_str(), b.card.rows.len(), b.over), ("", 2, false));
+        let lines = b.lines(&plain());
+        assert_eq!(lines[0], "layer1 org");
+        assert_eq!(lines[1], "       | Kind of question | Source | Authority | Trust |");
+    }
+
+    #[test]
+    fn first_words_keeps_lines_and_cuts_after_the_nth_word() {
+        assert_eq!(first_words("one two\nthree", 5), ("one two\nthree", false));
+        assert_eq!(first_words("one two\nthree four", 3), ("one two\nthree", true));
+        assert_eq!(first_words("one two -\n\n-", 2), ("one two -\n\n-", false), "marks are no words");
+        assert_eq!(first_words("one two -\n\n- three", 2), ("one two", true));
     }
 }

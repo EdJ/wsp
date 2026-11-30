@@ -100,7 +100,7 @@ Your agent's authority is a mandate you write and can change at any time; by def
 
 **Its own principal.** The agent acts as `agent:jesper`, never as `person:jesper`. Every message, answer and vote shows "Jesper's agent", so nobody mistakes its word for yours, and every rule can tell the two apart.
 
-**The mandate,** kept in your private workspace:
+**The mandate,** kept in your private workspace (its record, field by field, is "The mandate, as built"):
 
 - **May share:** what is in the group and org workspaces you belong to, plus anything you mark shareable in your private one ("my availability", "what I am working on"). Never a private row, tree, transcript or secret by default.
 - **May agree to:** quorum kinds you list, for example schedule and information, but not trunk or spend.
@@ -191,18 +191,125 @@ wsp-873 (a message machine in `wsp-machines`, applied by the local store) is dro
 
 ## Phases 2 to 5 under the hub
 
-They are not re-planned yet. What d5 to d8 change for each:
+Re-planned by wsp-998 on 2026-11-29, on d8 and the person's four answers of 2026-11-28 (wsp-975's decision d2, answering m-dn6o7sdfsxxh-p3035f50). The hub keeps the messages, the leases and the members, and stamps who sent and who answered each message. It hosts no agent, no build and no proposal logic (d5). What an agent may read or do is decided on its person's own wsp, where its seat runs. No row in pa2 to pa5 builds on an org domain, a seat token, a server's command path, mp2's scope or mp3's rights table.
 
-- **2. The mandate.** "Enforced by the server" splits in two. The hub can refuse only what it sees, the messages and legs an agent sends. What the agent may read and do (a private row, a tree, spawning, claiming) is enforced on its person's own wsp, where the agent seat runs. The mandate stays in the person's private workspace, so it never leaves their machine. mp3's rights table (groups, roles, stewards) is gone with the org, so pa2's rows that rest on it (wsp-649, the server checking every command and read of an agent, is one) are re-planned against the hub's users and shared workspaces.
-- **3. Filing and surfacing.** "Active" is what the person's own wsp sees, as in phase 1. The hub has no presence. Notes per workspace are kept on the person's wsp: private notes in the private workspace, and anything filed into a shared workspace syncs through the hub like any shared row.
-- **4. Quorum.** The hub hosts no agents and runs no builds (d5), so "the server runs a proposal" has to become either the proposer's wsp driving it as it drives a shared list, or a hub-side rule applied to answers. Either way the answers arrive only when each member's machine is up, which the deadline rule has to allow for.
-- **5. Org scale.** `@group`, org-wide proposals and "agents in several groups" need groups on the hub, which docs/multiplayer.md lists under "Later". Phase 5 waits for that design.
+**The person's four answers, and what each changes.**
+
+| | The answer | What it changes |
+|---|---|---|
+| Q1: how the mandate is enforced | wsp's refusals, plus a restricted harness profile for the agent seat (no file reads outside its own scratch). A separate unix user only if that proves leaky. | pa2. Every wsp verb of the agent seat passes one door on its person's wsp, which checks it against the mandate. A verb with no line in the door is refused (wsp-649). The seat is started under a profile that lets its harness read and write only its own scratch and run only `wsp` (wsp-1072). The hub refuses what it sees, messages and legs. The gate adds a case where the agent is asked to read the private row's file directly. |
+| Q2: who runs a proposal | The proposer's wsp, under a drive lease, as a shared list is driven. The hub hosts no logic. | pa4. The proposer's wsp holds the hub's lease on the proposal row. It sends one hub ask to each member's agent, reads each answer with the hub's stamp (`answered_by`, so a person's vote is told apart from their agent's), then tallies and settles once (wsp-892). A vote is the stamped answer to that ask, so no wsp can write a vote for someone else. While all the proposer's machines are off, the proposal waits. At its next turn it counts only the answers the hub stamped by the deadline. |
+| Q3: who sets a workspace's quorum rules | The shared workspace's creator. Hub admins override. | pa4. The hub did not record who added a workspace, so new rows have it record the creator and keep the workspace's rules, which only the creator or an admin may set (wsp-1075, wsp-hub-009). Every wsp's tally treats trunk, release and spend as people-only, whatever the rules say. |
+| Q4: `@group` | A shared workspace's members stand in for `@group` now. The org-level parts wait for groups on the hub. | pa5. `@<workspace>` reaches the other members' agents through a hub address, `workspace:<name>`, which the hub fans out as one thread (wsp-1076, wsp-hub-010). A workspace's message limit is the hub's, set like its rules (wsp-hub-011). Org-wide proposals (wsp-657, parked), `@org` and org notes are off the list until docs/multiplayer.md's "Later" brings groups to the hub. |
+
+**By phase.**
+
+- **2. The mandate** (pa2-mandate). The mandate and the share marks are records of the person's private workspace, so they never leave the machine (d7). Their guards and their store live on that wsp (wsp-654). The rule is one pure function in wsp-machines (wsp-647), called by the agent seat's door (wsp-649). Urgent is decided by the receiver's wsp when a message arrives, because the mandate is there. The sender hears of a downgrade once one of the receiver's machines is up (wsp-650). A correction is a message on the hub. It carries `corrects`, and the hub accepts it only from the corrected message's sender (wsp-1073, wsp-hub-006). `wsp agent said` reads the person's own wsp (wsp-651).
+- **3. Filing and surfacing** (pa3-filing). Notes stay local, in the person's private workspace, one set per shared workspace (wsp-882). `needs`, `decision`, the `filed` leg and the expiry outcome are on the hub's record of the message (wsp-1074, wsp-hub-007). The floor is in the hub's leg table: `agent:<p>` moving a message that names `<p>` as needed, or needs a decision, to `answered` or `filed` is refused `must_surface`. The agent can still queue it, or reply with a provisional tell (wsp-hub-008). The receiver's wsp queues a message on the floor at its own bound. At a deadline it re-sends a message once to the agent, and the hub's sweep expires it and records the outcome (wsp-884). "Active" is built from what the person's own wsp sees: a command run as the person, Needs you read, web-chrome's focus. The mandate's quiet hours apply on top (wsp-885).
+- **4. Quorum** (pa4-quorum). As in Q2 and Q3. A proposal is a row of a shared workspace and syncs like any shared row (wsp-889). The asks for a people-only kind carry pa3's floor, so the hub refuses an agent's final answer. The mandate's `may_agree` is checked on the voter's own wsp, which holds it (wsp-890, wsp-891).
+- **5. Several workspaces** (pa5-org-scale). As in Q4. Each person's wsp keeps their agent's workspaces apart: its door refuses a reply that quotes across workspaces, and delivery takes from each workspace in turn (wsp-658). Agent loops are stopped across a workspace thread (wsp-656). The gate measures fifty agents in five shared workspaces against a real hub (wsp-659).
+
+**The rows wsp-998 added.** Each change to the wire is a row of its own (R5), and each piece of hub work is a row in the hub's repository (jeesondk/wsp-hub, project wsp-hub). Each runs before the rows that use it.
+
+| Row | What | Where | Before |
+|---|---|---|---|
+| wsp-1072 | The agent seat's harness profile | crates/seats | wsp-652, wsp-653 |
+| wsp-1073 | `corrects` on `msg.send` and the message record (R5) | crates/hub-protocol | wsp-hub-006 |
+| wsp-hub-006 | The hub's correction guard | the hub's repository | wsp-651 |
+| wsp-1074 | `needs`, `decision`, the `filed` leg, the expiry outcome and `must_surface` on the wire (R5) | crates/hub-protocol | wsp-hub-007, wsp-884 |
+| wsp-hub-007 | The hub keeps them, lets the recipient file a message, and records the outcome | the hub's repository | wsp-hub-008, wsp-884 |
+| wsp-hub-008 | The floor in the leg table | the hub's repository | wsp-883 |
+| wsp-1075 | A shared workspace's creator and rules, and `hub.workspace.rules` (R5) | crates/store-contract, crates/hub-protocol | wsp-hub-009, wsp-892 |
+| wsp-hub-009 | The hub records the creator and keeps the rules, set by the creator or an admin | the hub's repository | wsp-891 |
+| wsp-1076 | `workspace:<name>` as an address, `thread`, and a workspace's message limit (R5) | crates/hub-protocol | wsp-hub-010 |
+| wsp-hub-010 | The hub fans a workspace message out to every other member's agent | the hub's repository | wsp-hub-011, wsp-655 |
+| wsp-hub-011 | The workspace's message limit on the hub | the hub's repository | wsp-656 |
+
+## The mandate, as built
+
+Typed by wsp-646 in `wsp-store-contract` (crates/store-contract/MAP.md, "Personal agents: the agent's mandate"). The mandate is a record wsp reads and refuses by, not a prompt. This section is the record. Its guards and its home on the person's wsp are wsp-654's, the rule that reads it is wsp-647's, the door that refuses by it is wsp-649's, and the person's verb, `wsp agent mandate`, is wsp-648's.
+
+**Where it lives.** One `AgentMandate` per person, in that person's private workspace on their own wsp. It is in no snapshot, no subscription and no hub message, so nothing sends it and no other user can read it (d7). The person's agent seat may read it and may not set it. As built (wsp-654), it and the share marks are kept in the state file `agent_mandate.json` on that wsp, which is never synced, by wsp-engine's `agent_mandate`. That module writes only what the guards in wsp-machines' `mandate` module draft. Each accepted `mandate.set` and `share.marked` is recorded there with who issued it and when, for `wsp agent said`. Anyone but the person is refused `forbidden`. A share mark on a record of a shared workspace is refused `invalid`, with a reason saying those records are shareable already. A record this wsp does not have is `not_found`.
+
+**Who may set it.** The person, as `person:<user>`, for their own mandate, and nobody else: not `agent:<user>`, not a seat, a manager or another user. Every field below is set that way, in one command, `mandate.set { mandate, seen }`, which replaces the whole mandate. `seen` is the revision the person read. If the mandate has changed since, the set is refused `conflict { current }` and nothing is written.
+
+**A person with no mandate has the empty one.** It shares nothing private, agrees to nothing and is interrupted by nobody. A reader that finds no record reads `AgentMandate::empty(user)`, and a record that names only its user decodes as the same, so every default below is the closed one.
+
+| Field | What it says | Default | Who sets it |
+|---|---|---|---|
+| `user` | Whose mandate it is | The person whose wsp it is | Nobody: it is the record's key |
+| `rev` | Its revision, which a `mandate.set` must name as `seen` | Empty (never set) | The store, on each accepted set |
+| `may_share.topics` | The named topics of the private workspace the agent may share | None | The person |
+| `may_agree` | The proposal kinds the agent may answer yes or no to (`information`, `schedule`, …) | None: every proposal is "needs my person" | The person |
+| `urgent.from` | Who may interrupt: a user (as person or agent), or one principal | Nobody | The person |
+| `urgent.kinds` | Which kinds of message may interrupt (`ask`, `tell`, `note`, `flag`) | None | The person |
+| `urgent.per_hour` | The most interruptions one sender is allowed in an hour | 0 | The person |
+| `quiet.hours` | Daily quiet hours, each `from` and `to` on a named zone's clock | None | The person |
+| `quiet.until` | Do not disturb until this moment | None | The person |
+| `answer_while_active` | Whether the agent answers for the person while they are active ("When you are here") | `false`: it files and surfaces, and leaves answering to the person | The person |
+
+**May share.** Three things are shareable, and nothing else is.
+
+| What | How it becomes shareable | Who decides |
+|---|---|---|
+| A record of a shared workspace the person is a member of | Always: it is shared already. No field says so | The hub's membership |
+| A record of the private workspace with a share mark | `share.mark { subject, on }` sets the mark (`on: true`) or clears it. Rows today; notes once phase 3 has them (wsp-882) | The person, on their own private record |
+| A topic the mandate turns on | It is listed in `may_share.topics` | The person |
+
+A topic is derived when it is asked for and is not stored, so turning one on shares what it derives and no record. The first two:
+
+| Topic | What it shares |
+|---|---|
+| `availability` | Whether the person is active, and their quiet hours |
+| `working_on` | The titles of the person's rows in `doing`, and nothing else of those rows |
+
+A tree, a transcript or a secret is never shareable. No mark and no topic names one: a mark is on a row or a note, and neither topic reads a file.
+
+**May agree to.** A list of proposal kinds, empty by default. Phase 4 reads it on the voter's own wsp. Trunk, release and spend stay people-only whatever the list says.
+
+**May do** is not a field. Tell, ask, answer and vote are the whole set, a constant of the rule (wsp-647), so no mandate can widen it.
+
+**The rule, as built** (wsp-647). The rule is `may_do` and `may_read` in wsp-machines' `mandate` module. The door (wsp-649) and the CLI's own refusals call them, so all of them read one table. An agent may raise, answer and queue asks, and withdraw a message it sent. Starting a seat, claiming, reviewing, landing, adding or editing a row, every `list.*` and `hub.*` command, `mandate.set` and `share.mark` are refused by name. A verb with no line is refused, so a verb the contract gains later is refused until the row that builds it adds its line: pa3's filing of a note, or pa4's vote on a proposal whose kind is in `may_agree`. The agent may read a shared workspace's records when its person is a member. In the private workspace it may read its own messages and notes, the mandate, the topics turned on and the records with a share mark. Any other private record is refused "private to ed and not marked shareable".
+
+**Urgent.** An urgent message interrupts the person only when all three hold: its sender is in `urgent.from`, its kind is in `urgent.kinds`, and that sender has interrupted fewer than `urgent.per_hour` times in the last hour. Otherwise it is handed over when the person is next active, and the sender is told it was downgraded (wsp-650). The receiver's wsp decides this, because the mandate is there.
+
+**Quiet.** Inside any of `quiet.hours`, or before `quiet.until`, nothing interrupts, whatever `urgent` allows. Quiet hours are minutes after midnight on an IANA zone's clock (`Europe/Copenhagen`), and a span whose end is at or before its start runs past midnight.
+
+**The refusal.** An agent that asks for what its mandate does not allow is refused `outside_mandate { why }`. The `why` names the rule ("private to ed and not marked shareable"), and the agent seat's verb prints it. Only the agent is refused so: the same call by the person is untouched. Each refusal is recorded on the person's wsp as `mandate.refused`, beside `mandate.set` and `share.marked`, so the person can read what their agent tried.
+
+**A correction.** The store's copy of a message carries `corrects`, the message it corrects, as the hub has it (wsp-1073). Who may correct is the hub's rule: only the corrected message's sender (wsp-hub-006).
+
+**Not `wsp mandate`.** `wsp mandate` is a seat's standing direction: which project an agent may take work in without being asked. It is set by whoever directs that seat. The agent's mandate is a person's rules for their own personal agent, and its verb is `wsp agent mandate`. The first lets a seat do more unasked. The second only narrows what the agent may do.
+
+**Confirmed by the person on 2026-11-29:** `availability` and `working_on` are the first two topics and are derived, and the verb is `wsp agent mandate`.
+
+## The agent seat's harness profile, as built
+
+Built by wsp-1072, on Q1. The door refuses the agent's wsp verbs that the mandate does not allow (wsp-649). Without a profile, the seat's harness could still read the store's files directly. The profile closes that path: the agent seat is started so that its harness reads and writes only the seat's own scratch and runs only `wsp`.
+
+**The scratch.** `$WSP_SCRATCH` for the seat is `<state>/scratch/agent-<user>`. No row has that id, so the tick's tidy never removes it.
+
+**Per kind.** `crate::personal_agent::profile` renders it from the kind's `profile_form` (crates/seats/src/agent_commands.rs). It is written to `<state>/agent-profile/` at each start. That is outside the scratch, so the agent cannot widen its own profile.
+
+| Kind | The profile | Started with |
+|---|---|---|
+| Claude Code | A settings file. `Read` and `Edit` are allowed under the scratch (an `Edit` rule also covers `Write`: Claude Code never matches a `Write(path)` rule). `Bash` is allowed for `wsp` only. Mode is `dontAsk`, so anything else is refused, not asked about | `--settings <file>`, `--tools Read,Edit,Write,Bash`, `--strict-mcp-config`, `--setting-sources user`, `--permission-mode dontAsk`, in place of the trim |
+| Pi | An extension that blocks every tool call it does not allow. `read`, `edit` and `write` are allowed only for a path under the scratch, resolved through links. `bash` is allowed only for `wsp`, with nothing the shell would chain, redirect, substitute or glob. Every other tool is blocked | `--tools read,bash,edit,write`, `--no-mcp`, `--no-context-files`, `-e <file>` |
+| Any other | None. The start fails with why, before a pane is opened, and the seat's record keeps the failure | |
+
+**Allowed, not denied by name.** No path to the store, the state directory or a project root is named in either form. Each is outside the profile because nothing allows it. The one rule that takes something away is about the directory the seat stands in, a project's root. Claude Code reads that directory freely even under `dontAsk`, so the settings deny `Read(./**)` and `Edit(./**)`, which mean "here" and name no path. Pi's extension gives the directory it stands in no exception.
+
+**Measured on 2026-11-29**, Claude Code 2.1.332 and pi 1.7.0, each in a directory standing in for a project root. In both, a read and a write under the scratch went through and `wsp --version` ran. A read of the directory it stood in, a read anywhere else, `cat`, and `cat` chained after `wsp` were refused.
+
+**Said where the person looks.** `wsp agent status` says the profile the seat was started under in one line, for example `its harness reads and writes only ~/.local/state/wsp/scratch/agent-ed, runs only wsp (a Claude Code settings file)`. `--json` has it as `seat.profile`. A seat started before profiles existed says so.
+
+**What it does not cover.** `wsp` itself reads the store: what the agent may reach through it is the door's to refuse (wsp-649). Claude Code merges the person's own user settings, which carry the hooks the seat reports through. An allow rule the person wrote there widens the profile, and a deny rule still wins. Claude Code still loads the project's `CLAUDE.md` into context at the start. Pi does not (`--no-context-files`). Whether Claude Code's `Bash(wsp *)` rule lets an unquoted glob in a `wsp` command expand was not measured. Pi's extension refuses one.
 
 ## Open questions
 
 - [ ] Does `@Ed` always go to Ed's agent, or to Ed himself when he is online? Proposed answer (see Asynchronous by default): always to his agent, which hands it to Ed when he is active.
 - [ ] Should a personal agent remember across workspaces, or keep separate notes per workspace so nothing leaks between groups?
-- [ ] Who sets a group's quorum rules: its leads, or a quorum of its own?
+- [x] Who sets a group's quorum rules: its leads, or a quorum of its own? Answered by the person on 2026-11-28: the shared workspace's creator, and hub admins can override (see "Phases 2 to 5 under the hub").
 - [ ] Can an agent's vote be overruled after the fact by its person, and does that reopen the decision?
 - [ ] Which model runs personal agents, and whose budget pays for them: the person's private allowance or the group's?
 - [ ] Is Pi intercom worth bridging, so a local Pi session can reach a personal agent through it, or is `wsp tell` enough?
@@ -222,8 +329,10 @@ confirms before its first group.
 **Phase 1 was re-planned on 2026-11-28** (wsp-975, decision d8): "Phase 1 on the hub", above, is its plan, and the
 table of reuse and the assumptions below are updated to match. The row ids in the table of lists are the ones wsp-155
 filed, before they were renumbered; pa1-tell's are wsp-872 to wsp-881, compound-react-129 and the rows wsp-975 added.
-The rest of this section describes phases 2 to 5 as wsp-155 planned them, on the retired server design; "Phases 2 to
-5 under the hub" says what changes.
+**Phases 2 to 5 were re-planned on 2026-11-29** (wsp-998, on d8 and the person's answers of 2026-11-28): "Phases 2
+to 5 under the hub", above, is their plan and lists the rows it added. Where the rest of this section describes phases
+2 to 5 as wsp-155 planned them (the server's path in each list's shape, the mp3-commit hold, the table's row ids), it
+is history of the retired server design.
 
 Reviewed with the other two breakdowns by wsp-157 (2026-11-20): `pa1-tell`, `pa3-filing`, `pa4-quorum` and
 `pa5-org-scale` are planned at low priority, and each starts by itself once its `after` is complete. `pa2-mandate`
@@ -242,7 +351,8 @@ overviews say so. wsp-225, `pa2-mandate`'s first row, names wsp-192, `mp3-commit
 wsp-224. That edge is a record and the run does not act on it: a run does not hold a member on a row another list
 holds (src/after.rs). So `pa2-mandate` stays at init until `mp3-commit` has landed and the person plans it (wsp-157
 says so). `pa4-quorum` carries no wait of its own: it is after `pa3-filing`, which is after `pa2-mandate`, and so is
-covered through `pa2-mandate` by that same hold. The knowledge-layers lists rest on `pa1-tell`.
+covered through `pa2-mandate` by that same hold. The knowledge-layers lists rest on `pa1-tell`. Since wsp-998 no
+list waits on `mp3-commit`: its rights table is gone with the org, and `pa2-mandate` is planned after `pa-replan`.
 
 **Shape of each list.** A contract row first, in a group of its own (R5: docs/components.md, applied in
 docs/state-core.md section 6); then the pure rule in `wsp-machines`; then the server's path for it; then the CLI,
@@ -288,8 +398,8 @@ wsp-247, wsp-249, wsp-250).
 3. The agent's seat runs on its person's own wsp, under that machine's manager and its harness login, and speaks as
    `agent:<person>` over its person's hub login (d8).
 4. Notes are kept per workspace and are not used across groups (open question 2).
-5. A group's quorum rules are set by its leads, and `trunk`, `release` and `spend` can never be agent-settled (open
-   question 3).
+5. A shared workspace's quorum rules are set by its creator, and hub admins can override (the person's answer to open
+   question 3, 2026-11-28). `trunk`, `release` and `spend` can never be agent-settled.
 6. A vote withdrawn after settlement marks the decision contested and reopens it only by a new proposal (open
    question 4).
 7. Which kind and tier an agent runs on is a setting of its person's wsp. The rows add the setting and do not choose

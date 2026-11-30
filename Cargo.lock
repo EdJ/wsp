@@ -840,6 +840,7 @@ dependencies = [
  "wsp-engine",
  "wsp-host",
  "wsp-host-api",
+ "wsp-knowledge",
  "wsp-manager",
  "wsp-objects",
  "wsp-seats",
@@ -894,6 +895,7 @@ dependencies = [
  "wsp-client",
  "wsp-host",
  "wsp-host-api",
+ "wsp-machines",
  "wsp-manager",
  "wsp-objects",
  "wsp-server",
@@ -935,6 +937,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wsp-knowledge"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wsp-base",
+]
+
+[[package]]
 name = "wsp-machines"
 version = "0.1.0"
 dependencies = [
@@ -973,6 +983,7 @@ dependencies = [
  "wsp-engine",
  "wsp-host",
  "wsp-host-api",
+ "wsp-knowledge",
  "wsp-manager",
  "wsp-server",
  "wsp-store",
@@ -989,6 +1000,8 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "wsp-api",
+ "wsp-base",
+ "wsp-knowledge",
  "wsp-machines",
  "wsp-store-conformance",
  "wsp-store-contract",

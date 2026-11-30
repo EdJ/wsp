@@ -91,6 +91,7 @@ fn ask(id: &str, state: AskState) -> Entity {
         leg: Default::default(),
         answered_by: None,
         re: None,
+        corrects: None,
         fields: fields(&[("record", "{}")]),
     })
 }

@@ -34,6 +34,11 @@ pub enum Refusal {
     Forbidden { by: Principal },
     /// The command is malformed, or a guard of its own failed; `reason` says which.
     Invalid { reason: String },
+    /// A person's agent asked for what its mandate does not allow
+    /// ([`AgentMandate`](crate::AgentMandate)); `why` names the rule, in words
+    /// the agent seat's verbs print. Only `agent:<person>` is refused so: the
+    /// same call by the person is not.
+    OutsideMandate { why: String },
     /// A reason this build does not know, from a newer peer.
     #[serde(other)]
     Unknown,

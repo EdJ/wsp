@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::entity::{AskKind, Deliver, Entity};
+use crate::entity::{AgentMandate, AskKind, Deliver, Entity};
 use crate::event::Subject;
 use crate::id::*;
 
@@ -281,6 +281,30 @@ pub enum Command {
     /// `unsupported`, and an older reader decodes it as an unknown verb.
     #[serde(rename = "hub.user.admin")]
     HubUserAdmin { name: UserName, admin: bool },
+    /// Replace the person's agent mandate with `mandate`. `seen` is the
+    /// revision the writer read ([`Rev::default`] when it read none); the
+    /// store stamps the new one, so `mandate.rev` is not read. Its guards (the
+    /// person only, for their own; `conflict` on a `seen` that is not the
+    /// current revision) are wsp-654's. Not fenced.
+    #[serde(rename = "mandate.set")]
+    MandateSet { mandate: AgentMandate, seen: Rev },
+    /// Set (`on: true`) or clear a share mark on a record of the person's
+    /// private workspace: a marked record is one their agent may share. The
+    /// record is a row today, and a note once phase 3 gives notes a subject
+    /// (wsp-882). Its guards (the person only, a private record only) are
+    /// wsp-654's. Not fenced.
+    #[serde(rename = "share.mark")]
+    ShareMark { subject: Subject, on: bool },
+    /// Say where a scope's knowledge repo is: `root`, a checkout on the
+    /// store's host (a folder in one is a valid root). The documents stay
+    /// files in git; the store holds where they are. Only the knowledge domain
+    /// decides it (wsp-661); not fenced.
+    #[serde(rename = "knowledge.repo.set")]
+    KnowledgeRepoSet { scope: KnowledgeScope, root: String },
+    /// Say a scope's knowledge repo is now at commit `head`. Only the
+    /// knowledge domain decides it (wsp-661); not fenced.
+    #[serde(rename = "knowledge.moved")]
+    KnowledgeMoved { scope: KnowledgeScope, head: String },
     /// Step 1's projection (the module docs): each of `put` is now this, and
     /// each of `gone` is no more. Not fenced; only the mirror domain decides it.
     #[serde(rename = "mirror")]

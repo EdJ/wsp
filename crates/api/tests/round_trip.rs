@@ -15,8 +15,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use wsp_api::*;
 use wsp_store_contract::{
-    At, Block, Claim, Entity, EventKind, Fence, GroupId, LeaseName, ListState, MachineName,
-    ProjectId, ReleaseTo, RowState, SeatState, SharedName, Subject, Token, TokenId, Transport, UserName, Verdict,
+    AgentMandate, At, Block, Claim, Entity, EventKind, Fence, GroupId, KnowledgeScope, LeaseName, ListState, MachineName,
+    ProjectId, ReleaseTo, Rev, RowState, SeatState, SharedName, Subject, Token, TokenId, Transport, UserName, Verdict, WorkspaceId,
 };
 
 // ---------------------------------------------------------------- fixtures
@@ -116,6 +116,7 @@ fn an_ask() -> Ask {
         leg: Default::default(),
         answered_by: None,
         re: None,
+        corrects: None,
         fields: BTreeMap::new(),
     }
 }
@@ -284,8 +285,8 @@ fn every_frame_type_round_trips() {
 // ---------------------------------------------------------------- verbs
 
 /// Read verbs, then the contract's commands, then the unknown verb.
-const VERBS: usize = 18;
-const COMMANDS: usize = 36;
+const VERBS: usize = 22;
+const COMMANDS: usize = 40;
 const CALLS: usize = VERBS + COMMANDS + 1;
 
 fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
@@ -308,6 +309,10 @@ fn verb_ordinal(v: &Verb) -> (usize, &'static str) {
         Verb::Show { .. } => (15, "show"),
         Verb::Readings { .. } => (16, "readings"),
         Verb::Whoami(_) => (17, "whoami"),
+        Verb::KnowledgeList { .. } => (18, "knowledge.list"),
+        Verb::KnowledgeRead { .. } => (19, "knowledge.read"),
+        Verb::KnowledgeLoad { .. } => (20, "knowledge.load"),
+        Verb::KnowledgeGrep { .. } => (21, "knowledge.grep"),
     }
 }
 
@@ -349,6 +354,10 @@ fn command_ordinal(c: &Command) -> (usize, &'static str) {
         Command::AskShown { .. } => (33, "ask.shown"),
         Command::AskWithdraw { .. } => (34, "ask.withdraw"),
         Command::AskExpire { .. } => (35, "ask.expire"),
+        Command::MandateSet { .. } => (36, "mandate.set"),
+        Command::ShareMark { .. } => (37, "share.mark"),
+        Command::KnowledgeRepoSet { .. } => (38, "knowledge.repo.set"),
+        Command::KnowledgeMoved { .. } => (39, "knowledge.moved"),
     }
 }
 
@@ -417,6 +426,20 @@ fn requests() -> Vec<Frame> {
             names: vec!["throttle".into()],
         },
         Verb::Whoami(NoArgs {}),
+        Verb::KnowledgeList { scope: None },
+        Verb::KnowledgeRead {
+            doc: "branch-naming".into(),
+            at: Some("3".into()),
+            scope: Some(KnowledgeScope::Org),
+        },
+        Verb::KnowledgeLoad {
+            scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
+            layer: 1,
+        },
+        Verb::KnowledgeGrep {
+            pattern: "8080".into(),
+            scope: None,
+        },
     ];
     let commands = vec![
         Command::RowAdd {
@@ -562,6 +585,19 @@ fn requests() -> Vec<Frame> {
         Command::AskShown { ask: an_ask().id },
         Command::AskWithdraw { ask: an_ask().id },
         Command::AskExpire { ask: an_ask().id },
+        Command::MandateSet {
+            mandate: AgentMandate::empty(UserName("ed".into())),
+            seen: Rev::default(),
+        },
+        Command::ShareMark {
+            subject: Subject::Row(row_id()),
+            on: true,
+        },
+        Command::KnowledgeRepoSet {
+            scope: KnowledgeScope::Workspace(WorkspaceId::Shared(SharedName("acme".into()))),
+            root: "/srv/knowledge/acme".into(),
+        },
+        Command::KnowledgeMoved { scope: KnowledgeScope::Org, head: "ab".repeat(20) },
     ];
     let mut out: Vec<Call> = vec![];
     out.extend(verbs.into_iter().map(Call::Verb));
@@ -605,7 +641,7 @@ fn the_verb_tables_are_the_variants() {
 
 // ---------------------------------------------------------------- replies
 
-const ANSWERS: usize = 19;
+const ANSWERS: usize = 23;
 
 fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
     let Frame::Reply(Reply {
@@ -635,6 +671,10 @@ fn answer_ordinal(f: &Frame) -> (usize, &'static str) {
         Answer::Show(_) => (16, "show"),
         Answer::Readings(_) => (17, "readings"),
         Answer::Whoami { .. } => (18, "whoami"),
+        Answer::KnowledgeList(_) => (19, "knowledge.list"),
+        Answer::KnowledgeRead(_) => (20, "knowledge.read"),
+        Answer::KnowledgeLoad { .. } => (21, "knowledge.load"),
+        Answer::KnowledgeGrep(_) => (22, "knowledge.grep"),
     }
 }
 
@@ -701,7 +741,37 @@ fn answers() -> Vec<Frame> {
             vec![],
         ),
         ok(25, Answer::Whoami { by: Principal::Person("jesper".into()), server: "core".into() }, vec![]),
+        ok(26, Answer::KnowledgeList(vec![a_doc(false)]), vec![]),
+        ok(27, Answer::KnowledgeRead(a_doc(true)), vec![]),
+        ok(28, Answer::KnowledgeLoad { docs: vec![a_doc(true)], tokens: 12, fits: true }, vec![]),
+        ok(
+            29,
+            Answer::KnowledgeGrep(vec![KnowledgeHit {
+                path: "ports.md".into(),
+                line: 9,
+                text: "8080 is the API.".into(),
+                meta: a_doc(false).meta,
+            }]),
+            vec![],
+        ),
     ]
+}
+
+/// A knowledge document as a reply carries it, its text when `whole`.
+fn a_doc(whole: bool) -> KnowledgeDoc {
+    KnowledgeDoc {
+        path: "ports.md".into(),
+        id: Some("ports".into()),
+        meta: KnowledgeMeta {
+            scope: KnowledgeScope::Org,
+            layer: Some(2),
+            date: Some("2026-11-29".into()),
+            version: Some(3),
+            status: Some("draft".into()),
+            head: Some("ab".repeat(20)),
+        },
+        text: whole.then(|| "---\nid: ports\n---\n8080 is the API.\n".into()),
+    }
 }
 
 #[test]
@@ -711,7 +781,7 @@ fn every_answer_round_trips() {
 
 // ---------------------------------------------------------------- codes
 
-const CODES: usize = 15;
+const CODES: usize = 16;
 
 fn code_ordinal(c: Code) -> (usize, &'static str) {
     match c {
@@ -730,6 +800,7 @@ fn code_ordinal(c: Code) -> (usize, &'static str) {
         Code::Backend => (12, "backend"),
         Code::TooLarge => (13, "too_large"),
         Code::Unknown => (14, "unknown"),
+        Code::OutsideMandate => (15, "outside_mandate"),
     }
 }
 
@@ -752,7 +823,7 @@ fn code_name(v: &Value) -> String {
     })
 }
 
-/// One error of every code: the contract's eight carry their refusal whole,
+/// One error of every code: the contract's nine carry their refusal whole,
 /// and the three a hello is refused with are also sent as `refused`.
 fn errors() -> Vec<Frame> {
     let subject = Subject::Row(row_id());
@@ -830,6 +901,13 @@ fn errors() -> Vec<Frame> {
         err(13, Code::Backend, None),
         err(15, Code::TooLarge, None),
         err(16, Code::Unknown, None),
+        err(
+            17,
+            Code::OutsideMandate,
+            Some(Refusal::OutsideMandate {
+                why: "private to ed and not marked shareable".into(),
+            }),
+        ),
     ]
 }
 
@@ -844,7 +922,8 @@ fn every_error_code_round_trips() {
     );
 }
 
-/// The first eight codes are spelled as the contract's refusal codes, so a
+/// The contract's codes (the first eight, and `outside_mandate`) are spelled
+/// as its refusal codes, so a
 /// server maps a refusal to its code by its tag; each error above that
 /// carries a refusal carries the one of its own code.
 #[test]
@@ -947,8 +1026,8 @@ fn wire_spelling_is_pinned() {
         json!({
             "type": "request",
             "v": 1,
-            "id": 21,
-            "key": "k-21",
+            "id": 25,
+            "key": "k-25",
             "by": "seat:cpd-3698",
             "verb": "row.claim",
             "args": {

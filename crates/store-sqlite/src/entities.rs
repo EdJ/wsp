@@ -58,7 +58,7 @@ pub(crate) use key_text;
 /// destructures `State` whole, so a field added there and missed here does not compile.
 macro_rules! maps {
     ($m:ident) => {
-        $m!(rows, lists, seats, claims, orders, asks, machines, leases, users, credentials, workspaces, members)
+        $m!(rows, lists, seats, claims, orders, asks, machines, leases, users, credentials, workspaces, members, knowledge)
     };
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn with_state<T>(c: &Connection, cache: &Cache, f: impl FnOnce(&State
 /// gone one deleted. An unchanged entity is not touched.
 pub(crate) fn write_diff(c: &Connection, old: &State, new: &State) -> Result<()> {
     // Whole, with no `..`: a field added to `State` must be added to `maps!` too.
-    let State { rows: _, lists: _, seats: _, claims: _, orders: _, asks: _, runs: _, machines: _, leases: _, users: _, credentials: _, workspaces: _, members: _ } = new;
+    let State { rows: _, lists: _, seats: _, claims: _, orders: _, asks: _, runs: _, machines: _, leases: _, users: _, credentials: _, workspaces: _, members: _, knowledge: _ } = new;
     let mut up = c
         .prepare_cached("INSERT INTO entity (map, key, json) VALUES (?1, ?2, ?3) ON CONFLICT(map, key) DO UPDATE SET json = excluded.json")
         .map_err(be)?;

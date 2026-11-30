@@ -52,9 +52,10 @@ or `Principal` fails to compile here (`tests/round_trip.rs`) until `COMMAND_VERB
   `ok: "subscribed"` before its first feed frame, or `err` (`too_old`).
 - **`ok` is tagged by its answer** (`{"rows": […]}`, `"applied"`), so a reply decodes without the request beside
   it. A command's `ok` is `applied`; its event ids are the reply's `events`, as 4.1 writes them.
-- **`err` is `{code, text}`, and `refusal`** when the code is one of the contract's eight, carried whole (so
-  `too_old`'s `oldest` is read, not parsed). `Code` spells those eight as `Refusal`'s `code` tag (a test holds it),
-  then the API's own: `malformed`, `unauthorised`, `protocol`, `unsupported` (a command at step 1, or a verb this
+- **`err` is `{code, text}`, and `refusal`** when the code is one of the contract's nine, carried whole (so
+  `too_old`'s `oldest` is read, not parsed). `Code` spells those nine as `Refusal`'s `code` tag (a test holds it):
+  the first eight, and `outside_mandate` (wsp-646: a person's agent asked for what its mandate does not allow, with
+  the rule as the refusal's `why`), added after them, so an older peer reads it as `unknown`. Then the API's own: `malformed`, `unauthorised`, `protocol`, `unsupported` (a command at step 1, or a verb this
   server does not know) and `backend` (the contract's `Error::Backend`).
 - **`Call::Unknown`** keeps a request whose verb this build does not read, so the server can answer its `id`:
   `malformed` when the verb is in `READ_VERBS` or `COMMAND_VERBS` (its `args` did not fit), `unsupported` otherwise.

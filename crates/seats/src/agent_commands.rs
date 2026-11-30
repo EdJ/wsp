@@ -504,6 +504,16 @@ pub trait Kind {
         false
     }
 
+    /// How this kind holds the agent seat's harness profile (wsp-1072,
+    /// docs/personal-agents.md, Q1): the file its runtime takes at the start
+    /// that keeps the harness to its own scratch and to `wsp`, rendered by
+    /// [`crate::personal_agent::profile`] and handed over as
+    /// [`Spawn::profile`]. `None` for a kind that has no way to hold one, and
+    /// such a kind cannot run the agent seat: its start fails saying so.
+    fn profile_form(&self) -> Option<ProfileForm> {
+        None
+    }
+
     /// Whether a sentence delivered to this kind lands in a queue that belongs
     /// to the **agent** rather than to wsp.
     ///
@@ -779,7 +789,38 @@ pub struct Spawn<'a> {
     /// environment or is not given one. A path and not the text, because a
     /// brief is multi-line and an arg holding control characters is refused.
     pub brief: Option<&'a Path>,
+    /// The agent seat's harness profile, written to this file in the form the
+    /// kind's [`Kind::profile_form`] says (wsp-1072). `None` for every seat
+    /// but the agent seat: a governor, a member and a verifier start as they
+    /// did. A path for the reason [`Spawn::brief`] is one.
+    pub profile: Option<&'a Path>,
 }
+
+/// The form a kind's runtime takes the agent seat's profile in
+/// ([`Kind::profile_form`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileForm {
+    /// Claude Code's settings file (`--settings`): permission rules, with
+    /// anything they do not allow denied rather than asked about.
+    ClaudeSettings,
+    /// A pi extension (`-e`) that blocks every tool call the profile does not
+    /// allow: pi has no permission rules of its own.
+    PiExtension,
+}
+
+/// Claude Code's flags for a seat started under a profile, around the
+/// settings file: only the four tools the profile speaks of, no MCP server,
+/// the person's own settings and not the project's, and `dontAsk`, so what
+/// the rules do not allow is refused rather than asked about at a pane nobody
+/// watches. `--setting-sources user` keeps the person's hooks, which are how
+/// the seat says it is working; a project's settings could widen the rules.
+pub const CLAUDE_PROFILE: &[&str] =
+    &["--strict-mcp-config", "--tools", "Read,Edit,Write,Bash", "--setting-sources", "user", "--permission-mode", "dontAsk"];
+
+/// pi's flags for a seat started under a profile, before its `-e`: only the
+/// four built-in tools, no MCP, and no `AGENTS.md`/`CLAUDE.md` read from the
+/// directory it stands in, which is a project's root.
+pub const PI_PROFILE: &[&str] = &["--tools", "read,bash,edit,write", "--no-mcp", "--no-context-files"];
 
 /// The handle wsp will address this agent by, decided before it exists.
 ///
@@ -1902,6 +1943,14 @@ impl Kind for Pi {
     /// wins over a suffix, so the two cannot disagree either.
     fn args(&self, spawn: &Spawn) -> Vec<String> {
         let mut argv: Vec<String> = vec!["--approve".into()];
+        // The agent seat's profile (wsp-1072): the tools cut to four, and the
+        // extension that gates each call. pi's own extensions still load, so
+        // `wsp-session.ts` still says what the seat is doing.
+        if let Some(profile) = spawn.profile {
+            argv.extend(PI_PROFILE.iter().map(|s| (*s).to_string()));
+            argv.push("-e".into());
+            argv.push(profile.display().to_string());
+        }
         if let Some(model) = spawn.model {
             argv.push("--model".into());
             argv.push(model.to_string());
@@ -2013,6 +2062,11 @@ impl Kind for Pi {
     /// Read from pi's source (session-manager.js) on 2026-10-17.
     fn clear_command(&self) -> Option<&'static str> {
         Some("/new")
+    }
+
+    /// An extension, with [`PI_PROFILE`] before it.
+    fn profile_form(&self) -> Option<ProfileForm> {
+        Some(ProfileForm::PiExtension)
     }
 
     fn address(&self, _place: &dyn Place, _spawn: &Spawn) -> Option<Address> {
@@ -2257,6 +2311,14 @@ impl Kind for Claude {
             (false, false, false) => TRIM,
         };
         let mut argv: Vec<String> = denied.iter().map(|s| (*s).to_string()).collect();
+        // The agent seat's profile (wsp-1072) replaces the trim: its `--tools`
+        // already names the only four tools there are. Every flag in it takes
+        // its value or none, so `-n` after it is read as `-n`.
+        if let Some(profile) = spawn.profile {
+            argv = CLAUDE_PROFILE.iter().map(|s| (*s).to_string()).collect();
+            argv.push("--settings".into());
+            argv.push(profile.display().to_string());
+        }
         if let Some(handle) = mint(spawn.name, spawn.seat) {
             argv.push("-n".into());
             argv.push(handle);
@@ -2297,6 +2359,11 @@ impl Kind for Claude {
     /// `--resume`.
     fn resume_flag(&self) -> Option<&'static str> {
         Some("--resume")
+    }
+
+    /// A settings file, with [`CLAUDE_PROFILE`] around it.
+    fn profile_form(&self) -> Option<ProfileForm> {
+        Some(ProfileForm::ClaudeSettings)
     }
 
     /// Yes — `claude "<order>"` starts the interactive session with that text
@@ -3158,6 +3225,36 @@ mod tests {
     /// is the whole design note on `Address::Unconfirmed`: what is unconfirmed is
     /// whether the agent exists, never which agent it would be. Silence is what a
     /// person got on all three failures of 2026-08-17 and it is strictly worse.
+    /// wsp-1072: the agent seat's profile, as each kind takes it. Claude's
+    /// flags replace the trim (its `--tools` already names the only tools)
+    /// and leave the name and the order where they were; pi's go after
+    /// `--approve` with the extension last of them. No other spawn has any.
+    #[test]
+    fn a_spawn_under_a_profile_carries_it_in_the_kinds_own_flags() {
+        let seat = Seat::new("w1:p1");
+        let file = Path::new("/st/agent-profile/claude-settings.json");
+        let argv = of("claude").args(&Spawn { profile: Some(file), order: Some("go"), ..spawn(false, "agent-p", &seat) });
+        let mut want: Vec<String> = CLAUDE_PROFILE.iter().map(|s| s.to_string()).collect();
+        want.extend(["--settings", "/st/agent-profile/claude-settings.json", "-n", "agent-p-w1:p1", "--", "go"].map(String::from));
+        assert_eq!(argv, want);
+        assert!(!argv.iter().any(|a| a == "--disallowedTools"), "the trim is replaced, not added to");
+
+        let ext = Path::new("/st/agent-profile/pi-extension.ts");
+        let argv = of("pi").args(&Spawn { profile: Some(ext), order: Some("go"), ..spawn(false, "agent-p", &seat) });
+        let mut want = vec!["--approve".to_string()];
+        want.extend(PI_PROFILE.iter().map(|s| s.to_string()));
+        want.extend(["-e", "/st/agent-profile/pi-extension.ts", "--", "go"].map(String::from));
+        assert_eq!(argv, want);
+
+        for kind in ["claude", "pi"] {
+            let argv = of(kind).args(&spawn(false, "t-1", &seat));
+            assert!(!argv.iter().any(|a| a.contains("agent-profile") || a == "--settings" || a == "-e"), "{kind}: {argv:?}");
+        }
+        assert_eq!(of("codex").profile_form(), None, "a kind with no way to hold one says so");
+        assert_eq!(of("claude").profile_form(), Some(ProfileForm::ClaudeSettings));
+        assert_eq!(of("pi").profile_form(), Some(ProfileForm::PiExtension));
+    }
+
     #[test]
     fn an_agent_the_runtime_never_confirms_is_still_named_once_the_waiting_is_done() {
         let seat = Seat::new("w32:p1");
@@ -3191,7 +3288,7 @@ mod tests {
     /// ~28K, and a trim that pushes work into Bash costs more than it saves.
     /// A spawn description, so the tests below argue about one thing each.
     fn spawn<'a>(full: bool, name: &'a str, seat: &'a Seat) -> Spawn<'a> {
-        Spawn { full, subagents: false, packet: false, name, seat, model: None, effort: None, order: None, resume: None, brief: None }
+        Spawn { full, subagents: false, packet: false, name, seat, model: None, effort: None, order: None, resume: None, brief: None, profile: None }
     }
 
     /// The same, at a stated tier.

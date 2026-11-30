@@ -2943,7 +2943,7 @@ fn push_trunk(trunk: &Path, remote: &str, on: &str, branch: &str) -> Result<(), 
             "{remote}/{branch} moved since this landing began and refused the push, and fetching it failed: {e}\nwsp: nothing was landed"
         )));
     }
-    if let Err(e) = git_ok(trunk, &["merge", "--ff-only", "--quiet", &tracking]) {
+    if let Err(e) = git_ok(trunk, &["merge", "--ff-only", "--no-autostash", "--quiet", &tracking]) {
         return Err(Refusal::NotFastForward(format!(
             "{remote}/{branch} moved since this landing began and refused the push, and {} would not follow it: {e}\nwsp: nothing was landed",
             util::contract(trunk)
@@ -3044,7 +3044,9 @@ fn land_task(store: &Store, w: &Where, mode: Mode) -> Result<Landed, Refusal> {
         // `--ff-only` in the trunk rather than a push: the trunk is a checked-out
         // working tree, and this is the one form of update that refuses rather
         // than silently overwriting a file somebody has open there.
-        if let Err(e) = git_ok(&w.trunk, &["merge", "--ff-only", "--quiet", &on]) {
+        // `--no-autostash` as in [`follow`]: with `merge.autostash` it would
+        // stash that file and go ahead.
+        if let Err(e) = git_ok(&w.trunk, &["merge", "--ff-only", "--no-autostash", "--quiet", &on]) {
             let t = util::contract(&w.trunk);
             let mut msg = format!("{t} would not fast-forward: {e}");
             // git's refusal names *local changes*, and the commonest reason
@@ -3791,6 +3793,43 @@ mod tests {
         run(&dir, &["checkout", "--quiet", "-b", "aside", "HEAD~1"]);
         let why = checkout_behind(&w, &landed).expect("another branch was not named");
         assert!(why.contains("on branch aside, not master"), "{why}");
+    }
+
+    /// `wsp-1071`: neither of land's merges into the main checkout stashes the
+    /// uncommitted work there, even where the config asks git to.
+    #[test]
+    fn land_leaves_uncommitted_work_in_the_main_checkout_unstashed() {
+        let env = util::isolated("co-landstash");
+        let dir = lane(&env, "p", "p-001");
+        let store = Store::open();
+        let tree = checkout_dir(&dir, "p-001");
+        ensure(&dir, &tree, "p-001", "master").unwrap();
+        std::fs::write(tree.join("kept.txt"), "landed\n").unwrap();
+        run(&tree, &["commit", "--quiet", "-am", "mine"]);
+        run(&dir, &["config", "merge.autostash", "true"]);
+        let head = || git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        let before = head();
+        let untouched = |merge: &str| {
+            assert_eq!(head(), before, "{merge}: the trunk moved");
+            assert_eq!(std::fs::read_to_string(dir.join("kept.txt")).unwrap(), "in progress\n", "{merge}: the checkout was touched");
+            assert_eq!(git(&dir, &["stash", "list"]).unwrap(), "", "{merge}: the work was stashed");
+        };
+        std::fs::write(dir.join("kept.txt"), "in progress\n").unwrap();
+
+        let w = pick(vec![dir.clone()], "p-001").unwrap();
+        assert!(matches!(land_task(&store, &w, Mode::Rebase), Err(Refusal::NotFastForward(_))), "land_task");
+        untouched("land_task");
+
+        // The follow after a push the remote refused because it had moved.
+        let (origin, other) = (env.path("origin.git"), env.path("other"));
+        run(&dir, &["clone", "--quiet", "--bare", &dir.display().to_string(), &origin.display().to_string()]);
+        run(&dir, &["remote", "add", "origin", &origin.display().to_string()]);
+        run(&dir, &["clone", "--quiet", &origin.display().to_string(), &other.display().to_string()]);
+        std::fs::write(other.join("kept.txt"), "theirs\n").unwrap();
+        run(&other, &["commit", "--quiet", "-am", "theirs"]);
+        run(&other, &["push", "--quiet", "origin", "HEAD:master"]);
+        assert!(matches!(push_trunk(&dir, "origin", "p-001", "master"), Err(Refusal::NotFastForward(_))), "push_trunk");
+        untouched("push_trunk");
     }
 
     /// A row whose only merges joined its own legs and pieces is rebased as a

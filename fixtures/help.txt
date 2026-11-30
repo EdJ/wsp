@@ -386,6 +386,7 @@ AGENTS
                                     `wsp mv` for the seat the person allowed it to;
                                     refused to every other caller, logged on the row
   wsp mandate [<proj>] [--clear]    standing direction: work here without asking
+                                    (your agent's is `wsp agent mandate`)
   wsp govern [<proj>]               who is in every seat, or in the one named.
                                     Reports only: it never takes a seat
   wsp govern <proj> --take          take the custodial seat on a project: raised
@@ -454,6 +455,17 @@ AGENTS
   wsp agent disable                 turn your agent off on this wsp
   wsp agent status [--json]         whether it is enabled here, what it runs on
                                     and the seat it is in
+  wsp agent mandate [--json|--form] what your agent may share, agree to, who may
+                                    interrupt you and your quiet hours; kept on
+                                    this machine. Not `wsp mandate` (a seat's)
+  wsp agent mandate edit [--from FILE|-] | set agree|topic|urgent|kinds +X -Y
+                                    | set per-hour N | set quiet 22:00-07:00 [ZONE]|off
+                                    | set active yes|no: change it; a change made
+                                    over a newer revision is refused as stale
+  wsp share <row> [--off]           mark a row of your private workspace as one
+                                    your agent may share, or clear the mark; a
+                                    shared workspace's rows are shared already
+  wsp share ls [--json]             the rows marked shareable
   wsp wip [--json]                  everything in flight, with agents
   wsp stamp [--headless] [--json]   has anything changed? Three opaque tokens
                                     for a separate process polling on an
@@ -669,7 +681,10 @@ WORKLISTS
                                     --workspace shared:<name> files it shared, as `wsp add`
   wsp worklist add <slug> <task>…   one call, one group; its members run at
                                     the same time. --group N joins a group
-                                    that exists instead of making one;
+                                    that exists instead of making one; the
+                                    group being run it joins only with
+                                    --start-now, and otherwise the rows are a
+                                    new group after it;
                                     --agent "kind [model] [effort]" says who
                                     runs a new group, and it is otherwise the
                                     group before's, or claude. Joining one,
@@ -688,7 +703,9 @@ WORKLISTS
                                     both and logs why in both
   wsp worklist rm <slug> <task>… [-n]
                                     take members out; a group left empty goes,
-                                    and -n says which before anything moves
+                                    and -n says which before anything moves.
+                                    The group being run gives up only a member
+                                    nobody has started, and not its last
   wsp worklist mv <slug> <task> --group N   between groups, or --after N for a
                                     new one between two that exist
   wsp worklist group <slug> N [--parallel N|none] [--agent "kind [model] [effort]"|manual] [--stop "…"|-] [--drop] [--why "…"|-]
@@ -778,7 +795,9 @@ WORKLISTS
   wsp worklist followup <slug> <task>… --blocking|--next --from FILE
                                     the barrier check's verdict with up to four
                                     rows attached: --blocking holds, and they
-                                    join the group; --next passes, and they are
+                                    join the group, started at once with
+                                    --start-now, else at the next `go` of the
+                                    held list; --next passes, and they are
                                     the next group. One round, and only the
                                     check's own seat may run it. A row an open
                                     one, or one landed since the check's tree
@@ -857,6 +876,29 @@ WORKLISTS
                                     start a retro by hand; refused while the list's retro
                                     row is open or at review unless ROW names it, and
                                     from a verifier seat
+
+KNOWLEDGE
+  wsp knowledge init [me|<group>|org] [--root PATH] [--json]
+                                    make a scope's skeleton (layer1/premises.md,
+                                    layer1/routing.md with the four authority
+                                    rows, layer2/), commit it, and record its root
+  wsp knowledge ls [scope] [--json]
+                                    the documents you may read: scope, layer,
+                                    date, version, path, and draft or superseded
+  wsp knowledge read <doc> [--at VERSION] [--scope S] [--json]
+                                    one document whole, by path or id, at its
+                                    head or a version; one you may not read is
+                                    answered as one that does not exist
+  wsp knowledge load <scope> [--layer 1|2] [--json]
+                                    a scope's layer whole, with its token estimate
+  wsp knowledge grep <pattern> [scope] [--json]
+                                    the documents' lines that match, each with
+                                    its document's scope, layer, date and version
+  wsp knowledge lint [scope] [--root PATH] [--json]
+                                    the method's findings on a scope's files as
+                                    they are on disk, one a line; exits 1 on any.
+                                    over_budget names what to move to Layer 2.
+                                    A scope is me, <group>, shared:<group> or org
 
 PLUMBING
   wsp panel [--full]                the sidebar replacement (runs in a pane);

@@ -164,7 +164,11 @@ wsp worklist hold --from FILE  # the barrier's "does not pass": start nothing mo
 wsp worklist followup <slug> <task>… --next --from FILE      # the barrier agent's
                              #   pass with up to four rows run as the next group
 wsp worklist followup <slug> <task>… --blocking --from FILE  # its hold pending
-                             #   rows that join this group; checked again after
+                             #   rows that join this group; checked again after.
+                             #   `--start-now` runs them; without it, `go` does
+wsp worklist add <slug> <task> --start-now  # into the group being run, at once;
+                             #   without the flag, a new group after it
+wsp worklist rm <slug> <task>  # also a member the running group has not started
 wsp worklist park "…"        # a person's pause: nothing starts, no barrier is
                              #   checked, its seat is not refilled. `go` refuses it
 wsp worklist resume          # back to where it was parked, any barrier still owed
@@ -185,7 +189,8 @@ for anything no verb announces (`crates/engine/src/cycle.rs`, `crates/engine/src
 | every member landed and holding | opens a check on the group (no row) and spawns `wsp spawn <list> --agent --check N` to read it | the check ends with `go`, `hold` or `followup` |
 | `go` | records the pass on the group's check, ends the check once its turn is over, sweeps the group's trees, ends what the group opened, starts the next group, rotates the governor | — |
 | `followup --next` | puts the rows in a new group straight after this one, on its line, with a stop built from their done-whens; then passes as `go` does | — |
-| `followup --blocking` | adds the rows to the group being run, spawns and verifies them, ends the check once its turn is over, and opens a fresh check when they land | the recheck ends with `go`, `hold` or `followup` |
+| `followup --blocking --start-now` | adds the rows to the group being run, spawns and verifies them, ends the check once its turn is over, and opens a fresh check when they land | the recheck ends with `go`, `hold` or `followup` |
+| `followup --blocking` | adds the rows to the group being run and holds the list: nothing starts them until `go` | a person or the primary runs `go`, or `rm`s a row first |
 | `hold` | records the hold on the group's check, starts nothing more, tells the governor; the tick ends the check once it is idle | — |
 | a list stays held: `--until` over an hour away, or no `--until` and an hour gone | ends the list's own seat, and seats a successor when the hold is passed or its `--until` comes | — |
 | an agent died, a start never claimed, a landing was made with git | repairs it on the tick, writes `cycle.log`, tells the governor | — |
@@ -214,8 +219,9 @@ files the rows (`wsp add "…" --from <member>`, with a **Done when:** line) and
 answers with `wsp worklist followup` in place of `go` or `hold`. `--next` is
 "passes, with follow-ups": the rows become the next group, ahead of any group
 already planned and never at the end. `--blocking` is "holds, pending
-follow-ups": the rows join the group being run, which is the one sanctioned
-exception to the write-ahead-only window. The limits keep it a tail and not a
+follow-ups": the rows join the group being run, which is a sanctioned
+exception to the write-ahead-only window. They start at once with
+`--start-now`; without it the list is held until a `go`. The limits keep it a tail and not a
 second plan. A call takes at most four rows. A group gets one round: a group
 made of follow-ups, or one that has had rows join it, cannot add more, and what
 its check finds goes to the governor as a decision. Only the open check of the

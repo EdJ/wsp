@@ -213,7 +213,7 @@ mod tests {
     }
 
     fn recorded(pane: &str) -> AgentSeat {
-        AgentSeat { pane: pane.into(), since: "2026-11-28T10:00:00Z".into() }
+        AgentSeat { pane: pane.into(), since: "2026-11-28T10:00:00Z".into(), profile: None }
     }
 
     fn agent(user: &str) -> Option<Principal> {

@@ -3382,6 +3382,8 @@ pub fn agent(store: &Store, args: &Args) -> i32 {
         Some("kinds") => kinds(args),
         // The person's own agent on this wsp (wsp-878).
         Some("enable" | "disable" | "status" | "seat") => crate::personal_agent::run(store, args),
+        // Its mandate, which the person writes (wsp-648).
+        Some("mandate") => crate::cmd_agent_mandate::run(store, args),
         // The pi extension this binary carries, printed as is. `wsp install`
         // asks the binary it has just installed for it, rather than writing
         // its own copy, because the process doing the installing is the old one.
@@ -3397,7 +3399,7 @@ pub fn agent(store: &Store, args: &Args) -> i32 {
         other => {
             match other {
                 Some(w) => eprintln!("wsp agent: unknown subcommand `{w}`"),
-                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
+                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent mandate [edit|set …] | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
             }
             2
         }
@@ -6979,6 +6981,21 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 order: 504,
                 text: r##"  wsp agent status [--json]         whether it is enabled here, what it runs on
                                     and the seat it is in"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 505,
+                text: r##"  wsp agent mandate [--json|--form] what your agent may share, agree to, who may
+                                    interrupt you and your quiet hours; kept on
+                                    this machine. Not `wsp mandate` (a seat's)"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 506,
+                text: r##"  wsp agent mandate edit [--from FILE|-] | set agree|topic|urgent|kinds +X -Y
+                                    | set per-hour N | set quiet 22:00-07:00 [ZONE]|off
+                                    | set active yes|no: change it; a change made
+                                    over a newer revision is refused as stale"##,
             },
         ],
     },

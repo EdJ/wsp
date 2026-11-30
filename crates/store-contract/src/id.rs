@@ -32,7 +32,10 @@ pub struct Token(pub u64);
 
 /// A revision of a text section, opaque to the caller: `set_text` is refused
 /// with [`Refusal::Conflict`](crate::Refusal::Conflict) unless it names the current one.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Also an [`AgentMandate`](crate::AgentMandate)'s revision. The default, the
+/// empty string, is the revision of what was never set: it is what the empty
+/// mandate carries, and what a first `mandate.set` names as `seen`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Rev(pub String);
 
@@ -162,6 +165,71 @@ impl<'de> Deserialize<'de> for WorkspaceId {
         t.parse().map_err(serde::de::Error::custom)
     }
 }
+
+/// The scope a knowledge document lives in (docs/knowledge-layers.md): a
+/// workspace (a person's private one, or a group's shared one), or the org's.
+/// A type of its own, so [`WorkspaceId`], which has no org, is not changed.
+///
+/// Its text form, which serde writes, is `private`, `shared:<name>` or `org`:
+/// a workspace's is [`WorkspaceId`]'s own. It must agree with wsp-knowledge's
+/// `Scope` (wsp-660), which writes the same three and does not link this crate.
+/// `private` names no person by design: a spoke's private workspace never
+/// leaves it, so one store holds one private scope.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KnowledgeScope {
+    /// A workspace's scope (`private`, `shared:<name>`).
+    Workspace(WorkspaceId),
+    /// The org's scope (`org`).
+    Org,
+}
+
+impl std::fmt::Display for KnowledgeScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KnowledgeScope::Workspace(w) => w.fmt(f),
+            KnowledgeScope::Org => f.write_str("org"),
+        }
+    }
+}
+
+impl std::str::FromStr for KnowledgeScope {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s == "org" {
+            return Ok(KnowledgeScope::Org);
+        }
+        s.parse()
+            .map(KnowledgeScope::Workspace)
+            .map_err(|_| format!("not a scope: `{s}` (`private`, `shared:<name>` or `org`)"))
+    }
+}
+
+impl Serialize for KnowledgeScope {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for KnowledgeScope {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let t = String::deserialize(d)?;
+        t.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A knowledge document's id, its front matter's `id` (wsp-660), unique in its
+/// scope. Any string is an id here, and the text form is the string itself.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocId(pub String);
+
+/// A knowledge document's version, its front matter's `version`: a whole
+/// number from 1 up, which only rises (wsp-660). Nothing here checks it.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct DocVersion(pub u64);
 
 /// A lease's name: `tick`, `barrier:<list>/<g>`, `sweep:<kind>`,
 /// `deliver:<seat>`, `claim:<row>`, `verify:<row>` (2.1). A claim is the lease

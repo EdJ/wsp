@@ -193,7 +193,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
             crate::verbs::Help {
                 section: crate::verbs::Section::Agents,
                 order: 320,
-                text: r##"  wsp mandate [<proj>] [--clear]    standing direction: work here without asking"##,
+                text: r##"  wsp mandate [<proj>] [--clear]    standing direction: work here without asking
+                                    (your agent's is `wsp agent mandate`)"##,
             },
         ],
     },

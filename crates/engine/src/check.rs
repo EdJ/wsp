@@ -3785,12 +3785,19 @@ fn barrier(store: &Store, args: &Args, project: &str) -> i32 {
 /// `wsp check <task|project> --set --from FILE` — write the `## Checks` section
 /// of a project (when the name is one) or of a task. The list is the whole
 /// section: it replaces what was there.
+///
+/// Nothing is told to a seat working the row (wsp-978): the new list and the
+/// log's line for each change are on the row, the seat's next check run reads
+/// them there, and a tell would cost it a turn to ask nothing of it.
 fn set(store: &Store, args: &Args, needle: &str, usage: &str) -> i32 {
-    set_as(store, args, needle, usage, &setter(store))
+    use std::io::IsTerminal;
+    let typed = std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal();
+    set_as(store, args, needle, usage, &setter(store), typed)
 }
 
-/// [`set`] for a caller already read (wsp-681).
-pub fn set_as(store: &Store, args: &Args, needle: &str, usage: &str, role: &Setter) -> i32 {
+/// [`set`] for a caller already read (wsp-681). `typed` is whether the caller
+/// has a terminal ([`changed_by`]).
+pub fn set_as(store: &Store, args: &Args, needle: &str, usage: &str, role: &Setter, typed: bool) -> i32 {
     // `--from FILE`, or `-` for the stream: the list keeps its lines, which is
     // the whole of it, so it is not folded the way a log entry is.
     let src = args.get("from").or_else(|| args.rest.get(1).cloned().filter(|a| a == "-"));
@@ -3874,7 +3881,7 @@ pub fn set_as(store: &Store, args: &Args, needle: &str, usage: &str, role: &Sett
         }
         crate::model::set_section_in(&mut t.body, SECTION, &text);
         if !before.trim().is_empty() {
-            let who = role.name();
+            let who = changed_by(role, typed);
             for e in &edits {
                 t.log(&e.log_line(&who, why.as_deref().unwrap_or_default()));
             }
@@ -3963,6 +3970,16 @@ pub fn setter(store: &Store) -> Setter {
                 false => Setter::Person,
             }
         }
+    }
+}
+
+/// Who a change is logged as made by. [`Setter::Person`] is any caller with no
+/// seat, which a watcher or a script is too and keeps a person's rights by; it
+/// is named a person only where it has a terminal, so someone typed it.
+fn changed_by(role: &Setter, typed: bool) -> String {
+    match role {
+        Setter::Person if !typed => "a caller with no seat or terminal".into(),
+        _ => role.name(),
     }
 }
 
@@ -6824,7 +6841,7 @@ exit 101
         if let Some(w) = why {
             flags.push(("why", w));
         }
-        set_as(store, &Args::synth("check", &[row], &flags), row, USAGE, role)
+        set_as(store, &Args::synth("check", &[row], &flags), row, USAGE, role, false)
     }
 
     fn declared(store: &Store) -> String {
@@ -6879,6 +6896,31 @@ exit 101
         let more = format!("{after}- lint (30s): true\n");
         assert_eq!(set_by(&store, &env, &seat, "pj-001", &more, Some("the lint the row asked for")), 0);
         assert!(changes_logged(&store.find_task("pj-001").unwrap())[1].contains("adds `lint`"));
+    }
+
+    /// `wsp-978`: a watcher raising a limit on a row a seat is working tells
+    /// that seat nothing, and is not logged as the person.
+    #[test]
+    fn a_set_on_a_doing_row_tells_its_seat_nothing_and_names_a_person_only_at_a_terminal() {
+        let (env, store, _) = world("set-doing", "", "exit 0\n");
+        let mut t = store.find_task("pj-001").unwrap();
+        t.set_status(Status::Doing);
+        store.save_task(&t).unwrap();
+        store.set_binding("cpd-77", serde_json::json!({"task_id": "pj-001"}));
+        assert_eq!(set_by(&store, &env, &Setter::Person, "pj-001", BEFORE, None), 0);
+        let raised = "- tests (180s): ls .\n- build (5m): true\n";
+        assert_eq!(set_by(&store, &env, &Setter::Person, "pj-001", raised, Some("budget")), 0);
+
+        assert!(store.messages_shared().is_empty(), "no tell");
+        crate::cycle::tests::MEMBER_TOLD.with(|t| assert!(t.borrow().is_empty(), "the seat was told: {:?}", t.borrow()));
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(t.status(), Status::Doing);
+        assert_eq!(task_steps(&t)[0].limit, Duration::from_secs(180), "the next run reads it off the row");
+        let logged = changes_logged(&t);
+        assert!(logged[0].starts_with("a caller with no seat or terminal:"), "{logged:?}");
+
+        assert_eq!(changed_by(&Setter::Person, true), "a person");
+        assert_eq!(changed_by(&Setter::Primary, false), "the primary seat");
     }
 
     #[test]

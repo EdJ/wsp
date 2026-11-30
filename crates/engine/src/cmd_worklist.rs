@@ -54,6 +54,7 @@
 //!
 //! One more edit reaches the running group, and it is not a person's. The
 //! group's own barrier check may add rows to it with `followup --blocking`
+//! (and a hand with `add --start-now`, `wsp-979`)
 //! ([`followup`], `wsp-210`). The window protects the barrier being waited on,
 //! and here the barrier is the one doing the adding.
 //!
@@ -327,7 +328,7 @@ impl Window {
         // where somebody is refused for trying to add another.
         if !behind {
             eprintln!(
-                "     a row one of its members rests on (`wsp after <member> <row>`) is added by the run itself when no list holds it — nothing else joins a group being run"
+                "     a row one of its members rests on (`wsp after <member> <row>`) is added by the run itself when no list holds it — nothing else joins a group being run without `wsp worklist add --start-now`"
             );
         }
 
@@ -480,7 +481,7 @@ fn maker(store: &Store) -> Option<String> {
 // ---- add --------------------------------------------------------------
 
 pub fn add(store: &Store, args: &Args) -> i32 {
-    const USAGE: &str = "usage: wsp worklist add <slug> <task>… [--group N] [--agent \"kind [model] [effort]\"] [--move | --also --why \"…\"]\n       wsp worklist add <slug> <parent> --sub";
+    const USAGE: &str = "usage: wsp worklist add <slug> <task>… [--group N] [--start-now] [--agent \"kind [model] [effort]\"] [--move | --also --why \"…\"]\n       wsp worklist add <slug> <parent> --sub";
     let Some(needle) = args.rest.get(1).cloned() else {
         eprintln!("{USAGE}");
         eprintln!("       (`wsp worklist new <slug> \"title\"` makes the list itself)");
@@ -520,13 +521,21 @@ pub fn add(store: &Store, args: &Args) -> i32 {
     // typed. `--group N` reaches into an existing group, and `N` one past the
     // end is the same thing as no flag at all.
     let win = window(store, &w);
-    let ordinal = match args.get("group") {
+    // The group being run, on a list whose run has started: a row joins it
+    // only with `--start-now` (`wsp-979`).
+    let current = win.at.filter(|at| win.started && *at <= groups.len());
+    let start_now = args.has("start-now");
+    let mut ordinal = match args.get("group") {
         Some(v) => match ordinal_of(&v, groups.len() + 1) {
             Ok(n) => n,
             Err(code) => return code,
         },
-        None => groups.len() + 1,
+        None => current.filter(|_| start_now).unwrap_or(groups.len() + 1),
     };
+    if start_now && (w.status() != WorklistStatus::Running || current != Some(ordinal)) {
+        eprintln!("wsp: --start-now joins the group a running list is on, and nothing else — `{}` is {}{}", w.id, w.status().as_str(), current.map(|at| format!(", at group {at}")).unwrap_or_default());
+        return 2;
+    }
     // `wsp-530`: a held group is not being waited on by a running barrier, so
     // a person or the primary may attach a row to it.
     let to_held = !win.allows(ordinal)
@@ -540,11 +549,17 @@ pub fn add(store: &Store, args: &Args) -> i32 {
             here.extend(crate::place::my_pane());
             may_edit_held(store, &here)
         };
-    if !win.allows(ordinal) && !to_held {
+    // Without the flag, rows meant for the group being run are a group of
+    // their own straight after it: they start once its barrier is passed.
+    let after_current = current.filter(|at| *at == ordinal && !to_held && !start_now);
+    if let Some(at) = after_current {
+        ordinal = at + 1;
+    }
+    if !win.allows(ordinal) && !to_held && !start_now {
         return win.refuse(ordinal, "will not add to");
     }
 
-    let new_group = ordinal > groups.len();
+    let new_group = after_current.is_some() || ordinal > groups.len();
     // A caption names a group, so it is given where the group is made; one
     // that exists is captioned by `group`, which says which group it means.
     if !new_group && args.has("caption") {
@@ -556,11 +571,11 @@ pub fn add(store: &Store, args: &Args) -> i32 {
         Err(code) => return code,
     };
     if new_group {
-        let agent = match agent_for_new(args, &groups, groups.len()) {
+        let agent = match agent_for_new(args, &groups, ordinal - 1) {
             Ok(a) => a,
             Err(code) => return code,
         };
-        groups.push(Group { members: members.clone(), agent, caption, ..Group::default() });
+        groups.insert(ordinal - 1, Group { members: members.clone(), agent, caption, ..Group::default() });
     } else {
         groups[ordinal - 1].members.extend(members.iter().cloned());
         // Joining a group, `--agent` is who runs what was just added — its
@@ -598,6 +613,9 @@ pub fn add(store: &Store, args: &Args) -> i32 {
             why.map(|v| format!(" · {v}")).unwrap_or_default()
         ));
     }
+    if start_now {
+        w.log(&format!("{} start now in the running group {ordinal} (--start-now)", members.join(" ")));
+    }
     if args.has("sub") {
         // Said out loud because `--sub` is a resolution and not a rule: what
         // went in is what was open when it was typed, and a sub-task added
@@ -628,6 +646,13 @@ pub fn add(store: &Store, args: &Args) -> i32 {
     save(store, &mut w, &groups, "add", &format!("add {}", members.join(" ")));
     warn_same_file(&w.id, ordinal, &same_file);
     warn_merge_rows(store, &w, &members);
+    if let Some(at) = after_current {
+        eprintln!("note: group {at} is being run, so these start after its barrier; `--start-now` joins it and starts them at once");
+    }
+    // `wsp-981`: a row that starts now is trust-checked as `go` would.
+    if start_now && !park_if_untrusted(store, &w) {
+        crate::cycle::poke_list(store, &w.id, "add", None);
+    }
 
     if args.json() {
         println!("{}", worklist_json(store, &w));
@@ -1043,6 +1068,7 @@ pub fn rm(store: &Store, args: &Args) -> i32 {
     // exactly why the reported one must not be read off the mutated list.
     let mut ordinal: Vec<usize> = (1..=groups.len()).collect();
     let mut emptied: Vec<usize> = Vec::new();
+    let mut from_running: Vec<String> = Vec::new();
     // The window is read once and the ordinals shift underneath it, which is
     // safe rather than lucky: a group is only ever dropped after it has passed
     // the check, so every drop is ahead of the position, and dropping a group
@@ -1058,14 +1084,18 @@ pub fn rm(store: &Store, args: &Args) -> i32 {
             eprintln!("wsp: `{needle}` is not in `{}` — wsp worklist show {}", w.id, w.id);
             return 1;
         };
-        if !win.allows(gi + 1) {
-            let code = win.refuse(gi + 1, "will not remove from");
-            // `wsp-232`: the governor of a run standing at a group made in
-            // error asked this verb first, and was told no and nothing else.
-            if win.started && win.at == Some(gi + 1) {
-                eprintln!("     a group that should not be there at all is dropped whole: `wsp worklist group {} {} --drop --why -`", w.id, gi + 1);
+        // The group being run gives up a member nobody has started (`wsp-979`).
+        let running = win.started && win.at == Some(gi + 1);
+        if running {
+            if let Some(why) = stays_in_running(store, &groups[gi], &id) {
+                eprintln!("wsp: will not remove {id} from group {} of `{}`, the group being run — {why}", gi + 1, w.id);
+                // `wsp-232`: a group made in error is dropped whole.
+                eprintln!("     a group that should not be there at all: `wsp worklist group {} {} --drop --why -`", w.id, gi + 1);
+                return 1;
             }
-            return code;
+            from_running.push(id.clone());
+        } else if !win.allows(gi + 1) {
+            return win.refuse(gi + 1, "will not remove from");
         }
         groups[gi].members.retain(|m| m != &id);
         groups[gi].member_agents.remove(&id);
@@ -1080,8 +1110,27 @@ pub fn rm(store: &Store, args: &Args) -> i32 {
     }
 
     if !dry {
-        w.log(&format!("removed {}", gone.join(" ")));
-        save(store, &mut w, &groups, "rm", &format!("rm {}", gone.join(" ")));
+        w.log(&format!("removed {} · by {}", gone.join(" "), crate::cmd_message::caller(store)));
+        if from_running.is_empty() {
+            save(store, &mut w, &groups, "rm", &format!("rm {}", gone.join(" ")));
+        } else {
+            // Checked again under the lock the run takes a member's start in.
+            let saved = store.locked(|| {
+                if let Some(id) = from_running.iter().find(|id| member_started(store, id).is_some() || crate::starts::under_way(store, id)) {
+                    eprintln!("wsp: {id} was started while this was being read — nothing was removed");
+                    return false;
+                }
+                w.set_groups(&groups);
+                store.save_worklist(&w).map_err(|e| eprintln!("wsp: write failed: {e}")).is_ok()
+            });
+            if !saved {
+                return 1;
+            }
+            store.log_event("worklist-edited", json!({ "id": w.id, "what": "rm" }));
+            store.git_commit(&format!("wsp: worklist {} rm {}", w.id, gone.join(" ")));
+            // What is left may be all landed, which opens the barrier.
+            crate::cycle::poke_list(store, &w.id, "rm", None);
+        }
     }
 
     if args.json() {
@@ -1115,6 +1164,21 @@ pub fn rm(store: &Store, args: &Args) -> i32 {
         println!("{did} {} from {}{tail}", gone.join("  "), w.id);
     }
     0
+}
+
+/// Why `id` may not leave `g`, the group being run, or `None` when nobody has
+/// started it and nothing left in the group would be undone by its going.
+fn stays_in_running(store: &Store, g: &Group, id: &str) -> Option<String> {
+    if let Some(how) = member_started(store, id) {
+        return Some(format!("it has started ({how}); `wsp worklist cut` takes it out into a group of its own"));
+    }
+    if crate::starts::under_way(store, id) {
+        return Some("it is being started".into());
+    }
+    if let Some(m) = g.members.iter().find(|m| *m != id && store.find_task(m).is_some_and(|t| t.after.iter().any(|a| a == id))) {
+        return Some(format!("{m} rests on it (`after:`), so the run would add it back"));
+    }
+    (g.members.len() == 1).then(|| "it is the only member, and an emptied group would start the next one".into())
 }
 
 /// Which group a typed reference names a member of, and the id it is stored
@@ -3006,7 +3070,10 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 order: 20,
                 text: r##"  wsp worklist add <slug> <task>…   one call, one group; its members run at
                                     the same time. --group N joins a group
-                                    that exists instead of making one;
+                                    that exists instead of making one; the
+                                    group being run it joins only with
+                                    --start-now, and otherwise the rows are a
+                                    new group after it;
                                     --agent "kind [model] [effort]" says who
                                     runs a new group, and it is otherwise the
                                     group before's, or claude. Joining one,
@@ -3033,7 +3100,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 order: 40,
                 text: r##"  wsp worklist rm <slug> <task>… [-n]
                                     take members out; a group left empty goes,
-                                    and -n says which before anything moves"##,
+                                    and -n says which before anything moves.
+                                    The group being run gives up only a member
+                                    nobody has started, and not its last"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Worklists,
@@ -3171,7 +3240,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 text: r##"  wsp worklist followup <slug> <task>… --blocking|--next --from FILE
                                     the barrier check's verdict with up to four
                                     rows attached: --blocking holds, and they
-                                    join the group; --next passes, and they are
+                                    join the group, started at once with
+                                    --start-now, else at the next `go` of the
+                                    held list; --next passes, and they are
                                     the next group. One round, and only the
                                     check's own seat may run it. A row an open
                                     one, or one landed since the check's tree
@@ -6155,7 +6226,7 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
                 if loose.len() == 1 { "stands" } else { "stand" }
             );
             eprintln!(
-                "     attach {} to the group with `wsp worklist followup {} {} --blocking --from FILE --caption \"…\"`, which holds it pending the fix",
+                "     attach {} to the group with `wsp worklist followup {} {} --blocking --start-now --from FILE --caption \"…\"`, which holds it pending the fix",
                 if loose.len() == 1 { "it" } else { "them" },
                 w.id,
                 loose.join(" ")
@@ -6332,7 +6403,7 @@ fn rows_here(store: &Store) -> Vec<String> {
 /// [`followup`] with the caller's rows given, which is what makes the "only
 /// the barrier check" rule testable without a seat.
 pub fn followup_by(store: &Store, args: &Args, here: &[String]) -> i32 {
-    const USAGE: &str = "usage: wsp worklist followup <slug> <task>… --blocking|--next --from FILE [--anyway \"why\"]   (`--from -` reads stdin)";
+    const USAGE: &str = "usage: wsp worklist followup <slug> <task>… --blocking [--start-now]|--next --from FILE [--anyway \"why\"]   (`--from -` reads stdin)";
     let Some(needle) = args.rest.get(1).cloned() else {
         eprintln!("{USAGE}");
         return 2;
@@ -6397,6 +6468,11 @@ pub fn followup_by(store: &Store, args: &Args, here: &[String]) -> i32 {
         return 1;
         }
     };
+
+    if args.has("start-now") && (!blocking || on_hold) {
+        eprintln!("wsp: --start-now goes with --blocking at a barrier being checked: --next starts after it already, and a held list starts at `go`");
+        return 2;
+    }
 
     if typed.len() > FOLLOWUP_MAX {
         eprintln!("wsp: at most {FOLLOWUP_MAX} follow-ups in one call, and this names {}", typed.len());
@@ -6596,9 +6672,11 @@ fn followup_held(store: &Store, args: &Args, id: &str, at: usize, who: &str, mem
 }
 
 /// The rows join the group being run, and the barrier is checked again once
-/// they land.
+/// they land. They start at once only with `--start-now`; without it the list
+/// is held, and they wait for a `go` (`wsp-979`).
 fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str, members: &[String], said: Said) -> i32 {
     let verdict = said.verdict;
+    let start_now = args.has("start-now");
     // Under the lock, re-read: a `go` from elsewhere, or a second call by
     // this check, may have moved the list since it was first read.
     let outcome = store.locked(|| -> Result<Worklist, i32> {
@@ -6618,6 +6696,13 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
             &format!("{FOLLOWUP} {row} holds: {} · join group {at} · {verdict}", members.join(" ")),
             Some(said.caption),
         ));
+        if !start_now {
+            w.set_status(WorklistStatus::Held);
+            w.log(&with_caption(
+                &format!("{HELD} follow-ups {} wait for a go · {}", members.join(" "), verdict.split_whitespace().collect::<Vec<_>>().join(" ")),
+                Some(said.caption),
+            ));
+        }
         w.set_groups(&groups);
         if let Err(e) = store.save_worklist(&w) {
             eprintln!("wsp: write failed: {e}");
@@ -6631,7 +6716,7 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
     };
     store.log_event(
         "worklist-followup",
-        json!({ "id": w.id, "by": row, "blocking": true, "members": members, "verdict": verdict, "caption": said.caption }),
+        json!({ "id": w.id, "by": row, "blocking": true, "held": !start_now, "members": members, "verdict": verdict, "caption": said.caption }),
     );
     store.git_commit(&format!("wsp: worklist {} group {at} holds pending follow-ups {}", w.id, members.join(" ")));
     crate::cycle::tell(
@@ -6639,13 +6724,22 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
         &w,
         &format!(
             "Group {at}'s barrier in the {list} run holds, pending follow-ups: {ids}. {row} added them to the \
-             group, and wsp starts and verifies them, then checks the barrier again once they land. Its verdict: {v}",
+             group, and {then} Its verdict: {v}",
             list = w.id,
             ids = members.join(" "),
+            then = match start_now {
+                true => "wsp starts and verifies them, then checks the barrier again once they land.".to_string(),
+                false => format!(
+                    "the list is held: nothing starts them until `wsp worklist go {} \"…\"` (`wsp worklist rm` drops one first).",
+                    w.id
+                ),
+            },
             v = util::truncate(verdict, 400),
         ),
     );
-    crate::cycle::poke_list(store, &w.id, "followup", None);
+    if !(start_now && park_if_untrusted(store, &w)) {
+        crate::cycle::poke_list(store, &w.id, "followup", None);
+    }
     // A fresh check reads the group once the follow-ups land, so this one has
     // said all it will. `wsp-230`.
     crate::barrier::settle(store, &w.id, at, crate::barrier::State::Blocking);
@@ -6660,7 +6754,8 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
     println!(
         "  {}",
         p.dim(&format!(
-            "wsp starts and verifies them, and a fresh check reads the group once they land — finish with `wsp submit {row}`"
+            "{}, and a fresh check reads the group once they land — finish with `wsp submit {row}`",
+            if start_now { "wsp starts and verifies them" } else { "the list is held and they wait for a `go`" }
         ))
     );
     if !ending.is_empty() {
@@ -8903,9 +8998,9 @@ mod tests {
         assert_eq!(run(&store, &["rm", "batch", "wl-001"]), 1, "behind the position: history");
         assert_eq!(run(&store, &["rm", "batch", "wl-002"]), 1, "at the position: the barrier");
         assert_eq!(
-            flagged(&store, &["add", "batch", "wl-004"], &[("group", "2")]),
+            flagged(&store, &["add", "batch", "wl-004"], &[("group", "1")]),
             1,
-            "and adding to it is the same edit from the other side"
+            "and adding behind the position is the same edit from the other side"
         );
         assert_eq!(
             flagged(&store, &["group", "batch", "2"], &[("parallel", "2")]),
@@ -9571,8 +9666,11 @@ mod tests {
     fn a_person_attaches_to_a_held_group_and_a_running_one_still_refuses() {
         let _env = util::isolated("hold-attach");
         let store = at_barrier_one_seated("hold-attach");
-        // Running at the barrier: the group is being waited on.
-        assert_eq!(flagged(&store, &["add", "run", "wl-003"], &[("group", "1")]), 1);
+        // Running at the barrier: the group is being waited on, so the row
+        // gets a group after it (`wsp-979`).
+        task(&store, "wl-005", "todo");
+        assert_eq!(flagged(&store, &["add", "run", "wl-005"], &[("group", "1")]), 0);
+        assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["wl-001"]);
         assert_eq!(hold_as(&store, &["wl-003", "waits", "on", "Ed"], &["cpd-other"]), 0);
         assert!(!may_edit_held(&store, &["cpd-9".to_string()]), "the check seat is not a hand");
         assert!(!may_edit_held(&store, &["wl-001".to_string()]), "nor is a seat on a row");
@@ -12461,11 +12559,11 @@ mod tests {
         assert_eq!(groups_of(&store, "second")[0].members, vec!["r-1", "r-3"]);
     }
 
-    /// `wsp-495`: the run takes in a row a member rests on, and a hand still
-    /// takes in nothing else — the same `add --group` that is refused on the
-    /// group being run leaves its members as they were.
+    /// `wsp-495`: the run takes in a row a member rests on, and a hand without
+    /// `--start-now` (`wsp-979`) puts nothing in the group being run: the same
+    /// `add --group` leaves its members as they were and makes a group after.
     #[test]
-    fn only_the_run_adds_a_prerequisite_and_a_hand_adding_to_the_running_group_is_still_refused() {
+    fn only_the_run_adds_a_prerequisite_and_a_hand_adding_to_the_running_group_puts_the_row_after_it() {
         let (_env, store) = running("prerequisite-refusal");
         for id in ["pr-1", "pr-2", "pr-3"] {
             task(&store, id, "todo");
@@ -12474,13 +12572,14 @@ mod tests {
         assert_eq!(run(&store, &["add", "pre", "pr-1"]), 0);
         started(&store, "pre");
 
-        assert_eq!(flagged(&store, &["add", "pre", "pr-2"], &[("group", "1")]), 1, "the running group takes no row by hand");
-        assert_eq!(groups_of(&store, "pre")[0].members, vec!["pr-1"], "and nothing was written");
+        assert_eq!(flagged(&store, &["add", "pre", "pr-2"], &[("group", "1")]), 0);
+        assert_eq!(groups_of(&store, "pre")[0].members, vec!["pr-1"], "the running group takes no row without the flag");
+        assert_eq!(groups_of(&store, "pre")[1].members, vec!["pr-2"]);
         // Even one a member rests on: that is for the run to take in, not a hand.
         let mut m = store.find_task("pr-1").unwrap();
         m.after = vec!["pr-3".into()];
         store.save_task(&m).unwrap();
-        assert_eq!(flagged(&store, &["add", "pre", "pr-3"], &[("group", "1")]), 1);
+        assert_eq!(flagged(&store, &["add", "pre", "pr-3"], &[("group", "1")]), 1, "after its member is out of order");
         assert_eq!(groups_of(&store, "pre")[0].members, vec!["pr-1"]);
     }
 

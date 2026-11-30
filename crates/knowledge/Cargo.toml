@@ -1,0 +1,15 @@
+[package]
+name = "wsp-knowledge"
+version = "0.1.0"
+edition = "2021"
+description = "The knowledge formats (docs/knowledge-layers.md): a document and its front matter, a scope's Layer 1 (premises, routing card) and the lint over them; no IO, no store"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# These two and nothing else, and no IO in the source (tests/layering.rs): the caller hands in every file's text.
+# `slugify`: a document's id is its topic's slug.
+wsp-base = { path = "../base" }
+# A finding as JSON, for a verb's `--json`.
+serde_json = "1"

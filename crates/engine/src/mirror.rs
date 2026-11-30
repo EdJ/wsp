@@ -662,6 +662,7 @@ pub fn asks(messages: &BTreeMap<String, Message>, flags: &BTreeMap<String, serde
                 leg: Default::default(),
                 answered_by: None,
                 re: None,
+                corrects: None,
                 fields: f,
             };
             // `wsp-096`: an open question for the person needs you.
@@ -700,6 +701,7 @@ pub fn asks(messages: &BTreeMap<String, Message>, flags: &BTreeMap<String, serde
             leg: Default::default(),
             answered_by: None,
             re: None,
+            corrects: None,
             fields: f,
         })
     }));
@@ -795,6 +797,9 @@ pub fn hub_asks(
             leg: facts.leg,
             answered_by: facts.answered_by,
             re: re.map(|r| AskId(format!("{re_prefix}{r}"))),
+            // The hub's `corrects` is not on its wire yet (wsp-1073), so no
+            // record here carries one; wsp-651 reads it once one does.
+            corrects: None,
             fields: f,
         })
     };

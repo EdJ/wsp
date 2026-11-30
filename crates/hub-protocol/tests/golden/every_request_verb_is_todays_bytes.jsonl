@@ -56,3 +56,4 @@
 {"type":"request","v":1,"id":56,"key":"k-56","by":"person:ann","verb":"hub.user.messaging","args":{"user":"bo","suspended":false}}
 {"type":"request","v":1,"id":57,"key":"k-57","by":"person:ann","verb":"hub.messages.purge","args":{"user":"bo"}}
 {"type":"request","v":1,"id":58,"by":"person:ann","verb":"hub.stats","args":{}}
+{"type":"request","v":1,"id":59,"by":"person:ann","verb":"msg.send","args":{"to":"agent:bo","from":"agent","text":"friday, not thursday","as_agent":true,"corrects":"hm-1"}}

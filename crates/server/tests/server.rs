@@ -11,6 +11,9 @@
 //! under `Mirrored`, `order.send` is `illegal`, state `mirrored`.
 //! The view verbs (wsp-307): whatever the `Views` hand in, whole, and
 //! `unsupported` without them.
+//! The knowledge machine (wsp-662), over a hub's users: a group member who
+//! is no lead is refused `not_owner`, and a lead's `knowledge.repo.set` is in
+//! `state`.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -253,6 +256,7 @@ fn everything() -> Vec<Entity> {
             leg: Default::default(),
             answered_by: None,
             re: None,
+            corrects: None,
             fields: Default::default(),
         }),
         Entity::Machine(Machine {
@@ -590,6 +594,7 @@ fn wip_answers_bodies_only_on_open_rows_and_state_beside_it_is_unchanged() {
         leg: Default::default(),
         answered_by: None,
         re: None,
+        corrects: None,
         fields: Default::default(),
     }));
     apply(&store, put, vec![], "all");
@@ -1294,6 +1299,88 @@ fn under_mirrored_an_order_send_is_illegal_mirrored_and_the_mirror_puts_orders()
     );
     assert_eq!(store.head().unwrap(), head, "a refused order.send writes nothing");
     assert!(store.snapshot().unwrap().0.orders.contains_key(&OrderId("o-1".into())), "the mirror put its order");
+    server.stop();
+    let _ = fs::remove_dir_all(&d);
+}
+
+// ---------------------------------------------------------------- the knowledge machine (wsp-662)
+
+/// The composed domain over a hub's identity as the hub's own domain folds it
+/// (users and members, its repository's, not this one's): `hub.user.add` and
+/// `hub.member.set` are drafted as their events and folded here, and every
+/// other command is [`Composed`]'s.
+struct OverHub(Composed);
+
+impl Domain for OverHub {
+    fn decide(&self, state: &State, cmd: &Command, by: &Principal) -> std::result::Result<Vec<Draft>, Refusal> {
+        let draft = |kind, subject, payload| Ok(vec![Draft { kind, subject, workspace: Default::default(), payload }]);
+        match cmd {
+            Command::HubUserAdd { name, admin } => draft(
+                EventKind::HubUserAdded,
+                Subject::User(name.clone()),
+                serde_json::to_value(User { name: name.clone(), state: IdentityState::Active, admin: *admin }).unwrap(),
+            ),
+            Command::HubMemberSet { workspace, user, member } => draft(
+                EventKind::HubMemberSet,
+                Subject::Member { workspace: workspace.clone(), user: user.clone() },
+                json!({ "member": member }),
+            ),
+            _ => self.0.decide(state, cmd, by),
+        }
+    }
+
+    fn evolve(&self, mut state: State, event: &Event) -> State {
+        match (&event.kind, &event.subject) {
+            (EventKind::HubUserAdded, Subject::User(name)) => {
+                state.users.insert(name.clone(), serde_json::from_value(event.payload.clone()).unwrap());
+            }
+            (EventKind::HubMemberSet, Subject::Member { workspace, user }) => {
+                state.members.entry(workspace.clone()).or_default().insert(user.clone());
+            }
+            _ => {}
+        }
+        self.0.evolve(state, event)
+    }
+}
+
+#[test]
+fn a_group_member_who_is_no_lead_is_not_its_owner_and_a_leads_repo_set_is_in_state() {
+    let d = dir("knowledge-owner");
+    let store = MemStore::with_domain(Arc::new(OverHub(Composed::new(Mode::Owned))));
+    let acme = SharedName("acme".into());
+    for (i, (name, admin)) in [("ann", true), ("bo", false)].into_iter().enumerate() {
+        let name = UserName(name.into());
+        store.apply(Command::HubUserAdd { name: name.clone(), admin }, IdempotencyKey(format!("user-{i}")), ed()).unwrap();
+        let member = Command::HubMemberSet { workspace: acme.clone(), user: name, member: true };
+        store.apply(member, IdempotencyKey(format!("member-{i}")), ed()).unwrap();
+    }
+    let head = store.head().unwrap();
+    let server = start(Arc::new(store.handle()), &d, Duration::from_secs(10));
+
+    // bo is a member of acme and no lead (no hub admin, the lead's stand-in until groups have leads).
+    let scope = KnowledgeScope::Workspace(WorkspaceId::Shared(acme.clone()));
+    let set = Command::KnowledgeRepoSet { scope: scope.clone(), root: "/srv/acme/knowledge".into() };
+    assert_eq!(
+        store.apply(set.clone(), IdempotencyKey("set-bo".into()), Principal::Person("bo".into())),
+        Err(Error::Refused(Refusal::Illegal {
+            subject: Subject::KnowledgeRepo(scope.clone()),
+            state: wsp_machines::knowledge::NOT_OWNER.into(),
+            verb: "knowledge.repo.set".into()
+        }))
+    );
+    assert_eq!(store.head().unwrap(), head, "a refused knowledge.repo.set writes nothing");
+
+    // ann is: her set is one event, and `state` over the API holds the repo.
+    let applied = store.apply(set, IdempotencyKey("set-ann".into()), Principal::Person("ann".into())).unwrap();
+    assert_eq!(applied.events.len(), 1, "{applied:?}");
+    let mut c = connect(&d);
+    match c.read(Verb::State(NoArgs {})) {
+        Answer::State { state, .. } => assert_eq!(
+            state.knowledge.get(&scope),
+            Some(&KnowledgeRepo { scope: scope.clone(), root: "/srv/acme/knowledge".into(), head: None })
+        ),
+        other => panic!("expected the state, got {other:?}"),
+    }
     server.stop();
     let _ = fs::remove_dir_all(&d);
 }
