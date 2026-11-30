@@ -602,12 +602,25 @@ fn wip_reads_the_same_through_the_api_and_the_files() {
         same_both_ways(&seed.sb, mode);
     }
     let sb = &mut seed.sb;
-    // The seat as wip draws it under api.
-    let (api, _, _) = sb.wip("api");
-    let json: Value = serde_json::from_slice(&api.stdout).unwrap();
-    // The idle seat's rss came live from the manager under api too.
-    let panes = json["idle_memory"]["panes"].as_array().cloned().unwrap_or_default();
-    assert!(panes.iter().any(|p| p["seat"] == SEAT && p["kb"].as_u64().is_some_and(|k| k > 0)), "the seat's rss under api: {json}");
+    // The seat as wip draws it under api. The idle seat's rss comes live from
+    // the manager under api too, once its vitals have reached the read: a
+    // read before then draws no pane (and a census dial past 1s says
+    // "unreachable"), so read again until a minute under load, no fixed sleep.
+    let has_rss = |j: &Value| {
+        j["idle_memory"]["panes"].as_array().is_some_and(|p| p.iter().any(|p| p["seat"] == SEAT && p["kb"].as_u64().is_some_and(|k| k > 0)))
+    };
+    let has_agent = |j: &Value| j["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["pane"] == SEAT && !a["waiting"].is_null()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let json: Value = loop {
+        let (api, _, _) = sb.wip("api");
+        let json: Value = serde_json::from_slice(&api.stdout).unwrap();
+        let ready = has_rss(&json) && has_agent(&json) && json.to_string().contains("list-a");
+        if ready || Instant::now() > deadline {
+            break json;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(has_rss(&json), "the seat's rss under api: {json}");
     assert!(json.to_string().contains(SEAT), "the manager's seat is in wip: {json}");
     let agent = json["agents"].as_array().and_then(|a| a.iter().find(|a| a["pane"] == SEAT)).cloned().unwrap_or_default();
     assert!(!agent["waiting"].is_null(), "the seat waits on its open ask: {agent}");
