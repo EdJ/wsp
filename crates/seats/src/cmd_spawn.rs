@@ -12298,7 +12298,16 @@ mod tests {
         assert_eq!(*ended.borrow(), vec!["p".to_string(), "p".to_string()], "each predecessor's ending was arranged");
 
         let spawns = std::fs::read_to_string(exec.join(wsp_manager::seats::RUN_DIR).join("spawns")).unwrap_or_default();
-        let reading = wsp_wire::host_tcp::census(&store.state, env!("CARGO_PKG_VERSION"));
+        // The census dials the manager and a dial the loaded box answers past its
+        // second reads no seats: read again until both are in it (a minute's cap).
+        let census_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let reading = loop {
+            let r = wsp_wire::host_tcp::census(&store.state, env!("CARGO_PKG_VERSION"));
+            if (r.rows.contains_key(&behalf.1) && r.rows.contains_key(&own.1)) || std::time::Instant::now() > census_deadline {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
         for (who, seat) in [("the run's rotation", &behalf.1), ("the verb", &own.1)] {
             // The manager took the seat.spawn and forked it: it runs the seat.
             assert!(spawns.lines().any(|l| l.starts_with(&format!("{seat} "))), "{who}: the manager forked {seat}: {spawns:?}");

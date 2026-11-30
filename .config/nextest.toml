@@ -12,3 +12,11 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = 'test(/past_the_line|events_pages_are_capped_by_bytes/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# wsp-869: the wip_api tests and the census tests wait on the daemon's answer
+# for up to a few minutes in their own bounded loops (a connection lost under
+# load is asked again, a seat's reading is read again). The default's two
+# minutes ended them first, so a loaded box failed them as hangs, not as slow.
+[[profile.default.overrides]]
+filter = 'binary(wip_api) | test(/census/)'
+slow-timeout = { period = "60s", terminate-after = 10 }

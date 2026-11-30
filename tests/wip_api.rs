@@ -388,9 +388,9 @@ fn counting_listener() -> (String, Arc<AtomicUsize>) {
 fn same_both_ways(sb: &Sandbox, mode: &str) {
     // A read whose census dial the loaded box answered past 1s reads no agents
     // and says "unreachable" (wsp-848): not a reading of the seats, so it is
-    // read again, and the mirror gets a minute to catch up under load.
+    // read again, and the mirror gets two minutes to catch up under load.
     let heard = |o: &Output| serde_json::from_slice::<Value>(&o.stdout).is_ok_and(|j| j["unreachable"].is_null());
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let (api, files) = loop {
         let (api, _, children) = sb.wip("api");
         let (files, _, _) = sb.wip("files");
@@ -628,10 +628,21 @@ fn wip_reads_the_same_through_the_api_and_the_files() {
 
     // The default (wsp-373): with WSP_READ unset, wip reads the API, as under
     // api: no child, nothing on stderr, and the same bytes as the files.
-    let (unset, _, children) = sb.wip("");
+    // Both reads dial the manager for the census, and one the loaded box answers
+    // past the dial's second reads no agents and says "unreachable": read both
+    // again until each one heard it (120s cap), as step 3 does.
+    let heard_once = |o: &Output| serde_json::from_slice::<Value>(&o.stdout).is_ok_and(|j| j["unreachable"].is_null());
+    let settle_once = Instant::now() + Duration::from_secs(120);
+    let (unset, children, files) = loop {
+        let (unset, _, children) = sb.wip("");
+        let (files, _, _) = sb.wip("files");
+        if (heard_once(&unset) && heard_once(&files) && masked(&unset) == masked(&files)) || Instant::now() > settle_once {
+            break (unset, children, files);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
     assert_eq!(ran(&children), Vec::<String>::new(), "wip with WSP_READ unset ran {children}");
     assert!(unset.stderr.is_empty(), "wip with WSP_READ unset fell back: {}", String::from_utf8_lossy(&unset.stderr));
-    let (files, _, _) = sb.wip("files");
     assert_eq!(masked(&unset), masked(&files), "wip --json with WSP_READ unset (left) and files (right)");
 
     // 3. With the daemon stopped: the files, within the dial's budget, said
@@ -987,7 +998,7 @@ fn worklist_show_all_reads_the_same_through_the_api_and_the_files() {
     let mut seed = seeded("show");
     let sb = &mut seed.sb;
     // 1 and 2: the same bytes once the mirror has caught up, no child, no fallback.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let (api, files) = loop {
         let (api, _, children) = show_all(sb, None);
         let (files, _, _) = show_all(sb, Some("files"));
