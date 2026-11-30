@@ -826,11 +826,25 @@ fn cli_json(sb: &Sandbox, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("wsp {args:?}: {e}: {}", String::from_utf8_lossy(&out.stdout)))
 }
 
+/// One call to the API, asked again until it answers or two minutes pass. A connection
+/// the daemon closes under load (`Lost(Closed)`, a timeout) is lost for that call only:
+/// the client dials again on the next, so the test waits on the answer, not on the one try.
+fn api_answers<T, E: std::fmt::Debug>(what: &str, mut ask: impl FnMut() -> Result<T, E>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match ask() {
+            Ok(v) => return v,
+            Err(e) if Instant::now() > deadline => panic!("{what} never answered: {e:?}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
 /// One reading's shape, from the API; `None` until the daemon has written it.
 /// A macro, as this crate names no `serde`: the shape is the one its use takes.
 macro_rules! reading_of {
     ($client:expr, $name:expr) => {{
-        let got = $client.readings(&[$name]).expect("the readings verb answers");
+        let got = api_answers("the readings verb", || $client.readings(&[$name]));
         got.get($name).and_then(|r| reading::of(&r.json))
     }};
 }
@@ -881,7 +895,7 @@ fn the_census_tasks_through_the_api_are_ls_json_all() {
     draws_what_the_cli_prints(
         "tasks",
         || {
-            let heads = client.rows(RowFilter { heads: true, ..Default::default() }).expect("rows answers");
+            let heads = api_answers("rows", || client.rows(RowFilter { heads: true, ..Default::default() }));
             let t: reading::Tasks = reading_of!(client, reading::TASKS)?;
             heads_seen = heads.clone();
             serde_json::from_str::<Value>(&wsp_view::task::ls_of_reading(&heads, &t)?).ok()
@@ -936,7 +950,7 @@ fn the_census_worklists_through_the_api_are_worklist_ls_json() {
     let ls = cli_json(sb, &["worklist", "ls", "--json"]);
     assert!(ls.to_string().contains("list-a"), "the running list: {ls}");
     // Lists as heads beside it: each without its text.
-    let heads = client.lists(ListFilter { heads: true }).unwrap();
+    let heads = api_answers("lists", || client.lists(ListFilter { heads: true }));
     assert!(heads.len() == 1 && !heads[0].fields.contains_key("body"), "{heads:?}");
 }
 
