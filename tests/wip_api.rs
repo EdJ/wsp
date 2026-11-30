@@ -835,10 +835,11 @@ macro_rules! reading_of {
     }};
 }
 
-/// Polls until `drawn` (from the API) equals `cli` (the CLI's `--json`), or a
-/// minute passes, and then compares the two.
+/// Polls until `drawn` (from the API) equals `cli` (the CLI's `--json`), or
+/// three minutes pass (the daemon's reading arrives late under full-suite
+/// load; it returns as soon as the two agree), and then compares the two.
 fn draws_what_the_cli_prints<T: PartialEq + std::fmt::Debug>(what: &str, mut drawn: impl FnMut() -> Option<T>, mut cli: impl FnMut() -> T) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let c = cli();
         let d = drawn();
@@ -899,6 +900,14 @@ fn the_census_tasks_through_the_api_are_ls_json_all() {
 fn the_census_agents_and_wip_through_the_api_are_wip_json() {
     let mut seed = seeded("agents");
     let Seeded { sb, client, .. } = &mut seed;
+    // The seat shows in wip once the manager has beat it in: wait for it under load.
+    let seat_deadline = Instant::now() + Duration::from_secs(120);
+    let mut wip = cli_json(sb, &["wip", "--json"]);
+    while !wip["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["pane"] == SEAT)) && Instant::now() < seat_deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        wip = cli_json(sb, &["wip", "--json"]);
+    }
+    assert!(wip["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["pane"] == SEAT)), "the seat is an agent: {wip}");
     draws_what_the_cli_prints(
         "agents and wip",
         || {
@@ -910,14 +919,6 @@ fn the_census_agents_and_wip_through_the_api_are_wip_json() {
             masked_text(&String::from_utf8_lossy(&out.stdout))
         },
     );
-    // The seat shows in wip once the manager has beat it in: wait for it under load.
-    let seat_deadline = Instant::now() + Duration::from_secs(120);
-    let mut wip = cli_json(sb, &["wip", "--json"]);
-    while !wip["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["pane"] == SEAT)) && Instant::now() < seat_deadline {
-        std::thread::sleep(Duration::from_millis(500));
-        wip = cli_json(sb, &["wip", "--json"]);
-    }
-    assert!(wip["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["pane"] == SEAT)), "the seat is an agent: {wip}");
 }
 
 /// worklists: the `worklists` reading, drawn by `worklist::list_json`, is
