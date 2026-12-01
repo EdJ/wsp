@@ -1451,13 +1451,30 @@ pub enum Standing {
 }
 
 pub fn standing_as(seats: &dyn crate::cycle::Seats, seat: &str) -> Standing {
+    read_seat(seats, seat).1
+}
+
+/// [`standing_as`], with the state it was judged from: `None` where the port
+/// could not say.
+fn read_seat(seats: &dyn crate::cycle::Seats, seat: &str) -> (Option<crate::place::State>, Standing) {
     use crate::place::State;
-    use std::collections::BTreeMap;
-    match seats.state(seat) {
+    let state = seats.state(seat);
+    let standing = match state {
         Some(State::Idle | State::Gone | State::Empty) => Standing::Idle,
         Some(State::Working) => Standing::Working,
         None if seats.absent(seat) => Standing::Idle,
         _ => Standing::Unsettled,
+    };
+    (state, standing)
+}
+
+impl Standing {
+    fn as_str(self) -> &'static str {
+        match self {
+            Standing::Idle => "idle",
+            Standing::Working => "working",
+            Standing::Unsettled => "unsettled",
+        }
     }
 }
 
@@ -1523,6 +1540,33 @@ fn refusal_json(id: &str, why: &str, buttons: &[crate::classify::Button]) -> ser
     })
 }
 
+/// [`refuse_done`] over seats still standing, with a `done-refused` event of
+/// what each read (`wsp-931`). The prose and the buttons do not tell an idle
+/// seat from one nothing could read, so a missing button is explained from
+/// here: per seat the port's state (null where it could not say), the standing
+/// judged from it and whether the seat is far; with the buttons offered,
+/// whether the row was verified, and whether the caller asked `--json`, the
+/// only form that carries buttons. The row is not written.
+fn refuse_seated(
+    store: &Store,
+    args: &Args,
+    id: &str,
+    why: &str,
+    open: usize,
+    buttons: Vec<crate::classify::Button>,
+    verified: bool,
+    read: &[(String, Option<crate::place::State>, Standing)],
+) -> i32 {
+    let seats: Vec<serde_json::Value> = read
+        .iter()
+        .map(|(seat, state, standing)| json!({ "seat": seat, "state": state.map(|s| s.as_str()), "standing": standing.as_str(), "far": far_seat(store, seat) }))
+        .collect();
+    let offered: Vec<&str> = buttons.iter().map(|b| b.label.as_str()).collect();
+    let by = crate::cmd_message::Caller::here(store).by;
+    store.log_event("done-refused", json!({ "id": id, "by": by, "json": args.json(), "verified": verified, "seats": seats, "buttons": offered }));
+    refuse_done(args, id, why, open, buttons)
+}
+
 /// The seats still standing on `id`, named: a row's bindings, leaving out a
 /// leg's (the run ends those on a tick) and a seat `live` cannot find.
 pub fn standing_on(store: &Store, id: &str, live: &dyn Fn(&str) -> bool) -> Vec<String> {
@@ -1559,7 +1603,15 @@ pub fn done_with(store: &Store, args: &Args, live: &dyn Fn(&str) -> bool, reader
             return refuse_done(args, &t.id, &why, 0, Vec::new());
         }
         let seats = standing_on(store, &t.id, live);
-        let read: Vec<(String, Standing)> = seats.iter().map(|s| (s.clone(), standing_as(reader, s))).collect();
+        // One reading a seat, so what is recorded is what was judged.
+        let seen: Vec<(String, Option<crate::place::State>, Standing)> = seats
+            .iter()
+            .map(|s| {
+                let (state, standing) = read_seat(reader, s);
+                (s.clone(), state, standing)
+            })
+            .collect();
+        let read: Vec<(String, Standing)> = seen.iter().map(|(s, _, r)| (s.clone(), *r)).collect();
         let working: Vec<&str> = read.iter().filter(|(_, r)| *r == Standing::Working).map(|(s, _)| s.as_str()).collect();
         let verified = !seats.is_empty() && crate::verification::verified(&store.tasks(), &t.id);
         if verified && !working.is_empty() {
@@ -1570,7 +1622,7 @@ pub fn done_with(store: &Store, args: &Args, live: &dyn Fn(&str) -> bool, reader
                 working.join(", "),
                 t.id
             );
-            return refuse_done(args, &t.id, &why, 0, Vec::new());
+            return refuse_seated(store, args, &t.id, &why, 0, Vec::new(), verified, &seen);
         }
         if verified && read.iter().all(|(_, r)| *r == Standing::Idle) {
             let why = format!("wsp done {}: its verification holds and the seat is idle", t.id);
@@ -1605,7 +1657,7 @@ pub fn done_with(store: &Store, args: &Args, live: &dyn Fn(&str) -> bool, reader
                 true => 0,
                 false => crate::resolve::counts_under(&store.tasks(), &t.id).open,
             };
-            return refuse_done(args, &t.id, &why, open, crate::classify::next_steps(&t.id, holder, open));
+            return refuse_seated(store, args, &t.id, &why, open, crate::classify::next_steps(&t.id, holder, open), verified, &seen);
         }
     }
     // Let go of the work before finishing it: the log then reads in the order
@@ -6378,6 +6430,48 @@ pub mod tests {
         assert_eq!(r["buttons"], json!([{ "label": "Done anyway", "verb": "done", "args": ["p-002", "--force"],
             "sentence": "none", "confirm": true }]));
         assert_eq!(done_with(&store, &parse(&["done", "p-002", "--force"]), &|_| false, &Reads(vec![])), 0, "and Done anyway closes it");
+    }
+
+    /// `wsp-931`. A refused close leaves a `done-refused` event of what each
+    /// seat read, with or without `--json`: an idle seat and one nothing could
+    /// read are told apart, which the refusal's prose does not do.
+    #[test]
+    fn a_refused_done_records_what_each_seat_read() {
+        let _env = util::isolated("done-refused-recorded");
+        let store = Store::open();
+        store.ensure_dirs().unwrap();
+        let mut t = Task::new("a row", "p-001");
+        t.set_status(Status::Review);
+        store.save_task(&t).unwrap();
+        store.set_binding("cpd-9", json!({ "task_id": "p-001", "pane_id": "cpd-9", "workspace_id": "cpd-9" }));
+        let refuse = |argv: &[&str], reads: Vec<(&'static str, State)>| {
+            assert_eq!(done_with(&store, &parse(argv), &|_| true, &Reads(reads)), 1);
+            let e = store.events_of("done-refused").pop().expect("an event");
+            assert_eq!((&e["id"], &e["verified"]), (&json!("p-001"), &json!(false)), "{e}");
+            e
+        };
+        let seat = |state: serde_json::Value, standing: &str| json!([{ "seat": "cpd-9", "state": state, "standing": standing, "far": false }]);
+
+        let e = refuse(&["done", "p-001"], vec![("cpd-9", State::Idle)]);
+        assert_eq!((&e["seats"], &e["json"]), (&seat(json!("idle"), "idle"), &json!(false)));
+        assert_eq!(e["buttons"], json!(["Release and mark done", "Release"]));
+
+        let e = refuse(&["done", "p-001", "--json"], vec![("cpd-9", State::Blocked)]);
+        assert_eq!((&e["seats"], &e["json"]), (&seat(json!("blocked"), "unsettled"), &json!(true)));
+        assert_eq!(e["buttons"], json!([]));
+
+        // Nothing could read it.
+        let e = refuse(&["done", "p-001", "--json"], vec![]);
+        assert_eq!(e["seats"], seat(serde_json::Value::Null, "unsettled"));
+        assert_eq!(e["buttons"], json!([]));
+
+        // A verified row refused for a turn in progress.
+        store.clear_binding("cpd-9");
+        verified_row(&store);
+        assert_eq!(done_with(&store, &parse(&["done", "p-001"]), &|_| true, &Reads(vec![("cpd-9", State::Working)])), 1);
+        let e = store.events_of("done-refused").pop().unwrap();
+        assert_eq!((&e["verified"], &e["seats"]), (&json!(true), &seat(json!("working"), "working")), "{e}");
+        assert_eq!(store.events_of("done-refused").len(), 4);
     }
 
     /// `wsp-315`. The finished-rows group as the mirror carries it: a row
