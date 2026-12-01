@@ -641,7 +641,7 @@ fn a_spawn_under_manager_carries_its_order_and_hears_it_acked_with_no_poll_and_n
 #[test]
 fn a_spawn_under_a_silent_manager_is_host_silent_not_hung() {
     let (dir, sup) = place("osil");
-    let tcp = Tcp::with_local(SocketAddr::from(([127, 0, 0, 1], free_port())), Token("t".into()), Role::Cli, "test", InProcess::with_sup(&sup));
+    let tcp = Tcp::with_local(SocketAddr::from(([127, 0, 0, 1], NOBODY)), Token("t".into()), Role::Cli, "test", InProcess::with_sup(&sup));
     let compound = Compound { host: &tcp, ..Compound::at(dir.join("seats")) };
     let seat = opened(&compound, &dir);
     let order = FirstOrder { order: new_order_id(&seat), text: "go".into() };
@@ -778,7 +778,7 @@ fn a_stop_under_manager_reports_the_pids_seat_stopped_names() {
     m.stop();
 
     // The manager gone: host silent, and the seat's record is still there.
-    let gone = Tcp::with_local(SocketAddr::from(([127, 0, 0, 1], free_port())), Token("t".into()), Role::Cli, "test", InProcess::with_sup(&sup));
+    let gone = Tcp::with_local(SocketAddr::from(([127, 0, 0, 1], NOBODY)), Token("t".into()), Role::Cli, "test", InProcess::with_sup(&sup));
     match gone.end(ghost.as_str(), Stop { group: 1, watch: None, grace: Duration::from_millis(10), poll: Duration::from_millis(10), clock: &Wall }) {
         Err(Refusal::Unreachable(why)) => assert!(why.starts_with("host silent"), "{why}"),
         other => panic!("{other:?}"),
@@ -1130,10 +1130,10 @@ fn relay_lines(from: TcpStream, mut to: TcpStream, on: impl Fn(&Value) + Send + 
     });
 }
 
-/// A port nothing listens on: bound, then let go.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+/// A port nothing listens on, for a manager that is not there: below the
+/// range a bind to port 0 picks from, so no test running beside this one is
+/// given it, as one could be given a port picked and let go.
+const NOBODY: u16 = 1;
 
 fn record(state: &Path, exec: &Path, port: u16) {
     fs::create_dir_all(exec).unwrap();
@@ -1147,7 +1147,7 @@ fn record(state: &Path, exec: &Path, port: u16) {
 fn wsp_host_manager_with_no_manager_running_is_host_silent() {
     let (dir, _) = place("silent");
     let state = dir.join("state");
-    record(&state, &dir.join("exec"), free_port());
+    record(&state, &dir.join("exec"), NOBODY);
 
     // The default is the manager (wsp-029); `inproc` runs one in this process (wsp-030).
     assert_eq!(Choice::parse(None), Ok(Choice::Manager));
@@ -1630,7 +1630,7 @@ fn a_job_under_a_silent_manager_is_host_silent_and_runs_nowhere() {
     let (dir, _) = place("jsil");
     let (root, at) = job_place(&dir);
     let local = InProcess::new().with_jobs(&dir.join("local"), &root);
-    let tcp = Tcp::with_local(SocketAddr::from(([127, 0, 0, 1], free_port())), Token("t".into()), Role::Cli, "test", local);
+    let tcp = Tcp::with_local(SocketAddr::from(([127, 0, 0, 1], NOBODY)), Token("t".into()), Role::Cli, "test", local);
     let run = job(host::job_key("wsp-051-sil", 0, "touch@1"), &at, "touch ran", 30);
     let start = Instant::now();
     match tcp.run_job(&run, &mut |_| {}) {
@@ -1672,7 +1672,7 @@ fn wsp_jobs_chooses_apart_from_wsp_host_and_defaults_to_manager() {
     assert_eq!(Choice::default(), Choice::Manager);
 
     let state = dir.join("state");
-    record(&state, &dir.join("exec"), free_port());
+    record(&state, &dir.join("exec"), NOBODY);
     assert!(host::choose_jobs(JobsChoice::Inproc, &state, "test").is_ok(), "in-process asks nobody");
     let err = host::choose_jobs(JobsChoice::Manager, &state, "test").err().expect("no manager answers");
     assert!(matches!(err, HostError::Silent { .. }), "{err:?}");
@@ -1693,10 +1693,9 @@ fn an_unset_wsp_jobs_runs_a_job_on_the_manager_and_inproc_runs_it_here() {
     let (root, at) = job_place(&dir);
     let root = root.canonicalize().unwrap();
     assert_ne!(root, wsp_wire::util::home().canonicalize().unwrap(), "the installed root is not home");
-    let port = free_port();
-    let m = job_manager(&dir, &root, port);
+    let m = job_manager(&dir, &root, 0);
     let state = dir.join("state");
-    let mut local = Local::new(&dir.join("exec"), port);
+    let mut local = Local::new(&dir.join("exec"), m.addrs()[0].port());
     local.host = "test-host".into();
     install_record(&state, &local, Duration::from_secs(1)).unwrap();
     write_jobs(&state, &Jobs { build: 1, check: 2, tree_root: root.clone() }).unwrap();
@@ -1737,9 +1736,10 @@ fn an_unset_wsp_jobs_runs_a_job_on_the_manager_and_inproc_runs_it_here() {
 fn a_job_whose_manager_restarts_is_resent_under_its_key_and_runs_once() {
     let (dir, _) = place("jre");
     let (root, at) = job_place(&dir);
-    let port = free_port();
-    let m = job_manager(&dir, &root, port);
-    let tcp = Tcp::new(SocketAddr::from(([127, 0, 0, 1], port)), token(&dir), Role::Cli, "test");
+    let m = job_manager(&dir, &root, 0);
+    // The restart below has to come back on the port this one bound.
+    let port = m.addrs()[0].port();
+    let tcp = Tcp::new(m.addrs()[0], token(&dir), Role::Cli, "test");
     let run = JobRun { detach: true, ..job(host::job_key("wsp-051-re", 0, "re@1"), &at, "echo x >> count; sleep 2; echo done", 60) };
     let count = root.join("w").join("count");
     std::thread::scope(|s| {
