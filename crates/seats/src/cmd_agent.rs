@@ -1470,8 +1470,14 @@ fn tell_seat(
     // `--anyway` (a person who has looked at the seat) keeps the files path;
     // wsp-130, the deletion row of s2-state-core-2, decides what it becomes.
     let by_order = !args.has("anyway") && crate::orders::mode() == crate::orders::Mode::Store;
+    // A send-back an order carries is owed until the order is typed (`wsp-1059`).
+    let note_ordered = |order: &str| {
+        if let Some((row, through)) = &send_back {
+            crate::repair::note_ordered_send_back(store, &seat, row, crate::cmd_agent::undressed(&said), *through, order);
+        }
+    };
     if by_order && queues_for_idle(row.state) {
-        if let Some(code) = queue_as_order(store, args, p, from, re, text, needle, &said, &seat, &what, row.state) {
+        if let Some(code) = queue_as_order(store, args, p, from, re, text, needle, &said, &seat, &what, row.state, &note_ordered) {
             return code;
         }
     }
@@ -1544,7 +1550,9 @@ fn tell_seat(
     if let Some(ago) = sent.already_sent(store) {
         // A copy still in the spool was never typed, so holding it is no send
         // for `--anyway` to repeat (`wsp-1056`).
-        let unsent = args.has("anyway") && queue.iter().any(|(_, held)| undressed(held) == text.trim_end());
+        let unsent = args.has("anyway")
+            && (queue.iter().any(|(_, held)| undressed(held) == text.trim_end())
+                || crate::repair::held_send_backs(store, &seat).iter().any(|h| h.said == text.trim_end()));
         if !args.has("again") && !unsent {
             return twice(&sent, ago, p);
         }
@@ -1552,7 +1560,10 @@ fn tell_seat(
     if by_order {
         match tell_as_order(store, &seat, &said, from, crate::orders::TELL_WAIT) {
             Ok((_, Some(outcome))) => return delivered(store, outcome, &sent),
-            Ok((id, None)) => return left_for_the_daemon(store, args, p, &sent, &id),
+            Ok((id, None)) => {
+                note_ordered(&id.0);
+                return left_for_the_daemon(store, args, p, &sent, &id);
+            }
             // No API, or a store that holds no such seat yet: the files path
             // takes it, and cycle.log says so.
             Err(e) => crate::store::log_line(store, &format!("told {what}: not sent as an order ({e}); typed the files way")),
@@ -1566,6 +1577,7 @@ fn tell_seat(
             let code = delivered(store, outcome, &sent);
             if code == 0 && args.has("anyway") {
                 crate::wake::drop_held_typed(store, &seat, text);
+                crate::wake::drop_ordered_typed(store, &seat, text);
             }
             code
         }
@@ -1612,7 +1624,7 @@ fn left_for_the_daemon(store: &Store, args: &Args, p: &Paint, sent: &Sent, id: &
     crate::store::log_line(store, &format!("told {}: order {} left for the daemon ({n} waiting), from {}", sent.what, id.0, sent.from));
     let blocked = crate::seat_block::blocked_on(store, &sent.pane);
     match args.json() {
-        true => println!("{}", json!({ "held": true, "pane": sent.pane, "waiting": n, "blocked": blocked })),
+        true => println!("{}", json!({ "held": true, (HELD_IN_SPOOL): true, "pane": sent.pane, "waiting": n, "blocked": blocked })),
         false => {
             println!(
                 "{} {} has not answered yet — left for the daemon as order {} ({n} waiting), typed under deliver:{}",
@@ -1645,12 +1657,17 @@ fn queue_as_order(
     seat: &str,
     what: &str,
     state: State,
+    note_ordered: &dyn Fn(&str),
 ) -> Option<i32> {
     let waiting = orders_waiting(store, seat);
-    if !args.has("again") && waiting.iter().any(|o| o.text == said) {
+    if let Some(same) = waiting.iter().find(|o| !args.has("again") && o.text == said) {
+        note_ordered(&same.id.0);
         let n = waiting.len();
         match args.json() {
-            true => println!("{}", json!({ "held": true, "queued": true, "pane": seat, "waiting": n, "already": true })),
+            true => println!(
+                "{}",
+                json!({ "held": true, "queued": true, (HELD_IN_SPOOL): true, "pane": seat, "waiting": n, "already": true })
+            ),
             false => println!(
                 "{} {what} has that sentence queued already ({n} waiting) — not queued twice; `--again` queues it anyway",
                 p.dim("·")
@@ -1667,6 +1684,7 @@ fn queue_as_order(
             return None;
         }
     };
+    note_ordered(&id.0);
     let n = orders_waiting(store, seat).len().max(1);
     store.log_event(
         "agent-told",
@@ -1683,7 +1701,7 @@ fn queue_as_order(
         id.0
     );
     match args.json() {
-        true => println!("{}", json!({ "held": true, "queued": true, "pane": seat, "waiting": n })),
+        true => println!("{}", json!({ "held": true, "queued": true, (HELD_IN_SPOOL): true, "pane": seat, "waiting": n })),
         false => println!("{} {word}", p.yellow("…")),
     }
     Some(0)

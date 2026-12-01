@@ -13,6 +13,10 @@
 //!   busy seat's spool, then typed once, by the `--anyway` tell the idle retry
 //!   runs or by the daemon's flush, and recorded on the row as delivered.
 //!
+//! - `a_send_back_queued_as_an_order_…` (`wsp-1059`): under `store` the same
+//!   send-back is an order, owed on the row until it is typed, and still owed
+//!   where the seat ends first.
+//!
 //! The answer's half (an answer to a busy asker is one order, its `Sent` hop
 //! written once the order is acknowledged) is `cmd_message::tests`, against
 //! the same orders machine and the daemon's own delivery worker.
@@ -440,6 +444,110 @@ fn a_send_back_held_in_the_spool_is_not_a_repeat_to_an_anyway_tell() {
 #[test]
 fn a_send_back_held_in_the_spool_and_flushed_is_owed_no_longer() {
     a_held_send_back_is_typed_once("heldflush", "the check is red\nand the whole of its output", true);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Idle,
+    Ends,
+    Anyway,
+}
+
+/// `wsp-1059`: a row is sent back under `store` while its seat is mid-turn, so
+/// `wsp tell` only queues the reason as an order. It is owed on the row, not
+/// delivered; then the seat either reads idle and the daemon types it, once, and
+/// the row has it delivered, or (`ends`) ends first, and the order is cancelled
+/// with the reason still owed. Or an `--anyway` tell, the idle retry's, types
+/// it past the order, which is cancelled.
+fn a_queued_send_back_comes_to(tag: &str, then: Then) {
+    let rig = Rig::up(tag, Some("store"));
+    let mut ed = rig.client(Principal::Person("ed".into()));
+    let (tcp, seat) = idle_seat(&rig, &mut ed);
+    let s = seat.as_str();
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = wsp(&rig.state)
+            .args(args)
+            .env("WSP_HOST", "manager")
+            .env("WSP_ORDERS", "store")
+            .env("COMPOUND_SUP", rig.dir.join("sup"))
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "wsp {args:?}: {said}{}", String::from_utf8_lossy(&out.stderr));
+        said
+    };
+    run(&["add", "a row sent back", "--project", "none"], "");
+    let rows: serde_json::Value = serde_json::from_str(&run(&["ls", "--json"], "")).unwrap();
+    let row = rows[0]["id"].as_str().unwrap_or_else(|| panic!("{rows}")).to_string();
+    run(&["claim", &row, "--pane", s], "");
+    run(&["caption", &row, "a row sent back"], "");
+    run(&["review", &row, "ready"], "");
+
+    turn_started(&rig, &seat);
+    let end = Instant::now() + BUDGET;
+    while seat_state(&mut ed, s) != Some(SeatState::Working) {
+        assert!(Instant::now() < end, "the seat never read working: {}", rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    run(&["reopen", &row, "-"], "the check is red");
+    let shown = || run(&["show", &row], "");
+    let queued = tells_ordered(&mut ed, s);
+    assert_eq!(queued.iter().map(|o| o.state).collect::<Vec<_>>(), [OrderState::Queued], "{}", rig.cycle_log());
+    assert!(shown().contains("did not reach its pane"), "owed, not delivered: {}", shown());
+    assert!(!shown().contains("reason reached its pane"), "{}", shown());
+
+    let want = match then {
+        Then::Ends => {
+            Compound { host: &tcp, ..Compound::at(rig.state.join(wsp_wire::place_compound::SEATS)) }.end(&seat).expect("the seat ends");
+            OrderState::Cancelled
+        }
+        Then::Idle => {
+            turn_ended(&rig, &seat);
+            OrderState::Acknowledged
+        }
+        Then::Anyway => {
+            let full = format!("wsp sent {row} back: the check is red");
+            let receipt: serde_json::Value =
+                serde_json::from_str(run(&["tell", &row, "-", "--json", "--anyway"], &full).trim()).unwrap();
+            assert_eq!(receipt["told"].as_bool(), Some(true), "{receipt}\n{}", rig.cycle_log());
+            OrderState::Cancelled
+        }
+    };
+    let end = Instant::now() + BUDGET;
+    let done = || match then {
+        Then::Ends => rig.cycle_log().contains("cancelled, still owed on the row"),
+        Then::Idle | Then::Anyway => shown().contains("reason reached its pane"),
+    };
+    while !done() {
+        assert!(Instant::now() < end, "never settled: {:?}\n{}", tells_ordered(&mut ed, s), rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = tells_ordered(&mut ed, s);
+    assert_eq!(after.iter().map(|o| o.state).collect::<Vec<_>>(), [want], "{}", rig.cycle_log());
+    let typed = rig.typed().iter().filter(|t| t.contains("the check is red")).count();
+    assert_eq!(typed, usize::from(then != Then::Ends), "{:?}", rig.typed());
+    assert_eq!(shown().contains("reason reached its pane"), then != Then::Ends, "{}", shown());
+}
+
+#[test]
+fn a_send_back_queued_as_an_order_is_delivered_once_the_order_is_typed() {
+    a_queued_send_back_comes_to("ordered", Then::Idle);
+}
+
+#[test]
+fn a_send_back_queued_as_an_order_for_a_seat_that_ends_stays_owed() {
+    a_queued_send_back_comes_to("orderedgone", Then::Ends);
+}
+
+#[test]
+fn a_send_back_queued_as_an_order_and_typed_anyway_is_typed_once() {
+    a_queued_send_back_comes_to("orderedpast", Then::Anyway);
 }
 
 /// `wsp-1107`: a send-back run from a shell with no seat (as a check or a

@@ -835,6 +835,56 @@ pub fn drop_held_typed(store: &Store, seat: &str, said: &str) {
     crate::repair::held_send_back_typed(store, seat, said);
 }
 
+/// [`drop_held_typed`] for a send-back an order carries: the order is
+/// cancelled, and the row has it delivered.
+pub fn drop_ordered_typed(store: &Store, seat: &str, said: &str) {
+    let said = said.trim_end();
+    for h in crate::repair::held_send_backs(store, seat).iter().filter(|h| h.said == said) {
+        let Some(order) = &h.order else { continue };
+        let id = wsp_store_contract::OrderId(order.clone());
+        // Refused where the order has settled, which leaves nothing to type.
+        let _ = crate::orders::cancel(store, &id, &crate::orders::principal("wsp"));
+        crate::repair::held_send_back_typed(store, seat, said);
+    }
+}
+
+/// The send-backs orders carry, settled by what became of each (`wsp-1059`):
+///
+/// - typed (`delivered` on): the row has it delivered;
+/// - `failed`, `cancelled`, or held by no store: it stays owed on the row;
+/// - still `queued` or `typed` for a seat that is [`Seen::Missing`]: the order
+///   is cancelled, and it stays owed for the row's next seat.
+///
+/// `order` reads an order's state, `Err` when nothing could be asked, which
+/// leaves it all as it is; `cancel` says whether it cancelled.
+pub fn settle_ordered_send_backs(
+    store: &Store,
+    read: &dyn Fn(&str) -> Seen,
+    order: &dyn Fn(&str) -> Result<Option<wsp_store_contract::OrderState>, ()>,
+    cancel: &dyn Fn(&str) -> bool,
+) {
+    use wsp_store_contract::OrderState as S;
+    for seat in crate::repair::seats_holding_send_backs(store) {
+        for h in crate::repair::held_send_backs(store, &seat) {
+            let Some(id) = &h.order else { continue };
+            match order(id) {
+                Err(()) => {}
+                Ok(Some(S::Delivered | S::Acknowledged | S::Done)) => crate::repair::held_send_back_typed(store, &seat, &h.said),
+                Ok(Some(S::Failed | S::Cancelled) | None) => crate::repair::drop_ordered_send_back(store, &seat, id),
+                Ok(Some(S::Queued | S::Typed)) => {
+                    if matches!(read(&seat), Seen::Missing) && cancel(id) {
+                        crate::repair::drop_ordered_send_back(store, &seat, id);
+                        crate::store::log_line(
+                            store,
+                            &format!("told {seat}: the seat ended with {}'s send-back queued as order {id} — cancelled, still owed on the row", h.row),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A held tell whose seat ended before it was read, said back to its sender
 /// (`wsp-659`): a line in `cycle.log`, and the sentence to the sender's own
 /// post — the primary's or a governor's spool, a seat's held tells, or the
@@ -877,7 +927,10 @@ fn settle_key(store: &Store, key: &str, seqs: &[u64]) {
 
 /// [`flush_held_tells`] against the machine's own backends: the daemon's call.
 pub fn flush_held_tells_now(store: &Store) -> (usize, usize) {
-    if store.watch_keys(HELD_TELL).is_empty() {
+    let ordered = crate::repair::seats_holding_send_backs(store)
+        .iter()
+        .any(|seat| crate::repair::held_send_backs(store, seat).iter().any(|h| h.order.is_some()));
+    if store.watch_keys(HELD_TELL).is_empty() && !ordered {
         return (0, 0);
     }
     // Under `WSP_HOST=manager` a manager that does not answer leaves them all held.
@@ -906,6 +959,12 @@ pub fn flush_held_tells_now(store: &Store) -> (usize, usize) {
         Some((place, row)) => agent_commands::of(&row.agent.kind).tell(place.as_ref(), &Pane::new(seat), text).is_ok(),
         None => false,
     };
+    if ordered {
+        let id = |o: &str| wsp_store_contract::OrderId(o.to_string());
+        let order = |o: &str| crate::orders::order(store, &id(o)).map(|o| o.map(|o| o.state)).map_err(|_| ());
+        let cancel = |o: &str| crate::orders::cancel(store, &id(o), &crate::orders::principal("wsp")).is_ok();
+        settle_ordered_send_backs(store, &read, &order, &cancel);
+    }
     flush_held_tells(store, &read, &mut send)
 }
 
@@ -2925,6 +2984,58 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         assert_eq!(held_tells(&store, "cpd-2").len(), 1, "the other tell is kept");
         assert_eq!(owed().as_deref(), Some("the verifier blocked: not held — the whole verdict is under ## Verification"));
         assert!(store.find_task("wsp-702").unwrap().section("Log").unwrap().contains("up to send-back 2"));
+    }
+
+    /// `wsp-1059`: a send-back an order carries is delivered once the order is
+    /// typed, and stays owed where the order fails or its seat ends first; the
+    /// spool's flush for a seat that ended does not take it.
+    #[test]
+    fn a_send_back_an_order_carries_is_settled_by_what_the_order_comes_to() {
+        use wsp_store_contract::OrderState as S;
+        let env = util::isolated("wake-ordered-sendback");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let owed = |row: &str| crate::repair::undelivered_reason(&store.find_task(row).unwrap());
+        let back = |row: &str, seat: &str, order: &str| {
+            store.save_task(&crate::model::Task::new(&format!("{row} a row sent back"), row)).unwrap();
+            let mut t = store.find_task(row).unwrap();
+            crate::log::note(&store, &mut t, "sent back: red").unwrap();
+            crate::repair::note_tell_pending(&store, row);
+            crate::repair::note_ordered_send_back(&store, seat, row, &format!("wsp sent {row} back: red"), 1, order);
+        };
+        back("wsp-801", "cpd-1", "typed");
+        back("wsp-802", "cpd-2", "failed");
+        back("wsp-803", "cpd-3", "gone");
+        back("wsp-804", "cpd-4", "waiting");
+        back("wsp-805", "cpd-5", "silent");
+        let order = |id: &str| match id {
+            "typed" => Ok(Some(S::Delivered)),
+            "failed" => Ok(Some(S::Failed)),
+            "silent" => Err(()),
+            _ => Ok(Some(S::Queued)),
+        };
+        let read = |seat: &str| match seat {
+            "cpd-4" => Seen::Is(crate::place::State::Working),
+            _ => Seen::Missing,
+        };
+        let cancelled = std::cell::RefCell::new(Vec::new());
+        let cancel = |id: &str| {
+            cancelled.borrow_mut().push(id.to_string());
+            true
+        };
+
+        hold_tell(&store, "cpd-3", "something in the spool");
+        let mut send = |_: &str, _: &str| true;
+        flush_held_tells(&store, &|_| Seen::Missing, &mut send);
+        assert_eq!(crate::repair::held_send_backs(&store, "cpd-3").len(), 1, "the orders' to settle");
+
+        settle_ordered_send_backs(&store, &read, &order, &cancel);
+        assert_eq!(owed("wsp-801"), None);
+        for row in ["wsp-802", "wsp-803", "wsp-804", "wsp-805"] {
+            assert_eq!(owed(row).as_deref(), Some("red"), "{row}");
+        }
+        assert_eq!(*cancelled.borrow(), ["gone"]);
+        assert_eq!(crate::repair::seats_holding_send_backs(&store), ["cpd-4", "cpd-5"]);
     }
 
     /// `wsp-659` item 2: the primary's tell to compounding-698's seat was

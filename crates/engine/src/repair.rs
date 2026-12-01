@@ -2328,14 +2328,18 @@ pub(crate) fn note_tell_delivered(store: &Store, id: &str, through: Option<usize
     });
 }
 
-/// A send-back `wsp tell` holds in `seat`'s spool: the sentence, and how far
-/// down the row's send-backs it reaches. Kept as a number because the row's
-/// `## Log` is not worded as the sentence typed (`wsp-1056`).
+/// A send-back `wsp tell` holds for `seat`, in its spool or as a queued order:
+/// the sentence, and how far down the row's send-backs it reaches. Kept as a
+/// number because the row's `## Log` is not worded as the sentence typed
+/// (`wsp-1056`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSendBack {
     pub row: String,
     pub said: String,
     pub through: usize,
+    /// The order carrying it, where the orders machine holds it and the spool
+    /// does not (`wsp-1059`).
+    pub order: Option<String>,
 }
 
 /// The watch record [`HeldSendBack`]s are kept in, one per seat.
@@ -2345,15 +2349,33 @@ const HELD_SEND_BACK: &str = "held-sendback:";
 /// the `through`th. Written before the spool's copy, so whatever types that
 /// finds it. The same sentence held again keeps the furthest reach.
 pub fn note_held_send_back(store: &Store, seat: &str, row: &str, said: &str, through: usize) {
+    keep_held_send_back(store, seat, row, said, through, None);
+}
+
+/// [`note_held_send_back`] where `order` carries the sentence (`wsp-1059`).
+pub fn note_ordered_send_back(store: &Store, seat: &str, row: &str, said: &str, through: usize, order: &str) {
+    keep_held_send_back(store, seat, row, said, through, Some(order));
+}
+
+fn keep_held_send_back(store: &Store, seat: &str, row: &str, said: &str, through: usize, order: Option<&str>) {
     let said = said.trim_end();
     store.update_watch(&format!("{HELD_SEND_BACK}{seat}"), |rec| {
         let mut held = held_send_backs_of(rec);
+        let order = order.map(str::to_string);
         match held.iter_mut().find(|h| h.row == row && h.said == said) {
-            Some(h) => h.through = h.through.max(through),
-            None => held.push(HeldSendBack { row: row.into(), said: said.into(), through }),
+            Some(h) => {
+                h.through = h.through.max(through);
+                h.order = order.or(h.order.take());
+            }
+            None => held.push(HeldSendBack { row: row.into(), said: said.into(), through, order }),
         }
         keep_held_send_backs(rec, &held);
     });
+}
+
+/// The seats holding a send-back.
+pub fn seats_holding_send_backs(store: &Store) -> Vec<String> {
+    store.watch_keys(HELD_SEND_BACK).iter().map(|k| k[HELD_SEND_BACK.len()..].to_string()).collect()
 }
 
 /// The send-backs `seat` holds, oldest first.
@@ -2367,13 +2389,17 @@ fn held_send_backs_of(rec: &serde_json::Value) -> Vec<HeldSendBack> {
             row: h["row"].as_str()?.to_string(),
             said: h["said"].as_str()?.to_string(),
             through: usize::try_from(h["through"].as_u64()?).ok()?,
+            order: h["order"].as_str().map(str::to_string),
         })
     };
     rec["held"].as_array().map(|a| a.iter().filter_map(read).collect()).unwrap_or_default()
 }
 
 fn keep_held_send_backs(rec: &mut serde_json::Value, held: &[HeldSendBack]) {
-    let held: Vec<_> = held.iter().map(|h| serde_json::json!({ "row": h.row, "said": h.said, "through": h.through })).collect();
+    let held: Vec<_> = held
+        .iter()
+        .map(|h| serde_json::json!({ "row": h.row, "said": h.said, "through": h.through, "order": h.order }))
+        .collect();
     *rec = serde_json::json!({ "held": held });
 }
 
@@ -2400,14 +2426,36 @@ pub fn held_send_back_typed(store: &Store, seat: &str, said: &str) {
     });
 }
 
-/// `seat` ended with these unread: they stay owed on their rows, and nothing
-/// is left to type them from here. Returns what there was.
+/// `seat` ended with its spool unread: those stay owed on their rows, and
+/// nothing is left to type them from here. Returns what there was. One an order
+/// carries is the orders' to settle ([`crate::repair::drop_ordered_send_back`]).
 pub fn forget_held_send_backs(store: &Store, seat: &str) -> Vec<HeldSendBack> {
-    let held = held_send_backs(store, seat);
-    if !held.is_empty() {
-        store.clear_watch(&format!("{HELD_SEND_BACK}{seat}"));
+    drop_held_send_backs(store, seat, |h| h.order.is_none())
+}
+
+/// The order `order` will not type its send-back to `seat`: it stays owed on
+/// its row, and nothing is left to type it from here.
+pub fn drop_ordered_send_back(store: &Store, seat: &str, order: &str) {
+    drop_held_send_backs(store, seat, |h| h.order.as_deref() == Some(order));
+}
+
+/// Takes the records `gone` names off `seat`, and returns them.
+fn drop_held_send_backs(store: &Store, seat: &str, gone: impl Fn(&HeldSendBack) -> bool) -> Vec<HeldSendBack> {
+    if !held_send_backs(store, seat).iter().any(&gone) {
+        return Vec::new();
     }
-    held
+    store.locked(|| {
+        let key = format!("{HELD_SEND_BACK}{seat}");
+        let (dropped, left) = store.update_watch(&key, |rec| {
+            let (dropped, kept): (Vec<_>, Vec<_>) = held_send_backs_of(rec).into_iter().partition(&gone);
+            keep_held_send_backs(rec, &kept);
+            (dropped, kept.len())
+        });
+        if left == 0 {
+            store.clear_watch(&key);
+        }
+        dropped
+    })
 }
 
 /// Marks `row` owed for a send-back [`crate::cmd_task::deliver_reason`] was
@@ -2451,6 +2499,37 @@ fn first_order_lock(store: &Store, id: &str) -> std::path::PathBuf {
     store.state.join("first-order").join(format!("{id}.lock"))
 }
 
+/// Whether the send-back `order` carries may be typed past it: the order is
+/// cancelled here, or will never type it. `false` while it may yet, and while
+/// nobody can be asked. The held record is left for the typing to settle.
+fn take_back_order(store: &Store, order: &str, waited: Option<i64>) -> bool {
+    let id = wsp_store_contract::OrderId(order.to_string());
+    let Ok(found) = crate::orders::order(store, &id) else { return false };
+    match past_order(found.map(|o| o.state), waited) {
+        PastOrder::Wait => false,
+        PastOrder::Type => true,
+        PastOrder::Cancel => crate::orders::cancel(store, &id, &crate::orders::principal("wsp")).is_ok(),
+    }
+}
+
+/// [`take_back_order`]'s answer, pure.
+#[derive(Debug, PartialEq, Eq)]
+enum PastOrder {
+    Wait,
+    Type,
+    Cancel,
+}
+
+fn past_order(state: Option<wsp_store_contract::OrderState>, waited: Option<i64>) -> PastOrder {
+    use wsp_store_contract::OrderState as S;
+    match state {
+        Some(S::Failed | S::Cancelled) | None => PastOrder::Type,
+        Some(S::Queued) if waited.is_none_or(|w| w >= TELL_RETRY_FOR) => PastOrder::Cancel,
+        // Delivered since: the daemon's pass of the held records says so.
+        Some(S::Queued | S::Typed | S::Delivered | S::Acknowledged | S::Done) => PastOrder::Wait,
+    }
+}
+
 /// Every row at `doing` whose send-back did not reach its pane, typed to the
 /// pane once its seat reads idle at a prompt nobody is answering.
 fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
@@ -2476,6 +2555,15 @@ fn retry_undelivered_tells(store: &Store, seats: &dyn Seats) {
         // What the seat's spool holds says more than the log's wording of it
         // (a verdict whole), so that is typed first, as it is held.
         let held = held_send_backs(store, &seat).into_iter().find(|h| h.row == t.id);
+        // **A queued order is the delivery worker's to type** (`wsp-1059`):
+        // typed past it here it would arrive twice. One still untyped
+        // [`TELL_RETRY_FOR`] after the send-back, with the seat reading idle,
+        // is cancelled and typed this way instead.
+        if let Some(order) = held.as_ref().and_then(|h| h.order.as_deref()) {
+            if !take_back_order(store, order, sent_back_age(t)) {
+                continue;
+            }
+        }
         let (line, through) = match &held {
             Some(h) => (h.said.clone(), h.through),
             None => (format!("wsp sent {} back: {reason}", t.id), through),
@@ -6394,6 +6482,19 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         assert!(told.len() == 1 && told[0].1 == format!("wsp sent m-1 back: {verdict}"), "{told:?}");
         assert_eq!(undelivered_reason(&store.find_task("m-1").unwrap()), None);
         assert!(held_send_backs(&store, "cpd-1").is_empty() && ended().is_empty());
+    }
+
+    /// `wsp-1059`: the idle retry types past a send-back's order only where the
+    /// order will not, or has sat queued [`TELL_RETRY_FOR`].
+    #[test]
+    fn the_idle_retry_leaves_a_queued_send_back_to_its_order() {
+        use wsp_store_contract::OrderState as S;
+        assert_eq!(past_order(Some(S::Queued), Some(1)), PastOrder::Wait);
+        assert_eq!(past_order(Some(S::Queued), Some(TELL_RETRY_FOR)), PastOrder::Cancel);
+        assert_eq!(past_order(Some(S::Typed), Some(TELL_RETRY_FOR)), PastOrder::Wait);
+        assert_eq!(past_order(Some(S::Acknowledged), None), PastOrder::Wait);
+        assert_eq!(past_order(Some(S::Failed), Some(1)), PastOrder::Type);
+        assert_eq!(past_order(None, Some(1)), PastOrder::Type);
     }
 
     /// `wsp-1056`: the spool typing a held send-back is what delivers it, as far

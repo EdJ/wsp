@@ -233,6 +233,15 @@ fn queued_through(client: &mut wsp_client::Client, written: &[EventId]) -> Resul
     }
 }
 
+/// `order.cancel`: `id` is typed to nobody from now on.
+pub fn cancel(store: &Store, id: &OrderId, by: &Principal) -> Result<(), Error> {
+    let cmd = Command::OrderCancel { order: id.clone() };
+    match in_process() {
+        Some(db) => db.apply(cmd, mint_key(), by.clone()).map(|_| ()).map_err(from_store),
+        None => dial(store, by)?.apply(&cmd).map(|_| ()).map_err(from_client),
+    }
+}
+
 /// [`send`] through an open store.
 pub fn send_in(db: &SharedStore, cmd: Command, from: &Principal) -> Result<OrderId, Error> {
     send_in_keyed(db, cmd, mint_key(), from)
