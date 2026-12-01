@@ -4299,6 +4299,16 @@ pub enum Turned {
     Queued { why: String },
 }
 
+/// The events `wsp agent said` reads of what the agent did to a message it
+/// received, which no sent record holds: an ask it answered (`{id, to, text,
+/// at}`) and a message it queued for its person (`{id, why, at}`).
+pub const AGENT_ANSWERED: &str = "agent-answered";
+pub const AGENT_QUEUED: &str = "agent-queued";
+
+fn note_agent_queued(store: &Store, id: &str, why: Option<&str>) {
+    store.log_event(AGENT_QUEUED, json!({ "id": id, "why": why, "at": crate::util::epoch_secs() }));
+}
+
 /// Move the hub's message `id` to `queued` for its person with `why`, and
 /// write the leg onto the record here.
 fn queue_for_person(store: &Store, id: &str, why: &str) -> Result<crate::addon::Incoming, String> {
@@ -4307,6 +4317,7 @@ fn queue_for_person(store: &Store, id: &str, why: &str) -> Result<crate::addon::
         crate::store::log_line(store, &format!("{id} is queued for its person on the hub, and the record of it here was not written: {e}"));
     }
     crate::store::log_line(store, &format!("{id} queued for its person by the agent's guard: {why}"));
+    note_agent_queued(store, id, Some(why));
     Ok(m)
 }
 
@@ -4327,6 +4338,8 @@ pub fn agent_turn(store: &Store, id: &str, rec: &serde_json::Value, text: &str, 
     if HubFacts::of(rec).kind == wsp_store_contract::AskKind::Ask {
         let m = crate::addon::get().leg(store, id, wsp_store_contract::Leg::Answered, Some(text)).map_err(|why| format!("{id} is not answered: {why}"))?;
         crate::store::log_line(store, &format!("answered {id} through the hub, as the agent, hop {hop}"));
+        let to = crate::sender::id(&record_sender(rec));
+        store.log_event(AGENT_ANSWERED, json!({ "id": id, "to": to, "text": text, "at": crate::util::epoch_secs() }));
         return Ok(Turned::Answered { by: m.answered_by, hop });
     }
     let to = format!("agent:{}", record_str(rec, "from_user"));
@@ -4520,6 +4533,7 @@ fn queue(store: &Store, args: &Args) -> i32 {
     match crate::addon::get().leg(store, &id, wsp_store_contract::Leg::Queued, why.as_deref()) {
         Ok(m) => {
             crate::store::log_line(store, &format!("{id} queued for person:{user} by its agent"));
+            note_agent_queued(store, &id, m.why.as_deref().or(why.as_deref()));
             match args.json() {
                 true => println!("{}", json!({ "id": id, "leg": wire_word!(&m.leg), "for": format!("person:{user}"), "why": m.why.or(why) })),
                 false => println!("⇢ {id} queued for {person}: it is in Needs you on their wsp until they read it"),
