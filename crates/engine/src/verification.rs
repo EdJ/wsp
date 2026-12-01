@@ -2529,6 +2529,25 @@ pub mod tests {
         }
     }
 
+    /// `wsp-926`: the owed land names a file a check step created as that
+    /// step's, and hedges only a new file no step is recorded for.
+    #[test]
+    fn an_owed_land_names_what_a_check_step_wrote_as_that_steps() {
+        let g = ground("owed-check-wrote", "", &[("m.txt", "mine\n")], &[]);
+        let before = crate::cmd_checkout::untracked_paths(&g.tree);
+        std::fs::write(g.tree.join("shot.png"), "new\n").unwrap();
+        crate::cmd_checkout::note_check_wrote(&g.tree, "shots", before.as_ref());
+        assert_eq!(g.verdict("holds"), 0);
+        let owed = passes(&g.member()).pop().unwrap().owed.expect("the land is owed");
+        assert!(owed.contains("written by check step `shots`, not your work: shot.png"), "{owed}");
+        assert!(owed.contains("do not commit what a check step wrote"), "{owed}");
+        assert!(!owed.contains("nobody committed") && !owed.contains("commit what is work"), "{owed}");
+        std::fs::write(g.tree.join("loose"), "new\n").unwrap();
+        let Some(Owed::Still(both)) = retry_owed(&g.store, "m-1", "reviewed again") else { panic!("still owed") };
+        assert!(both.contains("written by check step `shots`, not your work: shot.png"), "{both}");
+        assert!(both.contains("work nobody committed: loose\n") && both.contains("commit what is work"), "{both}");
+    }
+
     #[test]
     fn a_review_again_at_the_same_commit_with_a_clean_tree_lands_the_owed_hold_with_no_verifier() {
         let g = ground("owed-clean", "", &[("m.txt", "mine\n")], &[("t.txt", "theirs\n")]);

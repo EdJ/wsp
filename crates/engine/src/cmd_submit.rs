@@ -414,7 +414,6 @@ pub fn validate(store: &Store, t: &Task, text: &str, anyway: Option<&str>) -> Ch
 /// V1, the tree, and V2's blocked commit.
 fn tree_rules(store: &Store, t: &Task, anyway: Option<&str>, c: &mut Checked) {
     let Some(tree) = crate::cmd_checkout::member_tree(store, &t.id) else { return };
-    let shown = util::contract(&tree);
     if let Err(why) = crate::treecopy::review_refusal(store, &t.id, &tree) {
         c.refusals.push(tree_refusal("tree", format!("wsp: {why}"), "`wsp verify` again in the tree, then submit"));
     }
@@ -423,11 +422,8 @@ fn tree_rules(store: &Store, t: &Task, anyway: Option<&str>, c: &mut Checked) {
         .into_iter()
         .partition(|(_, path)| globs.iter().any(|g| util::captures(g, path).is_some()));
     if !other.is_empty() {
-        c.refusals.push(tree_refusal(
-            "tree",
-            crate::cmd_checkout::dirty_submit_refusal(&shown, &t.id, &other),
-            "a clean tree: commit it (wsp commit-help)",
-        ));
+        let (said, write) = crate::cmd_checkout::dirty_submit_refusal(&tree, &t.id, &other);
+        c.refusals.push(tree_refusal("tree", said, write));
     }
     c.restore = restore;
     // V2: the commit a verifier already blocked, put up again unchanged.
@@ -932,7 +928,7 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
         let left = crate::cmd_checkout::dirty_files(tree);
         if !left.is_empty() {
             log_on(store, &id, &said);
-            eprintln!("{}", crate::cmd_checkout::dirty_submit_refusal(&util::contract(tree), &id, &left));
+            eprintln!("{}", crate::cmd_checkout::dirty_submit_refusal(tree, &id, &left).0);
             return 1;
         }
     }
@@ -1847,6 +1843,30 @@ mod tests {
         assert_eq!(t.status_raw, "review");
         let log = log(&store);
         assert!(log.contains("restored the project's ## Artefacts") && log.contains("shots/a.png") && log.contains("out/run.log"), "{log}");
+    }
+
+    /// `wsp-926`: a new file the tree records as a check step's is said to be
+    /// that step's; only the rest is hedged, and told to be committed.
+    #[test]
+    fn a_submit_refusal_names_what_a_check_step_wrote_as_that_steps() {
+        let (env, store, tree) = member("submit-check-wrote", ARTEFACTS);
+        let before = crate::cmd_checkout::untracked_paths(&tree);
+        std::fs::create_dir_all(tree.join("target-served")).unwrap();
+        std::fs::write(tree.join("target-served/bin"), "built\n").unwrap();
+        crate::cmd_checkout::note_check_wrote(&tree, "baseline", before.as_ref());
+        let said = || {
+            let t = store.task("wsp-101").unwrap();
+            refusal_lines(&validate(&store, &t, &exit_with("- unit (2m): true\n", "- note: fine\n"), None)).join("\n")
+        };
+        let only = said();
+        assert!(only.contains("written by check step `baseline`, not your work: target-served/"), "{only}");
+        assert!(only.contains("do not commit what a check step wrote") && only.contains("delete what the check wrote"), "{only}");
+        assert!(!only.contains("nobody committed") && !only.contains("commit-help"), "{only}");
+        std::fs::write(tree.join("loose.rs"), "fn x() {}\n").unwrap();
+        let both = said();
+        assert!(both.contains("written by check step `baseline`, not your work: target-served/"), "{both}");
+        assert!(both.contains("work nobody committed: loose.rs\n") && both.contains("wsp commit-help"), "{both}");
+        assert_eq!(run(&env, &store, &exit_with("- unit (2m): true\n", "- note: fine\n"), &[]), 1);
     }
 
     #[test]

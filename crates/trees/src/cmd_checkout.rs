@@ -1534,25 +1534,26 @@ fn named_as<'a>(path: &'a str, dirs: &BTreeSet<String>, own: &BTreeSet<&str>) ->
         .unwrap_or(path)
 }
 
-/// What to say of a dirty tree some of whose paths a check step created: what
-/// to do, then what else is uncommitted, then whose the rest are. A directory
-/// the checks made is named once, and each list is capped: a build directory is
-/// thousands of files. `None` where none of them is a check's.
-fn check_wrote_said(dir: &Path) -> Option<String> {
-    let wrote = check_wrote(&check_wrote_file(dir)?);
+/// `files` (`git status` entries of `dir`) split by the tree's record of what
+/// its check steps created: a line for each set of steps naming their paths,
+/// and the entries that are no check's. A directory the checks made is named
+/// once, and each list is capped: a build directory is thousands of files.
+fn check_split<'a>(dir: &Path, files: &'a [(String, String)]) -> (Vec<String>, Vec<&'a (String, String)>) {
+    let wrote = check_wrote_file(dir).map(|f| check_wrote(&f)).unwrap_or_default();
     let mut theirs: Vec<(&str, &str)> = Vec::new();
-    let mut own: Vec<String> = Vec::new();
-    for (code, path) in dirty_files(dir) {
-        match wrote.get_key_value(&path).filter(|_| code == "??") {
-            Some((path, step)) => theirs.push((path, step)),
-            None => own.push(path),
+    let mut rest: Vec<&(String, String)> = Vec::new();
+    for entry in files {
+        let (code, path) = entry;
+        match wrote.get_key_value(path).filter(|_| code == "??") {
+            Some((_, step)) => theirs.push((path, step)),
+            None => rest.push(entry),
         }
     }
     if theirs.is_empty() {
-        return None;
+        return (Vec::new(), rest);
     }
     let dirs = untracked_in(dir, "normal").unwrap_or_default();
-    let owned: BTreeSet<&str> = own.iter().map(|p| p.trim_matches('"')).collect();
+    let owned: BTreeSet<&str> = rest.iter().map(|(_, p)| p.trim_matches('"')).collect();
     let mut steps_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (path, step) in theirs {
         steps_of.entry(named_as(path, &dirs, &owned)).or_default().insert(step);
@@ -1561,20 +1562,37 @@ fn check_wrote_said(dir: &Path) -> Option<String> {
     for (name, steps) in steps_of {
         by_steps.entry(steps).or_default().push(name);
     }
-    let mut out = String::from(
-        "\n  do not commit what a check step wrote: look, delete what it wrote, and have it write under $WSP_SCRATCH; then `wsp submit` again",
-    );
+    let lines = by_steps
+        .into_iter()
+        .map(|(steps, mut names)| {
+            // Directories first, so loose files never count one of them away.
+            names.sort_by_key(|n| !n.ends_with('/'));
+            let s = if steps.len() == 1 { "" } else { "s" };
+            let steps = steps.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            format!("\n  written by check step{s} {steps}, not your work: {}", capped(&names))
+        })
+        .collect();
+    (lines, rest)
+}
+
+/// What every refusal says to do with a path a check step created.
+const CHECKS_OWN: &str = "do not commit what a check step wrote: look, delete what it wrote, and have it write under $WSP_SCRATCH";
+
+/// What to say of a dirty tree some of whose paths a check step created: what
+/// to do, then what else is uncommitted, then whose the rest are. `None` where
+/// none of them is a check's.
+fn check_wrote_said(dir: &Path) -> Option<String> {
+    let files = dirty_files(dir);
+    let (theirs, own) = check_split(dir, &files);
+    if theirs.is_empty() {
+        return None;
+    }
+    let mut out = format!("\n  {CHECKS_OWN}; then `wsp submit` again");
     if !own.is_empty() {
-        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        let own: Vec<&str> = own.iter().map(|(_, p)| p.as_str()).collect();
         out.push_str(&format!("\n  also uncommitted, and no check's — commit what is work (`wsp commit-help`): {}", capped(&own)));
     }
-    for (steps, mut names) in by_steps {
-        // Directories first, so loose files never count one of them away.
-        names.sort_by_key(|n| !n.ends_with('/'));
-        let s = if steps.len() == 1 { "" } else { "s" };
-        let steps = steps.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-        out.push_str(&format!("\n  written by check step{s} {steps}, not your work: {}", capped(&names)));
-    }
+    out.extend(theirs);
     Some(out)
 }
 
@@ -3362,31 +3380,41 @@ pub fn dirty_files(dir: &Path) -> Vec<(String, String)> {
 /// dirtied it" from "work I forgot" (`wsp-605`). The row was put up for review
 /// at a clean tree (`ready_at` refuses a dirty one), so this is `git status`
 /// after the checks run in it against before: a tracked file changed since is
-/// one the checks write, and a new file is either their output or work nobody
-/// committed.
-pub fn dirty_refusal(tree: &str, files: &[(String, String)]) -> String {
-    let (written, added) = dirty_split(files);
-    let names = dirty_names;
+/// one the checks write, a new file the tree records as a check step's is that
+/// step's (`wsp-926`), and any other new file is either a check's output or
+/// work nobody committed.
+pub fn dirty_refusal(dir: &Path, files: &[(String, String)]) -> String {
+    let tree = util::contract(dir);
+    let (theirs, rest) = check_split(dir, files);
+    let (written, added) = dirty_split(&rest);
     let mut out = format!("wsp: {tree} has uncommitted work, so the hold's land is owed and nothing was landed");
     if !written.is_empty() {
         out.push_str(&format!(
             "\n  changed since the row was put up clean, so written by the checks run in it (a check that rewrites tracked files): {}",
-            names(&written)
+            dirty_names(&written)
         ));
     }
+    out.extend(theirs.iter().map(String::as_str));
     if !added.is_empty() {
-        out.push_str(&format!("\n  new since the row was put up clean — a check's output, or work nobody committed: {}", names(&added)));
+        out.push_str(&format!("\n  new since the row was put up clean — a check's output, or work nobody committed: {}", dirty_names(&added)));
     }
-    out.push_str(&format!(
-        "\n  revert what the checks wrote (`git -C {tree} checkout -- <file>`) or commit what is work; the run lands the hold once the tree is clean, with no new verifier"
-    ));
+    let mut todo = Vec::new();
+    if !rest.is_empty() {
+        todo.push(format!("revert what the checks wrote (`git -C {tree} checkout -- <file>`) or commit what is work"));
+    }
+    if !theirs.is_empty() {
+        todo.push(CHECKS_OWN.to_string());
+    }
+    out.push_str(&format!("\n  {}; the run lands the hold once the tree is clean, with no new verifier", todo.join("; ")));
     out
 }
 
+type Entries<'a> = Vec<&'a (String, String)>;
+
 /// `git status --porcelain` entries split into tracked paths changed and
-/// untracked paths new: the two halves [`dirty_refusal`] names apart.
-fn dirty_split(files: &[(String, String)]) -> (Vec<&(String, String)>, Vec<&(String, String)>) {
-    files.iter().partition(|(code, _)| code != "??")
+/// untracked paths new, which the refusals name apart.
+fn dirty_split<'a>(files: &[&'a (String, String)]) -> (Entries<'a>, Entries<'a>) {
+    files.iter().copied().partition(|(code, _)| code != "??")
 }
 
 fn dirty_names(v: &[&(String, String)]) -> String {
@@ -3394,22 +3422,37 @@ fn dirty_names(v: &[&(String, String)]) -> String {
 }
 
 /// [`dirty_refusal`]'s words for a member's exit (`wsp submit`, the exit
-/// plan's V1): every path named, tracked apart from new, once the project's
-/// `## Artefacts` have been taken out — what is left is work, or a check's
-/// output the project has not declared.
-pub fn dirty_submit_refusal(tree: &str, row: &str, files: &[(String, String)]) -> String {
-    let (written, added) = dirty_split(files);
+/// plan's V1): every path named, tracked apart from new apart from what a check
+/// step created, once the project's `## Artefacts` have been taken out — what
+/// is left is work, or a check's output the project has not declared. With the
+/// words, what the exit's refusal says would make it accepted.
+pub fn dirty_submit_refusal(dir: &Path, row: &str, files: &[(String, String)]) -> (String, &'static str) {
+    let tree = util::contract(dir);
+    let (theirs, rest) = check_split(dir, files);
+    let (written, added) = dirty_split(&rest);
     let mut out = format!("wsp: {tree} has uncommitted work that is not one of the project's ## Artefacts, so {row} is not submitted");
     if !written.is_empty() {
         out.push_str(&format!("\n  changed, tracked: {}", dirty_names(&written)));
     }
+    out.extend(theirs.iter().map(String::as_str));
     if !added.is_empty() {
         out.push_str(&format!("\n  new, untracked — a check's output, or work nobody committed: {}", dirty_names(&added)));
     }
-    out.push_str(&format!(
-        "\n  commit what is work (`wsp commit-help`) and revert what a check wrote (`git -C {tree} checkout -- <file>`); a check's output the project always writes belongs in its ## Artefacts, which is the person's to add"
-    ));
-    out
+    let mut todo = Vec::new();
+    if !rest.is_empty() {
+        todo.push(format!("commit what is work (`wsp commit-help`) and revert what a check wrote (`git -C {tree} checkout -- <file>`)"));
+    }
+    if !theirs.is_empty() {
+        todo.push(CHECKS_OWN.to_string());
+    }
+    todo.push("a check's output the project always writes belongs in its ## Artefacts, which is the person's to add".into());
+    out.push_str(&format!("\n  {}", todo.join("; ")));
+    let write = match (theirs.is_empty(), rest.is_empty()) {
+        (true, _) => "a clean tree: commit it (wsp commit-help)",
+        (false, true) => "a clean tree: delete what the check wrote",
+        (false, false) => "a clean tree: commit your work (wsp commit-help), delete what the check wrote",
+    };
+    (out, write)
 }
 
 const ROUNDS: usize = 3;
@@ -3458,7 +3501,7 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
                 Err(Refusal::NotFastForward(_)) if moved(&w) => continue,
                 // Only the index disagrees: `git reset` is the whole fix, and the land is owed as for any dirty tree.
                 Err(Refusal::Dirty(t)) if t.contains("nothing uncommitted") => Verdict::Dirty(format!("wsp: the hold could not land {task}: {t}")),
-                Err(Refusal::Dirty(_)) => Verdict::Dirty(dirty_refusal(&tree, &dirty_files(&w.dir))),
+                Err(Refusal::Dirty(_)) => Verdict::Dirty(dirty_refusal(&w.dir, &dirty_files(&w.dir))),
                 Err(r) => Verdict::Blocked(format!("wsp: the hold could not land {task}: {}", r.text())),
             };
         }
@@ -3471,7 +3514,7 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
         }
         rebases += 1;
         if dirty(&w.dir) {
-            return Verdict::Dirty(dirty_refusal(&tree, &dirty_files(&w.dir)));
+            return Verdict::Dirty(dirty_refusal(&w.dir, &dirty_files(&w.dir)));
         }
         if let Some(said) = merge_refusal(&w.dir, &w.branch, &[&w.task, &w.on().unwrap_or_default()], "wsp submit") {
             return Verdict::Blocked(format!("wsp: {said}"));
