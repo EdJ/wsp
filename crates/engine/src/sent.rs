@@ -114,12 +114,24 @@ impl Sent {
     /// the only durable record either verb has ever left, and it is why
     /// [`delivered`] writes one from both paths rather than from one.
     pub fn already_sent(&self, store: &Store) -> Option<i64> {
+        self.sent_within(store, true)
+    }
+
+    /// [`Sent::already_sent`] counting only a send that typed it, not one
+    /// logged `held`: for the retry of a send-back the row still owes, whose
+    /// order may since have died with the sentence untyped (`wsp-1059`).
+    pub fn already_typed(&self, store: &Store) -> Option<i64> {
+        self.sent_within(store, false)
+    }
+
+    fn sent_within(&self, store: &Store, held_too: bool) -> Option<i64> {
         let now = util::epoch_secs();
         store
             .events_of("agent-told")
             .iter()
             .rev()
             .filter(|d| d.get("id").and_then(Value::as_str) == Some(&self.id))
+            .filter(|d| held_too || d.get("held").and_then(Value::as_bool) != Some(true))
             .filter_map(|d| d.get("at").and_then(Value::as_i64))
             .map(|at| now - at)
             .find(|ago| *ago <= SAME_BREATH)

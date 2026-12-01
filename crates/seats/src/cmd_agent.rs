@@ -1547,7 +1547,13 @@ fn tell_seat(
         false => addressee_id(store, &needle, &what),
     };
     let sent = Sent::new(&addressee, &what, &seat, &peek, text, args).by(from, re, !args.has("no-reply")).in_fan(fan);
-    if let Some(ago) = sent.already_sent(store) {
+    // wsp's own `--anyway` send-back is the idle retry, run because the row
+    // still owes it: one only held or queued was typed by nobody (`wsp-1059`).
+    let ago = match args.has("anyway") && send_back.is_some() {
+        true => sent.already_typed(store),
+        false => sent.already_sent(store),
+    };
+    if let Some(ago) = ago {
         // A copy still in the spool was never typed, so holding it is no send
         // for `--anyway` to repeat (`wsp-1056`).
         let unsent = args.has("anyway")

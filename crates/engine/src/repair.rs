@@ -2353,6 +2353,8 @@ pub fn note_held_send_back(store: &Store, seat: &str, row: &str, said: &str, thr
 }
 
 /// [`note_held_send_back`] where `order` carries the sentence (`wsp-1059`).
+/// Whichever holds it last is on record: a spool's copy of a sentence an order
+/// carried before is not dropped with that order.
 pub fn note_ordered_send_back(store: &Store, seat: &str, row: &str, said: &str, through: usize, order: &str) {
     keep_held_send_back(store, seat, row, said, through, Some(order));
 }
@@ -2365,7 +2367,7 @@ fn keep_held_send_back(store: &Store, seat: &str, row: &str, said: &str, through
         match held.iter_mut().find(|h| h.row == row && h.said == said) {
             Some(h) => {
                 h.through = h.through.max(through);
-                h.order = order.or(h.order.take());
+                h.order = order;
             }
             None => held.push(HeldSendBack { row: row.into(), said: said.into(), through, order }),
         }

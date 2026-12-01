@@ -14,8 +14,9 @@
 //!   runs or by the daemon's flush, and recorded on the row as delivered.
 //!
 //! - `a_send_back_queued_as_an_order_…` (`wsp-1059`): under `store` the same
-//!   send-back is an order, owed on the row until it is typed, and still owed
-//!   where the seat ends first.
+//!   send-back is an order, owed on the row until it is typed, still owed
+//!   where the seat ends first, and typed by the idle retry where the order
+//!   dies and the seat lives.
 //!
 //! The answer's half (an answer to a busy asker is one order, its `Sent` hop
 //! written once the order is acknowledged) is `cmd_message::tests`, against
@@ -30,7 +31,7 @@ use serde_json::json;
 use wsp_client::Client;
 use wsp_host_api::{At, Epoch, Message, Role, SeatId as HostSeat, Token, Turn, TurnEdge};
 use wsp_manager::{Config, Manager, TOKEN_FILE};
-use wsp_store_contract::{OrderState, Principal, SeatState};
+use wsp_store_contract::{Command as StoreCommand, OrderState, Principal, SeatState};
 use wsp_wire::host::{InProcess, Tcp};
 use wsp_wire::manager::{install_record, Local};
 use wsp_wire::place::{new_order_id, Agent, FirstOrder, Heard, Order, Place};
@@ -451,6 +452,7 @@ enum Then {
     Idle,
     Ends,
     Anyway,
+    Dies,
 }
 
 /// `wsp-1059`: a row is sent back under `store` while its seat is mid-turn, so
@@ -458,7 +460,9 @@ enum Then {
 /// delivered; then the seat either reads idle and the daemon types it, once, and
 /// the row has it delivered, or (`ends`) ends first, and the order is cancelled
 /// with the reason still owed. Or an `--anyway` tell, the idle retry's, types
-/// it past the order, which is cancelled.
+/// it past the order, which is cancelled. Or (`dies`) the order is cancelled
+/// while the seat lives, and the daemon's idle retry types it, once: the queued
+/// tell on the event log is no send that retry would repeat.
 fn a_queued_send_back_comes_to(tag: &str, then: Then) {
     let rig = Rig::up(tag, Some("store"));
     let mut ed = rig.client(Principal::Person("ed".into()));
@@ -507,6 +511,17 @@ fn a_queued_send_back_comes_to(tag: &str, then: Then) {
             Compound { host: &tcp, ..Compound::at(rig.state.join(wsp_wire::place_compound::SEATS)) }.end(&seat).expect("the seat ends");
             OrderState::Cancelled
         }
+        Then::Dies => {
+            ed.apply(&StoreCommand::OrderCancel { order: queued[0].id.clone() }).expect("the order is cancelled");
+            let end = Instant::now() + BUDGET;
+            while !rig.cycle_log().contains("still owed on the row") {
+                assert!(Instant::now() < end, "the dead order was never settled: {}", rig.cycle_log());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!shown().contains("reason reached its pane"), "{}", shown());
+            turn_ended(&rig, &seat);
+            OrderState::Cancelled
+        }
         Then::Idle => {
             turn_ended(&rig, &seat);
             OrderState::Acknowledged
@@ -519,16 +534,18 @@ fn a_queued_send_back_comes_to(tag: &str, then: Then) {
             OrderState::Cancelled
         }
     };
-    let end = Instant::now() + BUDGET;
+    // The idle retry is the repair pass's, a minute apart.
+    let end = Instant::now() + BUDGET + if then == Then::Dies { BUDGET } else { Duration::ZERO };
     let done = || match then {
         Then::Ends => rig.cycle_log().contains("cancelled, still owed on the row"),
-        Then::Idle | Then::Anyway => shown().contains("reason reached its pane"),
+        Then::Idle | Then::Anyway | Then::Dies => shown().contains("reason reached its pane"),
     };
     while !done() {
-        assert!(Instant::now() < end, "never settled: {:?}\n{}", tells_ordered(&mut ed, s), rig.cycle_log());
+        assert!(Instant::now() < end, "never settled:\n{}", rig.cycle_log());
         std::thread::sleep(Duration::from_millis(100));
     }
-    let after = tells_ordered(&mut ed, s);
+    // Dialled again: the manager closes a connection that sat out the retry.
+    let after = tells_ordered(&mut rig.client(Principal::Person("ed".into())), s);
     assert_eq!(after.iter().map(|o| o.state).collect::<Vec<_>>(), [want], "{}", rig.cycle_log());
     let typed = rig.typed().iter().filter(|t| t.contains("the check is red")).count();
     assert_eq!(typed, usize::from(then != Then::Ends), "{:?}", rig.typed());
@@ -548,6 +565,11 @@ fn a_send_back_queued_as_an_order_for_a_seat_that_ends_stays_owed() {
 #[test]
 fn a_send_back_queued_as_an_order_and_typed_anyway_is_typed_once() {
     a_queued_send_back_comes_to("orderedpast", Then::Anyway);
+}
+
+#[test]
+fn a_send_back_queued_as_an_order_that_dies_is_typed_by_the_idle_retry() {
+    a_queued_send_back_comes_to("ordereddead", Then::Dies);
 }
 
 /// `wsp-1107`: a send-back run from a shell with no seat (as a check or a

@@ -852,8 +852,9 @@ pub fn drop_ordered_typed(store: &Store, seat: &str, said: &str) {
 ///
 /// - typed (`delivered` on): the row has it delivered;
 /// - `failed`, `cancelled`, or held by no store: it stays owed on the row;
-/// - still `queued` or `typed` for a seat that is [`Seen::Missing`]: the order
-///   is cancelled, and it stays owed for the row's next seat.
+/// - still `queued` or `typed` for a seat that has ended — [`Seen::Missing`],
+///   or still listed as `gone` or `empty`: the order is cancelled, and it stays
+///   owed for the row's next seat.
 ///
 /// `order` reads an order's state, `Err` when nothing could be asked, which
 /// leaves it all as it is; `cancel` says whether it cancelled.
@@ -870,9 +871,16 @@ pub fn settle_ordered_send_backs(
             match order(id) {
                 Err(()) => {}
                 Ok(Some(S::Delivered | S::Acknowledged | S::Done)) => crate::repair::held_send_back_typed(store, &seat, &h.said),
-                Ok(Some(S::Failed | S::Cancelled) | None) => crate::repair::drop_ordered_send_back(store, &seat, id),
+                Ok(Some(S::Failed | S::Cancelled) | None) => {
+                    crate::repair::drop_ordered_send_back(store, &seat, id);
+                    crate::store::log_line(
+                        store,
+                        &format!("told {seat}: order {id} will not type {}'s send-back — still owed on the row", h.row),
+                    );
+                }
                 Ok(Some(S::Queued | S::Typed)) => {
-                    if matches!(read(&seat), Seen::Missing) && cancel(id) {
+                    use crate::place::State as Seat;
+                    if matches!(read(&seat), Seen::Missing | Seen::Is(Seat::Gone | Seat::Empty)) && cancel(id) {
                         crate::repair::drop_ordered_send_back(store, &seat, id);
                         crate::store::log_line(
                             store,
@@ -3008,6 +3016,7 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         back("wsp-803", "cpd-3", "gone");
         back("wsp-804", "cpd-4", "waiting");
         back("wsp-805", "cpd-5", "silent");
+        back("wsp-806", "cpd-6", "emptied");
         let order = |id: &str| match id {
             "typed" => Ok(Some(S::Delivered)),
             "failed" => Ok(Some(S::Failed)),
@@ -3016,6 +3025,7 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         };
         let read = |seat: &str| match seat {
             "cpd-4" => Seen::Is(crate::place::State::Working),
+            "cpd-6" => Seen::Is(crate::place::State::Empty),
             _ => Seen::Missing,
         };
         let cancelled = std::cell::RefCell::new(Vec::new());
@@ -3031,11 +3041,15 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
 
         settle_ordered_send_backs(&store, &read, &order, &cancel);
         assert_eq!(owed("wsp-801"), None);
-        for row in ["wsp-802", "wsp-803", "wsp-804", "wsp-805"] {
+        for row in ["wsp-802", "wsp-803", "wsp-804", "wsp-805", "wsp-806"] {
             assert_eq!(owed(row).as_deref(), Some("red"), "{row}");
         }
-        assert_eq!(*cancelled.borrow(), ["gone"]);
+        assert_eq!(*cancelled.borrow(), ["gone", "emptied"]);
         assert_eq!(crate::repair::seats_holding_send_backs(&store), ["cpd-4", "cpd-5"]);
+
+        // A spool's copy of the same sentence takes the record off its order.
+        crate::repair::note_held_send_back(&store, "cpd-4", "wsp-804", "wsp sent wsp-804 back: red", 1);
+        assert_eq!(crate::repair::held_send_backs(&store, "cpd-4")[0].order, None);
     }
 
     /// `wsp-659` item 2: the primary's tell to compounding-698's seat was
