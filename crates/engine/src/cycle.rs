@@ -859,9 +859,10 @@ fn advance_in(store: &Store, args: &Args) -> i32 {
                     if !ran_by_wsp(&w, passed) {
                         let _ = step(store, &w, seats());
                         // No sentence about the run, which is its governor's
-                        // own doing; the install is still owed.
-                        if let Some(order) = passed.and_then(|n| install_owed(store, &w, n)) {
-                            tell(store, &w, &order);
+                        // own doing; the push and the install are still owed.
+                        let owed = passed.map(|n| owed_after_pass(store, &w, n)).unwrap_or_default();
+                        if !owed.is_empty() {
+                            tell(store, &w, &owed.join("\n\n"));
                         }
                         return 0;
                     }
@@ -987,8 +988,79 @@ fn passed_sentence(store: &Store, w: &Worklist, passed: Option<usize>) -> String
             w.id
         ),
     };
-    let install = passed.and_then(|n| install_owed(store, &w, n)).map(|o| format!("\n\n{o}")).unwrap_or_default();
-    format!("{head}{tail}{install}")
+    let owed: String = passed.map(|n| owed_after_pass(store, &w, n)).unwrap_or_default().iter().map(|o| format!("\n\n{o}")).collect();
+    format!("{head}{tail}{owed}")
+}
+
+/// What passing barrier `n` leaves its governor to do by hand.
+fn owed_after_pass(store: &Store, w: &Worklist, n: usize) -> Vec<String> {
+    [push_owed(store, w, n), install_owed(store, w, n)].into_iter().flatten().collect()
+}
+
+/// The push passing barrier `n` leaves its governor owing: the list's overview
+/// says `Push: go`, and a private row of the group landed a commit the remote's
+/// trunk does not hold (`wsp-1005`). `None` otherwise.
+///
+/// **The land pushes only a shared row**, and a private row's go was read by
+/// nobody. It goes to a seat and not into the land: a push of the trunk carries
+/// whatever else is on it, which somebody has to look at first. A by-merge row
+/// is its member's to push, and is left out.
+fn push_owed(store: &Store, w: &Worklist, n: usize) -> Option<String> {
+    let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
+    let said = crate::merge_row::push_line(&w.section("Overview")?).filter(|s| crate::merge_row::is_go(s))?;
+    let g = w.groups().into_iter().nth(n.checked_sub(1)?)?;
+    let index = crate::resolve::Index::new(store.projects());
+    // Each push once, with the rows it carries.
+    let mut pushes: Vec<(String, Vec<String>)> = Vec::new();
+    for m in &g.members {
+        let Some(t) = store.find_task(m).filter(|t| t.workspace.is_private() && !crate::repair::landed_nothing(t)) else { continue };
+        let Some(sha) = crate::repair::landed_line(&t) else { continue };
+        let Some(project) = crate::model::project_of(&t) else { continue };
+        let record = store.project(&project);
+        // Not `lands::said`: it passes by a list that is done, and the last
+        // pass closes the list before this is said.
+        if w.lands.unwrap_or_else(|| record.as_ref().is_some_and(|p| crate::lands::word(&p.lands) == Some(true))) {
+            continue;
+        }
+        let remote = record.as_ref().map_or(crate::model::DEFAULT_REMOTE, |p| p.remote());
+        let commit = format!("{sha}^{{commit}}");
+        // The repository that holds the commit, among the roots of the project
+        // and, for a sub-project, of its parents.
+        let held = std::iter::once(project.clone())
+            .chain(index.ancestors(&project))
+            .filter_map(|p| store.project(&p))
+            .flat_map(|p| p.roots)
+            .filter_map(|r| crate::base::git::trunk(&util::expand(&r)))
+            .find(|repo| crate::base::git::git_ok(repo, &["cat-file", "-e", &commit]).is_ok())
+            .and_then(|repo| crate::base::git::trunk_branch(&repo).map(|branch| (repo, branch)));
+        let push = match held {
+            Some((repo, branch)) => {
+                let tracking = format!("refs/remotes/{remote}/{branch}");
+                if crate::base::git::git_ok(&repo, &["merge-base", "--is-ancestor", &sha, &tracking]).is_ok() {
+                    continue;
+                }
+                let at = util::contract(&repo);
+                format!("`git -C {at} push {remote} {branch}`, after reading what goes with it (`git -C {at} log --oneline {remote}/{branch}..{branch}`)")
+            }
+            None => format!("the trunk that holds {sha}, to {remote} (wsp found no repository of {project} that holds it)"),
+        };
+        let row = format!("{m} at {sha}");
+        match pushes.iter_mut().find(|(p, _)| *p == push) {
+            Some((_, rows)) => rows.push(row),
+            None => pushes.push((push, vec![row])),
+        }
+    }
+    if pushes.is_empty() {
+        return None;
+    }
+    let orders: Vec<String> = pushes.iter().map(|(push, rows)| format!("{push} for {}", rows.join(", "))).collect();
+    Some(format!(
+        "Push owed: barrier {n} of {} passed with private rows on the local trunk only, which wsp does not push, and the \
+         list says `Push: {said}`. You, the governor, push now: {}. Never force; meet any condition the line sets first; \
+         where the push is refused or carries what should not go, tell the person. Report after.",
+        w.id,
+        orders.join("; "),
+    ))
 }
 
 /// A file only wsp's own source tree has.
@@ -8768,6 +8840,65 @@ fn only_a_working_screen_is_ever_overruled() {
         std::fs::remove_file(&own).unwrap();
         let said = passed_sentence(&store, &w, Some(1));
         assert!(!said.contains("Install owed"), "another project's code is not the daemon's: {said}");
+    }
+
+    /// `wsp-1005`: the land pushes nothing for a private row, so a passed
+    /// barrier of a list that says `Push: go` orders its governor to push, until
+    /// the remote's trunk holds the commit. A shared row (the land pushed it), a
+    /// by-merge one and a list that says no order nothing.
+    #[test]
+    fn a_pass_on_a_push_go_list_tells_the_governor_to_push_a_private_rows_landing() {
+        let (_env, store) = scratch("push-owed");
+        let repo = _env.path("repo");
+        let origin = _env.path("origin.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+        wsp_testkit::git(&origin, &["init", "--quiet", "--bare"]);
+        wsp_testkit::git(&repo, &["init", "--quiet", "-b", "master"]);
+        wsp_testkit::git(&repo, &["remote", "add", "origin", &origin.display().to_string()]);
+        let commit = |said: &str| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            wsp_testkit::git(&repo, &[&who[..], &["commit", "--quiet", "--allow-empty", "-m", said]].concat());
+            wsp_testkit::git(&repo, &["rev-parse", "HEAD"]).trim().to_string()
+        };
+        commit("start");
+        wsp_testkit::git(&repo, &["push", "--quiet", "origin", "master"]);
+        let sha = commit("m-1");
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        task(&store, "m-1", Status::Review);
+        let mut m = store.find_task("m-1").unwrap();
+        m.project = Some("p".into());
+        crate::log::note(&store, &mut m, &format!("{} {sha} on m-1", crate::repair::LANDED)).unwrap();
+        let mut w = list(&store, &[(&["m-1"], "claude")]);
+        assert_eq!(push_owed(&store, &w, 1), None, "no push line");
+        w.body = format!("## Overview\nPush: no\n\n{}", w.body);
+        store.save_worklist(&w).unwrap();
+        assert_eq!(push_owed(&store, &w, 1), None);
+
+        w.body = w.body.replace("Push: no", "Push: go (the person, today)");
+        store.save_worklist(&w).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(said.contains("Push owed") && said.contains("`Push: go (the person, today)`"), "{said}");
+        assert!(said.contains("push origin master`") && said.contains(&format!("m-1 at {sha}")), "{said}");
+
+        w.lands = Some(true);
+        store.save_worklist(&w).unwrap();
+        assert_eq!(push_owed(&store, &w, 1), None, "a by-merge row's member pushes its own branch");
+        w.lands = None;
+        store.save_worklist(&w).unwrap();
+
+        let private = store.find_task("m-1").unwrap();
+        let mut shared = private.clone();
+        shared.workspace = "shared:team".parse().unwrap();
+        store.save_task(&shared).unwrap();
+        assert_eq!(push_owed(&store, &w, 1), None, "the land pushes a shared row");
+        store.save_task(&private).unwrap();
+        assert!(push_owed(&store, &w, 1).is_some());
+
+        wsp_testkit::git(&repo, &["push", "--quiet", "origin", "master"]);
+        assert_eq!(push_owed(&store, &w, 1), None, "the remote's trunk holds it");
     }
 
     /// `wsp-557`: a hold with `cause: env` on a group that changed wsp's own

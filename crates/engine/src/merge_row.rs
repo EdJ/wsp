@@ -7,6 +7,10 @@
 //! asks them in one batch before any resolving starts, and the push go is
 //! recorded in the list's overview when the list is planned.
 //!
+//! The land pushes nothing for a private row, so a `Push: go` reaches a seat
+//! at the barrier: the run orders its governor to push (`wsp-1005`,
+//! `cycle::push_owed`).
+//!
 //! Three places say it: `wsp worklist add` and `status planned` name the legs to
 //! file and a missing `Push:` line ([`planning`]); the packet of a row worked as
 //! one seat carries [`RULE`]; and `wsp worklist show` prints the `Push:` line
@@ -45,6 +49,12 @@ pub fn push_line(overview: &str) -> Option<String> {
         let said = bare[PUSH_KEY.len()..].trim();
         (head.eq_ignore_ascii_case(PUSH_KEY) && !said.is_empty()).then(|| said.to_string())
     })
+}
+
+/// Whether a `Push:` line is the go: its first word is `go`, so `go (who,
+/// when)` is and `no` or `not before Friday` is not.
+pub fn is_go(said: &str) -> bool {
+    said.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).is_some_and(|w| w.eq_ignore_ascii_case("go"))
 }
 
 /// What the packet of a merge row worked as one seat says.
@@ -128,6 +138,16 @@ mod tests {
         assert_eq!(push_line("Why.\n- Push: go (Jesper, 2026-11-23)\n").as_deref(), Some("go (Jesper, 2026-11-23)"));
         assert_eq!(push_line("push: no").as_deref(), Some("no"));
         assert_eq!(push_line("Push:\nThe merge is pushed later.\næøå ünï"), None);
+    }
+
+    #[test]
+    fn the_go_is_a_push_line_starting_with_the_word() {
+        for said in ["go", "go (Jesper, 2026-11-23)", "Go, once the barrier passes", "**go**"] {
+            assert!(is_go(said), "{said}");
+        }
+        for said in ["no", "not yet", "gone", "ask before you go", ""] {
+            assert!(!is_go(said), "{said}");
+        }
     }
 
     #[test]

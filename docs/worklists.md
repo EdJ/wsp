@@ -83,9 +83,11 @@ the `Push:` line.
 - A shared row: wsp pushes, as part of the land. The branch goes to the trunk of
   the project's `remote:` (`origin` where it names none), fast-forward only,
   before the local trunk moves.
-- A private row: the land fast-forwards the local trunk, and no step of the run
-  pushes it. A `Push: go` on the list is not acted on by wsp: the trunk stays
-  local until someone pushes it by hand.
+- A private row: the land fast-forwards the local trunk, and wsp pushes nothing.
+  Where the list says `Push: go`, passing the barrier tells its governor to push
+  (wsp-1005): the command, the rows it carries, and a look at what else is on the
+  trunk first. A line whose first word is not `go` orders nothing, and so does
+  none: the trunk stays local until someone pushes it by hand.
 
 A by-merge row (`lands: by-merge`, [README](../README.md), "Lands by merge"),
 shared or private, is neither. Its member pushes its own branch and opens the PR
