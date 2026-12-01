@@ -35,7 +35,6 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,11 +200,10 @@ impl Side {
 
     fn start(&mut self) {
         assert!(self.daemon.is_none(), "{}'s daemon is up already", self.user);
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let out = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("daemon.out")).unwrap();
         let err = out.try_clone().unwrap();
         let mut c = self.cmd(&["daemon"]);
-        c.env("WSP_API_PORT", port.to_string()).env("WSP_HUB_SYNC_MS", TURN_MS).envs(self.daemon_env.iter().cloned()).stdout(out).stderr(err);
+        c.env("WSP_API_PORT", "0").env("WSP_HUB_SYNC_MS", TURN_MS).envs(self.daemon_env.iter().cloned()).stdout(out).stderr(err);
         self.daemon = Some(c.spawn().unwrap());
     }
 

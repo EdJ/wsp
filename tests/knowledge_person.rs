@@ -12,7 +12,7 @@
 //!   private scope fails closed.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -129,11 +129,10 @@ impl Sandbox {
     }
 
     fn start_daemon(&mut self) {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let out = std::fs::File::create(self.dir.join("daemon.out")).unwrap();
         let err = out.try_clone().unwrap();
         let mut c = bare(&self.env, &self.home);
-        c.arg("daemon").env("WSP_API_PORT", port.to_string()).stdout(out).stderr(err);
+        c.arg("daemon").env("WSP_API_PORT", "0").stdout(out).stderr(err);
         self.daemon = Some(c.spawn().unwrap());
     }
 

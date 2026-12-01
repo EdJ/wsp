@@ -109,10 +109,6 @@ impl Drop for Rig {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// `wsp` on this rig's store, as no seat, with nothing of the caller's `WSP_*`
 /// and a home of its own.
 fn wsp(state: &Path) -> Command {
@@ -143,10 +139,12 @@ impl Rig {
         let init = wsp(&state).arg("init").output().unwrap();
         assert!(init.status.success(), "wsp init: {}", String::from_utf8_lossy(&init.stderr));
 
+        // Port 0: the daemon writes the port it bound to `api.json`. One picked here and let go can be
+        // taken before the daemon binds it, and then it runs without the API.
         let mut d = wsp(&state);
         d.arg("daemon")
             .env("WSP_HOST", "manager")
-            .env("WSP_API_PORT", free_port().to_string())
+            .env("WSP_API_PORT", "0")
             .env("COMPOUND_SUP", dir.join("sup"))
             .stdout(Stdio::null())
             .stderr(Stdio::null());

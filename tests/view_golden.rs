@@ -27,7 +27,6 @@
 
 mod view_seed;
 
-use std::net::TcpListener;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
@@ -95,8 +94,7 @@ fn the_apis_throttle_spend_and_show_are_the_bytes_the_cli_prints() {
     std::env::set_var("WSP_TEST_NOW", NOW);
     std::env::set_var("HOSTNAME", HOST);
     let sb = seeded("a");
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let daemon = sb.cmd(&["daemon"]).env("WSP_API_PORT", port.to_string()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let daemon = sb.cmd(&["daemon"]).env("WSP_API_PORT", "0").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let _daemon = Daemon(daemon);
     let wait = Duration::from_secs(120);
     let end = Instant::now() + wait;

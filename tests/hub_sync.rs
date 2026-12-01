@@ -20,7 +20,6 @@
 //!    down meanwhile, after its next turn.
 
 use std::collections::BTreeMap;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -141,11 +140,10 @@ impl Rig {
     }
 
     fn start_daemon(&mut self) {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let out = std::fs::File::create(self.dir.join("daemon.out")).unwrap();
         let err = out.try_clone().unwrap();
         let mut c = self.cmd(&["daemon"]);
-        c.env("WSP_API_PORT", port.to_string()).env("WSP_HUB_SYNC_MS", TURN_MS).stdout(out).stderr(err);
+        c.env("WSP_API_PORT", "0").env("WSP_HUB_SYNC_MS", TURN_MS).stdout(out).stderr(err);
         self.daemon = Some(c.spawn().unwrap());
     }
 
@@ -384,11 +382,10 @@ impl Side {
     }
 
     fn start(&mut self) {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let out = std::fs::File::create(self.dir.join("daemon.out")).unwrap();
         let err = out.try_clone().unwrap();
         let mut c = bare(&self.env, &self.home);
-        c.arg("daemon").env("WSP_API_PORT", port.to_string()).env("WSP_HUB_SYNC_MS", TURN_MS).stdout(out).stderr(err);
+        c.arg("daemon").env("WSP_API_PORT", "0").env("WSP_HUB_SYNC_MS", TURN_MS).stdout(out).stderr(err);
         self.daemon = Some(c.spawn().unwrap());
     }
 

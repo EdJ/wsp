@@ -6,8 +6,10 @@
 //! files (the row's id, title, `fields.status`, `prio`, `tags`, `caption`).
 //! The pure projections are tested on a seeded store in `crates/engine/src/mirror.rs`.
 //!
-//! The daemon listens on `WSP_API_PORT` (7488 unless told), which each test
-//! here takes free from the OS so that it never meets the live daemon's.
+//! The daemon listens on `WSP_API_PORT` (7488 unless told). Each test here
+//! passes 0, so it never meets the live daemon's, and the daemon writes the
+//! port it bound to `api.json`. `wsp_api_off_starts_nothing` alone names one,
+//! to see that nothing listens on it.
 //!
 //! - `a_snapshot_equals_the_files`: (a)
 //! - `an_edit_and_a_block_each_reach_the_subscriber_then_quiet`: (b) and (c)
@@ -111,11 +113,11 @@ impl Drop for Sandbox {
     }
 }
 
-fn seeded(tag: &str, port: u16) -> Sandbox {
+fn seeded(tag: &str) -> Sandbox {
     let mut sb = Sandbox::up(tag);
     sb.wsp(&["add", "one", "--prio", "high", "-t", "a"]);
     sb.wsp(&["add", "two"]);
-    sb.start_daemon(port, false);
+    sb.start_daemon(0, false);
     sb
 }
 
@@ -195,8 +197,7 @@ fn a_snapshot_equals_the_files() {
     store.save_machine(&mf).unwrap();
     let tasks: Vec<Task> = ids.iter().map(|i| store.task(i).unwrap()).collect();
 
-    let port = free_port();
-    sb.start_daemon(port, false);
+    sb.start_daemon(0, false);
     let client = sb.client(BUDGET);
     let state = snapshot_with(&client, |v| {
         let n = |k: &str| v[k].as_object().map_or(0, |o| o.len());
@@ -292,7 +293,7 @@ fn a_snapshot_equals_the_files() {
 
 #[test]
 fn an_edit_and_a_block_each_reach_the_subscriber_then_quiet() {
-    let sb = seeded("events", free_port());
+    let sb = seeded("events");
     let client = sb.client(BUDGET);
     // A snapshot that holds both rows: the mirror's first pass has landed, and
     // what the feed brings after it is what the verbs below write.
@@ -352,7 +353,7 @@ fn a_rows_workspace_is_mirrored_and_a_move_is_a_put_with_the_new_one() {
         t.workspace = ws;
         store.save_task(&t).unwrap();
     }
-    sb.start_daemon(free_port(), false);
+    sb.start_daemon(0, false);
     let client = sb.client(BUDGET);
     let (state, mut feed) = feed_from_snapshot_with(&client, |v| v["rows"].as_object().map_or(0, |o| o.len()) == 2);
     assert_eq!(state["rows"]["ws-1"]["workspace"], "shared:jesper");
