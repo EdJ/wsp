@@ -94,14 +94,14 @@ pub fn effort(store: &Store, w: &Worklist, baseline: Option<&str>) -> Value {
     effort_with(store, w, baseline, &|id| crate::timeline::row_figures(store, id))
 }
 
-/// The median of the figures read, `0` for none (the row count is not hidden:
-/// each member's own figure is beside it).
-fn median(v: &mut [i64]) -> i64 {
+/// The median of the figures read, `None` (null in `effort.json`) for none: a
+/// 0 would read as an instant (`wsp-949`).
+fn median(v: &mut [i64]) -> Option<i64> {
     v.sort_unstable();
     match v.len() {
-        0 => 0,
-        n if n % 2 == 1 => v[n / 2],
-        n => (v[n / 2 - 1] + v[n / 2]) / 2,
+        0 => None,
+        n if n % 2 == 1 => Some(v[n / 2]),
+        n => Some((v[n / 2 - 1] + v[n / 2]) / 2),
     }
 }
 
@@ -921,6 +921,17 @@ fn against(now: &Value, slug: &str) -> Value {
         }
     }
     cost["floor"] = json!(now["totals"]["usd_floor"] == true || then["totals"]["usd_floor"] == true);
+    // A median of no figures is null too, on either side.
+    let median_ratio = |k: &str| -> Value {
+        let mut r = ratio(k);
+        for (side_key, side) in [("now", now), ("baseline", &then)] {
+            if side["totals"][k].is_null() {
+                r[side_key] = Value::Null;
+                r["ratio"] = Value::Null;
+            }
+        }
+        r
+    };
     let wait_sum = |v: &Value| -> u64 { v["waits"].as_array().map_or(0, |a| a.iter().map(|w| n(w, "seconds")).sum()) };
     let (wa, wb) = (wait_sum(now), wait_sum(&then));
     json!({
@@ -930,10 +941,10 @@ fn against(now: &Value, slug: &str) -> Value {
         "input_tokens": ratio("input_tokens"), "output_tokens": ratio("output_tokens"),
         "cache_read_tokens": ratio("cache_read_tokens"), "cache_write_tokens": ratio("cache_write_tokens"),
         "turns": ratio("turns"), "usd_micros": cost, "full_suite_runs": ratio("full_suite_runs"),
-        "spawn_to_first_line_median_seconds": ratio("spawn_to_first_line_median_seconds"),
-        "verifier_spawn_to_first_line_median_seconds": ratio("verifier_spawn_to_first_line_median_seconds"),
+        "spawn_to_first_line_median_seconds": median_ratio("spawn_to_first_line_median_seconds"),
+        "verifier_spawn_to_first_line_median_seconds": median_ratio("verifier_spawn_to_first_line_median_seconds"),
         "verifier_test_seconds": ratio("verifier_test_seconds"),
-        "verdict_to_despawn_median_seconds": ratio("verdict_to_despawn_median_seconds"),
+        "verdict_to_despawn_median_seconds": median_ratio("verdict_to_despawn_median_seconds"),
         "waits_seconds": { "now": wa, "baseline": wb, "ratio": (wb > 0).then(|| (wa as f64 / wb as f64 * 100.0).round() / 100.0) },
     })
 }
@@ -989,10 +1000,10 @@ pub fn effort_html(v: &Value) -> String {
             vec!["barriers scoped / full".into(), format!("{} / {}", n(t, "scoped_barriers"), n(t, "full_barriers"))],
             vec!["seconds scoped barriers ran under a full run".into(), n(t, "scoped_seconds_saved").to_string()],
             vec!["safety-net reds scoping let through".into(), n(t, "safety_net_reds").to_string()],
-            vec!["seat spawn to its first line (median per row)".into(), hms(n(t, "spawn_to_first_line_median_seconds") as i64)],
-            vec!["verifier spawn to its first line (median per row)".into(), hms(n(t, "verifier_spawn_to_first_line_median_seconds") as i64)],
+            vec!["seat spawn to its first line (median per row)".into(), or_unread(&t["spawn_to_first_line_median_seconds"], &|x| hms(x as i64))],
+            vec!["verifier spawn to its first line (median per row)".into(), or_unread(&t["verifier_spawn_to_first_line_median_seconds"], &|x| hms(x as i64))],
             vec!["verifier test and build time (all passes)".into(), hms(n(t, "verifier_test_seconds") as i64)],
-            vec!["verdict to the last seat's despawn (median per row)".into(), hms(n(t, "verdict_to_despawn_median_seconds") as i64)],
+            vec!["verdict to the last seat's despawn (median per row)".into(), or_unread(&t["verdict_to_despawn_median_seconds"], &|x| hms(x as i64))],
         ],
     ));
     let ss = &t["standing_seats"];
@@ -1816,6 +1827,28 @@ mod tests {
         assert_eq!(members.iter().map(|m| m["model_seconds"].as_i64().unwrap()).sum::<i64>(), 200);
         assert_eq!(members.iter().map(|m| m["gap_seconds"].as_i64().unwrap()).sum::<i64>(), t["gap_seconds"].as_i64().unwrap());
         assert_eq!(members[0]["wall_seconds"], 300);
+    }
+
+    /// `wsp-949`: no member read a figure, so each median is null and the page
+    /// says so, never an instant 0.
+    #[test]
+    fn the_medians_of_members_with_no_figures_are_null_and_not_0() {
+        let (_e, store, w) = list("nofirst", &["r-1", "r-2"]);
+        let v = effort_with(&store, &w, None, &|_| crate::timeline::RowFigures::default());
+        let html = effort_html(&v);
+        for (k, label) in [
+            ("spawn_to_first_line_median_seconds", "seat spawn to its first line (median per row)"),
+            ("verifier_spawn_to_first_line_median_seconds", "verifier spawn to its first line (median per row)"),
+            ("verdict_to_despawn_median_seconds", "verdict to the last seat's despawn (median per row)"),
+        ] {
+            assert_eq!(v["totals"].get(k), Some(&Value::Null), "{k}");
+            assert!(html.contains(&format!("<td>{label}</td><td>not measured</td>")), "{k}: {html}");
+        }
+        write_effort_of("nofirst-then", &v, "base").unwrap();
+        let b = against(&v, "nofirst-then");
+        let want = json!({ "now": null, "baseline": null, "ratio": null });
+        assert_eq!(b["spawn_to_first_line_median_seconds"], want);
+        assert_eq!(b["verifier_spawn_to_first_line_median_seconds"], want);
     }
 
     /// `wsp-089`: a check seat opened with no check to go on is a standing
