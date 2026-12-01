@@ -220,6 +220,12 @@ pub const BY_MERGE_ORDER: &str = "This row lands when its PR is merged: before y
 /// (`wsp-1023`): that seat does not submit the row, so it opens no PR.
 pub const BY_MERGE_PART_TREE: &str = "your own, and it is the whole project — commit freely; the row lands when its PR is merged, and the seat that submits the row pushes the branch and opens it, not you, and `git show master:<path>` reads the trunk";
 
+/// [`BY_MERGE_PART_TREE`] for a row that lands itself (`wsp-1116`).
+pub const OWN_PART_TREE: &str = "your own, and it is the whole project — commit freely; the seat that submits the row lands it, not you, and `git show master:<path>` reads the trunk";
+
+/// [`BY_MERGE_PART_TREE`] for a row in a run, which a verifier lands (`wsp-1116`).
+pub const VERIFIED_PART_TREE: &str = "your own, and it is the whole project — commit freely; the seat that submits the row marks it ready and a verifier lands it, not you, and `git show master:<path>` reads the trunk";
+
 /// Which way a row ends, the one fact every text about ending reads (`wsp-379`).
 ///
 /// A member of a group wsp runs a verifier for (`Placing::run`) ends with
@@ -278,8 +284,9 @@ impl Flow {
     /// the last, or a piece.
     pub fn part_tree(self) -> &'static str {
         match self {
+            Flow::Verified => VERIFIED_PART_TREE,
+            Flow::Own => OWN_PART_TREE,
             Flow::ByMerge => BY_MERGE_PART_TREE,
-            _ => self.tree(),
         }
     }
 

@@ -2895,6 +2895,61 @@ mod tests {
         assert!(compose(&b).part);
     }
 
+    /// The `tree` line of each seat of a direct-landing row: its first leg, its
+    /// last, and a piece.
+    fn direct_tree_lines(in_a_run: bool) -> [String; 3] {
+        use crate::legs::{Leg, State};
+        let line = |running: Option<usize>| {
+            let mut b = briefing();
+            b.cwd = Some("/home/ed/claude/wsp/.worktrees/t-001".into());
+            b.pane = Some("w1:p1".into());
+            match running {
+                Some(running) => {
+                    let mut ls = vec![Leg::pending("build", "build it"), Leg::pending("finish", "finish it")];
+                    ls[running].state = State::Running;
+                    ls[running].pane = b.pane.clone();
+                    crate::legs::write(&mut b.world.tasks[0], &ls);
+                }
+                None => {
+                    let mut piece = crate::pieces::Piece::pending(1, "types", 1);
+                    piece.state = crate::pieces::State::Running;
+                    piece.pane = b.pane.clone();
+                    let mut record = crate::pieces::record(&b.world.tasks[0]);
+                    record.pieces = vec![piece];
+                    crate::pieces::write(&mut b.world.tasks[0], &record);
+                }
+            }
+            let mut r = compose(&b);
+            r.list = Some(crate::worklist::Placing { list: "batch".into(), group: 1, of: 1, run: in_a_run });
+            let text = brief_lines(&r, &plain(), Depth::Normal).join("\n");
+            text.lines().find(|l| l.starts_with("tree")).expect("a tree line").to_string()
+        };
+        [line(Some(0)), line(Some(1)), line(None)]
+    }
+
+    /// `wsp-1116`: a row that lands itself is landed once, so its first leg and
+    /// its piece are not told that `wsp land` is theirs.
+    #[test]
+    fn only_the_last_leg_of_an_own_row_is_told_wsp_land_puts_it_on_the_trunk() {
+        let [first, last, piece] = direct_tree_lines(false);
+        assert!(last.ends_with(crate::cmd_checkout::Flow::Own.tree()), "{last}");
+        for part in [first, piece] {
+            assert!(!part.contains("puts it on the trunk"), "{part}");
+            assert!(part.contains("the seat that submits the row lands it, not you"), "{part}");
+        }
+    }
+
+    /// `wsp-1116`, the same for a row in a run, which a verifier lands.
+    #[test]
+    fn only_the_last_leg_of_a_verified_row_is_told_wsp_submit_marks_it_ready() {
+        let [first, last, piece] = direct_tree_lines(true);
+        assert!(last.ends_with(crate::cmd_checkout::Flow::Verified.tree()), "{last}");
+        for part in [first, piece] {
+            assert!(!part.contains("`wsp submit` marks it ready"), "{part}");
+            assert!(part.contains("the seat that submits the row marks it ready"), "{part}");
+        }
+    }
+
     /// An agent holding a row is told how a decision reaches the person, in the
     /// one text every kind is handed, and a pane with nothing claimed is not
     /// (`wsp-303`). The example is the shape `wsp ask --choices` parses, so a
