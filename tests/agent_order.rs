@@ -150,13 +150,8 @@ fn tail(text: &str, n: usize) -> String {
 
 /// `wsp` under a spoke's environment, with nothing of the caller's `WSP_*`.
 fn bare(env: &BTreeMap<String, String>, home: &Path) -> Command {
-    let mut c = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = wsp_testkit::command(WSP, home);
     c.envs(env)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_AUTHOR_NAME", "hll")
         .env("GIT_AUTHOR_EMAIL", "hll@example.invalid")

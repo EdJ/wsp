@@ -308,13 +308,8 @@ fn bare(env: &BTreeMap<String, String>, home: &Path) -> Command {
 
 /// `program` under a spoke's environment, as [`bare`] runs `wsp`.
 fn bare_of(program: &Path, env: &BTreeMap<String, String>, home: &Path) -> Command {
-    let mut c = Command::new(program);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = wsp_testkit::command(program, home);
     c.envs(env)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_AUTHOR_NAME", "mv1")
         .env("GIT_AUTHOR_EMAIL", "mv1@example.invalid")

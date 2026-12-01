@@ -39,10 +39,7 @@ pub struct Sandbox {
 /// `wsp` with none of this seat's own `WSP_*`, `COMPOUND_*` or `CLAUDE*`, at
 /// the pinned instant.
 pub fn bare(env: &BTreeMap<String, String>) -> Command {
-    let mut c = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = wsp_testkit::command(WSP, &std::path::Path::new(&env["WSP_HOME"]).with_file_name("user"));
     c.envs(env)
         .env("WSP_TEST_NOW", NOW)
         .env("WSP_TEST_MACHINE", MACHINE)

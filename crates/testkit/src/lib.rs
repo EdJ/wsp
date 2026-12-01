@@ -7,6 +7,7 @@
 //! [`repo_at`] adds files and makes the first commit; [`git`] runs git in a copy
 //! with the identity the commits need.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -75,6 +76,32 @@ impl Drop for StubGh {
             Some(path) => std::env::set_var("PATH", path),
             None => std::env::remove_var("PATH"),
         }
+    }
+}
+
+/// `program` (`wsp`, or what runs it) as a test rig starts it: nothing of the
+/// caller's `WSP_*`, `COMPOUND_*` or `CLAUDE*`, and [`own_home`] in `home`, a
+/// directory of the test's own. With the caller's, a `wsp` here reads their hub
+/// login and writes to their hub. Every rig in `tests/` starts `wsp` through
+/// this, and `tests/rig_home.rs` holds them to it.
+pub fn command(program: impl AsRef<OsStr>, home: &Path) -> Command {
+    let mut c = Command::new(program);
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if ["WSP_", "COMPOUND_", "CLAUDE"].iter().any(|p| name.starts_with(p)) {
+            c.env_remove(&k);
+        }
+    }
+    own_home(&mut c, home);
+    c
+}
+
+/// `HOME` and the XDG directories of `cmd` in `home`, each where it would be
+/// with the variable unset.
+pub fn own_home(cmd: &mut Command, home: &Path) {
+    cmd.env("HOME", home);
+    for (var, under) in [("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", ".local/state"), ("XDG_DATA_HOME", ".local/share"), ("XDG_CACHE_HOME", ".cache")] {
+        cmd.env(var, home.join(under));
     }
 }
 

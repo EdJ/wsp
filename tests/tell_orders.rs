@@ -114,19 +114,10 @@ fn free_port() -> u16 {
 }
 
 /// `wsp` on this rig's store, as no seat, with nothing of the caller's `WSP_*`
-/// and a home of its own: with the caller's, a daemon here reads their hub
-/// login and mirrors their rows.
+/// and a home of its own.
 fn wsp(state: &Path) -> Command {
-    let mut cmd = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        cmd.env_remove(k);
-    }
+    let mut cmd = wsp_testkit::command(WSP, &state.parent().unwrap().join("user"));
     cmd.env("WSP_STATE", state).env("WSP_HOME", state.parent().unwrap().join("home"));
-    let home = state.parent().unwrap().join("user");
-    cmd.env("HOME", &home);
-    for (k, under) in [("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", ".state"), ("XDG_DATA_HOME", ".data"), ("XDG_CACHE_HOME", ".cache")] {
-        cmd.env(k, home.join(under));
-    }
     cmd
 }
 

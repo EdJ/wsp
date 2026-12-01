@@ -14,10 +14,9 @@ const WSP: &str = env!("CARGO_BIN_EXE_wsp");
 fn gate(command: &str) -> (Value, i32) {
     let dir = std::env::temp_dir().join(format!("wsp-bash-gate-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = Command::new(WSP)
+    let mut child = wsp_testkit::command(WSP, &dir)
         .args(["agent", "bash-gate"])
         .current_dir(&dir)
-        .env("HOME", &dir)
         .env("WSP_HOME", dir.join("no-store"))
         .env("WSP_STATE", dir.join("no-state"))
         .env("WSP_SEAT_ID", "cpd-1")

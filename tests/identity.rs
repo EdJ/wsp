@@ -68,17 +68,10 @@ impl Rig {
     fn wsp(&self, who: &str, args: &[&str], stdin: &str) -> Output {
         let home = self.dir.join(format!("home-{who}"));
         std::fs::create_dir_all(&home).unwrap();
-        let mut child = Command::new(WSP)
+        let mut child = wsp_testkit::command(WSP, &home)
             .args(args)
-            .env("HOME", &home)
             .env("WSP_STATE", self.dir.join(format!("state-{who}")))
             .env("WSP_HOME", self.dir.join(format!("store-{who}")))
-            .env_remove("WSP_HUB_TOKEN")
-            .env_remove("WSP_TOKEN")
-            .env_remove("WSP_HUB_URL")
-            .env_remove("WSP_HUB_CA")
-            .env_remove("WSP_HUB_USER")
-            .env_remove("XDG_CONFIG_HOME")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

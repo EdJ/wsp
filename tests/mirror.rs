@@ -54,7 +54,7 @@ impl Sandbox {
         ]
         .into();
         let run = |args: &[&str], env: &BTreeMap<String, String>| {
-            Command::new(WSP).args(args).envs(env).env_remove("WSP_SEAT_ID").env("WSP_SANDBOX_TETHER", std::process::id().to_string()).output().unwrap()
+            wsp_testkit::command(WSP, &dir.join("user")).args(args).envs(env).env("WSP_SANDBOX_TETHER", std::process::id().to_string()).output().unwrap()
         };
         run(&["init"], &outer);
         let name = format!("m{tag}");
@@ -70,7 +70,7 @@ impl Sandbox {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(WSP);
+        let mut c = wsp_testkit::command(WSP, &self._dir.join("user"));
         c.args(args).envs(&self.env).env_remove("WSP_SEAT_ID").env_remove("WSP_API").env_remove("WSP_API_PORT");
         c
     }
@@ -106,7 +106,7 @@ impl Drop for Sandbox {
             let _ = d.kill();
             let _ = d.wait();
         }
-        let _ = Command::new(WSP).args(["sandbox", "rm", &self.name]).envs(&self.outer).output();
+        let _ = wsp_testkit::command(WSP, &self._dir.join("user")).args(["sandbox", "rm", &self.name]).envs(&self.outer).output();
         let _ = std::fs::remove_dir_all(&self._dir);
     }
 }

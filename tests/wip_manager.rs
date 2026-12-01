@@ -85,10 +85,7 @@ fn free_port() -> u16 {
 
 /// `wsp` on this test's store and state, as no seat.
 fn wsp(state: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wsp"));
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        cmd.env_remove(k);
-    }
+    let mut cmd = wsp_testkit::command(env!("CARGO_BIN_EXE_wsp"), &state.parent().unwrap().join("user"));
     cmd.env("WSP_STATE", state).env("WSP_HOME", state.parent().unwrap().join("home"));
     cmd
 }
