@@ -1242,6 +1242,15 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
     if needle.trim() == "person" {
         return tell_the_person(store, args, &text, re.as_deref());
     }
+    // `person:<user>` is how a person logged in signs a tell from their shell
+    // (wsp-165), so the reply its footer offers is one to the person too.
+    if needle.trim().starts_with("person:") {
+        if signed_a_tell(store, needle.trim(), re.as_deref()) {
+            return tell_the_person(store, args, &text, re.as_deref());
+        }
+        eprintln!("wsp: `{needle}` takes a reply to a message it sent here, named with `--re` — `wsp tell person \"…\"` tells the person here");
+        return 1;
+    }
     // Another user's seat, or a reply to a message the hub delivered here:
     // through the hub (wsp-470). An address this spoke holds never goes there.
     if let Some(code) = crate::cmd_message::tell_via_hub(store, args, &needle, &text, re.as_deref(), &from) {
@@ -1789,6 +1798,14 @@ fn known_message(store: &Store, needle: &str) -> Result<String, String> {
         [] => Err("no message by that id — a footer carries it, and `wsp ask` lists what is open".into()),
         many => Err(format!("names {} messages — give more of it", many.len())),
     }
+}
+
+/// Whether the message `re` was told here signed `from`.
+fn signed_a_tell(store: &Store, from: &str, re: Option<&str>) -> bool {
+    re.is_some_and(|re| {
+        let named = |d: &Value, key: &str, want: &str| d.get(key).and_then(Value::as_str) == Some(want);
+        store.events_of("agent-told").iter().any(|d| named(d, "id", re) && named(d, "from", from))
+    })
 }
 
 /// `wsp tell person "…"`: what a seat says back to the person lands on their
@@ -7444,6 +7461,64 @@ mod tests {
         // From a shell there is nobody to tell the person *from*.
         assert_eq!(tell_the_person_as(&store, &args, "hello", None, Party::Human(None), None, "person"), 1);
         assert_eq!(message::for_the_person(&store).len(), 1);
+    }
+
+    /// `wsp-907`: a person logged in signs a tell `person:<user>`, and the
+    /// reply its footer offers lands on the person's list, standalone and on a
+    /// spoke. Another person's address, or no `--re`, is refused.
+    #[test]
+    fn the_reply_a_person_address_footer_offers_reaches_the_persons_list() {
+        struct Spoke;
+        impl crate::addon::SharedWork for Spoke {
+            fn active(&self, _: &Store) -> bool {
+                true
+            }
+            fn user(&self) -> Option<String> {
+                Some("jesper".into())
+            }
+        }
+        for spoke in [false, true] {
+            let env = util::isolated("tell-person-user");
+            let store = Store::at(env.home(), env.state());
+            store.ensure_dirs().unwrap();
+            let _addon = spoke.then(|| crate::addon::scoped(std::sync::Arc::new(Spoke)));
+            let compound = crate::place_compound::Compound::new();
+            let seat = compound.open(&crate::place::Order::default()).expect("a compound seat");
+            let record = compound.dir_of(&seat).unwrap().join("seat.json");
+            let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+            let _ends = crate::place_compound::EndsOnDrop(rec["pid"].as_u64().expect("a live pid") as u32);
+            rec["pid"] = json!(std::process::id());
+            rec["agent"] = json!({ "kind": "claude", "name": "t-1", "args": [] });
+            std::fs::write(&record, rec.to_string()).unwrap();
+            // Mid-turn, so the sentence is held and read back as it will be typed.
+            compound.heard(&seat, "UserPromptSubmit", State::Working, &json!({}));
+
+            let from = crate::cmd_message::sender_as(&store.governors(), &store.bindings(), None, Some("jesper"));
+            assert_eq!(from, "person:jesper");
+            let nudge = Args::synth("tell", &[seat.as_str(), "where are you?"], &[]);
+            let code = tell_seat(
+                &store, &nudge, &Paint::new(), &from, Some(&from), None, "where are you?", seat.as_str(), true, None, seat.as_str().into(), "pane".into(),
+            );
+            assert_eq!(code, 0, "spoke: {spoke}");
+            let said = crate::wake::held_tells(&store, seat.as_str()).remove(0).1;
+            let footer = said.split_once("reply: wsp tell ").and_then(|(_, f)| f.strip_suffix(" -]")).expect("a reply footer");
+            let (to, id) = footer.split_once(" --re ").expect("an id");
+            assert_eq!(to, "person:jesper", "{said}");
+
+            std::env::set_var("WSP_SEAT_ID", seat.as_str());
+            let reply = |to: &str, re: &[(&str, &str)]| tell(&store, &Args::synth("tell", &[to, "on the last check"], re));
+            let refused = [reply("person:ed", &[("re", id)]), reply(to, &[])];
+            let none = message::for_the_person(&store).len();
+            let taken = reply(to, &[("re", id)]);
+            std::env::remove_var("WSP_SEAT_ID");
+
+            assert_eq!((refused, none), ([1, 1], 0), "spoke: {spoke}");
+            assert_eq!(taken, 0, "spoke: {spoke}");
+            let items = message::for_the_person(&store);
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert!(items[0].text.contains("on the last check") && items[0].for_person);
+            assert_eq!(store.events_of("agent-told").last().unwrap()["re"], json!(id));
+        }
     }
 
     /// A direct `wsp tell` that the seat's supervisor acknowledged leaves the
