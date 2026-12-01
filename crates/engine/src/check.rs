@@ -1127,25 +1127,16 @@ fn member_tree_at(store: &Store, t: &Task, sha: &str, named: bool) -> Option<Pat
 /// The tree of a row being worked again, and its HEAD, when that is past the
 /// commit recorded on the row (`wsp-922`): a send-back leaves the old ready
 /// line standing, and a check at it reads the old greens and none of the
-/// rework. `Err` for uncommitted work, which no commit holds. `None` for a row
+/// rework. `Err` for work no commit can be named for, in
+/// [`crate::cmd_checkout::ready_from`]'s words. `None` for a row
 /// at review or done, whose recorded commit is the one being judged, and for a
 /// tree with nothing ahead of the trunk or standing at that commit.
 fn reworked(store: &Store, t: &Task, tg: &Target) -> Result<Option<(String, PathBuf)>, String> {
     if !matches!(t.status(), Status::Doing | Status::Blocked) {
         return Ok(None);
     }
+    let Some((head, _)) = crate::cmd_checkout::ready_from(store, &t.id, Path::new("/"))? else { return Ok(None) };
     let Some(tree) = crate::cmd_checkout::member_tree(store, &t.id) else { return Ok(None) };
-    let head = match crate::cmd_checkout::ready_from(store, &t.id, Path::new("/")) {
-        Ok(Some((head, _))) => head,
-        Ok(None) => return Ok(None),
-        Err(_) => {
-            return Err(format!(
-                "{} has uncommitted work past {} — commit it (`wsp commit-help`), then `wsp check` again",
-                util::contract(&tree),
-                short(&tg.sha)
-            ))
-        }
-    };
     // Another repository's tree is not where this row's commit is.
     let Some(head) = commit_in(&tg.repo, &head) else { return Ok(None) };
     Ok((!v::same_commit(&head, &tg.sha)).then_some((head, tree)))
@@ -6805,6 +6796,24 @@ exit 101
         let tg = target(&store, &t, None).unwrap();
         assert_eq!(reworked(&store, &t, &tg), Ok(None));
         assert_eq!(tg.sha, old);
+
+        // Sent back again, with the fix in a second root too: the reason is
+        // that, and not uncommitted work in a clean tree.
+        let two = env.path("two");
+        std::fs::create_dir_all(&two).unwrap();
+        crate::testkit::repo(&two);
+        git_run(&two, &["commit", "--quiet", "--allow-empty", "-m", "trunk"]);
+        let other = two.join(crate::cmd_checkout::WORKTREES).join("pj-001");
+        git_run(&two, &["worktree", "add", "--quiet", "-b", "pj-001", &other.display().to_string()]);
+        git_run(&other, &["commit", "--quiet", "--allow-empty", "-m", "pj-001: fix"]);
+        let mut p = store.project("pj").unwrap();
+        p.roots.push(two.display().to_string());
+        store.save_project(&p).unwrap();
+        let mut t = store.find_task("pj-001").unwrap();
+        t.set_status(Status::Doing);
+        store.save_task(&t).unwrap();
+        let said = reworked(&store, &t, &tg).unwrap_err();
+        assert!(said.contains("more than one repository"), "{said}");
     }
 
     /// A trunk with a lockfile, an ignored built `target/`, and one commit.

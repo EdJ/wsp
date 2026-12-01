@@ -426,6 +426,18 @@ fn tree_rules(store: &Store, t: &Task, anyway: Option<&str>, c: &mut Checked) {
         c.refusals.push(tree_refusal("tree", said, write));
     }
     c.restore = restore;
+    // A project with two roots: the row's other trees hold no part of the
+    // commit it is ready at, so what is uncommitted there is refused too.
+    for other in crate::cmd_checkout::other_trees(store, &t.id, std::path::Path::new("/")) {
+        let files: Vec<_> = crate::cmd_checkout::dirty_files(&other)
+            .into_iter()
+            .filter(|(_, path)| !globs.iter().any(|g| util::captures(g, path).is_some()))
+            .collect();
+        if !files.is_empty() {
+            let (said, write) = crate::cmd_checkout::dirty_submit_refusal(&other, &t.id, &files);
+            c.refusals.push(tree_refusal("tree", said, write));
+        }
+    }
     // V2: the commit a verifier already blocked, put up again unchanged.
     if anyway.is_none_or(|w| w == "true" || w.trim().is_empty()) {
         if let Some(head) = git(&tree, &["rev-parse", "HEAD"]) {
@@ -1867,6 +1879,30 @@ mod tests {
         assert!(both.contains("written by check step `baseline`, not your work: target-served/"), "{both}");
         assert!(both.contains("work nobody committed: loose.rs\n") && both.contains("wsp commit-help"), "{both}");
         assert_eq!(run(&env, &store, &exit_with("- unit (2m): true\n", "- note: fine\n"), &[]), 1);
+    }
+
+    /// `wsp-967`: with a second root's tree holding the work, the first root's
+    /// uncommitted files are not passed over: submit names that tree.
+    #[test]
+    fn uncommitted_files_in_the_other_roots_tree_are_refused_by_name() {
+        let (env, store, tree) = member("submit-other-root", ARTEFACTS);
+        let two = env.path("two");
+        std::fs::create_dir_all(&two).unwrap();
+        crate::testkit::repo(&two);
+        git_at(&two, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        let level = two.join(".worktrees").join("wsp-101");
+        git_at(&two, &["worktree", "add", "--quiet", "-b", "wsp-101", &level.display().to_string()]);
+        let mut p = store.project("p").unwrap();
+        p.roots.push(two.display().to_string());
+        store.save_project(&p).unwrap();
+        std::fs::write(level.join("loose.rs"), "fn x() {}\n").unwrap();
+        let t = store.task("wsp-101").unwrap();
+        let c = validate(&store, &t, &exit_with("- unit (2m): true\n", "- note: fine\n"), None);
+        let lines = refusal_lines(&c).join("\n");
+        assert_eq!(c.tree.as_deref().map(crate::util::contract), Some(crate::util::contract(&tree.canonicalize().unwrap())), "{lines}");
+        assert!(lines.contains("two/.worktrees/wsp-101 has uncommitted work") && lines.contains("loose.rs"), "{lines}");
+        assert_eq!(run(&env, &store, &exit_with("- unit (2m): true\n", "- note: fine\n"), &[]), 1);
+        assert_eq!(store.task("wsp-101").unwrap().status_raw, "doing");
     }
 
     #[test]

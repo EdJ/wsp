@@ -2032,13 +2032,7 @@ fn pick(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
 /// [`pick`]'s answer. `checkout` and `--rm` keep [`pick`]: they are about where
 /// the caller stands.
 fn pick_work(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
-    let mut trees: Vec<Where> = Vec::new();
-    for repo in &repos {
-        let Ok(w) = pick(vec![repo.clone()], task) else { continue };
-        if w.dir.join(".git").exists() && !trees.iter().any(|t| same_dir(&t.dir, &w.dir)) {
-            trees.push(w);
-        }
-    }
+    let mut trees = trees_of(&repos, task);
     if trees.len() > 1 {
         let holds = |w: &Where| w.on().is_some_and(|on| !unlanded(&w.trunk, &w.branch, &on).is_empty());
         if let Some(i) = trees.iter().position(holds).or_else(|| trees.iter().position(|w| dirty(&w.dir))) {
@@ -2046,6 +2040,28 @@ fn pick_work(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
         }
     }
     pick(repos, task)
+}
+
+/// The trees that stand for `task`, in the order of the repositories asked.
+fn trees_of(repos: &[PathBuf], task: &str) -> Vec<Where> {
+    let mut trees: Vec<Where> = Vec::new();
+    for repo in repos {
+        let Ok(w) = pick(vec![repo.clone()], task) else { continue };
+        if w.dir.join(".git").exists() && !trees.iter().any(|t| same_dir(&t.dir, &w.dir)) {
+            trees.push(w);
+        }
+    }
+    trees
+}
+
+/// The row's trees other than the one its work is taken from ([`pick_work`]).
+/// Nothing reads their files for a ready commit or a land, so uncommitted ones
+/// are refused by whoever asks ([`land`], submit).
+pub fn other_trees(store: &Store, task: &str, cwd: &Path) -> Vec<PathBuf> {
+    let repos = candidates(store, cwd, task);
+    let trees = trees_of(&repos, task);
+    let Ok(w) = pick_work(repos, task) else { return Vec::new() };
+    trees.into_iter().filter(|t| !same_dir(&t.dir, &w.dir)).map(|t| t.dir).collect()
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -2057,7 +2073,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// ahead of the trunk in a second repository, or on a branch no tree stands on,
 /// would be left behind with nothing saying so. A row with one repository to be
 /// worked in has no second one to hide work from the first, and is not asked.
-fn left_behind(repos: &[PathBuf], task: &str) -> Option<String> {
+/// `again` is the verb the refusal says to run next.
+fn left_behind(repos: &[PathBuf], task: &str, again: &str) -> Option<String> {
     // The trunk, the branch, how many commits, and whether the row has a tree there.
     let mut held: Vec<(PathBuf, String, usize, bool)> = Vec::new();
     let mut asked: Vec<Where> = Vec::new();
@@ -2085,7 +2102,7 @@ fn left_behind(repos: &[PathBuf], task: &str) -> Option<String> {
             let dir = util::contract(&checkout_dir(trunk, task));
             Some(format!(
                 "branch {branch} in {repo} holds {} and {task} has no tree there, so there is nothing to be ready at or to land\n\
-                 wsp: `git -C {repo} worktree add {dir} {branch}`, then `wsp submit` again",
+                 wsp: `git -C {repo} worktree add {dir} {branch}`, then `{again}` again",
                 n_commits(*commits)
             ))
         }
@@ -2097,7 +2114,7 @@ fn left_behind(repos: &[PathBuf], task: &str) -> Option<String> {
             Some(format!(
                 "{task} has work in more than one repository ({}), and a row is ready at one commit that a verifier reads and lands\n\
                  wsp: keep one repository's work on {task}; file the rest as its own row (`wsp add \"…\" --from {task}`) \
-                 and rename its branch to that row's id (`git -C <repo> branch -m <branch> <new-id>`), then `wsp submit` again",
+                 and rename its branch to that row's id (`git -C <repo> branch -m <branch> <new-id>`), then `{again}` again",
                 each.join("; ")
             ))
         }
@@ -2687,7 +2704,7 @@ pub fn ready_at(store: &Store, task: &str) -> Result<Option<(String, String)>, S
 /// which finds the tree wsp made for the row as [`member_tree`] does.
 pub fn ready_from(store: &Store, task: &str, cwd: &Path) -> Result<Option<(String, String)>, String> {
     let repos = candidates(store, cwd, task);
-    if let Some(why) = left_behind(&repos, task) {
+    if let Some(why) = left_behind(&repos, task, "wsp submit") {
         return Err(why);
     }
     let Ok(w) = pick_work(repos, task) else { return Ok(None) };
@@ -2733,7 +2750,7 @@ pub fn member_tree(store: &Store, task: &str) -> Option<PathBuf> {
 /// aborted so the tree is as the member left it.
 pub fn rebase_ready(store: &Store, task: &str) -> Prepared {
     let repos = candidates(store, Path::new("/"), task);
-    if let Some(why) = left_behind(&repos, task) {
+    if let Some(why) = left_behind(&repos, task, "wsp submit") {
         return Prepared::Refused(format!("wsp: {why}"));
     }
     let Ok(w) = pick_work(repos, task) else { return Prepared::Unchanged };
@@ -3361,6 +3378,22 @@ pub fn land(store: &Store, args: &Args) -> i32 {
         eprintln!("{why}");
         return 1;
     }
+    // One land moves one branch: what it would leave behind, in another
+    // repository or its tree, is said before anything moves.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    if let Some(why) = left_behind(&candidates(store, &cwd, &w.task), &w.task, "wsp land") {
+        eprintln!("wsp: {why}");
+        return 1;
+    }
+    if let Some(other) = other_trees(store, &w.task, &cwd).into_iter().find(|d| dirty(d)) {
+        let files: Vec<String> = dirty_files(&other).into_iter().map(|(_, f)| f).collect();
+        eprintln!(
+            "wsp: {} has uncommitted work ({}), so nothing was landed — commit it (`wsp commit-help`) or revert it first",
+            util::contract(&other),
+            files.join(", ")
+        );
+        return 2;
+    }
 
     if !w.dir.join(".git").exists() {
         eprintln!("wsp: no tree for {} under {} — nothing to land", w.task, w.searched());
@@ -3557,7 +3590,7 @@ pub fn land_verdict(store: &Store, task: &str) -> Verdict {
     let Ok(w) = pick_work(repos.clone(), task) else { return Verdict::Nothing };
     // A branch with work and no tree is not nothing to land, and with work in
     // two repositories neither is known to be what the verifier read.
-    let left = || left_behind(&repos, task).map(|why| Verdict::Blocked(format!("wsp: the hold could not land {task}: {why}")));
+    let left = || left_behind(&repos, task, "wsp submit").map(|why| Verdict::Blocked(format!("wsp: the hold could not land {task}: {why}")));
     if !w.dir.join(".git").exists() {
         return left().unwrap_or(Verdict::Nothing);
     }
@@ -4496,6 +4529,42 @@ mod tests {
         assert!(matches!(land_verdict(&store, "p-001"), Verdict::Landed { .. }));
         assert_eq!(git(&two, &["rev-parse", "master"]).unwrap().trim(), head);
         assert_eq!(git(&one, &["rev-parse", "master"]), untouched);
+    }
+
+    fn land_verb(store: &Store) -> i32 {
+        land(store, &Args::synth("land", &["p-001"], &[]))
+    }
+
+    /// The verb refuses what the hold refuses: a branch with work and no tree is
+    /// not "nothing to land", and one of two repositories is not landed alone.
+    #[test]
+    fn wsp_land_leaves_no_roots_branch_behind_unsaid() {
+        let (_env, store, one, two) = two_roots("verb-left");
+        let second = checkout_dir(&two, "p-001");
+        commit(&second, "work.txt");
+        run(&two, &["worktree", "remove", &second.display().to_string()]);
+        let before = (git(&one, &["rev-parse", "master"]), git(&two, &["rev-parse", "master"]));
+        assert_eq!(land_verb(&store), 1, "level first tree, work on a branch with no tree");
+
+        commit(&checkout_dir(&one, "p-001"), "a.txt");
+        assert_eq!(land_verb(&store), 1, "work in both");
+        assert_eq!((git(&one, &["rev-parse", "master"]), git(&two, &["rev-parse", "master"])), before);
+    }
+
+    #[test]
+    fn wsp_land_refuses_uncommitted_files_in_the_tree_it_does_not_land() {
+        let (_env, store, one, two) = two_roots("verb-dirty");
+        let first = checkout_dir(&one, "p-001");
+        std::fs::write(first.join("half.txt"), "half\n").unwrap();
+        commit(&checkout_dir(&two, "p-001"), "work.txt");
+        let before = git(&two, &["rev-parse", "master"]);
+        assert!(other_trees(&store, "p-001", &first).iter().any(|t| same_dir(t, &first)));
+        assert_eq!(land_verb(&store), 2);
+        assert_eq!(git(&two, &["rev-parse", "master"]), before);
+
+        std::fs::remove_file(first.join("half.txt")).unwrap();
+        assert_eq!(land_verb(&store), 0);
+        assert_ne!(git(&two, &["rev-parse", "master"]), before);
     }
 
     #[test]
