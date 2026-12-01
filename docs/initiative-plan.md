@@ -46,10 +46,18 @@ goes through `wsp`; read `wsp help` for a verb you are not sure of.
   `wsp initiative assume add <id> "…" --effect N --by agent`.
   An assumption is a default you chose where the brief was silent; say the
   default, not the question.
-- Record a blocking question (`wsp initiative edit <id> --questions --from -`,
-  which replaces the section: keep the questions already there) only
-  where no safe default exists — where either answer would change which rows
-  you file. Plan around it where you can and name the rows it holds.
+- File a blocking question as a Q&A set, not in the brief: only where no safe
+  default exists, where either answer would change which rows you file. Write
+  `questions.json` in the initiative's artefacts folder (`wsp initiative brief
+  <id>` names it): `{"title", "intro", "questions": [{"header", "question",
+  "options": [{"label", "description"}], "recommended", "why", "multi"}]}`, each
+  question saying in its `why` or `question` which criterion or row it holds.
+  File it with `wsp ask <your plan row> --person --set questions.json`. Plan
+  around it where you can and name the rows it holds. Do not write questions
+  into the brief's Questions section. When the set ends, each answer is
+  recorded as a decision on the initiative, with its note and whether it
+  differs from your recommendation, and you are told once;
+  `wsp initiative show <id> --json` carries the set as `questions_set`.
 
 ### 3. Rows and worklists
 

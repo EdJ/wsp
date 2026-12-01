@@ -2069,11 +2069,70 @@ pub fn file_showcase_passes(store: &Store) -> Vec<String> {
     filed
 }
 
+/// The Q&A set a planner filed on one of the initiative's rows (`wsp ask <plan
+/// row> --person --set questions.json`): the newest one, open or done, as
+/// `{id, title, state, answered, progress: "n of m answered"}`; null when none.
+fn question_set_json(store: &Store, i: &Initiative) -> serde_json::Value {
+    let msgs = store.messages();
+    let mut sets: Vec<&crate::message::Message> = msgs
+        .values()
+        .filter(|m| m.about.task().is_some_and(|t| i.tasks.iter().any(|x| x == t)))
+        .filter(|m| m.choices.as_ref().is_some_and(|c| c.kind() == "set"))
+        .collect();
+    sets.sort_by(|a, b| a.id.cmp(&b.id));
+    sets.sort_by_key(|m| !m.is_open());
+    let Some(m) = sets.first() else { return serde_json::Value::Null };
+    let c = m.choices.as_ref().unwrap();
+    let (n, total) = c.set_progress();
+    json!({
+        "id": m.id,
+        "title": c.json()["title"].as_str().unwrap_or_default(),
+        "state": if m.is_open() { "open" } else { "done" },
+        "answered": n,
+        "of": total,
+        "progress": format!("{n} of {total} answered"),
+    })
+}
+
+/// A set filed on one of an initiative's rows has ended: each answer becomes a
+/// decision on the initiative, with its note and whether it differs from the
+/// recommendation. Returns the initiative's id when it recorded any.
+pub fn set_ended(store: &Store, m: &crate::message::Message) -> Option<String> {
+    let row = m.about.task()?;
+    let c = m.choices.as_ref().filter(|c| c.kind() == "set")?;
+    let mut i = all(store).into_iter().find(|i| i.tasks.iter().any(|t| t == row))?;
+    let j = c.json();
+    let answers = j.get("answers").and_then(|a| a.as_object()).cloned().unwrap_or_default();
+    for q in j["questions"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let header = q["header"].as_str().unwrap_or_default();
+        let Some(a) = answers.get(header) else { continue };
+        let picks: Vec<&str> = a["pick"].as_array().map(|p| p.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+        let said = match a["other"].as_str() {
+            Some(w) => format!("Other — {w}"),
+            None => picks.join(", "),
+        };
+        let mut text = format!("{header}: {said}");
+        if let Some(n) = a["note"].as_str().filter(|n| !n.trim().is_empty()) {
+            text.push_str(&format!(" · note: {}", n.trim()));
+        }
+        match q["recommended"].as_str() {
+            Some(r) if a["other"].is_null() && picks == [r] => text.push_str(&format!(" (set {}; as recommended)", m.id)),
+            Some(r) => text.push_str(&format!(" (set {}; differs from recommended: {r})", m.id)),
+            None => text.push_str(&format!(" (set {}; no recommendation)", m.id)),
+        }
+        crate::model::append_decision(&mut i.body, &text, &[]);
+    }
+    save(store, &i).ok()?;
+    store.git_commit(&format!("wsp: {} questions set {} answered", i.id, m.id));
+    Some(i.id)
+}
+
 /// The initiative as JSON with each increment's align state beside it.
 fn json_with_aligns(store: &Store, i: &Initiative) -> serde_json::Value {
     settle_replan(store, &i.id);
     let mut v = i.json();
     v["replan"] = replan_json(store, &i.id);
+    v["questions_set"] = question_set_json(store, i);
     for (k, inc) in i.increments().iter().enumerate() {
         v["increments"][k]["align"] = align_json(store, i, inc);
     }
@@ -3214,5 +3273,41 @@ mod tests {
         }
         assert_eq!(store.worklist("pb").unwrap().after, ["pa"], "later lists wait on earlier ones");
         assert_eq!(run(&store, &["approve", "init-1", "again"], &[]), 1, "approved once");
+    }
+
+    /// `wsp-800`: a set filed on a plan row is named by `show --json`, and its
+    /// answers become decisions on the initiative when it ends.
+    #[test]
+    fn a_question_set_on_the_plan_row_shows_in_json_and_its_answers_become_decisions() {
+        use crate::cmd_message::tests::{a_set, answer_args, file_set};
+        let env = util::isolated("init-set");
+        let store = crate::testkit::store("init-set");
+        let mut prod = Project::new("compound");
+        prod.kind = "product".into();
+        store.save_project(&prod).unwrap();
+        assert_eq!(run(&store, &["add", "Plan"], &[("product", "compound")]), 0);
+        crate::cmd_message::tests::task(&store, "lone-1");
+        assert_eq!(run(&store, &["link", "init-1"], &[("task", "lone-1")]), 0);
+        let show = |store: &Store| json_with_aligns(store, &find(store, "init-1").unwrap());
+        assert!(show(&store)["questions_set"].is_null());
+        std::env::set_var(crate::base::seat::SEAT_ENV, "cpd-893");
+        let f = file_set(&env, "questions.json", &a_set());
+        let ask = crate::base::args::Args::synth("ask", &["lone-1"], &[("person", ""), ("set", f.as_str())]);
+        assert_eq!(crate::cmd_message::ask(&store, &ask), 0);
+        let v = show(&store)["questions_set"].clone();
+        assert_eq!((v["title"].clone(), v["progress"].clone(), v["state"].clone()), (json!("Plan decisions"), json!("0 of 3 answered"), json!("open")), "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let a = |flags: &[(&str, &str)]| assert_eq!(crate::cmd_message::answer(&store, &answer_args(&id, flags, &[])), 0);
+        a(&[("question", "One"), ("choice", "A")]);
+        a(&[("question", "Two"), ("choice", "C"), ("note", "later")]);
+        assert_eq!(show(&store)["questions_set"]["progress"], json!("2 of 3 answered"));
+        assert!(find(&store, "init-1").unwrap().body.contains("## Decisions") == false || crate::model::decisions_of(&find(&store, "init-1").unwrap().body).is_empty(), "nothing on the initiative before the end");
+        a(&[("question", "Three"), ("choice", "C")]);
+        assert_eq!(show(&store)["questions_set"]["state"], json!("done"));
+        let ds: Vec<String> = crate::model::decisions_of(&find(&store, "init-1").unwrap().body).into_iter().map(|d| d.text).collect();
+        assert_eq!(ds.len(), 3, "{ds:?}");
+        assert!(ds[0].starts_with("One: A") && ds[0].contains("as recommended"), "{ds:?}");
+        assert!(ds[1].contains("note: later") && ds[1].contains("no recommendation"), "{ds:?}");
+        assert!(ds[2].contains("differs from recommended: B"), "{ds:?}");
     }
 }

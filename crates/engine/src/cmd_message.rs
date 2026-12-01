@@ -1901,6 +1901,11 @@ fn landed_line(landed: &Landed) -> String {
 /// message wsp sends says who sent it. The seat had already adopted the rule by
 /// hand before the transport could carry it.
 fn deliver(store: &Store, closed: &message::Closed, args: &Args) -> i32 {
+    if let Some(init) = crate::cmd_initiative::set_ended(store, &closed.question) {
+        if !args.json() {
+            println!("  answers recorded as decisions on {init}");
+        }
+    }
     let p = Paint::new();
     let pane = route(store, closed.reply.waiting.as_ref());
     let receipt = |told: bool, held: bool, why: &str| {
