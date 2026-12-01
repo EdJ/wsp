@@ -1479,11 +1479,20 @@ fn tell_seat(
     // `--anyway` (a person who has looked at the seat) keeps the files path;
     // wsp-130, the deletion row of s2-state-core-2, decides what it becomes.
     let by_order = !args.has("anyway") && crate::orders::mode() == crate::orders::Mode::Store;
-    // A send-back an order carries is owed until the order is typed (`wsp-1059`).
-    let note_ordered = |order: &str| {
-        if let Some((row, through)) = &send_back {
-            crate::repair::note_ordered_send_back(store, &seat, row, crate::cmd_agent::undressed(&said), *through, order);
-        }
+    // The row the seat holds, for what is held or queued to be offered on from.
+    let row_held = || {
+        store
+            .bindings()
+            .get(&seat)
+            .and_then(|b| b.get("task_id").and_then(Value::as_str).map(str::to_string))
+            .filter(|t| !t.is_empty())
+            .or_else(|| store.find_task(needle).filter(|_| !addressed).map(|t| t.id))
+    };
+    // A send-back an order carries is owed until the order is typed
+    // (`wsp-1059`); any other tell is said back if nothing types it (`wsp-1121`).
+    let note_ordered = |order: &str| match &send_back {
+        Some((row, through)) => crate::repair::note_ordered_send_back(store, &seat, row, crate::cmd_agent::undressed(&said), *through, order),
+        None => crate::wake::note_ordered_tell(store, &seat, order, &said, row_held().as_deref()),
     };
     if by_order && queues_for_idle(row.state) {
         if let Some(code) = queue_as_order(store, args, p, from, re, text, needle, &said, &seat, &what, row.state, &note_ordered) {
@@ -1511,12 +1520,7 @@ fn tell_seat(
             }
             return 0;
         }
-        let row_id = store
-            .bindings()
-            .get(&seat)
-            .and_then(|b| b.get("task_id").and_then(Value::as_str).map(str::to_string))
-            .filter(|t| !t.is_empty())
-            .or_else(|| store.find_task(needle).filter(|_| !addressed).map(|t| t.id));
+        let row_id = row_held();
         note_held();
         let n = crate::wake::hold_tell_for(store, &seat, &said, row_id.as_deref());
         store.log_event(
