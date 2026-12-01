@@ -24,9 +24,10 @@
 //! **And the wait is bounded.** The clone is made under a hidden name outside
 //! the tree and renamed in only when it finishes inside [`LIMIT`]; past that the
 //! tree starts cold, the line says so, and the half-made copy is removed once
-//! this process has gone. Under `WSP_JOBS=manager` that removal is a detached
-//! job on the manager of the host that holds the copy ([`removal_job`]), not a
-//! shell of wsp's own.
+//! this process has gone. That removal is a detached job ([`removal_job`]), not
+//! a shell of wsp's own: on the manager of the host that holds the copy under
+//! `WSP_JOBS=manager`, else on the runner in this process
+//! ([`removal_place`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -271,26 +272,45 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(15 * 60);
 const REMOVAL_HEARD: Duration = Duration::from_secs(10);
 
 /// Remove `path` after this process has exited, which is when the clone still
-/// running in it has stopped: a detached job on the host the jobs go to (the
-/// manager's, or `wsp-host`'s runner in this process under `WSP_JOBS=inproc`
-/// and where there is no manager), placed where the clone is. Where that job
-/// cannot be placed or sent nothing removes it. Best effort: a leftover is
+/// running in it has stopped: a detached job placed where the clone is
+/// ([`removal_place`]). Where that job cannot be placed or sent, or a recorded
+/// manager does not answer, nothing removes it. Best effort: a leftover is
 /// only disk.
 fn remove_when_gone(path: &Path) -> Tidy {
     let state = std::env::var_os("WSP_STATE").map(PathBuf::from).unwrap_or_else(crate::store::Store::default_state);
-    if let Ok(host) = crate::throttle::jobs_host(&state) {
-        if let Ok((fifo, hold)) = removal_job(host, path) {
+    if let Ok(manager) = crate::throttle::manager_jobs(&state) {
+        if let Ok((fifo, hold)) = removal_job(manager, crate::throttle::inproc_anywhere(&state), path) {
             return Tidy::Job { fifo, hold };
         }
     }
     Tidy::Left
 }
 
-/// The removal of the given-up clone at `path` as a **detached job** on
-/// `host`'s manager, which outlives this process: placed in the clone's
-/// staging directory relative to the host's tree root, it waits on a FIFO
-/// beside the clone that this process holds open (the returned file) and
-/// removes the clone and the FIFO once it reads the end of it, which comes
+/// Which host removes a clone staged in `dir`, and `dir` as that host is
+/// given it. The `manager`'s, relative to its tree root, where there is one
+/// and `dir` is under that root. Else `anywhere`, the runner in this process,
+/// whose root is `/`: with no manager (`WSP_JOBS=inproc`, or none recorded),
+/// and for a `dir` outside the tree root, which never crosses to the manager
+/// (wsp-361, wsp-861).
+fn removal_place(
+    manager: Option<&'static dyn crate::host::Host>,
+    anywhere: &'static dyn crate::host::Host,
+    dir: &Path,
+) -> Result<(&'static dyn crate::host::Host, crate::host::HostDir), String> {
+    let on = crate::util::hostname();
+    match manager.filter(|_| !crate::job_place::outside_tree_root(dir)) {
+        Some(manager) => Ok((manager, crate::job_place::dir_on(&on, dir, "the warm clone's staging directory")?)),
+        None => crate::job_place::dir_under(&crate::host::HostId(on), dir, Path::new("/"))
+            .map(|at| (anywhere, at))
+            .ok_or_else(|| format!("{} is no directory to run in", crate::util::contract(dir))),
+    }
+}
+
+/// The removal of the given-up clone at `path` as a **detached job**, which
+/// outlives this process: placed in the clone's staging directory on the host
+/// [`removal_place`] picks, it waits on a FIFO beside the clone that this
+/// process holds open (the returned file) and removes the clone and the FIFO
+/// once it reads the end of it, which comes
 /// when every holder has closed it: when this process has gone, or when
 /// [`Tidy::now`] lets it go. No pid is probed by wsp or by the job.
 ///
@@ -298,11 +318,15 @@ fn remove_when_gone(path: &Path) -> Tidy {
 /// [`REMOVAL_HEARD`] passes with no answer (a job slow to start is still the
 /// removal, and dropping the hold would let it remove a clone still in
 /// flight); an error where it could not be placed, was refused or ended.
-fn removal_job(host: &'static dyn crate::host::Host, path: &Path) -> Result<(PathBuf, std::fs::File), String> {
+fn removal_job(
+    manager: Option<&'static dyn crate::host::Host>,
+    anywhere: &'static dyn crate::host::Host,
+    path: &Path,
+) -> Result<(PathBuf, std::fs::File), String> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else {
         return Err(format!("{} has no directory to stand in", path.display()));
     };
-    let at = crate::job_place::dir_on(&crate::util::hostname(), parent, "the warm clone's staging directory")?;
+    let (host, at) = removal_place(manager, anywhere, parent)?;
     let held = format!("{name}.held");
     let fifo = parent.join(&held);
     let _ = std::fs::remove_file(&fifo);
@@ -459,6 +483,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// An in-process runner for a test, its files under `exec` and its tree
+    /// root `root`.
+    fn runner(exec: &Path, root: &Path) -> &'static crate::host::InProcess {
+        Box::leak(Box::new(crate::host::InProcess::new().with_jobs(exec, root)))
+    }
+
+    fn until(what: &str, ok: &dyn Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !ok() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Under `manager` a given-up clone's removal is a detached job at the
     /// staging directory on the host that holds it: it outlives the
     /// connection that sent it, waits while its caller lives, and removes the
@@ -469,14 +507,8 @@ mod tests {
         use crate::host::{Host, JobAt, JobClass, JobState};
         let d = scratch("job").canonicalize().unwrap();
         crate::job_place::set_tree_root(Some(d.clone()));
-        let host: &'static crate::host::InProcess = Box::leak(Box::new(crate::host::InProcess::new().with_jobs(&d.join("jobs"), &d)));
-        let until = |what: &str, ok: &dyn Fn() -> bool| {
-            let end = Instant::now() + Duration::from_secs(15);
-            while !ok() {
-                assert!(Instant::now() < end, "{what}");
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
+        let host = runner(&d.join("jobs"), &d);
+        let anywhere = runner(&d.join("inproc"), Path::new("/"));
         let tmp = d.join("stage/.c-target.cloning-1");
         write(&tmp.join("debug/x"), "half");
 
@@ -486,7 +518,7 @@ mod tests {
         assert_eq!((run.at, run.class, at.path.as_str(), at.host.0.clone()), (JobAt::Dir(at.clone()), JobClass::Build, "stage", crate::util::hostname()));
         assert!(!run.argv.join(" ").contains(&*d.to_string_lossy()), "no path on wsp's machine: {:?}", run.argv);
 
-        let (fifo, hold) = removal_job(host, &tmp).unwrap();
+        let (fifo, hold) = removal_job(Some(host), anywhere, &tmp).unwrap();
         let rows = host.jobs().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!((rows[0].key.row.0.as_str(), rows[0].state), ("warm", JobState::Running));
@@ -498,11 +530,43 @@ mod tests {
 
         let tmp = d.join("stage/.c-node_modules.cloning-1");
         write(&tmp.join("a"), "half");
-        let (fifo, hold) = removal_job(host, &tmp).unwrap();
+        let (fifo, hold) = removal_job(Some(host), anywhere, &tmp).unwrap();
         Tidy::Job { fifo: fifo.clone(), hold }.now(&tmp);
         assert!(!tmp.exists() && !fifo.exists(), "ended while its caller lives: removed here");
         until("the job was let go", &|| host.jobs().unwrap().iter().all(|r| r.state == JobState::Ended));
-        assert!(removal_job(host, Path::new("/x")).is_err(), "a clone outside the tree root is no job's");
+        assert!(anywhere.jobs().unwrap().is_empty(), "under the tree root it is all the manager's");
+        crate::job_place::set_tree_root(None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// With no manager the runner in this process removes the clone, and so it
+    /// does under `manager` for a clone outside the tree root: its root is
+    /// `/`, so the job is not placed by a path relative to the tree root.
+    #[test]
+    fn a_clone_the_manager_does_not_take_is_removed_by_the_runner_in_this_process() {
+        use crate::host::{Host, JobState};
+        let d = scratch("here").canonicalize().unwrap();
+        let root = d.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::job_place::set_tree_root(Some(root.clone()));
+        let manager = runner(&d.join("jobs"), &root);
+        let anywhere = runner(&d.join("inproc"), Path::new("/"));
+        for (case, manager_there, stage) in [
+            ("no manager, under the tree root", None, root.join("stage")),
+            ("no manager, outside it", None, d.join("away")),
+            ("a manager, outside its tree root", Some(manager as &'static dyn Host), d.join("away")),
+        ] {
+            let tmp = stage.join(".c-target.cloning-1");
+            write(&tmp.join("debug/x"), "half");
+            let (fifo, hold) = removal_job(manager_there, anywhere, &tmp).unwrap_or_else(|e| panic!("{case}: {e}"));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(tmp.exists() && fifo.exists(), "{case}: nothing is removed while its caller lives");
+            drop(hold);
+            until(case, &|| !tmp.exists() && !fifo.exists());
+            until(case, &|| anywhere.jobs().unwrap().iter().all(|r| r.state == JobState::Ended));
+        }
+        assert_eq!(anywhere.jobs().unwrap().len(), 3);
+        assert!(manager.jobs().unwrap().is_empty(), "nothing outside its root crosses to the manager");
         crate::job_place::set_tree_root(None);
         let _ = std::fs::remove_dir_all(&d);
     }
