@@ -6675,6 +6675,55 @@ mod hub_record_tests {
         assert!(crate::attention::needs_you(&store).is_empty());
     }
 
+    /// wsp-1034: the daemon's attention pass says each message queued for the
+    /// person once, on the event log and to the hook, and lowers it when read.
+    #[test]
+    fn a_message_queued_for_the_person_raises_attention_once_and_is_lowered_when_read() {
+        use crate::attention::{tick, Pass};
+        use crate::watch_levels::{Routing, Signal, Source};
+        struct Nothing;
+        impl Source for Nothing {
+            fn sample(&mut self) -> Vec<Signal> {
+                Vec::new()
+            }
+            fn routing(&self) -> Routing {
+                Routing::Machine
+            }
+        }
+        let (env, store) = crate::testkit::isolated_store("hub-attention");
+        store.ensure_dirs().unwrap();
+        let landed = env.path("landed");
+        let hook = env.home().join("hooks/on-attention-raised");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        wsp_testkit::script(&hook, &format!("#!/bin/sh\ncat >> {}\necho >> {0}\n", landed.display()));
+        let raised = || store.events_of("attention-raised");
+        let mut pass = Pass::new();
+        tick(&store, &mut pass, &mut Nothing, 0);
+
+        let told = Incoming { id: "h-t".into(), kind: AskKind::Tell, ..to_ed("h-t", Leg::Queued, None) };
+        for m in [to_ed("h-q", Leg::Queued, Some("this is Ed's to decide")), told, to_ed("h-d", Leg::Delivered, None)] {
+            assert!(note_listed(&store, HubBox::Received, &m).unwrap());
+        }
+        tick(&store, &mut pass, &mut Nothing, 60);
+        tick(&store, &mut pass, &mut Nothing, 120);
+
+        let up = raised();
+        let said: Vec<(&str, &str, &str)> =
+            up.iter().map(|v| (v["id"].as_str().unwrap(), v["signal"].as_str().unwrap(), v["for"].as_str().unwrap())).collect();
+        assert_eq!(said, vec![("h-t", "flag", "ed"), ("h-q", "unanswered", "ed")], "each queued one, once: {up:?}");
+        assert_eq!(up[1]["text"], "for ed · Jesper (person:jesper) asks you something · `wsp ask h-q` reads it");
+        assert_eq!(up[1]["to"], crate::watch_levels::EVERYONE, "no seat is woken for it");
+        let hooked = std::fs::read_to_string(&landed).expect("the hook ran");
+        assert_eq!(hooked.lines().filter(|l| !l.is_empty()).count(), 2, "{hooked}");
+        assert!(!hooked.contains("lunch on friday") && !hooked.contains("Ed's to decide"), "none of the message's words: {hooked}");
+
+        note_listed(&store, HubBox::Received, &to_ed("h-q", Leg::Shown, None)).unwrap();
+        tick(&store, &mut pass, &mut Nothing, 180);
+        let down = store.events_of("attention-cleared");
+        assert_eq!(down.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["h-q"], "read is lowered: {down:?}");
+        assert_eq!(raised().len(), 2, "and nothing is said again");
+    }
+
     /// wsp-880: the one answer to "is this the person reading": no seat, no agent.
     #[test]
     fn only_a_command_in_no_seat_and_run_by_no_agent_is_the_person_reading() {

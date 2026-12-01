@@ -2942,6 +2942,14 @@ with nobody behind it is `note`. `to` is the seat this line is for, or
 `everyone`. On an `unanswered` level `.data.id` is the question's message id, so
 a hook can print what to type: `wsp answer <id> "…"`.
 
+A message your agent queued for you (`wsp ask queue`, or its guard) is a level
+too, so you learn of it away from the panel: `unanswered` for an ask, `flag`
+for a tell, with `.data.for` naming you and `.data.id` the hub's id. It is said
+once, and cleared when you read or answer it or its sender withdraws it. The line
+names the sender and `wsp ask <id>`, never the message's words. The sample hook
+notifies for anything carrying `for`; an already installed copy needs that case
+added.
+
 There is a third kind and it is neither of those. `attention-moved` is a level
 that **did not go anywhere** — a seat was taken or stood down, or a worklist
 finished under it, and somebody else answers for it now. `to` is the seat that

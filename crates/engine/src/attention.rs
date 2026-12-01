@@ -294,6 +294,7 @@ pub fn tick(store: &Store, pass: &mut Pass, source: &mut dyn Source, at: i64) ->
     let mut now = source.sample();
     let unready = unready(store);
     now.extend(unready.iter().cloned());
+    now.extend(handed(store));
     let (mut ledger, known) = load(store).unwrap_or_default();
     // **A seat that is gone says nothing** (`wsp-649`). Read neither as a level
     // nor held across a tick that could not see: see [`orphaned`].
@@ -380,10 +381,14 @@ fn deliver(store: &Store, emits: &[Emit]) {
 }
 
 /// The user a level's record is `for: person:<user>` — a question escalated past
-/// that user's primary (`wsp-418`) — if it is one.
+/// that user's primary (`wsp-418`), or a hub message their agent queued for
+/// them ([`handed`]) — if it is one.
 fn for_user(store: &Store, signal: &Signal) -> Option<String> {
-    let m = store.message(signal.record.as_deref()?)?;
-    m.for_person.then_some(m.person).flatten()
+    let record = signal.record.as_deref()?;
+    match store.message(record) {
+        Some(m) => m.for_person.then_some(m.person).flatten(),
+        None => crate::cmd_message::agent_user(&crate::cmd_message::received(store, record)?),
+    }
 }
 
 /// One edge, as `wsp-095` Part 4's envelope plus the two things an envelope has
@@ -738,6 +743,33 @@ fn flag_unready(store: &Store, ledger: &Ledger, unready: &[Signal]) {
 }
 
 // ── Needs you: a message handed to the person (wsp-880) ─────────────────────
+
+/// A level for each message queued for the person and not yet read, so a person
+/// away from the panel learns of it (`wsp-1034`): [`Kind::Unanswered`] for an
+/// ask, [`Kind::Flag`] for anything that takes no answer. Up while the leg is
+/// `queued`, so it is said once and lowered when the message is read, answered
+/// or withdrawn. Addressed to [`crate::watch_levels::EVERYONE`], the hook's
+/// audience: no seat is woken for what is the person's.
+///
+/// The line names the sender and the verb that reads it, and none of the
+/// message's own words: they are another person's, and a hook is a shell script
+/// that may put its line on a lock screen.
+fn handed(store: &Store) -> Vec<Signal> {
+    use crate::cmd_message::{hub_box, is_muted, record_sender, waits_on_reading, HubBox, HubFacts};
+    use wsp_store_contract::AskKind;
+    hub_box(store, HubBox::Received)
+        .iter()
+        .filter(|(_, rec)| waits_on_reading(rec) && !is_muted(rec))
+        .map(|(id, rec)| {
+            let (kind, says) = match HubFacts::of(rec).kind {
+                AskKind::Ask => (Kind::Unanswered, "asks you something"),
+                _ => (Kind::Flag, "sent you a message"),
+            };
+            let sender = crate::sender::line(&record_sender(rec));
+            Signal::new(kind, id, &format!("{sender} {says} · `wsp ask {id}` reads it")).of(id)
+        })
+        .collect()
+}
 
 /// What the agent seat queued for its person (`wsp ask queue`), as Needs you
 /// on the person's own wsp lists it: each message received here to

@@ -33,6 +33,12 @@
 # id. It is what turns this from a script that says somebody is waiting into one
 # that says what to type: `wsp answer <id> "…"`.
 #
+# `"for":"<user>"` marks a level that is that person's own: a question escalated
+# past their primary, or a message their agent queued for them (`"signal"` is
+# `unanswered` for an ask and `flag` for a tell, `"id"` and `"about"` the hub's
+# id). The line names the sender and the verb, never the message's own words:
+# `wsp ask <id>`, run by you outside a seat, reads it and marks it shown.
+#
 # THE THIRD KIND, AND WHY IT IS NOT THIS ONE. `~/wsp/hooks/on-attention-moved`
 # is a level that did not go anywhere — somebody else answers for it now,
 # because a seat was taken or stood down or a worklist finished under it. It
@@ -52,7 +58,8 @@
 # Filtering is yours and belongs here rather than in wsp: the pass emits every
 # fact it can stand behind, and this file decides which of them is worth your
 # attention. The default below is the narrowest useful one — make a noise for
-# the two kinds somebody has to act on now, and log the rest.
+# the two kinds somebody has to act on now and for what is yours by name, and
+# log the rest.
 
 set -eu
 event=$(cat)
@@ -62,6 +69,7 @@ event=$(cat)
 # free text that could match by accident.
 case $event in
   *'"kind":"stop"'*|*'"kind":"direction"'*) loud=yes ;;
+  *'"for":"'*)                              loud=yes ;;
   *)                                        loud=no  ;;
 esac
 
