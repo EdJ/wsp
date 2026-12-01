@@ -183,7 +183,7 @@ for anything no verb announces (`crates/engine/src/cycle.rs`, `crates/engine/src
 
 | when | wsp | the agent |
 |---|---|---|
-| the list starts, or a barrier passes | spawns the group's members, each on its own `agent` line or the group's | a member works and ends with `wsp review`, which marks it ready at its tree's commit and does not land |
+| the list starts, or a barrier passes | spawns the group's members, each on its own `agent` line or the group's | a member works and ends with `wsp submit`, which marks it ready at its tree's commit and does not land |
 | a member is at `review` and ready (or landed) | rebases a ready member onto the trunk in its own tree, runs its checks there, then starts a read-only verifier in that tree | the verifier ends with `wsp verified <m> --holds`, which lands the row, or `--blocks` |
 | a verdict blocks | puts the member back at `doing`, with the verdict as what is owed, and tells the governor | the member's agent carries on |
 | every member landed and holding | opens a check on the group (no row) and spawns `wsp spawn <list> --agent --check N` to read it | the check ends with `go`, `hold` or `followup` |
