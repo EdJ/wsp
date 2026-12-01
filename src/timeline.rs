@@ -1356,8 +1356,17 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             out.push(Phase::gap(format!("last verdict → barrier {at} started{others}"), from, b, wait_name(i, from, b, &who)).shared());
             // A hold inside it is the hold here too, with no run line to
             // read (`wsp-852`: cr-linux-panes' group 1).
+            // With no run line, a check seat's spawn line says the stretch
+            // was the seat's; without one it is read as the run (`wsp-924`).
+            // The spawn, where there is one, is `b`: the wait before it is
+            // the gap above.
             if let Some(p) = pass.filter(|p| *p >= b) {
-                out.extend(check_seat(i, format!("barrier {at} runs → passed"), b, p, &list, *at));
+                let spawn = format!("spawn {list} --agent --check {at}");
+                let what = match i.first_line(from.saturating_sub(1), |l| l.starts_with(&spawn)) {
+                    Some(s) if s <= p => "check seat",
+                    _ => "runs",
+                };
+                out.extend(check_seat(i, format!("barrier {at} {what} → passed"), b, p, &list, *at));
             }
         }
     }
@@ -4139,8 +4148,25 @@ mod tests {
         let g = wall_of(&build(&i), pass);
         let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.contains(HELD_FOR_STEP)).map(|(_, s)| s).sum();
         assert_eq!(waited, pass - held, "the 26 min: {g:?}");
-        assert_eq!(g.seconds("barrier_run"), held - at(8, 56, 54), "{g:?}");
+        assert_eq!(g.seconds("check_seat"), held - at(8, 56, 54), "the seat, from its spawn to its hold (`wsp-924`): {g:?}");
+        assert_eq!(g.seconds("barrier_run"), 0, "no run was made: {g:?}");
         assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+    }
+
+    /// `wsp-924`: with no run line, a check seat's spawn makes the stretch the
+    /// check seat's; with no spawn line it is read as the run.
+    #[test]
+    fn with_no_run_line_the_stretch_is_the_check_seats_only_where_one_was_spawned() {
+        let mut i = row();
+        i.group = Some(("l".into(), 1, vec!["r-1".into()]));
+        i.cycle.push((400, "l group 1: started l · barrier 1".into()));
+        i.cycle.push((900, "tell l: Barrier 1 of l passed".into()));
+        let g = wall_of(&build(&i), 900);
+        assert_eq!((g.seconds("barrier_run"), g.seconds("check_seat")), (900 - 380, 0), "{g:?}");
+
+        i.cycle.insert(0, (390, "spawn l --agent --check 1 --kind claude".into()));
+        let g = wall_of(&build(&i), 900);
+        assert_eq!((g.seconds("barrier_run"), g.seconds("check_seat")), (390 - 380, 900 - 390), "only the hand-off to the spawn: {g:?}");
     }
 
     #[test]
