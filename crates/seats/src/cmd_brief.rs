@@ -576,6 +576,9 @@ pub struct Brief {
     /// The leg block, when this seat is a running leg's (`docs/legs.md`): which
     /// leg, the table, its order and the batons it was handed.
     pub leg: Option<Vec<String>>,
+    /// This seat does part of its row and does not submit it: a leg short of
+    /// the last, or a piece.
+    pub part: bool,
     /// That leg's order names a packet of its own (`packet: FILE`): the packet
     /// is its brief, so the row's overview is not printed again (`wsp-357`).
     pub leg_packet: bool,
@@ -908,6 +911,10 @@ pub fn compose(b: &Briefing) -> Brief {
         yours,
         verifying,
         leg: b.pane.as_deref().and_then(|pane| crate::leg_seat::brief_lines(tasks, pane).or_else(|| crate::piece_seat::brief_lines(tasks, pane))),
+        part: b.pane.as_deref().is_some_and(|pane| match crate::leg_seat::runs_last(tasks, pane) {
+            Some(last) => !last,
+            None => crate::piece_seat::brief_lines(tasks, pane).is_some(),
+        }),
         leg_packet: b.pane.as_deref().is_some_and(|pane| crate::leg_seat::has_packet(tasks, pane)),
         checking: b.checking.clone().filter(|_| mine.is_none()),
         handbook,
@@ -1359,7 +1366,7 @@ fn brief_lines(r: &Brief, p: &Paint, depth: Depth) -> Vec<String> {
     if r.own_tree.is_some() {
         row(
             "tree",
-            p.dim(flow.tree()).to_string(),
+            p.dim(if r.part { flow.part_tree() } else { flow.tree() }).to_string(),
         );
         // Where build dirs and copies outside the tree go (`wsp-373`): wsp
         // removes it when the row closes; anything under `~/.cache` it does not
@@ -2853,6 +2860,39 @@ mod tests {
             !brief_lines(&r, &plain(), Depth::Normal).join("\n").contains("wsp land"),
             "every brief in the shared tree pays for a line about a tree it is not in"
         );
+    }
+
+    /// `wsp-1023`: on a by-merge row run as legs, only the leg that submits the
+    /// row is told to push its branch and open the PR.
+    #[test]
+    fn only_the_last_leg_of_a_by_merge_row_is_told_to_open_the_pr() {
+        use crate::legs::{Leg, State};
+        for (running, last) in [(0, false), (1, true)] {
+            let mut b = briefing();
+            b.cwd = Some("/home/ed/claude/wsp/.worktrees/t-001".into());
+            b.by_merge = true;
+            b.pane = Some("w1:p1".into());
+            let mut ls = vec![Leg::pending("build", "build it"), Leg::pending("finish", "finish it")];
+            ls[running].state = State::Running;
+            ls[running].pane = b.pane.clone();
+            crate::legs::write(&mut b.world.tasks[0], &ls);
+            let text = brief_lines(&compose(&b), &plain(), Depth::Normal).join("\n");
+            let tree = text.lines().find(|l| l.starts_with("tree")).expect("a tree line");
+            assert!(tree.contains("lands when its PR is merged"), "{tree}");
+            assert_eq!(tree.contains("push your branch and open the PR"), last, "{tree}");
+            assert_eq!(tree.contains(crate::cmd_checkout::BY_MERGE_PART_TREE), !last, "{tree}");
+        }
+        // A piece never submits its row, so it is told the same.
+        let mut b = briefing();
+        b.by_merge = true;
+        b.pane = Some("w1:p1".into());
+        let mut piece = crate::pieces::Piece::pending(1, "types", 1);
+        piece.state = crate::pieces::State::Running;
+        piece.pane = b.pane.clone();
+        let mut record = crate::pieces::record(&b.world.tasks[0]);
+        record.pieces = vec![piece];
+        crate::pieces::write(&mut b.world.tasks[0], &record);
+        assert!(compose(&b).part);
     }
 
     /// An agent holding a row is told how a decision reaches the person, in the

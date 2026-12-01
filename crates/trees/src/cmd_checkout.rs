@@ -216,6 +216,10 @@ pub const BY_MERGE_FLOW: &str = "This row lands when its PR is merged: before yo
 pub const BY_MERGE_ORDER: &str = "This row lands when its PR is merged: before you submit, push your branch \
      and open its PR; after a send-back, push again before you submit again. Never merge it yourself.";
 
+/// The `tree` row of a by-merge row's leg short of the last, or of its piece
+/// (`wsp-1023`): that seat does not submit the row, so it opens no PR.
+pub const BY_MERGE_PART_TREE: &str = "your own, and it is the whole project — commit freely; the row lands when its PR is merged, and the seat that submits the row pushes the branch and opens it, not you, and `git show master:<path>` reads the trunk";
+
 /// Which way a row ends, the one fact every text about ending reads (`wsp-379`).
 ///
 /// A member of a group wsp runs a verifier for (`Placing::run`) ends with
@@ -267,6 +271,15 @@ impl Flow {
             Flow::Verified => "your own, and it is the whole project — commit freely; `wsp submit` marks it ready and a verifier lands it, and `git show master:<path>` reads the trunk",
             Flow::Own => "your own, and it is the whole project — commit freely; `wsp land` puts it on the trunk, and `git show master:<path>` reads it",
             Flow::ByMerge => "your own, and it is the whole project — commit freely; the row lands when its PR is merged, so push your branch and open the PR, and `git show master:<path>` reads the trunk",
+        }
+    }
+
+    /// [`Flow::tree`] for a seat that does only part of its row: a leg short of
+    /// the last, or a piece.
+    pub fn part_tree(self) -> &'static str {
+        match self {
+            Flow::ByMerge => BY_MERGE_PART_TREE,
+            _ => self.tree(),
         }
     }
 

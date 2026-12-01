@@ -532,6 +532,16 @@ pub fn has_packet(tasks: &[Task], pane: &str) -> bool {
     })
 }
 
+/// Whether the leg `pane` runs is the last, which is the one that submits its
+/// row. `None` when `pane` runs no leg.
+pub fn runs_last(tasks: &[Task], pane: &str) -> Option<bool> {
+    tasks.iter().find_map(|t| {
+        let ls = legs::legs(t);
+        let name = legs::actor_of(&ls, Some(pane))?;
+        Some(legs::lasts(&ls).first() == Some(&name))
+    })
+}
+
 pub fn brief_lines(tasks: &[Task], pane: &str) -> Option<Vec<String>> {
     let (t, all, name) = tasks.iter().find_map(|t| {
         let ls = legs::legs(t);
