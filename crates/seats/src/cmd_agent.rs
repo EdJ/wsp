@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::cmd_govern;
-use crate::cmd_task::{self, HELD_IN_SPOOL, SEND_BACK_THROUGH};
+use crate::cmd_task::{self, HELD_IN_SPOOL, OWN_SENTENCE, SEND_BACK_THROUGH};
 use crate::message::{self, About, Ask, Hand, Kind, Message, Party, Shape, Waiting};
 use crate::model::{Status, Task};
 use crate::place::{Delivery, Place, Refusal, State};
@@ -1233,7 +1233,11 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
             false => None,
         },
     };
-    let from = crate::cmd_message::sender(store);
+    let sender = crate::cmd_message::sender(store);
+    let (from, reply_to) = match std::env::var_os(OWN_SENTENCE) {
+        Some(_) => signed_by_wsp(store, &needle, sender),
+        None => (sender.clone(), Some(sender)),
+    };
     // A reply to the person is an item on their list, not keystrokes in a pane.
     if needle.trim() == "person" {
         return tell_the_person(store, args, &text, re.as_deref());
@@ -1273,7 +1277,32 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
             }
         },
     };
-    tell_seat(store, args, &p, &from, re.as_deref(), &text, &needle, addressed.is_some(), None, seat, what)
+    tell_seat(store, args, &p, &from, reply_to.as_deref(), re.as_deref(), &text, &needle, addressed.is_some(), None, seat, what)
+}
+
+/// Who a sentence of wsp's own ([`OWN_SENTENCE`]) is signed by, and the address
+/// its reply footer names (`wsp-1107`).
+///
+/// A governor or the primary who ran the verb signs it: that post answers. Anybody
+/// else is not who a reply should reach — a send-back run by a check has no pane
+/// and read as the logged-in person, who may hold no seat, and a verifier's seat
+/// closes with its verdict. So wsp signs, and the footer names the seat that
+/// answers for the row ([`crate::cmd_govern::answering_seat`]), where one is
+/// sitting; with none there is no footer.
+fn signed_by_wsp(store: &Store, row: &str, sender: String) -> (String, Option<String>) {
+    let post = matches!(crate::address::parse(&sender), Some(crate::address::Address::Primary | crate::address::Address::Governor(_)));
+    if post {
+        return (sender.clone(), Some(sender));
+    }
+    let reply_to = store.find_task(row).and_then(|t| crate::cmd_govern::answering_seat(store, &t)).and_then(|seat| {
+        let to = match seat.scope.as_str() {
+            s if s == crate::governors::PRIMARY || s.starts_with("primary:") => s.to_string(),
+            s => format!("governor:{s}"),
+        };
+        let answers = crate::address::parse(&to).is_some_and(|a| addressed_seat(store, &a).is_ok());
+        answers.then_some(to)
+    });
+    ("wsp".into(), reply_to)
 }
 
 /// `wsp tell list:<name> "…"` — the sentence to every live seat on the list,
@@ -1300,7 +1329,7 @@ fn tell_list(store: &Store, args: &Args, from: &str, re: Option<&str>, text: &st
     // fan-out: the list, the sentence and the moment it went.
     let fan = format!("{}@{}", message_id(needle, text), util::epoch_secs());
     for n in &seats {
-        match tell_seat(store, args, &p, from, re, text, needle, true, Some((fan.as_str(), seats.len())), n.pane.clone(), n.what.clone()) {
+        match tell_seat(store, args, &p, from, Some(from), re, text, needle, true, Some((fan.as_str(), seats.len())), n.pane.clone(), n.what.clone()) {
             0 => told += 1,
             _ => failed += 1,
         }
@@ -1331,6 +1360,7 @@ fn tell_seat(
     args: &Args,
     p: &Paint,
     from: &str,
+    reply_to: Option<&str>,
     re: Option<&str>,
     text: &str,
     needle: &str,
@@ -1355,7 +1385,7 @@ fn tell_seat(
     // waiting; see `place_compound::Compound::insist`.
     // Under `WSP_HOST=manager` the host is the manager's; one that is silent
     // holds the tell, for a seat this machine's records say exists.
-    let said = dressed(from, &message_id(&seat, text), text, !args.has("no-reply"));
+    let said = dressed_to(from, reply_to.filter(|_| !args.has("no-reply")), &message_id(&seat, text), text);
     // A send-back wsp is typing: a copy held of it carries how far it reaches.
     let send_back = std::env::var(SEND_BACK_THROUGH).ok().and_then(|n| n.parse::<usize>().ok()).and_then(|through| {
         let row = store.find_task(needle)?.id;
@@ -1628,7 +1658,9 @@ fn queue_as_order(
         }
         return Some(0);
     }
-    let id = match crate::orders::send(store, &wsp_store_contract::SeatId(seat.into()), said, &crate::orders::principal(from), false) {
+    // The order's principal is who ran the tell, whatever the sentence is signed.
+    let by = crate::orders::principal(&crate::cmd_message::sender(store));
+    let id = match crate::orders::send(store, &wsp_store_contract::SeatId(seat.into()), said, &by, false) {
         Ok(id) => id,
         Err(e) => {
             crate::store::log_line(store, &format!("told {what}: not sent as an order ({e}); held the files way"));
@@ -1666,10 +1698,16 @@ fn queue_as_order(
 /// one [`message_id`] makes of the sentence as typed, so the footer, the
 /// `agent-told` event and `--re` all name the same thing.
 pub fn dressed(from: &str, id: &str, text: &str, reply: bool) -> String {
+    dressed_to(from, reply.then_some(from), id, text)
+}
+
+/// [`dressed`] with the address the footer names said apart from who speaks:
+/// `None` leaves the footer off.
+fn dressed_to(from: &str, reply_to: Option<&str>, id: &str, text: &str) -> String {
     let opened = format!("{from} says: {}", text.trim_end());
-    match reply {
-        true => format!("{opened} [from {from} · reply: wsp tell {from} --re {id} -]"),
-        false => opened,
+    match reply_to {
+        Some(to) => format!("{opened} [from {from} · reply: wsp tell {to} --re {id} -]"),
+        None => opened,
     }
 }
 
@@ -7300,6 +7338,24 @@ mod tests {
         assert!(!dressed("primary", "m-1", "go on\n", true).contains('\n'));
     }
 
+    /// `wsp-1107`: wsp's own sentence run by a person logged in, with no seat,
+    /// is signed by wsp and offers a reply only to a seat that answers; a
+    /// governor that ran the verb keeps its own address.
+    #[test]
+    fn wsps_own_sentence_is_never_signed_by_the_person() {
+        let (_env, store) = scratch("own-sentence");
+        for sender in ["person:jesper", "person", "cpd-7", "seat:m-1"] {
+            assert_eq!(signed_by_wsp(&store, "m-1", sender.into()), ("wsp".into(), None), "{sender}");
+        }
+        for post in ["governor:pieces", "primary"] {
+            assert_eq!(signed_by_wsp(&store, "m-1", post.into()), (post.into(), Some(post.into())));
+        }
+        assert_eq!(dressed_to("wsp", None, "m-1", "back"), "wsp says: back");
+        let said = dressed_to("wsp", Some("governor:pieces"), "m-1", "back");
+        assert_eq!(said, "wsp says: back [from wsp · reply: wsp tell governor:pieces --re m-1 -]");
+        assert_eq!(undressed(&said), "back");
+    }
+
     /// The sender is right from a governor's seat, from the primary, from a
     /// seat on a row, and from a shell.
     #[test]
@@ -9841,7 +9897,7 @@ mod tests {
         std::env::set_var("WSP_HOST", "manager");
         let args = Args::synth("tell", &["cpd-held", "carry on"], &[]);
         let code = tell_seat(
-            &store, &args, &Paint::new(), "me", None, "carry on", "cpd-held", true, None, "cpd-held".into(), "pane cpd-held".into(),
+            &store, &args, &Paint::new(), "me", Some("me"), None, "carry on", "cpd-held", true, None, "cpd-held".into(), "pane cpd-held".into(),
         );
         let (flushed, held) = (crate::wake::flush_held_tells_now(&store), crate::wake::held_tells(&store, "cpd-held"));
         std::env::remove_var("WSP_HOST");

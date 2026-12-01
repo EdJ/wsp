@@ -2010,6 +2010,11 @@ pub const HELD_IN_SPOOL: &str = "spool";
 /// send-backs its sentence reaches, kept with a copy it holds (`wsp-1056`).
 pub const SEND_BACK_THROUGH: &str = "WSP_SEND_BACK_THROUGH";
 
+/// Set on the `wsp tell` that types a sentence of wsp's own to a member (a
+/// send-back, a notice): it is not signed by whoever's environment ran the verb,
+/// and its reply footer names only an address that answers (`wsp-1107`).
+pub const OWN_SENTENCE: &str = "WSP_TELL_OWN_SENTENCE";
+
 fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool, through: Option<usize>) -> Told {
     // Nothing to tell: a row nobody is holding has no pane, and saying so
     // would be noise on every reopen of finished work.
@@ -2056,6 +2061,7 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool, through: Opti
         argv.push("--anyway");
     }
     let mut tell = wsp_base::calls::Command::new(exe);
+    tell.env(OWN_SENTENCE, "1");
     match through {
         Some(n) => tell.env(SEND_BACK_THROUGH, n.to_string()),
         None => tell.env_remove(SEND_BACK_THROUGH),
