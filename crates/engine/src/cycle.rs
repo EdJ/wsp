@@ -1344,6 +1344,15 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
         crate::untaken::look(store, seats, &w, at, g, &pos);
     }
 
+    // 1b. A member reviewed before its list was started (`wsp-906`): `wsp
+    // review` marks a member ready only while a run verifies it, so one that
+    // got there first has no ready line and was owed no verifier, on the
+    // driver's spoke or on the one holding its lease. The run marks it ready
+    // at its tree's commit, as the review would have, and reads the group again.
+    if !barrier_only && ready_the_early(store, &w, &pos, held_only) {
+        return step_in(store, &w, seats, starts);
+    }
+
     // 2. A verifier for each member that is finished — reviewed and landed — or
     // ready: reviewed at a commit that the verifier lands on a hold.
     // No row: the pass is written on the member, and the agent is started on
@@ -4345,6 +4354,63 @@ fn reviewed_since_sent_back(t: &Task) -> bool {
         .collect();
     let Some(back) = heads.iter().rposition(|h| h.starts_with(SENT_BACK)) else { return false };
     heads[back + 1..].iter().any(|h| h.starts_with("review:") || *h == "→ review")
+}
+
+/// Whether the seat's newest `review:` has no ready line after it: reviewed
+/// while no run verified the row, so `wsp review` wrote none (`wsp-906`).
+fn reviewed_unready(t: &Task) -> bool {
+    let log = t.section("Log").unwrap_or_default();
+    let heads: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- "))
+        .map(|l| match l.split_once(' ') {
+            Some((stamp, said)) if util::is_stamp(stamp) => said,
+            _ => l,
+        })
+        .collect();
+    let Some(review) = heads.iter().rposition(|h| h.starts_with("review:")) else { return false };
+    !heads[review + 1..].iter().any(|h| h.starts_with(crate::repair::READY))
+}
+
+/// Mark ready each member of the group at review, ahead of the trunk and
+/// reviewed before its list ran (`wsp-906`), at its tree's commit: the line
+/// `wsp review` writes for a member a run verifies. Where this spoke does not
+/// drive the list, only a member whose lease a claim here holds, whose tree is
+/// here. A tree with uncommitted work is left as it is, for the unready level
+/// to name. `true` when any line was written.
+fn ready_the_early(store: &Store, w: &Worklist, pos: &worklist::Position, held_only: bool) -> bool {
+    let shared = crate::addon::get();
+    let mut marked = false;
+    for s in &pos.members {
+        if s.settlement != worklist::Settlement::Review || s.ready || !matches!(s.landing, Some(worklist::Landing::Ahead { .. })) {
+            continue;
+        }
+        if shared.running_elsewhere(store, &s.id).is_some() {
+            continue;
+        }
+        if held_only && !store.claims().get(&s.id).is_some_and(|c| shared.leased(c)) {
+            continue;
+        }
+        let Some(t) = store.find_task(&s.id) else { continue };
+        if !reviewed_unready(&t) || crate::verification::land_owed(&t).is_some() || !worklist::verified_by_a_run(store, &t.id) {
+            continue;
+        }
+        let Ok(Some((sha, branch))) = crate::cmd_checkout::ready_from(store, &t.id, std::path::Path::new("/")) else { continue };
+        let wrote = store.locked(|| {
+            let Some(mut t) = store.find_task(&s.id) else { return false };
+            if t.status() != Status::Review || !reviewed_unready(&t) {
+                return false;
+            }
+            t.log(&format!("{} {sha} on {branch}", crate::repair::READY));
+            store.save_task(&t).is_ok()
+        });
+        if wrote {
+            store.git_commit(&format!("wsp: {} ready, reviewed before {} ran", s.id, w.id));
+            log_line(store, &format!("{}: {} was reviewed before the list ran — ready at {}", w.id, s.id, &sha[..sha.len().min(12)]));
+            marked = true;
+        }
+    }
+    marked
 }
 
 /// Whether the member's work is a record and not a commit (`wsp-904`): a retro
@@ -13888,6 +13954,150 @@ fn only_a_working_screen_is_ever_overruled() {
         step(&store, &w, &Blind);
         assert!(spawned().is_empty());
         assert_eq!(file(), before);
+    }
+
+    /// The shared list `run` over `wsp-1` alone, not yet started, and `wsp-1`
+    /// reviewed in its own tree one commit ahead of the trunk — before the
+    /// list ran, so `wsp review` wrote no ready line (`wsp-906`). The tip.
+    #[cfg(test)] // `testkit::repo` is engine's dev-dependency
+    fn reviewed_before_go(store: &Store, env: &util::Isolated) -> String {
+        let repo = env.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = wsp_base::calls::Command::new("git")
+                .arg("-C").arg(dir).args(args)
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+                .output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        crate::testkit::repo(&repo);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git(&repo, &["add", "f"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let tree = repo.join(crate::cmd_checkout::WORKTREES).join("wsp-1");
+        git(&repo, &["worktree", "add", "-q", "-b", "wsp-1", &tree.display().to_string()]);
+        std::fs::write(tree.join("one.txt"), "wsp-1\n").unwrap();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-q", "-m", "work"]);
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+
+        let mut t = Task::new("wsp-1", "wsp-1");
+        t.workspace = "shared:team".parse().unwrap();
+        t.project = Some("p".into());
+        store.save_task(&t).unwrap();
+        list(store, &[(&["wsp-1"], "claude")]);
+        let mut w = store.worklist("run").unwrap();
+        w.workspace = "shared:team".parse().unwrap();
+        w.set_status(WorklistStatus::Draft);
+        store.save_worklist(&w).unwrap();
+
+        // The review, as `wsp review` writes it while no run verifies the row.
+        assert!(!crate::worklist::verified_by_a_run(store, "wsp-1"), "before `go` no run verifies it");
+        let mut t = store.find_task("wsp-1").unwrap();
+        t.set_status(Status::Review);
+        t.log("review: wrote one.txt; nothing left");
+        store.save_task(&t).unwrap();
+        git(&tree, &["rev-parse", "HEAD"])
+    }
+
+    /// `go`, as the driver's spoke writes it and the sync carries it to the others.
+    #[cfg(test)]
+    fn go_run(store: &Store) -> Worklist {
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        w
+    }
+
+    /// `wsp-906`, on the spoke that does not drive the list: a member it holds
+    /// the lease of, reviewed before the driver's `go`, gets its verifier once
+    /// the list runs, reading the tree's commit; and the driver's barrier
+    /// counts the verdict that verifier wrote (wsp-604's shape: the spoke's
+    /// book of verdicts is the hub's carry).
+    #[test]
+    fn early_review_on_the_holder_is_verified_once_the_list_runs_and_the_drivers_barrier_counts_it() {
+        let held = {
+            let (env, store) = scratch("early-holder");
+            let shared = Scripted::new(crate::addon::Drives::Elsewhere("ed".into()), &[]);
+            let _addon = crate::addon::scoped(shared.clone());
+            let tip = reviewed_before_go(&store, &env);
+            store.set_claim("wsp-1", serde_json::json!({ "hub_token": 5, "expires": crate::util::iso_at(crate::util::epoch_secs() + 3600) }));
+            let w = store.worklist("run").unwrap();
+            step(&store, &w, &Blind);
+            assert!(spawned().is_empty() && passes_on(&store, "wsp-1").is_empty(), "the list has not started");
+            assert!(crate::repair::ready(&store.find_task("wsp-1").unwrap()).is_none());
+
+            let mut w = go_run(&store);
+            w.for_user = Some("ed".into());
+            store.save_worklist(&w).unwrap();
+            let before = std::fs::read_to_string(store.worklist_path("run")).unwrap();
+            step(&store, &w, &Blind);
+            assert_eq!(spawned(), vec![("wsp-1 · verifying".into(), "claude".into())], "the holder opens its verifier");
+            let t = store.find_task("wsp-1").unwrap();
+            assert_eq!(crate::repair::ready(&t).as_deref(), Some(tip.as_str()), "ready at the tree's commit: {}", t.body);
+            let ps = passes_on(&store, "wsp-1");
+            assert_eq!(ps.len(), 1);
+            assert!(tip.starts_with(ps[0].read.as_deref().unwrap()), "the pass reads the tree's commit");
+            assert_eq!(std::fs::read_to_string(store.worklist_path("run")).unwrap(), before, "the list untouched");
+            assert!(!shared.asked().iter().any(|q| q.starts_with("lease")), "nothing leased by a spoke that does not drive");
+            step(&store, &w, &Blind);
+            assert!(spawned().is_empty() && passes_on(&store, "wsp-1").len() == 1, "one verifier, not one per tick");
+
+            hold_all(&store);
+            passes_on(&store, "wsp-1").last().unwrap().state == crate::verification::State::Holds
+        };
+        assert!(held, "the holder's verifier wrote a hold");
+
+        // Ed's spoke, which drives the list: wsp-1 is Jesper's, and its verdict
+        // arrives in the spoke's book.
+        let (_env, store) = scratch("early-driver");
+        let shared = Scripted::new(crate::addon::Drives::Here, &[("wsp-1", "jesper")]);
+        let _addon = crate::addon::scoped(shared.clone());
+        let mut t = Task::new("wsp-1", "wsp-1");
+        t.workspace = "shared:team".parse().unwrap();
+        store.save_task(&t).unwrap();
+        list(&store, &[(&["wsp-1"], "claude")]);
+        let mut w = store.worklist("run").unwrap();
+        w.workspace = "shared:team".parse().unwrap();
+        store.save_worklist(&w).unwrap();
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "Jesper's: not started here");
+        set(&store, "wsp-1", Status::Review);
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "nor verified here");
+        assert!(checks(&store, 1).is_empty(), "the barrier waits for the verdict");
+        shared.verdicts.lock().unwrap().insert("wsp-1".into());
+        step(&store, &w, &Blind);
+        assert_eq!(checks(&store, 1).len(), 1, "the barrier counts the holder's verdict");
+        assert_eq!(spawned(), vec![("run · barrier 1".into(), "claude".into())]);
+    }
+
+    /// `wsp-906`, on the driving spoke: a member reviewed before `go` is
+    /// verified once the list starts, at its tree's commit.
+    #[test]
+    fn early_review_on_the_driver_is_verified_once_the_list_starts() {
+        let (env, store) = scratch("early-drive");
+        let shared = Scripted::new(crate::addon::Drives::Here, &[]);
+        let _addon = crate::addon::scoped(shared.clone());
+        let tip = reviewed_before_go(&store, &env);
+        let w = store.worklist("run").unwrap();
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty() && passes_on(&store, "wsp-1").is_empty(), "the list has not started");
+
+        let w = go_run(&store);
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("wsp-1 · verifying".into(), "claude".into())]);
+        assert_eq!(crate::repair::ready(&store.find_task("wsp-1").unwrap()).as_deref(), Some(tip.as_str()));
+        assert!(shared.asked().iter().all(|q| !q.starts_with("lease")), "a member at review is not leased to start");
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty() && passes_on(&store, "wsp-1").len() == 1, "one verifier, not one per tick");
+        hold_all(&store);
+        assert_eq!(passes_on(&store, "wsp-1").last().unwrap().state, crate::verification::State::Holds);
     }
 }
 
