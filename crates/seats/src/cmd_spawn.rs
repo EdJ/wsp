@@ -5222,12 +5222,10 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
     // What this pane holds the slot of *now*, read here for the same reason the
     // pane is: it is the one thing about the caller that comes out of the
     // environment, and `end_work` is tested without one.
-    let governors = store.governors();
     // Off `pane` and not `WSP_BACKEND_WORKSPACE_ID` (`compound-105`): a
     // compound-hosted seat has no workspace to read, only the pane already
     // read above, and `governs` matches an exact pane on its own.
-    let governs =
-        pane.as_deref().and_then(|p| crate::place::governs(&governors, &crate::place::Seat::new(p)));
+    let governs = pane.as_deref().and_then(|p| crate::room::governs_now(store, p));
     let bound = crate::cmd_role::bound_here(store, pane.as_deref());
     let me = Caller { pane: pane.as_deref(), governs: governs.as_deref(), bound, live: Some(seat_is_live) };
     // Under `WSP_HOST=manager` the stop goes to the manager, which names what

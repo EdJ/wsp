@@ -2090,10 +2090,27 @@ pub fn cut(w: &Worklist, at: Option<usize>, row: &str, reading: &CutReading) -> 
 /// a started group's same-group holds, and a cut moves exactly those, together,
 /// to a group that has not started. [`crate::after::refuse_stuck`] is.
 fn cut_verb(store: &Store, args: &Args) -> i32 {
-    let mut here = rows_here(store);
-    here.extend(crate::place::my_pane());
-    let governs = crate::place::my_pane().and_then(|p| crate::place::governs(&store.governors(), &crate::place::Seat::new(&p)));
+    let (here, governs) = cut_caller(store, crate::place::my_pane().as_deref());
     cut_by(store, args, &here, governs)
+}
+
+/// What [`cut_by`] is told of a caller in `pane`: the rows it holds and the
+/// seat itself, and the scope it governs.
+///
+/// A seat the governors' record names by its pane is the governor and holds no
+/// row (`wsp-1128`): a binding a handover's successor carries is not its row,
+/// and read as one it refused the governor its own list's cut. A record that
+/// matches only by room leaves the bound row standing, so a member in a
+/// governed room is still refused.
+pub fn cut_caller(store: &Store, pane: Option<&str>) -> (Vec<String>, Option<String>) {
+    let Some(pane) = pane else { return (Vec::new(), None) };
+    let governs = crate::room::governs_now(store, pane);
+    let mut here = match crate::room::governs_by_name(store, pane) {
+        Some(_) => Vec::new(),
+        None => rows_of(store, pane),
+    };
+    here.push(pane.to_string());
+    (here, governs)
 }
 
 /// [`cut_verb`] with the caller given — the rows and seat it holds, and the
@@ -2162,8 +2179,7 @@ fn cut_by_reading(store: &Store, args: &Args, here: &[String], governs: Option<S
     let by = match &governs {
         Some(scope) if crate::governors::is_primary(scope) => "the primary".to_string(),
         Some(scope) => {
-            let home = worklist::home(store, &w0).map(|h| h.project);
-            if *scope != w0.id && home.as_deref() != Some(scope.as_str()) {
+            if !crate::room::covers_list(store, scope, &w0.id) {
                 eprintln!("wsp: this seat governs `{scope}`, not `{}`, and does not cut from it", w0.id);
                 eprintln!("     the person, the primary or `{}`'s governor cuts: `wsp ask {} -`", w0.id, w0.id);
                 return 1;
@@ -6427,12 +6443,16 @@ pub fn followup(store: &Store, args: &Args) -> i32 {
 /// made by the agent sitting there. Two readings because a binding is derived
 /// and free to be lost (`store`'s claims doc), while the claim outlives it.
 fn rows_here(store: &Store) -> Vec<String> {
-    let Some(pane) = crate::place::my_pane() else { return Vec::new() };
+    crate::place::my_pane().map(|pane| rows_of(store, &pane)).unwrap_or_default()
+}
+
+/// [`rows_here`] for a stated pane.
+fn rows_of(store: &Store, pane: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if let Some(t) = store.bindings().get(&pane).and_then(|b| b.get("task_id")).and_then(|t| t.as_str()) {
+    if let Some(t) = store.bindings().get(pane).and_then(|b| b.get("task_id")).and_then(|t| t.as_str()) {
         out.push(t.to_string());
     }
-    if let Some(agent) = store.agent_in_seat(&pane) {
+    if let Some(agent) = store.agent_in_seat(pane) {
         out.extend(
             store
                 .claims()

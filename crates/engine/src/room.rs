@@ -665,8 +665,64 @@ pub fn names(counted: &[Counted]) -> String {
 /// Whether `seat` is a project's governor seat, through the same query `wip`
 /// draws its `▣` from.
 pub fn governs_seat(governors: &BTreeMap<String, Value>, seat: &str) -> bool {
+    governed_by(governors, seat).is_some()
+}
+
+/// The scope `seat` governs, off the governors record as it stands now.
+fn governed_by(governors: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
     let workspace = seat.split(':').next().unwrap_or(seat);
-    crate::place::governs(governors, &crate::place::seat_query(workspace, Some(seat))).is_some()
+    crate::place::governs(governors, &crate::place::seat_query(workspace, Some(seat)))
+}
+
+/// What `seat` governs now, off the governors record as it stands: the
+/// successor a handover moved the slot to, never the seat the list started
+/// under.
+pub fn governs_now(store: &Store, seat: &str) -> Option<String> {
+    governed_by(&store.governors(), seat)
+}
+
+/// What `seat` governs where the record names this very pane, which a seat
+/// taken by `wsp govern` or moved to by a handover always does.
+///
+/// `wsp-1128`: this outranks a binding. A successor seated by a handover is a
+/// spawned seat and may carry a binding to a row (`wsp-1036`'s fold bound
+/// cpd-958 to a member of crate-split), and the verbs that asked "is this pane
+/// bound to a row?" first read it as that row's seat and refused it `wsp leg
+/// add`, `wsp worklist cut` and the ending of a leg seat. A record that matches
+/// only by room (one written with no pane) does not outrank a binding: a member
+/// standing in a governed room is still a member (`wsp-530`, worklist-035).
+pub fn governs_by_name(store: &Store, seat: &str) -> Option<String> {
+    let governors = store.governors();
+    let scope = governed_by(&governors, seat)?;
+    let named = governors.get(&scope).and_then(|r| r.get("pane")).and_then(Value::as_str) == Some(seat);
+    named.then_some(scope)
+}
+
+/// The scope a seat acts as the governor of on a row: one the record names it
+/// by pane, or by room where no row is bound to it.
+pub fn acting_governor(store: &Store, seat: &str) -> Option<String> {
+    governs_by_name(store, seat).or_else(|| governs_now(store, seat).filter(|_| !store.bindings().contains_key(seat)))
+}
+
+/// Whether a governor of `scope` answers for list `list`: the primary answers
+/// for every list, a list's governor for its own, and a project's governor for
+/// a list whose home is that project.
+pub fn covers_list(store: &Store, scope: &str, list: &str) -> bool {
+    if crate::governors::is_primary(scope) || scope == list {
+        return true;
+    }
+    store
+        .worklist(list)
+        .and_then(|w| crate::worklist::home(store, &w))
+        .is_some_and(|h| h.project == scope)
+}
+
+/// Whether a governor of `scope` answers for row `t`: the primary, the
+/// governor of the row's project, or one that answers for the list it is on.
+pub fn covers_row(store: &Store, scope: &str, t: &Task) -> bool {
+    crate::governors::is_primary(scope)
+        || t.project.as_deref() == Some(scope)
+        || crate::cycle::list_of(store, t).is_some_and(|w| covers_list(store, scope, &w.id))
 }
 
 #[cfg(test)]

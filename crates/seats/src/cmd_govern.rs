@@ -2812,3 +2812,88 @@ mod from_verification {
         assert_eq!(crate::message::raised(&store).into_iter().filter(|m| m.about.task() == Some("m-1")).count(), 1, "once");
     }
 }
+
+/// `wsp-1128`: the verbs a governor is given on its own list's rows, asked by a
+/// seat that came to govern through a handover.
+#[cfg(test)]
+mod from_handover {
+    use crate::base::args::Args;
+    use crate::legs::tests::{parse, scratch};
+    use crate::model::{Group, Task, Worklist, WorklistStatus};
+    use crate::store::Store;
+
+    /// A running list standing at its second group, the first passed.
+    fn list(store: &Store, id: &str, first: &str, second: &[&str]) {
+        for m in std::iter::once(first).chain(second.iter().copied()) {
+            if store.find_task(m).is_none() {
+                let mut t = Task::new(&format!("row {m}"), m);
+                t.body = "## Overview\nthe work\n\n## Log\n".into();
+                store.save_task(&t).unwrap();
+            }
+        }
+        let mut w = Worklist::new(id, id);
+        w.set_groups(&[
+            Group { members: vec![first.into()], verdict: "2026-11-26T05:00:00Z passed".into(), ..Group::default() },
+            Group { members: second.iter().map(|m| m.to_string()).collect(), ..Group::default() },
+        ]);
+        w.set_status(WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+    }
+
+    /// The successor a group change seats (`wsp-828`'s night on crate-split,
+    /// cpd-958) is a spawned seat, and `wsp-1036`'s fold had bound its pane to a
+    /// member of the run. Read as that row's seat it was refused `wsp leg add`,
+    /// `wsp worklist cut` and `wsp despawn` on its own list; read as the
+    /// governor it is now it is let through on its own list's rows, and still
+    /// refused on another list's.
+    #[test]
+    fn a_seat_seated_by_handover_acts_on_its_own_lists_rows_and_not_on_another_lists() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (env, store) = scratch("handover");
+        list(&store, "run", "m-0", &["m-1", "m-3"]);
+        list(&store, "other", "o-0", &["m-2", "o-3"]);
+
+        // The handover, as `rotate_as` makes it: the predecessor holds the
+        // seat, the record names both ends, and the slot moves to the successor.
+        let (old, new) = ("cpd-900", "cpd-958");
+        crate::cmd_govern::take(&store, "run", old, old).unwrap();
+        store.set_handover("run", serde_json::json!({ "from": old, "to": new, "since": "2026-11-26T05:39:00Z" }));
+        crate::cmd_govern::take(&store, "run", new, new).unwrap();
+        assert_eq!(crate::room::governs_now(&store, new).as_deref(), Some("run"), "the successor governs run now");
+        assert_eq!(crate::room::governs_now(&store, old), None, "and the predecessor nothing");
+        // What the fold left: the successor's pane bound to a member row.
+        store.set_binding(new, serde_json::json!({ "task_id": "m-3", "pane_id": new }));
+        let governs = crate::room::governs_now(&store, new);
+
+        // `wsp leg add`.
+        let order = env.home().join("order.md");
+        std::fs::write(&order, "Build it.").unwrap();
+        let order = order.to_string_lossy().to_string();
+        let add = |row: &str| crate::legs::run(&store, &parse(&["leg", "add", row, "build", "--order", &order]), Some(new));
+        assert_eq!(add("m-1"), 0, "a leg on its own list's row");
+        assert_eq!(crate::legs::legs(&store.find_task("m-1").unwrap()).len(), 1);
+        assert_eq!(add("m-2"), 1, "no leg on another list's row");
+        assert!(crate::legs::legs(&store.find_task("m-2").unwrap()).is_empty(), "nothing was written");
+
+        // `wsp worklist cut`, told of the seat what `cut_verb` reads off it.
+        let (here, scope) = crate::cmd_worklist::cut_caller(&store, Some(new));
+        assert_eq!(scope.as_deref(), Some("run"));
+        let cut = |list: &str, row: &str| {
+            let args = Args::synth("worklist", &["cut", list, row], &[("why", "it waits on a lock nobody holds")]);
+            crate::cmd_worklist::cut_by(&store, &args, &here, scope.clone())
+        };
+        assert_eq!(cut("other", "m-2"), 1, "no cut from another list");
+        assert_eq!(store.worklist("other").unwrap().groups().len(), 2, "other is as it was");
+        assert_eq!(cut("run", "m-1"), 0, "a cut from its own list");
+        assert_eq!(store.worklist("run").unwrap().groups().len(), 3, "run has the cut group");
+
+        // `wsp despawn` of an idle leg seat, as a spawned seat asks it.
+        store.set_binding("cpd-961", serde_json::json!({ "task_id": "m-1", "pane_id": "cpd-961" }));
+        store.set_binding("cpd-962", serde_json::json!({ "task_id": "m-2", "pane_id": "cpd-962" }));
+        let despawn = |seat: &str, row: &str| {
+            crate::cmd_role::gate_despawn(&store, &Args::synth("despawn", &[row], &[]), (Some(new), governs.as_deref(), true), seat, Some(row))
+        };
+        assert_eq!(despawn("cpd-961", "m-1"), Ok(()), "the seat of a row on its own list");
+        assert_eq!(despawn("cpd-962", "m-2"), Err(2), "not the seat of another list's row");
+    }
+}

@@ -96,9 +96,7 @@ impl Role {
 /// The caller's role, from the seat it is standing in.
 pub fn role(store: &Store) -> Role {
     let pane = crate::cmd_agent::my_pane();
-    let governs = pane
-        .as_deref()
-        .and_then(|p| crate::place::governs(&store.governors(), &crate::place::Seat::new(p)));
+    let governs = pane.as_deref().and_then(|p| crate::room::governs_now(store, p));
     let spawned = std::env::var_os(crate::base::seat::SEAT_ENV).is_some_and(|v| !v.is_empty());
     let bound = spawned || pane.as_deref().is_some_and(|p| store.bindings().contains_key(p));
     Role::of(pane.as_deref(), governs.as_deref(), bound)
@@ -200,7 +198,15 @@ pub fn gate_despawn(
     if crate::cmd_govern::incoming(&store.handovers(), caller.0).is_some_and(|(_, from)| from == seat) {
         return Ok(());
     }
-    let list = task.and_then(|t| list_of_row(store, t)).or_else(|| list_of_seat(store, seat));
+    let mut list = task.and_then(|t| list_of_row(store, t)).or_else(|| list_of_seat(store, seat));
+    // A governor ends the seats of the lists it answers for, by the record as
+    // it stands now (`wsp-1128`): a list homed on the project it governs is its
+    // own as much as one it governs by name.
+    if let (Role::Governor(scope), Some(l)) = (&role, &list) {
+        if crate::room::covers_list(store, scope, l) {
+            list = Some(scope.clone());
+        }
+    }
     let mid_turn = role == Role::Primary && seat_mid_turn(seat);
     let why = args.get("why");
     match despawn_allowed(&role, why.as_deref(), list.as_deref(), mid_turn, args.has("now")) {

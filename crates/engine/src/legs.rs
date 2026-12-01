@@ -1231,9 +1231,18 @@ fn packet_line(file: &str) -> Result<String, String> {
 /// Why this pane may not give `row` legs: it is the seat of a different row. Legs
 /// are the row's own seat's, or a planner's or the primary seat's, which hold no
 /// row (`wsp-499`); a member working row X files no legs on row Y.
+///
+/// A governor is read as the governor it is now, before any binding
+/// (`wsp-1128`): it gives legs to the rows of its own list, whatever row a
+/// handover left its pane bound to, and none to another list's.
 fn another_rows_seat(store: &Store, row: &str, pane: Option<&str>) -> Option<String> {
     let pane = pane?;
-    let target = store.task_or_why(row).ok()?.id;
+    let t = store.task_or_why(row).ok()?;
+    let target = t.id.clone();
+    if let Some(scope) = crate::room::acting_governor(store, pane) {
+        return (!crate::room::covers_row(store, &scope, &t))
+            .then(|| format!("{pane} governs {scope}, and {target} is not on it, and {GIVEN_BY}: {}", ask_a_planner(&target)));
+    }
     let bound = store.bindings().get(pane)?.get("task_id")?.as_str()?.to_string();
     (bound != target).then(|| format!("{pane} is the seat of {bound}, and {GIVEN_BY}: {}", ask_a_planner(&target)))
 }
@@ -1352,9 +1361,8 @@ fn cmd_skip(store: &Store, args: &Args, pane: Option<&str>) -> i32 {
 /// of this one included, and never another list's governor.
 fn may_reset(store: &Store, t: &Task, pane: Option<&str>) -> Result<(), String> {
     let Some(p) = pane else { return Ok(()) };
-    if let Some(scope) = crate::place::governs(&store.governors(), &crate::place::Seat::new(p)) {
-        let list = crate::cycle::list_of(store, t).map(|w| w.id);
-        if crate::governors::is_primary(&scope) || t.project.as_deref() == Some(scope.as_str()) || list.as_deref() == Some(scope.as_str()) {
+    if let Some(scope) = crate::room::governs_now(store, p) {
+        if crate::room::covers_row(store, &scope, t) {
             return Ok(());
         }
         return Err(format!(
