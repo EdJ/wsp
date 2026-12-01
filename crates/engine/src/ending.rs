@@ -1886,8 +1886,6 @@ pub mod tests {
                 // The env lock `verified` holds is what makes the clock below
                 // this test's alone; the guard puts it back however it ends.
                 let (_env, store) = verified(&format!("replay-{row}-{typed:?}"));
-                retro(&store, 0);
-                let verdict = util::epoch_secs();
                 struct Clock;
                 impl Drop for Clock {
                     fn drop(&mut self) {
@@ -1895,6 +1893,12 @@ pub mod tests {
                     }
                 }
                 let _clock = Clock;
+                // One read of the clock, pinned, so the hold's `decided` and the
+                // `until` expected below come from the same second however long
+                // the test stalls between them.
+                let verdict = util::epoch_secs();
+                std::env::set_var("WSP_TEST_NOW", verdict.to_string());
+                retro(&store, 0);
                 let mut seats = Fake::at_rest();
                 match typed {
                     None => drop(seats.typed.remove("cpd-1")),
