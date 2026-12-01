@@ -459,10 +459,16 @@ pub fn finish_skipped_out(store: &Store, row: &str) -> bool {
     let all = legs::legs(&t);
     let last = legs::lasts(&all).into_iter().find(|n| all.iter().any(|l| &l.name == n && l.state == State::Skipped)).unwrap_or_default();
     let said = format!("every leg is done or skipped, and the last, {last}, was skipped — the row is finished, nothing is left to run");
-    let ready = if crate::worklist::verified_by_a_run(store, row) {
-        crate::cmd_checkout::ready_from(store, row, std::path::Path::new("/")).ok().flatten()
+    // A tree that cannot be ready (uncommitted work, here or in another
+    // root's tree) does not keep a row with no seat left from review: it is
+    // finished unready, and why is said, for the run to mark it once clean.
+    let (ready, unready) = if crate::worklist::verified_by_a_run(store, row) {
+        match crate::cmd_checkout::ready_from(store, row, std::path::Path::new("/")) {
+            Ok(at) => (at, None),
+            Err(why) => (None, Some(why)),
+        }
     } else {
-        None
+        (None, None)
     };
     let done = store.locked(|| {
         let Some(mut t) = store.find_task(row) else { return false };
@@ -474,6 +480,9 @@ pub fn finish_skipped_out(store: &Store, row: &str) -> bool {
         if let Some((sha, branch)) = &ready {
             t.log(&format!("{} {sha} on {branch}", crate::repair::READY));
         }
+        if let Some(why) = &unready {
+            t.log(&format!("not ready: {}", util::fold(why)));
+        }
         store.save_task(&t).is_ok()
     });
     if !done {
@@ -482,11 +491,12 @@ pub fn finish_skipped_out(store: &Store, row: &str) -> bool {
     store.git_commit(&format!("wsp: {row} finished, its last leg skipped"));
     crate::store::log_line(store, &format!("{row}: {said}"));
     if let Some(w) = crate::worklist::open_list_of(&store.worklists(), row) {
-        crate::cycle::tell(store, &w, &format!(
-            "{row} in the {} run: {said}. It is at review{}.",
-            w.id,
-            if ready.is_some() { " and ready to land" } else { "" }
-        ));
+        let how = match (&ready, &unready) {
+            (Some(_), _) => " and ready to land".to_string(),
+            (None, Some(why)) => format!(", not ready: {}", util::fold(why)),
+            (None, None) => String::new(),
+        };
+        crate::cycle::tell(store, w, &format!("{row} in the {} run: {said}. It is at review{how}.", w.id));
     }
     store.log_event("row-finished-by-skips", serde_json::json!({ "id": row }));
     true
@@ -835,6 +845,101 @@ mod tests {
         let t = store.find_task("m-1").unwrap();
         assert_eq!(crate::repair::ready(&t).as_deref(), Some(tip.as_str()), "{}", log_of(&store));
         assert!(crate::repair::landed(&t).is_none());
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = wsp_base::calls::Command::new("git")
+            .args(["-C", dir.to_str().unwrap()])
+            .args(args)
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// `m-1` a member of a running list in project `p`, with a tree on branch
+    /// `m-1` in each of `roots` (repositories made here, in that order).
+    fn member_in_roots(env: &util::Isolated, store: &Store, roots: &[&str]) -> Vec<std::path::PathBuf> {
+        let mut p = crate::model::Project::new("p");
+        let mut trees = Vec::new();
+        for name in roots {
+            let repo = env.path(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            crate::testkit::repo(&repo);
+            git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+            let tree = repo.join(".worktrees").join("m-1");
+            git_in(&repo, &["worktree", "add", "-q", "-b", "m-1", tree.to_str().unwrap(), "master"]);
+            p.roots.push(repo.display().to_string());
+            trees.push(tree);
+        }
+        store.save_project(&p).unwrap();
+        let mut t = store.find_task("m-1").unwrap();
+        t.project = Some("p".into());
+        store.save_task(&t).unwrap();
+        let mut w = crate::model::Worklist::new("run", "run");
+        w.set_status(crate::model::WorklistStatus::Running);
+        w.set_groups(&[crate::model::Group { members: vec!["m-1".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+        trees
+    }
+
+    /// `wsp-1124`: the work is on the second root's branch and the first root's
+    /// tree holds a file nobody committed. The last leg's end is refused naming
+    /// that tree and the file, as submit and land refuse it (`wsp-967`), and
+    /// nothing is written; once the file is gone the leg ends ready at the work.
+    #[test]
+    fn the_last_leg_is_not_ready_over_uncommitted_files_in_another_roots_tree() {
+        let env = util::isolated("leg-ready-other-root");
+        let (store, _) = staged(&env, vec![Leg::pending("only", "do it")]);
+        let trees = member_in_roots(&env, &store, &["one", "two"]);
+        let (first, second) = (&trees[0], &trees[1]);
+        std::fs::write(second.join("w.txt"), "w\n").unwrap();
+        git_in(second, &["add", "."]);
+        git_in(second, &["commit", "-q", "-m", "work"]);
+        let tip = git_in(second, &["rev-parse", "HEAD"]);
+        std::fs::write(first.join("half.txt"), "half\n").unwrap();
+
+        open(&store, "m-1", "only").unwrap();
+        let stand = Standing { room: None, cwd: second.to_str(), kind: "claude" };
+        assert!(attach(&store, "m-1", "only", "cpd-31", &stand));
+        let why = finish(&store, "m-1", "only", "cpd-31", "", "c", None).err().unwrap_or_default();
+        assert!(why.contains(&util::contract(first)) && why.contains("half.txt"), "{why}");
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(legs::legs(&t)[0].state, State::Running, "the leg is still open");
+        assert!(crate::repair::ready(&t).is_none(), "{}", log_of(&store));
+
+        std::fs::remove_file(first.join("half.txt")).unwrap();
+        finish(&store, "m-1", "only", "cpd-31", "", "c", None).unwrap();
+        assert_eq!(crate::repair::ready(&store.find_task("m-1").unwrap()).as_deref(), Some(tip.as_str()), "{}", log_of(&store));
+    }
+
+    /// The same tree when the last leg was skipped: the row with no seat left
+    /// is finished at review, but not ready, and its log says why, naming the
+    /// tree, for the run to mark it ready once the tree is clean.
+    #[test]
+    fn a_row_skipped_out_over_another_roots_uncommitted_files_is_finished_unready_and_says_why() {
+        let env = util::isolated("leg-skip-other-root");
+        let (store, _) = staged(&env, vec![Leg::pending("a", "do it"), Leg::pending("b", "check it")]);
+        let trees = member_in_roots(&env, &store, &["one", "two"]);
+        let (first, second) = (&trees[0], &trees[1]);
+        std::fs::write(second.join("w.txt"), "w\n").unwrap();
+        git_in(second, &["add", "."]);
+        git_in(second, &["commit", "-q", "-m", "work"]);
+        std::fs::write(first.join("half.txt"), "half\n").unwrap();
+        let mut t = store.find_task("m-1").unwrap();
+        let mut ls = legs::legs(&t);
+        ls[0].state = State::Done;
+        legs::write(&mut t, &legs::skip(&ls, "b", "nothing to check", None).unwrap());
+        store.save_task(&t).unwrap();
+
+        assert!(finish_skipped_out(&store, "m-1"));
+        let t = store.find_task("m-1").unwrap();
+        assert_eq!(t.status(), Status::Review);
+        assert!(crate::repair::ready(&t).is_none(), "{}", log_of(&store));
+        let log = log_of(&store);
+        assert!(log.contains("not ready:") && log.contains(&util::contract(first)) && log.contains("half.txt"), "{log}");
     }
 
     /// A tree with uncommitted tracked changes cannot end a leg, and a baton over

@@ -618,23 +618,8 @@ pub fn end_steps(store: &Store, project: &str) -> Vec<Step> {
 
 // ---- artefacts and the full suite (wsp submit's validator) ------------------
 
-/// The project's `## Artefacts`: one glob per line (a `- ` bullet is allowed),
-/// `#` comments and blank lines skipped, and a ` — why` after the glob is its
-/// note (docs/exit-packet.md §4's shape). An absent or empty section is none:
-/// nothing is restored for the member.
-pub fn artefact_globs(store: &Store, project: &str) -> Vec<String> {
-    store.project(project).and_then(|p| p.section("Artefacts")).map(|s| globs_in(&s)).unwrap_or_default()
-}
-
-fn globs_in(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).unwrap_or(l))
-        .map(|l| l.split_once(" — ").map_or(l, |(g, _)| g).trim().trim_matches('`').to_string())
-        .filter(|l| !l.is_empty())
-        .collect()
-}
+pub use crate::cmd_checkout::artefact_globs;
+use crate::cmd_checkout::globs_in;
 
 /// The D4 key: the project's `## Full suite` section. Command lines (a bullet
 /// and backticks are allowed) name the full-suite commands; the line

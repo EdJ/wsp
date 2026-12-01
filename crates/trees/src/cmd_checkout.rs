@@ -2749,6 +2749,7 @@ pub fn ready_from(store: &Store, task: &str, cwd: &Path) -> Result<Option<(Strin
     if let Some(why) = left_behind(&repos, task, "wsp submit") {
         return Err(why);
     }
+    let trees = trees_of(&repos, task);
     let Ok(w) = pick_work(repos, task) else { return Ok(None) };
     if !w.dir.join(".git").exists() {
         return Ok(None);
@@ -2766,7 +2767,53 @@ pub fn ready_from(store: &Store, task: &str, cwd: &Path) -> Result<Option<(Strin
             util::contract(&w.dir)
         ));
     }
+    if let Some(why) = loose_in_other_trees(store, task, &trees, &w.dir) {
+        return Err(why);
+    }
     Ok(git(&w.dir, &["rev-parse", "HEAD"]).map(|sha| (sha.trim().to_string(), branch)))
+}
+
+/// What is uncommitted in a row's tree other than `work`, the one its ready
+/// commit is taken from, said by tree and file (`wsp-1124`): nothing a verifier
+/// reads or a land moves holds it, so a ready line over it would pass it by.
+/// The project's `## Artefacts` are left out, as `wsp submit` leaves them.
+fn loose_in_other_trees(store: &Store, task: &str, trees: &[Where], work: &Path) -> Option<String> {
+    let globs = store.find_task(task).and_then(|t| t.project).map(|p| artefact_globs(store, &p)).unwrap_or_default();
+    trees.iter().filter(|t| !same_dir(&t.dir, work)).find_map(|t| {
+        let files: Vec<String> = dirty_files(&t.dir)
+            .into_iter()
+            .map(|(_, path)| path)
+            .filter(|path| !globs.iter().any(|g| util::captures(g, path).is_some()))
+            .collect();
+        (!files.is_empty()).then(|| {
+            format!(
+                "{} has uncommitted work ({}), and {task} is ready at a commit in {}, which does not hold it — \
+                 commit it (`wsp commit-help`) or revert it, then `wsp submit` again",
+                util::contract(&t.dir),
+                files.join(", "),
+                util::contract(work)
+            )
+        })
+    })
+}
+
+/// The project's `## Artefacts`: one glob per line (a `- ` bullet is allowed),
+/// `#` comments and blank lines skipped, and a ` — why` after the glob is its
+/// note (docs/exit-packet.md §4's shape). An absent or empty section is none:
+/// nothing is restored for the member.
+pub fn artefact_globs(store: &Store, project: &str) -> Vec<String> {
+    store.project(project).and_then(|p| p.section("Artefacts")).map(|s| globs_in(&s)).unwrap_or_default()
+}
+
+/// The lines of a project section that lists one glob or command per line.
+pub fn globs_in(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).unwrap_or(l))
+        .map(|l| l.split_once(" — ").map_or(l, |(g, _)| g).trim().trim_matches('`').to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// What preparing a ready member's tree for its verifier found.
@@ -4653,6 +4700,31 @@ mod tests {
         std::fs::remove_file(first.join("half.txt")).unwrap();
         assert_eq!(land_verb(&store), 0);
         assert_ne!(git(&two, &["rev-parse", "master"]), before);
+    }
+
+    /// `wsp-1124`: the work is on the second root's branch and the first
+    /// root's tree holds a file nobody committed. No commit is ready over it:
+    /// the refusal names that tree and the file. A file the project declares
+    /// in `## Artefacts` is passed over, as `wsp submit` passes it.
+    #[test]
+    fn no_ready_commit_over_uncommitted_files_in_the_other_roots_tree() {
+        let (_env, store, one, two) = two_roots("ready-other-dirty");
+        let first = checkout_dir(&one, "p-001");
+        let second = checkout_dir(&two, "p-001");
+        commit(&second, "work.txt");
+        let head = git(&second, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(first.join("half.txt"), "half\n").unwrap();
+
+        let said = ready_from(&store, "p-001", &second).unwrap_err();
+        assert!(said.contains(&util::contract(&first)) && said.contains("half.txt"), "{said}");
+        assert!(said.contains(&util::contract(&second)), "names the tree the commit is in: {said}");
+
+        std::fs::remove_file(first.join("half.txt")).unwrap();
+        std::fs::write(first.join("shot.png"), "png\n").unwrap();
+        let mut p = store.project("one").unwrap();
+        p.body = "## Artefacts\n- `*.png` — the screenshots a check writes\n".into();
+        store.save_project(&p).unwrap();
+        assert_eq!(ready_from(&store, "p-001", &second).unwrap(), Some((head, "p-001".to_string())));
     }
 
     #[test]
