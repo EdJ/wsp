@@ -961,9 +961,22 @@ fn increment(store: &Store, args: &Args) -> i32 {
 /// next increment starts only when both are done. Lists inside one increment
 /// wait on nothing the plan says. `after` is wsp's to keep for a planned list:
 /// an edit of one increment never undoes it. A list the plan let go of is let
-/// go by its `after` too, where that named a list of the plan. A chain that
-/// would come back round is refused before anything is written.
+/// go by its `after` too, where that named a list of the plan. What
+/// [`replanned`] refuses is refused before anything is written.
 fn sync_after(store: &Store, before: &[Increment], after: &[Increment]) -> Result<(), String> {
+    store.locked(|| -> Result<(), String> {
+        for w in replanned(store, before, after)? {
+            store.save_worklist(&w).map_err(|e| format!("wsp: write failed: {e}"))?;
+            store.log_event("worklist-edited", json!({ "id": w.id, "what": "after", "after": w.after }));
+        }
+        Ok(())
+    })
+}
+
+/// The lists [`sync_after`] writes, each as it would be written. Refused: a
+/// chain that would come back round, and one that would leave a member's
+/// `after` wait unable to finish ([`crate::after::refuse_stuck`], `wsp-1009`).
+fn replanned(store: &Store, before: &[Increment], after: &[Increment]) -> Result<Vec<crate::model::Worklist>, String> {
     let mut want: Vec<(String, Vec<String>)> = Vec::new();
     let mut prev: Vec<String> = Vec::new();
     for inc in after {
@@ -1007,22 +1020,22 @@ fn sync_after(store: &Store, before: &[Increment], after: &[Increment]) -> Resul
             seen.push(x);
         }
     }
-    store.locked(|| -> Result<(), String> {
-        for (l, a) in &want {
-            let Some(mut w) = store.worklist(l) else { continue };
-            if &w.after == a {
-                continue;
-            }
-            w.after = a.clone();
-            w.log(&match a.is_empty() {
-                false => format!("after {} (initiative plan)", a.join(", ")),
-                true => "no longer after any list (initiative plan)".to_string(),
-            });
-            store.save_worklist(&w).map_err(|e| format!("wsp: write failed: {e}"))?;
-            store.log_event("worklist-edited", json!({ "id": w.id, "what": "after", "after": w.after }));
+    let mut next = Vec::new();
+    for (l, a) in &want {
+        let Some(mut w) = store.worklist(l) else { continue };
+        if &w.after == a {
+            continue;
         }
-        Ok(())
-    })
+        w.after = a.clone();
+        w.log(&match a.is_empty() {
+            false => format!("after {} (initiative plan)", a.join(", ")),
+            true => "no longer after any list (initiative plan)".to_string(),
+        });
+        next.push(w);
+    }
+    // All of them at once: the edit writes them together.
+    crate::after::refuse_stuck(store, &next).map_err(|why| format!("wsp: {why}"))?;
+    Ok(next)
 }
 
 /// The plan as one graph (`wsp-731`): increments → worklists → groups → rows,
@@ -2153,7 +2166,8 @@ fn align(store: &Store, args: &Args) -> i32 {
     let mut filed: Option<String> = None;
     if verb == "pass" {
         if let Some(note) = &fix {
-            match file_fix_next(store, &mut i, &mut incs, pos, note) {
+            // One lock, so what is checked is what is written over.
+            match store.locked(|| file_fix_next(store, &mut i, &mut incs, pos, note)) {
                 Ok(row) => filed = Some(row),
                 Err(why) => {
                     eprintln!("{why}");
@@ -2224,6 +2238,12 @@ fn file_fix_next(store: &Store, i: &mut Initiative, incs: &mut Vec<Increment>, k
     let next = incs[k + 1..].iter().position(|r| !r.lists.is_empty()).map(|p| k + 1 + p);
     let home = next.and_then(|n| incs[n].lists.first()).and_then(|l| store.worklist(l)).and_then(|w| w.project).or_else(|| i.projects.first().cloned());
     let project = home.or_else(|| incs[k].lists.iter().filter_map(|l| store.worklist(l)).find_map(|w| w.project));
+    // A new last list has the plan's `after` written again, the same for the
+    // lists already there. A refusal of that is asked before the row's id is
+    // taken, so it leaves nothing behind.
+    if next.is_none() {
+        replanned(store, &before, incs)?;
+    }
     let id = store.alloc_task_id(project.as_deref()).map_err(|e| format!("wsp: cannot allocate id: {e}"))?;
     let mut t = crate::model::Task::new(&format!("Fix from {from} align: {}", util::truncate(note, 60)), &id);
     t.project = project.clone();
@@ -2868,6 +2888,63 @@ mod tests {
         assert_eq!((after("qc"), after("qa")), (vec!["qb".to_string()], Vec::<String>::new()), "an edit of the first increment moves the second's edges; the list let go keeps none");
         assert_eq!(run(&store, &["increment", "edit", "init-2", "I1"], &[("list", "qa,qb")]), 0);
         assert_eq!(after("qd"), ["qa", "qb"]);
+    }
+
+    /// `wsp-1009`: the plan writes its lists' `after`, so it is refused where
+    /// that would leave a member's wait unable to finish, with nothing written.
+    #[test]
+    fn a_plan_edit_that_leaves_a_wait_unable_to_finish_is_refused() {
+        use crate::model::{Group, Worklist};
+        let store = two_increments("align-stuck", false);
+        let after = |id: &str| store.worklist(id).unwrap().after;
+        let incs = || find(&store, "init-1").unwrap().increments();
+        let waits = |row: &str, on: &[&str]| {
+            let mut t = store.task(row).unwrap();
+            t.after = on.iter().map(|o| o.to_string()).collect();
+            store.save_task(&t).unwrap();
+        };
+        let list = |id: &str, row: &str| {
+            store.save_task(&crate::model::Task::new(row, row)).unwrap();
+            let mut w = Worklist::new(id, id);
+            w.set_groups(&[Group { members: vec![row.into()], agent: "claude sonnet".into(), ..Group::default() }]);
+            store.save_worklist(&w).unwrap();
+        };
+        let unplan = |id: &str| {
+            let mut w = store.worklist(id).unwrap();
+            w.after = Vec::new();
+            store.save_worklist(&w).unwrap();
+        };
+        list("n3", "q-3");
+
+        // On a list: a new increment would put the awaited one behind it.
+        waits("q-2", &["n3"]);
+        assert_eq!(run(&store, &["increment", "add", "init-1", "Third"], &[("list", "n3")]), 1);
+        assert!(after("n3").is_empty(), "no list written");
+        assert_eq!(incs().len(), 2, "nor the initiative");
+
+        // On a row: an edit would put its list behind the member's.
+        waits("q-2", &[]);
+        waits("q-1", &["q-3"]);
+        assert_eq!(run(&store, &["increment", "edit", "init-1", "I2"], &[("list", "n3")]), 1);
+        assert!(after("n3").is_empty());
+        assert_eq!(after("n2"), ["n1"], "the list the edit lets go of keeps its edge");
+        assert_eq!(incs()[1].lists, ["n2"]);
+
+        // A fix filed as a new last list writes the plan's edges again, here
+        // one taken off by hand. Refused with no row and no list left behind.
+        waits("q-1", &[]);
+        assert_eq!(run(&store, &["increment", "add", "init-1", "Third"], &[("list", "n3")]), 0);
+        let mut n3 = store.worklist("n3").unwrap();
+        n3.status_raw = "done".into();
+        store.save_worklist(&n3).unwrap();
+        unplan("n2");
+        waits("q-1", &["n2"]);
+        let count = || (store.tasks().len(), store.worklists().len(), incs().len());
+        let was = count();
+        assert_eq!(run(&store, &["align", "pass", "init-1", "I3", "ok"], &[("fix-next", "one more")]), 1);
+        assert_eq!(count(), was);
+        assert!(after("n2").is_empty());
+        assert!(find(&store, "init-1").unwrap().increments()[2].aligned.is_none());
     }
 
     /// `wsp-732`: approve for build and ask for changes, table-driven.

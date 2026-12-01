@@ -218,9 +218,10 @@ does (`wsp worklist after`), a row such a list holds, and a list or row where
 another member already waits on this one's. A row run as legs or pieces is not
 held this way (wsp-835).
 
-A later list edit (`wsp worklist after`, `add`, `mv`, `cut`, `followup`) that
-would leave a member's wait unable to finish is refused too, naming the member
-and what it rests on (wsp-1009).
+A later list edit (`wsp worklist after`, `add`, `mv`, `cut`, `followup`, and
+`wsp initiative increment` or `align pass --fix-next`, which order lists by
+`after`) that would leave a member's wait unable to finish is refused too,
+naming the member and what it rests on (wsp-1009).
 
 ## A bar only the live daemon can show (wsp-557)
 
