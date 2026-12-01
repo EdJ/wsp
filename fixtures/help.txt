@@ -6,7 +6,7 @@ PROJECTS
   wsp product add <slug> [--name N] [--brief …] | ls | show <slug>  a grouping of
                                     projects (move one in: wsp project set <p> parent=<product>)
   wsp initiative add "title" --product P [-p proj]… | ls [--product P] | show <id>
-                                    | edit <id> --brief|--requirements|… [--from F|-]
+                                    | edit <id> --brief|--requirements|… [--from F|-] [--no-replan]
                                     | set <id> k=v… | link <id> --list L|--task T [--clear]
                                     | criterion add|edit|rm <id> …  | assume add|edit|accept|rm <id> …
                                     | increment add <id> ["caption"] [--criteria C1,C2] [--list L]…
