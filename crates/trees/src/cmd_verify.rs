@@ -81,6 +81,17 @@
 //! it saves. So the trees get a target directory each, and the saving here is
 //! from *bounding* the number of them rather than from sharing one.
 //!
+//! # `cargo nextest` where it is, `cargo test` where it is not
+//!
+//! The suite, the one re-run of a failure and `--alone` run by `cargo nextest
+//! run` where it answers on the host the jobs go to (wsp-826), as check steps
+//! do (wsp-527): one process per test, so store tests no longer queue on
+//! `util::ENV`. nextest runs no doctests, so a green suite is followed by
+//! `cargo test --doc` for the libraries that have them. Without nextest, or
+//! where `cargo metadata` does not say which libraries those are, every run is
+//! `cargo test`'s, as it was, and the sections below read that way. Each run
+//! prints the cargo command it is.
+//!
 //! # A red run is the only run that knows what was red
 //!
 //! Until 2026-08-18 a failing test run printed this and nothing else:
@@ -117,8 +128,10 @@
 //!
 //! # Every test in a process of its own, which is a different instrument
 //!
-//! `--alone` runs the suite one test per process and prints the tests that
-//! failed and nothing else. It is not a slower `cargo test`. It sees a class of
+//! `--alone` runs the suite one test per process, one at a time, and prints the
+//! tests that failed and nothing else. Under nextest it is one `nextest run
+//! --test-threads=1`; without it, each test binary is listed and run test by
+//! test. It is not a slower `cargo test`. It sees a class of
 //! bug the ordinary suite cannot see, and on this tree it has now found two:
 //!
 //! - `robustness-072`: a parent waiting on a file appearing rather than on the
@@ -245,6 +258,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::doctests::{doctested, Doc};
 use crate::sharing::{self, Share};
 
 // ---------------------------------------------------------------- jobs (wsp-054)
@@ -1012,6 +1026,120 @@ fn cargo_job(jobs: &Jobs, tree: &Path, target: &Path, argv: &[&str], echo: bool,
     }
 }
 
+// ---- cargo nextest, where the jobs' host has it (wsp-826) ------------------
+
+/// What every test run here gives `cargo nextest run`. The project's
+/// `default-filter` is ignored, as `cargo test` does not read it, and nothing
+/// is retried: a test that passes on its second go is the flake this command
+/// reports. Every value is joined to its flag by `=`, so the throttle takes
+/// none of them for a test filter.
+const NEXTEST: &[&str] = &["nextest", "run", "--workspace", "--ignore-default-filter", "--no-tests=pass", "--retries=0", "--no-fail-fast", "--color=never", "--cargo-quiet"];
+
+/// Failures as they happen and again at the end, and no line per passing test:
+/// an agent pays for every line it is shown.
+const NEXTEST_FAILURES_ONLY: &[&str] = &["--status-level=fail", "--final-status-level=fail", "--failure-output=immediate"];
+
+/// Whether `cargo nextest` answers where this run's jobs go.
+fn has_nextest(jobs: &Jobs, tree: &Path, target: &Path, share: &Share) -> bool {
+    cargo_job(jobs, tree, target, &["nextest", "--version"], false, share).0
+}
+
+/// The packages whose doctests `cargo test --doc` has to run after nextest,
+/// which runs none. `None` where `cargo metadata` does not say, and then the
+/// suite is `cargo test`'s.
+fn doc_packages(jobs: &Jobs, tree: &Path, target: &Path, share: &Share) -> Option<Vec<String>> {
+    let (ok, text) = cargo_job(jobs, tree, target, &["metadata", "--no-deps", "--format-version", "1"], false, share);
+    let json = text.lines().find(|l| l.starts_with('{'))?;
+    ok.then(|| doctested(json, &Doc { workspace: true, ..Doc::default() })).flatten()
+}
+
+/// What one of nextest's status lines says.
+#[derive(Debug, PartialEq)]
+struct Status<'a> {
+    failed: bool,
+    /// `<binary id> <test path>`.
+    test: &'a str,
+}
+
+/// `FAIL [   0.003s] (2/7) wsp-trees cmd_verify::tests::x`, and its kin: a
+/// retry's `TRY 2 FAIL`, a signal's name, `PASS`, `SLOW [>  1.000s] (───)`.
+fn status_line(line: &str) -> Option<Status<'_>> {
+    let (status, rest) = line.trim().split_once(" [")?;
+    let status = match status.strip_prefix("TRY ") {
+        Some(t) => t.split_once(' ')?.1,
+        None => status,
+    };
+    let failed = matches!(status, "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL" | "EXEC FAIL")
+        || (status.starts_with("SIG") && status.bytes().all(|b| b.is_ascii_uppercase()));
+    if !failed && !matches!(status, "PASS" | "SLOW" | "LEAK" | "TERMINATING") && !status.starts_with("FLAKY") {
+        return None;
+    }
+    let (_, rest) = rest.split_once("] ")?;
+    let rest = rest.trim_start();
+    let test = rest.strip_prefix('(').and_then(|r| r.split_once(") ")).map_or(rest, |(_, t)| t);
+    Some(Status { failed, test: test.trim() })
+}
+
+/// Whether `line` ends the output nextest printed under a failing test.
+fn ends_block(line: &str) -> bool {
+    line.starts_with("────") || line.trim_start().starts_with("Cancelling ") || status_line(line).is_some()
+}
+
+/// One failing test out of what nextest printed under its status line: the
+/// panic is on stderr, and a test that was stopped says so in brackets.
+fn nextest_failure(test: &str, block: &[&str]) -> Failure {
+    let stderr = block.iter().position(|l| l.trim_start().starts_with("stderr ")).map(|i| &block[i + 1..]);
+    let stopped = || block.iter().map(|l| l.trim()).find(|l| l.starts_with("(test ")).map(String::from);
+    Failure {
+        // The test's own path, as libtest names it and `--exact` takes it.
+        name: test.rsplit(' ').next().unwrap_or(test).to_string(),
+        at: stderr.and_then(panic_site),
+        message: stderr.and_then(assertion).or_else(stopped),
+    }
+}
+
+/// Where nextest's closing summary is, in a run that reached one.
+fn summary_at(lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|l| l.trim_start().starts_with("Summary [") && l.contains(" run: "))
+}
+
+/// How many tests the summary says ran, and how many passed.
+fn nextest_ran(output: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = output.lines().collect();
+    let (_, said) = lines[summary_at(&lines)?].split_once("] ")?;
+    let words: Vec<&str> = said.split_whitespace().collect();
+    let run = words.first()?.split('/').next()?.parse().ok()?;
+    let passed = words.windows(2).find(|w| w[1].trim_end_matches(',') == "passed").and_then(|w| w[0].parse().ok());
+    Some((run, passed.unwrap_or(0)))
+}
+
+/// The failing tests, out of a `cargo nextest run`'s output: the list after the
+/// summary says who failed, as libtest's trailing `failures:` does, and the
+/// blocks above say what they said. A run cut before its summary names the
+/// failures it had printed.
+fn nextest_failures(output: &str) -> Vec<Failure> {
+    let lines: Vec<&str> = output.lines().collect();
+    let summary = summary_at(&lines);
+    let body = &lines[..summary.unwrap_or(lines.len())];
+    let failed = |l: &&str| status_line(l).filter(|s| s.failed).map(|s| s.test.to_string());
+    let mut tests: Vec<String> = Vec::new();
+    for test in lines[summary.unwrap_or(0)..].iter().filter_map(failed) {
+        if !tests.contains(&test) {
+            tests.push(test);
+        }
+    }
+    tests
+        .iter()
+        .map(|test| {
+            let block = body.iter().position(|l| failed(l).as_ref() == Some(test)).map(|at| {
+                let rest = &body[at + 1..];
+                &rest[..rest.iter().position(|l| ends_block(l)).unwrap_or(rest.len())]
+            });
+            nextest_failure(test, block.unwrap_or_default())
+        })
+        .collect()
+}
+
 /// One test the run reported as failed: where it panicked, and what it said.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failure {
@@ -1123,21 +1251,29 @@ fn assertion(block: &[&str]) -> Option<String> {
 ///
 /// `None` is "not measured", which is not the same as passing and is printed as
 /// nothing at all rather than as a green word.
-fn rerun_alone(runs: &Jobs, tree: &Path, target: &Path, name: &str, share: &Share) -> Option<bool> {
+fn rerun_alone(runs: &Jobs, tree: &Path, target: &Path, name: &str, share: &Share, nextest: bool) -> Option<bool> {
     // A doc test is named `src/store.rs - Store::at (line 12)`, which is not
     // something libtest can be handed as an exact filter. Anything with a space
     // in it is left alone rather than guessed at.
     if name.is_empty() || name.split_whitespace().count() != 1 {
         return None;
     }
-    let (ok, text) = cargo_job(runs, tree, target, &["test", "--workspace", "--quiet", "--", "--exact", name], false, share);
+    let argv: Vec<&str> = match nextest {
+        true => [NEXTEST, &["--test-threads=1", "--", "--exact", name]].concat(),
+        false => vec!["test", "--workspace", "--quiet", "--", "--exact", name],
+    };
+    let (ok, text) = cargo_job(runs, tree, target, &argv, false, share);
     if !ok {
         return Some(false);
     }
     // A filter that matched nothing exits green. Reporting that as "passed
     // alone" would invent the measurement instead of taking it, so the pass has
     // to be one test actually having run.
-    text.contains("1 passed; 0 failed").then_some(true)
+    let ran = match nextest {
+        true => nextest_ran(&text).is_some_and(|(run, passed)| run > 0 && run == passed),
+        false => text.contains("1 passed; 0 failed"),
+    };
+    ran.then_some(true)
 }
 
 /// How long one test alone may take before the pass calls it a failure.
@@ -1323,13 +1459,7 @@ fn alone_pass(runs: &Jobs, p: &util::Paint, tree: &Path, exes: &[PathBuf], json_
                 // Printed as it happens rather than collected: ~90s is long
                 // enough that a failure at ten seconds is worth having at ten
                 // seconds, and it is the only output this makes.
-                match &f.at {
-                    Some(at) => println!("{} {} {}", p.red("✗"), p.bold(&f.name), p.dim(at)),
-                    None => println!("{} {}", p.red("✗"), p.bold(&f.name)),
-                }
-                if let Some(m) = &f.message {
-                    println!("    {}", util::truncate(m, 200));
-                }
+                say_failure(p, &f);
             }
             bad.push(f);
         }
@@ -1340,6 +1470,129 @@ fn alone_pass(runs: &Jobs, p: &util::Paint, tree: &Path, exes: &[PathBuf], json_
         let _ = std::io::stdout().flush();
     }
     (names.len(), bad)
+}
+
+/// A failure as the alone-pass prints it.
+fn say_failure(p: &util::Paint, f: &Failure) {
+    match &f.at {
+        Some(at) => println!("{} {} {}", p.red("✗"), p.bold(&f.name), p.dim(at)),
+        None => println!("{} {}", p.red("✗"), p.bold(&f.name)),
+    }
+    if let Some(m) = &f.message {
+        println!("    {}", util::truncate(m, 200));
+    }
+}
+
+/// The nextest pass's output as it arrives: each failure handed on once, when
+/// what was printed under it is whole.
+#[derive(Default)]
+struct Following {
+    partial: String,
+    /// The failing test whose block is being read, and the block.
+    open: Option<(String, Vec<String>)>,
+    /// Tests nextest said it would run, and how many have ended.
+    total: usize,
+    done: usize,
+    summed: bool,
+    said: Vec<Failure>,
+}
+
+impl Following {
+    /// Take `text`, and answer the failures it completed.
+    fn take(&mut self, text: &str) -> Vec<Failure> {
+        self.partial.push_str(text);
+        let mut whole = Vec::new();
+        while let Some(end) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=end).collect();
+            let line = line.trim_end_matches('\n');
+            if ends_block(line) {
+                if let Some((test, block)) = self.open.take() {
+                    let block: Vec<&str> = block.iter().map(String::as_str).collect();
+                    whole.push(nextest_failure(&test, &block));
+                }
+            }
+            if let Some(rest) = line.trim_start().strip_prefix("Starting ") {
+                self.total = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(self.total);
+            }
+            self.summed |= line.trim_start().starts_with("Summary [");
+            match status_line(line) {
+                // The lines after the summary repeat the failures above it.
+                Some(s) if !self.summed => {
+                    if s.failed {
+                        self.open = Some((s.test.to_string(), Vec::new()));
+                    }
+                    self.done += usize::from(!line.contains("SLOW [") && !line.contains("TERMINATING ["));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some((_, block)) = &mut self.open {
+                        block.push(line.to_string());
+                    }
+                }
+            }
+        }
+        self.said.extend(whole.iter().cloned());
+        whole
+    }
+}
+
+/// The alone-pass by `cargo nextest run`, which gives every test its own
+/// process itself, one at a time as [`alone_pass`] does. [`ALONE_TIMEOUT`]
+/// bounds a hung test through a tool config, which a project's own
+/// `slow-timeout` overrides. `Err` is a run that ended with no result, with the
+/// end of what it said.
+fn nextest_pass(runs: &Jobs, p: &util::Paint, tree: &Path, target: &Path, json_out: bool) -> Result<(usize, Vec<Failure>), String> {
+    let config = target.join("wsp-alone.toml");
+    let limit = format!("[profile.default]\nslow-timeout = {{ period = \"{}s\", terminate-after = 1 }}\n", ALONE_TIMEOUT.as_secs());
+    std::fs::create_dir_all(target).and_then(|()| std::fs::write(&config, limit)).map_err(|e| format!("cannot write {}: {e}", util::contract(&config)))?;
+    // nextest takes only an absolute path there; `$PWD` is the tree on the host
+    // the job runs on, so no path on wsp's machine crosses.
+    let script = format!(
+        "exec cargo {} --test-threads=1 --status-level=pass --final-status-level=fail --failure-output=immediate \"--tool-config-file=wsp:$PWD/{}\"",
+        NEXTEST.join(" "),
+        relative(tree, &config).display()
+    );
+    let env = [("CARGO_TARGET_DIR".to_string(), relative(tree, target).display().to_string())];
+    let tick = !json_out && util::stdout_is_tty();
+    let mut following = Following::default();
+    let mut seen = |text: &str| {
+        use std::io::Write;
+        let failed = following.take(text);
+        if json_out {
+            return;
+        }
+        if tick {
+            print!("\r\x1b[K");
+        }
+        for f in &failed {
+            say_failure(p, f);
+        }
+        if tick {
+            print!("{} {}/{}  ", p.dim("alone"), following.done, following.total);
+            let _ = std::io::stdout().flush();
+        }
+    };
+    let argv = vec!["sh".into(), "-c".into(), script];
+    let (ended, text) = runs.run("alone", wsp_wire::host::JobClass::Check, tree, &env, argv, BUILD_TIMEOUT, &mut seen)?;
+    if tick {
+        use std::io::Write;
+        print!("\r\x1b[K");
+        let _ = std::io::stdout().flush();
+    }
+    let bad = nextest_failures(&text);
+    if !json_out {
+        // One the stream did not carry: `job.output` can have gaps.
+        for f in bad.iter().filter(|f| !following.said.contains(f)) {
+            say_failure(p, f);
+        }
+    }
+    match nextest_ran(&text) {
+        Some((n, _)) if ended.exit == Some(0) || !bad.is_empty() => Ok((n, bad)),
+        _ => {
+            let tail: Vec<&str> = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+            Err(tail.join("\n"))
+        }
+    }
 }
 
 /// `wsp verify --alone`: compile the change, then run every test in the suite
@@ -1362,16 +1615,28 @@ fn alone(
     // of running one test at a time is not a build: a machine that counted it
     // as one would hand every other agent a smaller slice of the cores for the
     // whole of it, and this pass wants one core and the machine quiet.
-    let exes = {
+    // `None` for the binaries is the pass nextest runs itself.
+    let exes: Option<Vec<PathBuf>> = {
         let table = |h: &str| runs.table(h);
         let share = sharing::take(state, runs.live(&table));
         if !json_out {
             if let Some(note) = share.note() {
                 println!("{} {}", p.dim("machine"), p.dim(&note));
             }
-            println!("{} cargo test --workspace --no-run", p.dim("→"));
         }
-        match keeping(runs, None, &share, tree, KEEP_EVERY, || test_binaries(runs, tree, target, &share)) {
+        let nextest = has_nextest(runs, tree, target, &share);
+        if !json_out {
+            let build = if nextest { "nextest run --workspace --no-run" } else { "test --workspace --no-run" };
+            println!("{} cargo {build}", p.dim("→"));
+        }
+        let built = keeping(runs, None, &share, tree, KEEP_EVERY, || match nextest {
+            true => match cargo_job(runs, tree, target, &["nextest", "run", "--workspace", "--no-run", "--color=never", "--cargo-quiet"], false, &share) {
+                (true, _) => Ok(None),
+                (false, text) => Err(text),
+            },
+            false => test_binaries(runs, tree, target, &share).map(Some),
+        });
+        match built {
             Ok(e) => e,
             Err(msg) => {
                 eprintln!("{msg}");
@@ -1381,7 +1646,22 @@ fn alone(
         }
     };
 
-    let (n, bad) = alone_pass(runs, p, tree, &exes, json_out);
+    let (n, bad) = match &exes {
+        Some(exes) => alone_pass(runs, p, tree, exes, json_out),
+        None => {
+            if !json_out {
+                println!("{} {}", p.dim("alone"), p.bold("cargo nextest run, one process per test, one at a time"));
+            }
+            match nextest_pass(runs, p, tree, target, json_out) {
+                Ok(r) => r,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    eprintln!("{} the alone-pass ended with no result", p.red("✗"));
+                    return 1;
+                }
+            }
+        }
+    };
     let secs = started.elapsed().as_secs_f64();
 
     if json_out {
@@ -1678,16 +1958,6 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
         return alone(&runs, &p, &store.state, &tree, &target, json_out, started);
     }
 
-    let mut steps: Vec<(&str, Vec<&str>)> = Vec::new();
-    if args.has("check") {
-        steps.push(("check", vec!["check", "--workspace", "--quiet"]));
-    } else {
-        steps.push(("test", vec!["test", "--workspace", "--quiet"]));
-    }
-    if args.has("release") {
-        steps.push(("release", vec!["build", "--release", "--quiet"]));
-    }
-
     // Registered here rather than at the top of the command: the share is
     // held for as long as it is being used, so a verify that spends a minute
     // resolving a patch is not counted against the builds running while it does.
@@ -1698,8 +1968,33 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
         }
     }
 
+    // The suite by nextest where the jobs' host has it, its doctests after it
+    // (nextest runs none), and by `cargo test` where it does not.
+    let by_nextest = match !args.has("check") && has_nextest(&runs, &tree, &target, &share) {
+        true => doc_packages(&runs, &tree, &target, &share),
+        false => None,
+    };
+    let nextest = by_nextest.is_some();
+    let mut steps: Vec<(&str, Vec<&str>)> = Vec::new();
+    if args.has("check") {
+        steps.push(("check", vec!["check", "--workspace", "--quiet"]));
+    } else if let Some(docs) = &by_nextest {
+        steps.push(("test", [NEXTEST, NEXTEST_FAILURES_ONLY].concat()));
+        if !docs.is_empty() {
+            let named = docs.iter().flat_map(|d| ["-p", d.as_str()]);
+            steps.push(("test", ["test", "--doc", "--quiet"].into_iter().chain(named).collect()));
+        }
+    } else {
+        steps.push(("test", vec!["test", "--workspace", "--quiet"]));
+    }
+    if args.has("release") {
+        steps.push(("release", vec!["build", "--release", "--quiet"]));
+    }
+
     let mut failed: Option<&str> = None;
     let mut output = String::new();
+    // Whether the step that failed was nextest's, whose report reads its own way.
+    let mut red_by_nextest = false;
     for (name, argv) in &steps {
         if !json_out {
             println!("{} cargo {}", p.dim("→"), argv.join(" "));
@@ -1718,6 +2013,7 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
         output.push_str(&text);
         if !ok {
             failed = Some(name);
+            red_by_nextest = argv.first() == Some(&"nextest");
             break;
         }
     }
@@ -1736,11 +2032,11 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
         if std::fs::write(&path, &output).is_ok() {
             log = Some(path);
         }
-        failed_tests = failures(&output);
+        failed_tests = if red_by_nextest { nextest_failures(&output) } else { failures(&output) };
         if let Some(first) = failed_tests.first() {
             let held = warm.as_ref().is_none_or(|w| w.touch());
             if held {
-                alone = keeping(&runs, warm.as_ref(), &share, &tree, KEEP_EVERY, || rerun_alone(&runs, &tree, &target, &first.name, &share));
+                alone = keeping(&runs, warm.as_ref(), &share, &tree, KEEP_EVERY, || rerun_alone(&runs, &tree, &target, &first.name, &share, nextest));
             }
         }
     }
@@ -1821,7 +2117,7 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
                         // own concurrency hiding it. See the header.
                         println!(
                             "{}",
-                            p.dim("wsp verify --alone runs every test in its own process (~90s) — twice now this signature has meant broken, not flaky")
+                            p.dim("wsp verify --alone runs every test in its own process, one at a time — twice now this signature has meant broken, not flaky")
                         );
                     }
                     Some(false) => println!("{}", p.dim(&format!("{} fails alone too", first.name))),
@@ -1868,7 +2164,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 section: crate::verbs::Section::Agents,
                 order: 150,
                 text: r##"  wsp verify [<path>…] [--check] [--release] [--rm [--all] [-n]]
-                                    build and test your change at HEAD, in one
+                                    build and test (cargo nextest where it is
+                                    installed) your change at HEAD, in one
                                     of a few warm trees this machine shares —
                                     yours alone while it builds, and cold only
                                     when they are all busy; --rm drops the one
@@ -1880,7 +2177,7 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 section: crate::verbs::Section::Agents,
                 order: 160,
                 text: r##"  wsp verify --alone                …or every test in a process of its own,
-                                    ~90s, naming the failures and nothing
+                                    one at a time, naming the failures and nothing
                                     else — what to reach for when a test goes
                                     red and then green"##,
             },
@@ -2672,6 +2969,102 @@ bench::b: benchmark
         assert!(failures(out).is_empty(), "a compile error was reported as a failing test");
     }
 
+    /// Verbatim `cargo-nextest 0.9.152`, `--status-level=fail`, but for the
+    /// stack of identical libtest summaries.
+    const NEXTEST_RED: &str = "\
+────────────
+ Nextest run ID 6d48a39f-eb00-4b2c-865e-7b68fdb152b6 with nextest profile: default
+    Starting 6 tests across 2 binaries
+        FAIL [   0.003s] (2/6) nx tests::red
+  stdout ───
+
+    running 1 test
+    noise
+    test tests::red ... FAILED
+
+    failures:
+
+    failures:
+        tests::red
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::red' (1818450) panicked at src/lib.rs:8:43:
+    assertion `left == right` failed: the counts differ
+      left: 1
+     right: 2
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.003s] (4/6) nx::it result
+  stdout ───
+
+    running 1 test
+
+  stderr ───
+    Error: \"the seat was empty\"
+
+     SIGABRT [   0.063s] (5/6) nx tests::abort
+  stdout ───
+
+    running 1 test
+
+    (test aborted with signal 6: SIGABRT)
+
+        SLOW [>  1.000s] (───) nx tests::slow
+ TERMINATING [>  2.000s] (───) nx tests::slow
+     TIMEOUT [   2.003s] (6/6) nx tests::slow
+  stdout ───
+
+    running 1 test
+
+    (test timed out)
+
+────────────
+     Summary [   2.003s] 6 tests run: 2 passed (1 slow), 3 failed, 1 timed out, 0 skipped
+        FAIL [   0.003s] (2/6) nx tests::red
+        FAIL [   0.003s] (4/6) nx::it result
+     SIGABRT [   0.063s] (5/6) nx tests::abort
+     TIMEOUT [   2.003s] (6/6) nx tests::slow
+error: test run failed
+";
+
+    fn nextest_red() -> Vec<Failure> {
+        let f = |name: &str, at: Option<&str>, message: &str| Failure { name: name.into(), at: at.map(String::from), message: Some(message.into()) };
+        vec![
+            f("tests::red", Some("src/lib.rs:8:43"), "assertion `left == right` failed: the counts differ"),
+            f("result", None, "Error: \"the seat was empty\""),
+            f("tests::abort", None, "(test aborted with signal 6: SIGABRT)"),
+            f("tests::slow", None, "(test timed out)"),
+        ]
+    }
+
+    #[test]
+    fn a_red_nextest_run_names_each_test_and_what_it_said() {
+        assert_eq!(nextest_failures(NEXTEST_RED), nextest_red());
+        assert_eq!(nextest_ran(NEXTEST_RED), Some((6, 2)));
+        // Cut before its summary, the failures it had printed are still named.
+        let cut = &NEXTEST_RED[..NEXTEST_RED.find("────────────\n     Summary").unwrap()];
+        assert_eq!(nextest_failures(cut), nextest_red());
+        assert_eq!(nextest_ran(cut), None);
+        // A retry the project asked for names the test once.
+        let retried = "  TRY 2 FAIL [   0.003s] (1/1) nx tests::result\n────────────\n     Summary [   0.007s] 1/3 tests run: 0 passed, 1 failed, 6 skipped\n  TRY 2 FAIL [   0.003s] (1/1) nx tests::result\n";
+        assert_eq!(nextest_failures(retried).len(), 1);
+        assert_eq!(nextest_ran(retried), Some((1, 0)));
+        assert!(nextest_failures("error[E0425]: cannot find value `x`\nerror: command `cargo test --no-run` exited with code 101\n").is_empty());
+    }
+
+    #[test]
+    fn the_nextest_pass_hands_on_each_failure_once_as_its_block_ends() {
+        // In pieces that split lines, as `job.output` may.
+        let mut following = Following::default();
+        let chars: Vec<char> = NEXTEST_RED.chars().collect();
+        let said: Vec<Failure> = chars.chunks(7).flat_map(|c| following.take(&c.iter().collect::<String>())).collect();
+        assert_eq!(said, nextest_red());
+        assert_eq!((following.total, following.done), (6, 4));
+    }
+
     /// The re-run alone is a measurement, so it declines to guess. A doc test
     /// is named `src/store.rs - Store::at (line 12)`, which libtest cannot be
     /// handed as an exact filter — handing it over anyway would run the whole
@@ -2683,10 +3076,10 @@ bench::b: benchmark
         let share = sharing::unregistered();
         let runs = inproc_runs(&scratch_dir("rerun-name"));
         assert_eq!(
-            rerun_alone(&runs, nowhere, nowhere, "src/store.rs - Store::at (line 12)", &share),
+            rerun_alone(&runs, nowhere, nowhere, "src/store.rs - Store::at (line 12)", &share, false),
             None
         );
-        assert_eq!(rerun_alone(&runs, nowhere, nowhere, "", &share), None);
+        assert_eq!(rerun_alone(&runs, nowhere, nowhere, "", &share, true), None);
     }
 }
 
@@ -2987,6 +3380,41 @@ mod jobs_tests {
             let theirs = sharing::take(&place.state(), other);
             assert_eq!(theirs.live, 2, "{case}: and the build still counted");
         }
+        m.stop();
+    }
+
+    /// wsp-826, against the real `cargo nextest` where this host has it: the
+    /// suite's failures, the re-run alone, the doctest packages and the
+    /// alone-pass, with a hang bounded by the tool config.
+    #[test]
+    fn verifys_suite_rerun_and_alone_pass_run_by_nextest_where_it_is() {
+        let place = Place::new("nextest");
+        rooted(&place);
+        let (tree, target) = (place.tree(), place.tree().join("..").join("target"));
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("Cargo.toml"), "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n").unwrap();
+        std::fs::write(tree.join("src/lib.rs"), "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n    #[test]\n    fn red() {\n        panic!(\"no seat\");\n    }\n}\n").unwrap();
+        let (m, tcp) = manager(&place);
+        let runs = jobs_for(&tcp, run("wsp-826", "n1"));
+        let share = sharing::unregistered();
+        if !has_nextest(&runs, &tree, &target, &share) {
+            eprintln!("skipped: no cargo-nextest on this host");
+            m.stop();
+            return;
+        }
+        assert_eq!(doc_packages(&runs, &tree, &target, &share), Some(vec!["t".to_string()]));
+        // A filtered run, so a seat's full-suite refusal has nothing to say.
+        let argv = [NEXTEST, NEXTEST_FAILURES_ONLY, &["--offline", "tests::"]].concat();
+        let (ok, text) = cargo_job(&runs, &tree, &target, &argv, false, &share);
+        assert!(!ok, "{text}");
+        let red = nextest_failures(&text);
+        assert_eq!(red.len(), 1, "{text}");
+        assert_eq!((red[0].name.as_str(), red[0].message.as_deref()), ("tests::red", Some("no seat")), "{text}");
+        assert_eq!(rerun_alone(&runs, &tree, &target, "tests::ok", &share, true), Some(true));
+        assert_eq!(rerun_alone(&runs, &tree, &target, "tests::red", &share, true), Some(false));
+        assert_eq!(rerun_alone(&runs, &tree, &target, "tests::gone", &share, true), None, "nothing ran, so nothing is measured");
+        let (n, bad) = nextest_pass(&runs, &util::Paint::new(), &tree, &target, true).unwrap();
+        assert_eq!((n, bad.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()), (2, vec!["tests::red"]));
         m.stop();
     }
 

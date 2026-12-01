@@ -1916,6 +1916,9 @@ const NARROWS: &[&str] = &["--lib", "--bins", "--tests", "--test"];
 /// Arguments after `--` that nextest takes as libtest does.
 const NEXTEST_AFTER_DASHES: &[&str] = &["--exact", "--ignored", "--include-ignored"];
 
+use wsp_trees::doctests::doctested;
+pub use wsp_trees::doctests::Doc;
+
 /// A `cargo test` as nextest reads it ([`by_nextest`]).
 #[derive(Debug, PartialEq)]
 pub struct ByNextest {
@@ -1926,16 +1929,6 @@ pub struct ByNextest {
     /// The doctests the command would also have run: `None` under a target
     /// selection.
     pub doc: Option<Doc>,
-}
-
-/// What a `cargo test --doc` following nextest has to carry.
-#[derive(Debug, Default, PartialEq)]
-pub struct Doc {
-    pub workspace: bool,
-    pub packages: Vec<String>,
-    pub exclude: Vec<String>,
-    /// The features, profile, filter and arguments after `--`, as written.
-    pub rest: Vec<String>,
 }
 
 /// `command` read for `cargo nextest run` with the same package, targets and
@@ -2009,35 +2002,6 @@ pub fn by_nextest(command: &str) -> Option<ByNextest> {
         return None;
     }
     Some(ByNextest { run: out.join(" "), dir: dir.map(String::from), doc: (!narrowed).then_some(doc) })
-}
-
-/// The packages `doc` selects whose library has doctests on, read from what
-/// `cargo metadata` said: an explicit `--doc` runs the blocks of a
-/// `doctest = false` library and fails where there is no library, so only
-/// these are named to it. `None` where that cannot be told.
-fn doctested(metadata: &str, doc: &Doc) -> Option<Vec<String>> {
-    let meta: serde_json::Value = serde_json::from_str(metadata).ok()?;
-    let packages = meta["packages"].as_array()?;
-    let ids = meta[if doc.workspace { "workspace_members" } else { "workspace_default_members" }].as_array()?;
-    let name_of = |p: &serde_json::Value| p["name"].as_str().map(String::from);
-    // A spec that is no member's name (`name@version`) is not read here.
-    let named = |n: &String| packages.iter().find(|p| p["name"].as_str() == Some(n));
-    if !doc.exclude.iter().all(|n| named(n).is_some()) {
-        return None;
-    }
-    let selected: Vec<&serde_json::Value> = if doc.packages.is_empty() {
-        packages.iter().filter(|p| ids.contains(&p["id"])).collect()
-    } else {
-        doc.packages.iter().map(named).collect::<Option<_>>()?
-    };
-    Some(
-        selected
-            .into_iter()
-            .filter(|p| p["targets"].as_array().is_some_and(|t| t.iter().any(|t| t["doctest"].as_bool() == Some(true))))
-            .filter_map(name_of)
-            .filter(|n| !doc.exclude.contains(n))
-            .collect(),
-    )
 }
 
 /// What a step's job runs in `sh -c` for `command`: [`by_nextest`]'s form

@@ -9,6 +9,7 @@ pub mod at_stop;
 pub mod check_tree;
 pub mod cmd_checkout;
 pub mod cmd_verify;
+pub mod doctests;
 pub mod gc;
 pub mod greens;
 pub mod guard;

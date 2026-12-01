@@ -6,7 +6,7 @@ Worktrees, build trees and the throttled cargo (`docs/components.md`, cut `c6`).
 ## Holds
 
 `cmd_checkout`, `cmd_verify`, `treecopy`, `check_tree`, `throttle`, `warm`, `overlap`, `guard`, `greens`, `at_stop`, `gc`
-(the `trees` rows of the layering map).
+(the `trees` rows of the layering map), and `doctests` (wsp-826: the packages a `cargo test --doc` after nextest names).
 
 ## Does not hold
 

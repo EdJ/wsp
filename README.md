@@ -5001,7 +5001,7 @@ unfamiliar command only looks is a list, not a fact.
 
 A rule that catches two different agents on two consecutive days is not a rule
 anyone is going to start following. `wsp verify [<path>…]` does step 3 —
-private index at HEAD, a detached worktree, the patch applied, `cargo test` —
+private index at HEAD, a detached worktree, the patch applied, the suite run —
 and gets right the parts that are always got wrong. `GIT_INDEX_FILE` is set per
 command rather than exported, so `git worktree add` cannot write the new
 worktree's index over the private one you just built. The patch comes from `git
@@ -5124,6 +5124,12 @@ measurement `robustness-068` needs on every occurrence rather than when somebody
 happens to be watching. It does not re-run the *suite*: a flake that is
 automatically swallowed stops being observable, and the exit status stays the
 failing run's.
+
+**Where `cargo nextest` is installed, `verify` runs by it** (wsp-826): the
+suite, the re-run alone and `--alone`, one process per test, with `cargo test
+--doc` after a green suite for the libraries that have doctests (nextest runs
+none). Without it every run is `cargo test`'s, and each prints the cargo
+command it is.
 
 **`wsp verify --alone` runs the same suite one test per process**, and prints
 the tests that failed and nothing else. It is not a slower `cargo test`: it sees
