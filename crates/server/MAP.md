@@ -1,14 +1,15 @@
 # wsp-server
 
-The state core's server (`docs/state-core.md` section 6's `wsp-server` row; state-core step 1, wsp-073), with
-only what step 1 serves. That is the read verbs of 4.2 and `subscribe` (4.3), over TCP on loopback and the tailnet
-from the start (D19, agent-manager 3.4), on any `Arc<dyn Store + Send + Sync>`, plus the mirror domain. Commands,
-leased once-only work (tick, barriers, sweeps, delivery) and the executor half come at steps 2–5. Nothing starts
-the server until step 1's group 6 (wsp-075, the daemon).
+The state core's server (`docs/state-core.md` section 6's `wsp-server` row; state-core step 1, wsp-073). Step 1
+serves the read verbs of 4.2 and `subscribe` (4.3), over TCP on loopback and the tailnet from the start (D19,
+agent-manager 3.4), on any `Arc<dyn Store + Send + Sync>`, plus the mirror domain. Step 2 (wsp-121) adds the orders
+machine, composed beside the mirror, and its `order.*` commands. Leased once-only work (tick, barriers, sweeps,
+delivery) and the executor half come at later steps. Nothing starts the server until step 1's group 6 (wsp-075, the
+daemon).
 
-It depends on `wsp-api` and `wsp-store-contract`, and on `serde_json`. `wsp-store-conformance` (for `MemStore`) is
-a dev-dependency. It never links `wsp-store-sqlite`, `wsp-store`, `wsp-wire`, `wsp-host` or `wsp-manager`: section
-6 allows the sqlite crate "in `main`" only. `tests/layering.rs` walks its path dependencies to hold this.
+Its dependencies include `wsp-api`, `wsp-store-contract`, `wsp-machines` (the orders machine) and `serde_json`.
+`wsp-store-conformance` (for `MemStore`) is a dev-dependency. It never links `wsp-store-sqlite`, `wsp-store`,
+`wsp-wire`, `wsp-host` or `wsp-manager`: section 6 allows the sqlite crate "in `main`" only. `tests/layering.rs` walks its path dependencies to hold this.
 
 ## Holds
 
@@ -27,7 +28,8 @@ a dev-dependency. It never links `wsp-store-sqlite`, `wsp-store`, `wsp-wire`, `w
   is `refused protocol`, and any other first frame is `refused malformed`. Each of these closes the connection. A
   good hello gets `welcome { server, protocol, head, by }`, `by` the connection's principal. After that, each request gets one reply by id. A read verb
   is one store call. `lists`, `asks`, `machines`, and `orders` with no seat have no `Reads` verb, so they read the
-  one `snapshot`. A command verb is `unsupported`, an unknown verb is `unsupported`, and a known verb with bad
+  one `snapshot`. An `order.*` command is served (below), every other command verb (`mirror` included) is
+  `unsupported`, an unknown verb is `unsupported`, and a known verb with bad
   `args` is `malformed` (a hub's verb, `sync.heads` and the rest, is an unknown verb here). `throttle`, `spend` and `show` are answered by `Config::views` whole (its `Err` as the
   reply's `err`), `unsupported` without one. `wip` is answered from `src/wip.rs`'s cut cached by head; a cut past
   the line is kept as `SNAPSHOT_PART` pieces, `wip {}` answers the first with `parts`, `wip { at, part }` the rest,
@@ -35,6 +37,17 @@ a dev-dependency. It never links `wsp-store-sqlite`, `wsp-store`, `wsp-wire`, `w
   `protocol`. A line that does not decode is answered `malformed` and the connection stays up. If an `id` can be
   read from the line, the answer is a reply to that id; otherwise it is `refused`. A client silent for
   `MISSED_BEATS` beats is dropped.
+  The command path: an `order.*` command is applied through the store's `apply`, under the request's `key` and the
+  connection's principal, and answered `applied` with the events it wrote. Who may send it is checked first:
+  `order.send` and `order.cancel` a person or a seat (`order.send` also the instance itself, `wsp:<instance>`, for
+  the daemon's own tells, wsp-842), the rest only the instance or a manager. Anyone else is refused `unauthorised`,
+  and a command with no key is `invalid`.
+- `src/domain.rs`: `Composed`, the one `Domain` over the mirror and the machines of `wsp-machines`, plus `Mode` and
+  `OWNED`. `Mode` says who decides orders. Under `Mode::Mirrored` (the default, step 1's behaviour) the mirror puts
+  orders, and the `order.*` verbs are refused `illegal`, state `mirrored`. Under `Mode::Owned` the orders machine
+  decides them, and a `mirror` that puts or removes an order is refused `illegal`, state `OWNED` (`owned`), writing
+  nothing. The knowledge verbs go to the knowledge machine under either mode. `evolve` folds every event through
+  every part, so a log written under one mode folds the same under the other. It is pure.
 - `src/subscribe.rs`: `open` runs before the reply, so `too_old` is the reply. It reads the snapshot (`Feed::State`
   with its id; past `MAX_LINE`, `Feed::Part`s of `SNAPSHOT_PART` bytes and a closing `Feed::State` with the rest,
   wsp-702) or the first page after `from`. `follow` then runs on a thread of its own and writes through the
