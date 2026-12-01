@@ -33,7 +33,9 @@
 //!
 //! **A row run as legs is held by every edge** (`wsp-835`): while anything it
 //! names is open ([`open_on`]) the run starts no leg of it. A leg already
-//! running runs on, and `wsp spawn --leg` by hand is not held.
+//! running runs on, and `wsp spawn --leg` by hand is not held. **So is a row
+//! run as pieces** (`wsp-1127`): the run opens no piece of it, and a piece
+//! already running runs on.
 //!
 //! For a whole member only a **same-group** edge holds anything: the run starts it once
 //! each member of its own group it rests on has **landed** ([`landed`]). Not
@@ -125,7 +127,7 @@ pub fn run(store: &Store, args: &Args) -> i32 {
                 if store.task(o).is_some() { "landed" } else { "finished" }
             );
         }
-        for line in legs_said(store, &t) {
+        for line in legs_said(store, &t).into_iter().chain(pieces_said(store, &t)) {
             eprintln!("note: {line}");
         }
         for w in store.worklists().iter().filter(|w| w.status() != WorklistStatus::Done) {
@@ -138,7 +140,7 @@ pub fn run(store: &Store, args: &Args) -> i32 {
 }
 
 /// What `t` rests on that has not landed or finished. While there is any, the
-/// run starts no leg of `t` (`wsp-835`).
+/// run starts no leg of `t` (`wsp-835`) and opens no piece (`wsp-1127`).
 pub fn open_on(store: &Store, t: &Task) -> Vec<String> {
     let mut repos = None;
     t.after.iter().filter(|o| !landed(store, &mut repos, o)).cloned().collect()
@@ -165,6 +167,35 @@ fn legs_said(store: &Store, t: &Task) -> Vec<String> {
         .collect();
     if out.is_empty() && !open.is_empty() && all.iter().any(|l| l.state == State::Pending) {
         out.push(format!("the run starts no leg of {} {until}", t.id));
+    }
+    out
+}
+
+/// What the edges just written do to a row run as pieces: to each piece
+/// running, which they do not stop, and to the ones still to open (`wsp-1127`).
+fn pieces_said(store: &Store, t: &Task) -> Vec<String> {
+    use crate::pieces::State;
+    if !crate::pieces::staged(t) {
+        return Vec::new();
+    }
+    let rec = crate::pieces::record(t);
+    let open = open_on(store, t).join(" ");
+    let until = format!("until each of {open} has landed or finished");
+    let mut out: Vec<String> = rec
+        .pieces
+        .iter()
+        .filter(|p| p.state == State::Running)
+        .map(|p| {
+            let seat = p.held_seat().map(|s| format!(" in {s}")).unwrap_or_default();
+            let then = match open.is_empty() {
+                true => "nothing the row rests on is open, so no piece is held".to_string(),
+                false => format!("the run opens no other piece of {}, nor this one again if it is reset or lost, {until}", t.id),
+            };
+            format!("piece {} of {} is running{seat} and runs on, this does not stop it: {then}", p.n, t.id)
+        })
+        .collect();
+    if out.is_empty() && !open.is_empty() && rec.pieces.iter().any(|p| p.state == State::Pending) {
+        out.push(format!("the run opens no piece of {} {until}", t.id));
     }
     out
 }
@@ -232,9 +263,9 @@ fn wait_elsewhere(store: &Store, task: &str, on: &[String]) -> Vec<(String, Stri
             if !elsewhere {
                 continue;
             }
-            // A row run as legs releases nothing: `after` holds its next leg,
-            // which [`legs_said`] says.
-            if crate::legs::staged(&t) {
+            // A row run as legs or pieces releases nothing: `after` holds its
+            // next leg or piece, which [`legs_said`] and [`pieces_said`] say.
+            if crate::legs::staged(&t) || crate::pieces::staged(&t) {
                 continue;
             }
             // A member is told when it is not to release: nothing would seat it.
@@ -413,7 +444,7 @@ pub fn refuse_stuck(store: &Store, next: &[Worklist]) -> Result<(), String> {
 /// A list finishes after the lists it waits on (`worklist after`) and each of
 /// its members. A row lands after the lists its own list waits on, the earlier
 /// groups there, and what it is waiting on itself: every edge for a member at
-/// `doing`, which may have released for it, or run as legs, and otherwise only
+/// `doing`, which may have released for it, or run as legs or pieces, and otherwise only
 /// the same-group ones the run holds.
 fn needs(store: &Store, lists: &[Worklist], on: &str, task: &str) -> Option<String> {
     let holder = |id: &str| lists.iter().find(|w| ordinal_of(&w.groups(), id).is_some()).map(|w| w.id.clone());
@@ -441,8 +472,9 @@ fn needs(store: &Store, lists: &[Worklist], on: &str, task: &str) -> Option<Stri
             continue;
         }
         let Some(row) = store.find_task(&at) else { continue };
-        // A row run as legs is held by every edge too, whatever its status.
-        let doing = row.status() == Status::Doing || crate::legs::staged(&row);
+        // A row run as legs or pieces is held by every edge too, whatever its
+        // status (`wsp-835`, `wsp-1127`).
+        let doing = row.status() == Status::Doing || crate::legs::staged(&row) || crate::pieces::staged(&row);
         if doing {
             next.extend(row.after.iter().cloned());
         }
@@ -1013,6 +1045,28 @@ mod tests {
 
         t.after.clear();
         assert!(legs_said(&s, &t)[0].ends_with("so no leg is held"));
+    }
+
+    #[test]
+    fn after_on_a_row_with_a_running_piece_says_the_piece_runs_on_and_no_other_opens() {
+        use crate::pieces::{Piece, Record, State};
+        let s = store_named("pieces-said");
+        task(&s, "t-1", &[]);
+        task(&s, "t-2", &["t-1"]);
+        let mut t = s.find_task("t-2").unwrap();
+        let running = Piece { state: State::Running, pane: Some("cpd-1".into()), ..Piece::pending(1, "move it", 1) };
+        let rec = Record { pieces: vec![running, Piece::pending(2, "time it", 1)], ..Default::default() };
+        crate::pieces::write(&mut t, &rec);
+        let said = pieces_said(&s, &t).join("\n");
+        assert!(said.starts_with("piece 1 of t-2 is running in cpd-1 and runs on"), "{said}");
+        assert!(said.contains("opens no other piece") && said.contains("until each of t-1 has landed"), "{said}");
+
+        t.after.clear();
+        assert!(pieces_said(&s, &t)[0].ends_with("so no piece is held"));
+
+        let mut idle = s.find_task("t-2").unwrap();
+        crate::pieces::write(&mut idle, &Record { pieces: vec![Piece::pending(1, "move it", 1)], ..Default::default() });
+        assert_eq!(pieces_said(&s, &idle), ["the run opens no piece of t-2 until each of t-1 has landed or finished"]);
     }
 
     #[test]

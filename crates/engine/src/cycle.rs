@@ -3198,6 +3198,8 @@ fn members_going(store: &Store, members: &[String], id: &str, claims: &std::coll
         // Nor a row whose legs `after` holds with none running: counted, it
         // could hold the row it rests on out of the group (`wsp-835`).
         .filter(|m| !legs_resting(store, m, claims))
+        // Nor one whose pieces it holds so (`wsp-1127`).
+        .filter(|m| !pieces_resting(store, m, claims))
         .count()
 }
 
@@ -3208,6 +3210,16 @@ fn legs_resting(store: &Store, m: &Task, claims: &std::collections::BTreeMap<Str
         && !claims.contains_key(&m.id)
         && crate::legs::staged(m)
         && !crate::legs::legs(m).iter().any(|l| l.state == crate::legs::State::Running)
+        && !crate::after::open_on(store, m).is_empty()
+}
+
+/// A member at `doing` run as pieces, none running, that rests on something
+/// open: [`take_pieces`] opens nothing on it (`wsp-1127`).
+fn pieces_resting(store: &Store, m: &Task, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> bool {
+    m.status() == Status::Doing
+        && !claims.contains_key(&m.id)
+        && crate::pieces::staged(m)
+        && !crate::pieces::record(m).pieces.iter().any(|p| p.state == crate::pieces::State::Running)
         && !crate::after::open_on(store, m).is_empty()
 }
 
@@ -3700,6 +3712,8 @@ fn piece_lost(p: &crate::pieces::Piece) -> bool {
 ///   advances racing find the record and start nothing twice.
 /// - **None while a seat holds the row's claim**: a seat that plans its own row
 ///   adds the pieces and then releases.
+/// - **None while the row rests on an open row or list** (`wsp-1127`): every
+///   `after` edge holds, as for legs; a piece running runs on.
 fn take_pieces(
     store: &Store,
     row: &str,
@@ -3734,12 +3748,21 @@ fn take_pieces(
         let ours: Vec<&crate::pieces::Piece> = rec.pieces.iter().filter(|p| p.batch == batch).collect();
         let mut running = ours.iter().filter(|p| p.state == crate::pieces::State::Running && !piece_lost(p)).count();
         let cap = rec.cap.max(1);
+        // A row resting on an open row or list opens no piece, a lost one
+        // included, as [`take_legs`] starts no leg (`wsp-1127`).
+        let resting = !crate::after::open_on(store, &t).is_empty();
         for p in ours {
             let again = match p.state {
                 crate::pieces::State::Pending => false,
                 crate::pieces::State::Running if piece_lost(p) => true,
                 _ => continue,
             };
+            if resting {
+                if again {
+                    crate::piece_seat::unopen(store, row, p.n);
+                }
+                continue;
+            }
             if running >= cap {
                 // Held by the row's own cap, which says nothing: the next piece
                 // to end opens the next one.
@@ -12742,6 +12765,50 @@ fn only_a_working_screen_is_ever_overruled() {
         assert!(log.contains("part 3 landed") && log.contains("batch 2"), "the account is the pieces table and captions: {log}");
         assert_eq!(piece_rec(&store, "m-1").closed, [1, 2]);
         assert!(spawned().iter().all(|(id, _)| !id.starts_with("m-1-")), "no piece opens after the last batch");
+    }
+
+    /// `wsp-1127`: a row resting on an open row opens no batch, and no piece of
+    /// one already open, a lost one included; a piece running runs on. Held, it
+    /// takes no place of the group, and its pieces open once that row finishes.
+    #[test]
+    fn a_pending_piece_of_a_row_resting_on_an_open_row_opens_only_once_that_row_finishes() {
+        let (_env, store) = scratch("pieces-after");
+        pieced(&store, "m-1", Status::Todo, &[(1, 1), (2, 1), (3, 2)], 1);
+        task(&store, "held", Status::Todo);
+        let mut other = Worklist::new("elsewhere", "elsewhere");
+        other.set_groups(&[Group { members: vec!["held".into()], agent: "claude".into(), ..Group::default() }]);
+        store.save_worklist(&other).unwrap();
+
+        // A planned row that has not begun opens no batch either.
+        set_after(&store, "m-1", &["held"]);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        let _ = spawned();
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "no first batch opens");
+        assert_eq!(store.find_task("m-1").unwrap().status(), Status::Todo);
+
+        set_after(&store, "m-1", &[]);
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["m-1-1".to_string()]);
+        seat_piece(&store, "m-1", 1, "cpd-1");
+
+        assert_eq!(crate::after::run(&store, &Args::synth("after", &["m-1", "held"], &[])), 0);
+        assert_eq!(piece_of(&store, "m-1", 1).state, crate::pieces::State::Running, "the running piece is left");
+        piece_done(&store, "m-1", 1);
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "piece 2 is pending and does not open");
+        assert_eq!(piece_of(&store, "m-1", 2).state, crate::pieces::State::Pending);
+        assert_eq!(members_going(&store, &["m-1".into()], "m-2", &store.claims()), 0, "and the row holds no place");
+
+        set(&store, "held", Status::Done);
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["m-1-2".to_string()]);
+    }
+
+    fn set_after(store: &Store, id: &str, on: &[&str]) {
+        let mut t = store.find_task(id).unwrap();
+        t.after = on.iter().map(|s| s.to_string()).collect();
+        store.save_task(&t).unwrap();
     }
 
     /// With the room capped at 2 and a second member ready, the pieces of the row
