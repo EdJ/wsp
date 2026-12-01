@@ -4,10 +4,8 @@
 //!
 //! Everything here is the real binaries: one real `wsp-hub`
 //! (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`; with neither the
-//! test is skipped, and `WSP_HUB_REQUIRED=1` makes that a failure; `wsp check`
-//! runs a step with every `WSP_*` variable unset, so the row's check line names
-//! the hub itself, `WSP_HUB_BIN="$HOME/.local/share/wsp-hub/wsp-hub"
-//! WSP_HUB_REQUIRED=1 cargo test --test personal_agents`), and a spoke for
+//! test is skipped; a check line says `WSP_HUB_REQUIRED=1`, which with neither
+//! builds the hub at its trunk), and a spoke for
 //! each user, a `wsp sandbox --fake` logged in to it with its own daemon, as
 //! tests/multiplayer_v1.rs runs them:
 //!

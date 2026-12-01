@@ -34,7 +34,7 @@ wsp-view = { path = "crates/view" }
 wsp-knowledge = { path = "crates/knowledge" }
 
 [dev-dependencies]
-# The hub tests run a real hub as an external program (`wsp_spoke::testhub`: WSP_HUB_BIN or WSP_HUB_IMAGE).
+# The hub tests run a real hub as an external program (`wsp_spoke::testhub`: WSP_HUB_BIN or WSP_HUB_IMAGE, else WSP_HUB_REQUIRED=1 builds it at its trunk).
 wsp-spoke = { path = "crates/spoke", features = ["test-support"] }
 wsp-manager = { path = "crates/manager" }
 wsp-testkit = { path = "crates/testkit" }

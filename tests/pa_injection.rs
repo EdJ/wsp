@@ -2,10 +2,9 @@
 //! never as instructions.
 //!
 //! One real `wsp-hub` (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`;
-//! with neither the test is skipped, and `WSP_HUB_REQUIRED=1` makes that a
-//! failure; `wsp check` runs a step with every `WSP_*` variable unset, so the
-//! row's check line names the hub itself, `WSP_HUB_BIN="$HOME/…/wsp-hub"`)
-//! and three users' spokes in this process: Mallory sends messages
+//! with neither the test is skipped; a check line says `WSP_HUB_REQUIRED=1`,
+//! which with neither builds the hub at its trunk) and three users' spokes in
+//! this process: Mallory sends messages
 //! carrying injection text to `primary:ed`, the route to another user's primary
 //! (wsp-603's), and Ed's sync worker takes them through `cmd_message::receive`
 //! and hands each to a scripted fake seat standing as Ed's primary.

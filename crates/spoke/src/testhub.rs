@@ -13,8 +13,11 @@
 //!
 //! With neither, [`TestHub::start`] answers `None` and the test returns
 //! early: one notice per test binary, written past the test harness's
-//! capture, names the two variables. With `WSP_HUB_REQUIRED=1` a missing hub
-//! fails the test instead (for CI).
+//! capture, names the two variables.
+//!
+//! With neither and `WSP_HUB_REQUIRED=1`, the hub is built at the trunk of its
+//! repository ([`trunk`]) and run as a binary; the test fails only where that
+//! cannot be done. So a check line says `WSP_HUB_REQUIRED=1` and names no hub.
 //!
 //! - `WSP_HUB_OLDER_BIN=<path to an older wsp-hub>`: a binary built before a
 //!   verb under test, for a test of what wsp says when the hub does not know
@@ -35,7 +38,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -46,6 +49,8 @@ use wsp_hub_protocol::{
 use wsp_store_contract::IdempotencyKey;
 
 use crate::hub_client::{self, Client, Credential, Silent};
+
+pub mod trunk;
 
 /// The hub's wire, for a test that speaks it in raw frames: the spoke is the one crate that links it.
 pub use wsp_hub_protocol as protocol;
@@ -89,22 +94,31 @@ pub fn backend() -> Option<Backend> {
 
 static NOTICE: Once = Once::new();
 
-/// No hub is named: fail under `WSP_HUB_REQUIRED=1`, else say so once for this
-/// test binary, past the harness's capture, so that the skip is never silent.
-fn no_hub() {
+/// No hub is named and none is required: say so once for this test binary,
+/// past the harness's capture, so that the skip is never silent.
+fn skipped() {
     let test = std::thread::current().name().unwrap_or("?").to_string();
-    if std::env::var(REQUIRED_ENV).is_ok_and(|v| v == "1") {
-        panic!("{test} needs a hub and none is named: set {BIN_ENV}=<path to wsp-hub> or {IMAGE_ENV}=<image> ({REQUIRED_ENV}=1 is set)");
-    }
     NOTICE.call_once(|| {
         let _ = std::io::stderr().write_all(
             format!(
                 "\nNOTICE: the tests that need a hub are SKIPPED in this test binary (first: {test}): set {BIN_ENV}=<path to wsp-hub> \
-                 or {IMAGE_ENV}=<image> to run them; {REQUIRED_ENV}=1 makes a missing hub a failure.\n"
+                 or {IMAGE_ENV}=<image> to run them; {REQUIRED_ENV}=1 builds the hub at its trunk and makes a missing hub a failure.\n"
             )
             .as_bytes(),
         );
     });
+}
+
+/// No hub is named and one is required: the one built at the hub's trunk.
+fn required() -> Backend {
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    match BUILT.get_or_init(trunk::binary) {
+        Ok(bin) => Backend::Bin(bin.clone()),
+        Err(why) => {
+            let test = std::thread::current().name().unwrap_or("?").to_string();
+            panic!("{test} needs a hub, none is named and none could be built: {why}\nset {BIN_ENV}=<path to wsp-hub> or {IMAGE_ENV}=<image> ({REQUIRED_ENV}=1 is set)");
+        }
+    }
 }
 
 /// How a test wants its hub.
@@ -221,12 +235,17 @@ pub fn user(name: &str) -> UserName {
 }
 
 impl TestHub {
-    /// A hub as `setup` asks, from the backend the environment names; `None`
-    /// (the test then returns, see the module's doc) when it names none.
+    /// A hub as `setup` asks, from the backend the environment names, or built
+    /// where one is required; `None` (the test then returns, see the module's
+    /// doc) when it names none and none is required.
     pub fn start(setup: Setup) -> Option<TestHub> {
-        let Some(backend) = backend() else {
-            no_hub();
-            return None;
+        let backend = match backend() {
+            Some(backend) => backend,
+            None if std::env::var(REQUIRED_ENV).is_ok_and(|v| v == "1") => required(),
+            None => {
+                skipped();
+                return None;
+            }
         };
         Some(TestHub::start_on(backend, setup))
     }

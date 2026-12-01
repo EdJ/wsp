@@ -2,11 +2,9 @@
 //! would, against a real hub.
 //!
 //! One real `wsp-hub` (`wsp_spoke::testhub`: `WSP_HUB_BIN` or `WSP_HUB_IMAGE`;
-//! with neither the test is skipped, and `WSP_HUB_REQUIRED=1` makes that a
-//! failure; `wsp check` runs a step with every `WSP_*` variable unset, so the
-//! row's check line names the hub itself, `WSP_HUB_BIN=<a wsp-hub with
-//! msg.leg, msg.list and agent: addresses> WSP_HUB_REQUIRED=1 cargo test
-//! --test pa_verbs`) and two spokes, jesper's and ed's,
+//! with neither the test is skipped; a check line says `WSP_HUB_REQUIRED=1`,
+//! which with neither builds the hub at its trunk) and two spokes, jesper's
+//! and ed's,
 //! each a `wsp sandbox --fake` logged in to it, as tests/hub_sync.rs and
 //! tests/multiplayer_v1.rs build them. A third sandbox has no login. `zed` is a
 //! user on the hub who shares no workspace with jesper.

@@ -42,7 +42,10 @@ through the engine's installed `cycle::seats()`). Neither `wsp-engine` nor `wsp-
   a throwaway CA, removed on drop). Seeded over the wire through `hub_client`; URL, CA, tokens, restart and stop, the
   log and data files, raw frames (`Wire`), a `Tap` that records every line; `protocol` re-exports the wire for the
   root's raw-frame tests. With neither variable, `TestHub::start` is `None` and the test returns, after one notice per
-  test binary; `WSP_HUB_REQUIRED=1` makes that a failure
+  test binary
+- `testhub::trunk` — with neither variable and `WSP_HUB_REQUIRED=1`, the hub built at the trunk of its repository
+  (`git config wsp.hubRepo`, else `wsp-hub` beside this repository's checkout), kept there as
+  `target/trunk/<commit>/wsp-hub`; a hub that cannot be built fails the test
 
 ## Does not hold
 
@@ -54,6 +57,7 @@ never name it.
 `cargo test -p wsp-spoke` (150, with `--features test-support` and a hub named). The tests that need a hub run the hub's own program (`testhub`):
 
 ```text
+WSP_HUB_REQUIRED=1 cargo test -p wsp-spoke                  # the hub built at its trunk; what a check line says
 WSP_HUB_BIN=<path to wsp-hub> cargo test -p wsp-spoke        # the binary, a child process on loopback
 WSP_HUB_IMAGE=wsp-hub:test cargo test -p wsp-spoke           # the container image, over TLS
 WSP_HUB_OLDER_BIN=<path to an older wsp-hub> …               # and a hub built before a verb, for what wsp says of it
