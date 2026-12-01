@@ -1062,16 +1062,27 @@ struct Status<'a> {
 }
 
 /// `FAIL [   0.003s] (2/7) wsp-trees cmd_verify::tests::x`, and its kin: a
-/// retry's `TRY 2 FAIL`, a signal's name, `PASS`, `SLOW [>  1.000s] (───)`.
+/// retry's `TRY 2 FAIL`, a signal's name, `PASS`, `SLOW [>  1.000s] (───)`. The
+/// words are the ones nextest's reporter prints (`status_str` and
+/// `short_status_str`); one missed here is a failure unnamed, and the output
+/// under it read as the test's above.
 fn status_line(line: &str) -> Option<Status<'_>> {
     let (status, rest) = line.trim().split_once(" [")?;
-    let status = match status.strip_prefix("TRY ") {
-        Some(t) => t.split_once(' ')?.1,
-        None => status,
+    // A later try says its status short, and a signal without its `SIG`.
+    let (status, retried) = match status.strip_prefix("TRY ") {
+        Some(t) => (t.split_once(' ')?.1, true),
+        None => (status, false),
     };
-    let failed = matches!(status, "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL" | "EXEC FAIL")
-        || (status.starts_with("SIG") && status.bytes().all(|b| b.is_ascii_uppercase()));
-    if !failed && !matches!(status, "PASS" | "SLOW" | "LEAK" | "TERMINATING") && !status.starts_with("FLAKY") {
+    let signal = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let other = matches!(status, "PASS" | "LEAK" | "TIMEOUT-PASS" | "TMPASS" | "SLOW" | "SLOW + LEAK" | "SLOW+TMPASS" | "TERMINATING" | "TRMNTG")
+        || status.starts_with("FLAKY ");
+    let failed = !other
+        && (matches!(status, "FAIL" | "FAIL + LEAK" | "FL+LK" | "XFAIL" | "EXEC FAIL" | "LEAK-FAIL" | "LKFAIL" | "TIMEOUT" | "TMT" | "ABORT")
+            || status.starts_with("ABORT SIG ")
+            || status.starts_with("FLKY-FL ")
+            || status.strip_prefix("SIG").is_some_and(signal)
+            || (retried && status != "START" && (signal(status) || status.starts_with("SIG "))));
+    if !failed && !other {
         return None;
     }
     let (_, rest) = rest.split_once("] ")?;
@@ -1521,7 +1532,7 @@ impl Following {
                     if s.failed {
                         self.open = Some((s.test.to_string(), Vec::new()));
                     }
-                    self.done += usize::from(!line.contains("SLOW [") && !line.contains("TERMINATING ["));
+                    self.done += usize::from(!["SLOW [", "TERMINATING [", "TRMNTG ["].iter().any(|w| line.contains(w)));
                 }
                 Some(_) => {}
                 None => {
@@ -3053,6 +3064,66 @@ error: test run failed
         assert_eq!(nextest_failures(retried).len(), 1);
         assert_eq!(nextest_ran(retried), Some((1, 0)));
         assert!(nextest_failures("error[E0425]: cannot find value `x`\nerror: command `cargo test --no-run` exited with code 101\n").is_empty());
+    }
+
+    /// cargo-nextest 0.9.152's own output for a test that returns an `Err`, then
+    /// one that panics and leaves a child holding its output.
+    const NEXTEST_LEAKS: &str = "\
+    Starting 2 tests across 1 binary
+        FAIL [   0.002s] (1/2) leak tests::a_result
+  stdout ───
+
+    running 1 test
+    test tests::a_result ... FAILED
+
+  stderr ───
+    Error: \"the seat was empty\"
+
+ FAIL + LEAK [   0.204s] (2/2) leak tests::red_with_a_child_left
+  stdout ───
+
+    running 1 test
+    test tests::red_with_a_child_left ... FAILED
+
+  stderr ───
+
+    thread 'tests::red_with_a_child_left' (2246077) panicked at src/lib.rs:10:9:
+    the child was left
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.206s] 2 tests run: 0 passed, 2 failed, 0 skipped
+        FAIL [   0.002s] (1/2) leak tests::a_result
+ FAIL + LEAK [   0.204s] (2/2) leak tests::red_with_a_child_left
+error: test run failed
+";
+
+    #[test]
+    fn a_failure_that_leaves_a_child_running_is_named_with_its_own_message() {
+        let f = |name: &str, at: Option<&str>, message: &str| Failure { name: name.into(), at: at.map(String::from), message: Some(message.into()) };
+        let both = vec![
+            f("tests::a_result", None, "Error: \"the seat was empty\""),
+            f("tests::red_with_a_child_left", Some("src/lib.rs:10:9"), "the child was left"),
+        ];
+        assert_eq!(nextest_failures(NEXTEST_LEAKS), both);
+        assert_eq!(Following::default().take(NEXTEST_LEAKS), both);
+    }
+
+    #[test]
+    fn every_status_nextest_prints_reads_as_failed_or_not() {
+        let read = |status: &str| status_line(&format!("{status:>12} [   0.003s] (1/1) nx tests::x")).map(|s| (s.failed, s.test.to_string()));
+        for status in [
+            "FAIL", "FAIL + LEAK", "XFAIL", "LEAK-FAIL", "TIMEOUT", "ABORT", "ABORT SIG 40", "SIGSEGV", "SIGUSR1", "FLKY-FL 2/3",
+            "TRY 2 FAIL", "TRY 2 FL+LK", "TRY 2 XFAIL", "TRY 2 LKFAIL", "TRY 2 TMT", "TRY 2 ABORT", "TRY 2 SEGV", "TRY 2 SIG 40",
+        ] {
+            assert_eq!(read(status), Some((true, "nx tests::x".to_string())), "{status}");
+        }
+        for status in [
+            "PASS", "LEAK", "TIMEOUT-PASS", "SLOW", "SLOW + LEAK", "SLOW+TMPASS", "TERMINATING", "FLAKY 2/3",
+            "TRY 2 PASS", "TRY 2 LEAK", "TRY 2 TMPASS", "TRY 2 SLOW", "TRY 2 TRMNTG",
+        ] {
+            assert_eq!(read(status), Some((false, "nx tests::x".to_string())), "{status}");
+        }
     }
 
     #[test]
