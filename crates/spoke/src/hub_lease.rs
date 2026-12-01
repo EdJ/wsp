@@ -1744,18 +1744,29 @@ pub mod tests {
         assert_eq!(say("wsp-1", held(text), &bo), "wsp-1 is leased by ann: their spoke holds it until it lets go or the lease runs out");
     }
 
-    /// A hub that counts what dials it, and a home logged in to it as `who`.
-    fn counted_login(env: &wsp_engine::util::Isolated, who: &str) -> (std::net::TcpListener, std::path::PathBuf) {
+    /// A hub that counts what dials it and hangs up, so no dial waits out its
+    /// time limit, and a home logged in to it as `who`. A connection is counted
+    /// before it is closed, so a dial that has failed is already in the count.
+    fn counted_login(env: &wsp_engine::util::Isolated, who: &str) -> (std::sync::Arc<std::sync::atomic::AtomicUsize>, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let home = env.path("login-home");
         let file = home.join(".config/wsp/hubs.json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let url = format!("tcp://{}", listener.local_addr().unwrap());
         std::fs::write(&file, json!({ "url": url, "token": "t", "user": who, "at": "2026-11-23T00:00:00Z" }).to_string()).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        (listener, home)
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let counting = count.clone();
+        // Blocks in accept until the test process ends.
+        std::thread::spawn(move || {
+            for conn in listener.incoming().map_while(Result::ok) {
+                counting.fetch_add(1, Ordering::SeqCst);
+                drop(conn);
+            }
+        });
+        (count, home)
     }
 
     /// Done-when (wsp-416): logged in as jesper, `wsp start` on a shared row
@@ -1767,7 +1778,7 @@ pub mod tests {
         let env = wsp_engine::util::isolated("hub-lease-416");
         // Core asks the shared-work add-on: the spoke, on this thread.
         let _addon = wsp_engine::addon::scoped(std::sync::Arc::new(crate::spoke::Spoke::new()));
-        let (listener, home) = counted_login(&env, "jesper");
+        let (count, home) = counted_login(&env, "jesper");
         let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
         std::env::set_var(crate::hub_client::HUB_HOME_ENV, &home);
         let store = Store::open();
@@ -1780,9 +1791,8 @@ pub mod tests {
             t.for_user = owner.map(str::to_string);
             store.save_task(&t).unwrap();
         }
-        // Takes every connection waiting: one dial can leave two, and the second must not count
-        // against a later row.
-        let dialled = || std::iter::from_fn(|| listener.accept().ok()).count() > 0;
+        // Takes the whole count, so nothing one row dialled counts against a later one.
+        let dialled = || count.swap(0, std::sync::atomic::Ordering::SeqCst) > 0;
 
         let why = before_claim(&store, "wsp-1").unwrap_err();
         assert_eq!(why, "wsp-1 is allocated to ed; it runs on their wsp");
