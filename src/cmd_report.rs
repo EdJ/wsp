@@ -1187,7 +1187,9 @@ pub fn work_html(store: &Store, w: &Worklist, last: Option<&str>) -> String {
         }
         let mut rows: Vec<Vec<String>> = Vec::new();
         for m in &g.members {
-            let status = store.task(m).map_or("missing".to_string(), |t| t.status().as_str().to_string());
+            // Archived members too (`wsp-943`): a list is often re-read after they are filed.
+            let task = crate::timeline::read_row(store, m).ok();
+            let status = task.as_ref().map_or("missing".to_string(), |t| t.status().as_str().to_string());
             if status != "done" {
                 left_out.push(format!("{m} (group {}) is {status}", i + 1));
             }
@@ -1197,7 +1199,7 @@ pub fn work_html(store: &Store, w: &Worklist, last: Option<&str>) -> String {
                 None if g.landed.is_empty() && g.verdict.trim().is_empty() => ("pending (the barrier has not been passed)".into(), String::new()),
                 None => ("unplaced".into(), String::new()),
             };
-            let title = store.task(m).map(|t| t.title.clone()).unwrap_or_default();
+            let title = task.map(|t| t.title).unwrap_or_default();
             rows.push(vec![m.clone(), title, status, commit, files]);
         }
         b.push_str(&table(&["row", "title", "status", "commit", "files"], &rows));
@@ -2800,6 +2802,22 @@ mod tests {
         for (k, x) in before.as_object().unwrap() {
             assert_eq!(&after[k], x, "{k}");
         }
+        assert_eq!(after, before);
+    }
+
+    /// `wsp-943`: an archived member read as "missing", with no title.
+    #[test]
+    fn work_html_reads_the_same_once_a_member_is_archived() {
+        let (_e, store, w) = list("workarch", &["r-1"]);
+        let mut t = store.find_task("r-1").unwrap();
+        t.title = "The filed one".into();
+        t.status_raw = crate::model::Status::Done.as_str().into();
+        store.save_task(&t).unwrap();
+        let before = work_html(&store, &w, None);
+        store.archive_task(&store.find_task("r-1").unwrap()).unwrap();
+        assert!(store.find_task("r-1").is_none(), "archived");
+        let after = work_html(&store, &w, None);
+        assert!(after.contains("The filed one") && after.contains("Every member is done."), "{after}");
         assert_eq!(after, before);
     }
 
