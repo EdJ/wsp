@@ -988,8 +988,9 @@ fn job_of(v: &Value) -> Option<JobKey> {
     serde_json::from_value(v.get("job")?.clone()).ok()
 }
 
-/// A hold's mark that its build runs in the shim's own process, outside the
-/// manager's tree root (wsp-361), so its pid, not a job table, says it holds.
+/// A hold's mark that its build runs in the shim's own process, with no
+/// manager (wsp-1119) or outside the manager's tree root (wsp-361), so its pid,
+/// not a job table, says it holds.
 const HERE: &str = "here";
 
 /// How long a hold whose job the manager's table does not hold yet is still
@@ -1016,8 +1017,8 @@ fn touch(path: &Path) {
 /// with a job holds; a record with no job is nobody's.
 pub(crate) fn live_by(table: Option<Vec<JobRow>>) -> impl Fn(&Path, &Value) -> bool {
     move |path: &Path, v: &Value| match (job_of(v), &table) {
-        // A run outside the tree root runs in its shim's process, in no table
-        // the others read (wsp-361): its hold is its pid's.
+        // A run in its shim's process is in no table the others read
+        // (wsp-361, wsp-1119): its hold is its pid's.
         _ if v.get(HERE).and_then(Value::as_bool) == Some(true) => {
             v.get("pid").and_then(Value::as_u64).is_some_and(|p| crate::gc::alive(p as u32))
         }
@@ -1395,6 +1396,9 @@ pub struct Jobs<'a> {
     /// a seat's scratch and the shared check tree, under the state directory,
     /// run here rather than being refused. `None` refuses such a run, 126.
     pub outside: Option<&'a dyn crate::host::Host>,
+    /// Whether `host` is the runner in this process, as with no manager
+    /// (wsp-1119): no other shim reads its job table.
+    pub inproc: bool,
     /// The caller's environment, which the job's is drawn from ([`job_env`]).
     pub env: Vec<(String, String)>,
     /// Where the job's output goes as it comes: the shim's own stdout.
@@ -1654,10 +1658,11 @@ fn as_job(ctx: &Ctx, j: &Jobs, key: JobKey, class: JobClass, argv: Vec<String>, 
     }
 }
 
-/// Whether `ctx`'s run goes to [`Jobs::outside`], its cwd outside the
+/// Whether `ctx`'s run is a job in this process: with no manager
+/// ([`Jobs::inproc`]), or sent to [`Jobs::outside`], its cwd outside the
 /// manager's tree root (wsp-361).
 fn runs_here(ctx: &Ctx, j: &Jobs) -> bool {
-    j.outside.is_some() && crate::job_place::dir_under(&j.on, &ctx.cwd, &j.tree_root).is_none()
+    j.inproc || (j.outside.is_some() && crate::job_place::dir_under(&j.on, &ctx.cwd, &j.tree_root).is_none())
 }
 
 /// Keep trying until `attempt` is ours, saying who has it at the start and
@@ -1751,7 +1756,7 @@ pub fn run_raw(argv: &[String]) -> i32 {
         let _ = o.write_all(text.as_bytes());
         let _ = o.flush();
     };
-    let jobs = Jobs { host, on: HostId(crate::job_place::trunk_host()), tree_root: PathBuf::from("/"), outside: None, env: std::env::vars().collect(), out: &out };
+    let jobs = Jobs { host, on: HostId(crate::job_place::trunk_host()), tree_root: PathBuf::from("/"), outside: None, inproc: true, env: std::env::vars().collect(), out: &out };
     run_on(&ctx, &jobs, tool, args)
 }
 
@@ -1845,7 +1850,7 @@ fn run_raw_on(store: &Store, host: &'static dyn crate::host::Host, tool: &str, a
     };
     let tree_root = crate::job_place::jobs_tree_root(host, &store.state);
     let outside = Some(inproc_anywhere(&store.state));
-    let jobs = Jobs { host, on, tree_root, outside, env: std::env::vars().collect(), out: &out };
+    let jobs = Jobs { host, on, tree_root, outside, inproc: false, env: std::env::vars().collect(), out: &out };
     run_on(&ctx, &jobs, tool, args)
 }
 
@@ -2934,6 +2939,7 @@ mod tests {
             on: HostId(crate::job_place::trunk_host()),
             tree_root: PathBuf::from("/"),
             outside: None,
+            inproc: true,
             env: vec![("PATH".into(), ctx.path_var.clone())],
             out: &|_: &str| {},
         };
@@ -3703,7 +3709,7 @@ mod manager_tests {
         let out = |t: &str| got.lock().unwrap().push_str(t);
         let mut env = caller_env();
         env.push(("WSP_FAKE_EXIT".into(), "3".into()));
-        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: rig.root.clone(), outside: None, env, out: &out };
+        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: rig.root.clone(), outside: None, inproc: false, env, out: &out };
         assert_eq!(run_on(&ctx(&rig, &say), &jobs, "cargo", &s(&["build", "-p", "x"])), 3, "the job's exit is the shim's");
         let text = got.lock().unwrap().clone();
         assert!(text.contains("built by job:") && text.contains("args=build -p x"), "its output reached the caller: {text:?}");
@@ -3738,7 +3744,7 @@ mod manager_tests {
         let say = |l: &str| said.borrow_mut().push(l.to_string());
         let got = Mutex::new(String::new());
         let out = |t: &str| got.lock().unwrap().push_str(t);
-        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: root, outside: None, env: caller_env(), out: &out };
+        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: root, outside: None, inproc: false, env: caller_env(), out: &out };
         assert_eq!(run_on(&ctx(&rig, &say), &jobs, "cargo", &s(&["build"])), 0, "the build under A runs: {:?}", said.borrow());
         assert!(got.lock().unwrap().contains("built by job:"), "{:?}", said.borrow());
         m.stop();
@@ -3753,7 +3759,7 @@ mod manager_tests {
         let said = RefCell::new(Vec::<String>::new());
         let say = |l: &str| said.borrow_mut().push(l.to_string());
         let out = |_: &str| {};
-        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: rig.root.clone(), outside: None, env: caller_env(), out: &out };
+        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: rig.root.clone(), outside: None, inproc: false, env: caller_env(), out: &out };
         // A run whose job has ended; then its hold left behind, in this
         // process's own name: `kill -0` would call it held for ever.
         assert_eq!(run_on(&ctx(&rig, &say), &jobs, "cargo", &s(&["test"])), 0);
@@ -3821,7 +3827,7 @@ mod manager_tests {
         let say = |_: &str| {};
         let got = Mutex::new(String::new());
         let out = |t: &str| got.lock().unwrap().push_str(t);
-        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: rig.root.clone(), outside: None, env: caller_env(), out: &out };
+        let jobs = Jobs { host: &host, on: HostId("test-host".into()), tree_root: rig.root.clone(), outside: None, inproc: false, env: caller_env(), out: &out };
         let run = |beat: HostFacts, m: Mode| {
             Settings { mode: m, slots: Some(2), jobs: Some(4), hot_jobs: Some(1), ..Settings::default() }.save(&rig.state).unwrap();
             let read = move || Some(beat.clone());
@@ -3879,6 +3885,11 @@ mod manager_tests {
     /// [`shim`] run from `cwd`.
     fn shim_at(rig: &Rig, m: &Manager, cwd: &Path, args: &str, extra: &[(&str, &str)]) -> Child {
         wsp_wire::manager::install_record(&rig.state, &wsp_wire::manager::Local::new(&rig.exec, m.addrs()[0].port()), Duration::from_secs(5)).unwrap();
+        child_at(rig, cwd, args, extra)
+    }
+
+    /// [`shim_at`] with no manager record written.
+    fn child_at(rig: &Rig, cwd: &Path, args: &str, extra: &[(&str, &str)]) -> Child {
         let result = rig.iso.path(&format!("result-{}", args.replace(' ', "_")));
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["throttle::manager_tests::run_raw_child", "--exact", "--nocapture", "--test-threads=1"])
@@ -3972,6 +3983,35 @@ mod manager_tests {
         gone.wait().unwrap();
         rec["pid"] = json!(dead);
         assert!(!live_by(Some(vec![]))(&p, &rec), "its pid is gone: free, within the job grace or not");
+    }
+
+    /// With no manager the job is in the shim's own table, which another shim
+    /// does not read (wsp-1119): that shim's empty table, past the grace, still
+    /// finds the tree and slot holds held while the job runs.
+    #[test]
+    fn with_no_manager_a_running_heavy_builds_holds_outlast_the_grace_for_another_shim() {
+        let rig = rig("throttle-inproc-hold");
+        mode(&rig, Mode::On, 1);
+        let pidfile = rig.iso.path("job.pid");
+        let extra = [("WSP_JOBS", "inproc"), ("WSP_FAKE_PIDFILE", pidfile.to_str().unwrap()), ("WSP_FAKE_SLEEP", "60")];
+        let c = child_at(&rig, &rig.tree, "build", &extra);
+        let since = Instant::now();
+        while fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_none() {
+            assert!(since.elapsed() < Duration::from_secs(20), "the job never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let other = live_by(Some(vec![]));
+        let old = std::time::SystemTime::now() - JOB_START_GRACE - Duration::from_secs(1);
+        let held = [tree_path(&rig.state, &tree_of(&rig.tree)), slot_path(&rig.state, 0)].map(|p| {
+            let rec = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let aged = fs::OpenOptions::new().write(true).open(&p).and_then(|f| f.set_modified(old));
+            aged.is_ok() && rec.is_some_and(|v| other(&p, &v))
+        });
+        // The job is stopped before asserting, so a failure leaves none behind.
+        assert!(std::process::Command::new("kill").args(["-INT", &c.child.id().to_string()]).status().unwrap().success());
+        let (v, text) = finished(c);
+        assert_eq!(v["exit"], 130, "{text}");
+        assert_eq!(held, [true, true], "the tree hold and the slot hold, to another shim: {text}");
     }
 
     #[test]
