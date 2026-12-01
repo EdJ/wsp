@@ -16,7 +16,13 @@ pub mod testkit {
     pub use wsp_store::testkit::{isolated_store, store};
     #[cfg(test)]
     pub use wsp_testkit::{git, repo, repo_at};
+    /// The fake agent's scripts (wsp-652).
+    pub use crate::fake_agent;
 }
+
+/// The fake agent's scripts (wsp-652), reached as `testkit::fake_agent`.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_agent;
 
 pub mod addon;
 pub mod agent_gate;

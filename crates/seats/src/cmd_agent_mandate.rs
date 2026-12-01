@@ -204,7 +204,7 @@ fn words(it: impl Iterator<Item = String>) -> String {
     it.collect::<Vec<_>>().join(", ")
 }
 
-fn topic_word(t: ShareTopic) -> &'static str {
+pub(crate) fn topic_word(t: ShareTopic) -> &'static str {
     match t {
         ShareTopic::Availability => "availability",
         ShareTopic::WorkingOn => "working_on",

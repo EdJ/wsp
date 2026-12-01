@@ -3381,7 +3381,8 @@ pub fn agent(store: &Store, args: &Args) -> i32 {
     match args.rest.first().map(String::as_str) {
         Some("kinds") => kinds(args),
         // The person's own agent on this wsp (wsp-878).
-        Some("enable" | "disable" | "status" | "seat") => crate::personal_agent::run(store, args),
+        // and the order it is given, rendered from its mandate (wsp-652).
+        Some("enable" | "disable" | "status" | "seat" | "order") => crate::personal_agent::run(store, args),
         // Its mandate, which the person writes (wsp-648).
         Some("mandate") => crate::cmd_agent_mandate::run(store, args),
         // The pi extension this binary carries, printed as is. `wsp install`
@@ -3399,7 +3400,7 @@ pub fn agent(store: &Store, args: &Args) -> i32 {
         other => {
             match other {
                 Some(w) => eprintln!("wsp agent: unknown subcommand `{w}`"),
-                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent mandate [edit|set …] | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
+                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent order [<user>] | wsp agent mandate [edit|set …] | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
             }
             2
         }
@@ -6981,6 +6982,13 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 order: 504,
                 text: r##"  wsp agent status [--json]         whether it is enabled here, what it runs on
                                     and the seat it is in"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 504,
+                text: r##"  wsp agent order [<user>]          the order your agent seat is given, rendered
+                                    from your mandate: what it may share and agree
+                                    to, what it never does, what it asks you"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Agents,
