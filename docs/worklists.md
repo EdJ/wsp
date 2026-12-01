@@ -217,8 +217,9 @@ ask and not a watch (Jesper, 2026-11-24):
 `wsp after <row> --clear` calls the wait off. What cannot finish before the
 member does is refused: a list that holds the member, one that waits on one that
 does (`wsp worklist after`), a row such a list holds, and a list or row where
-another member already waits on this one's. A row run as legs or pieces is not
-held this way (wsp-835).
+another member already waits on this one's. A row run as legs does not release:
+`after` holds the legs it has still to start (`docs/legs.md`, *The run*,
+wsp-835). A row run as pieces is not held this way.
 
 A later list edit (`wsp worklist after`, `add`, `mv`, `cut`, `followup`, and
 `wsp initiative increment` or `align pass --fix-next`, which order lists by

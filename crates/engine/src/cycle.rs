@@ -3195,7 +3195,20 @@ fn members_going(store: &Store, members: &[String], id: &str, claims: &std::coll
         // cap. A start the run has made and that has not claimed yet is not
         // among these (its last word is [`STARTED_BY`]), so it still counts.
         .filter(|m| !waits_for_a_seat(store, m, claims))
+        // Nor a row whose legs `after` holds with none running: counted, it
+        // could hold the row it rests on out of the group (`wsp-835`).
+        .filter(|m| !legs_resting(store, m, claims))
         .count()
+}
+
+/// A member at `doing` run as legs, none running, that rests on something open:
+/// [`take_legs`] starts nothing on it.
+fn legs_resting(store: &Store, m: &Task, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> bool {
+    m.status() == Status::Doing
+        && !claims.contains_key(&m.id)
+        && crate::legs::staged(m)
+        && !crate::legs::legs(m).iter().any(|l| l.state == crate::legs::State::Running)
+        && !crate::after::open_on(store, m).is_empty()
 }
 
 /// A member at `doing` with no claim and no seat that the run is to seat: sent
@@ -3250,7 +3263,15 @@ fn take_legs(
         }
         let all = crate::legs::legs(&t);
         let lost = |at: &str| util::epoch_secs() - util::epoch_of(at) > WEDGED_AFTER;
-        for (name, again) in crate::legs::startable(&all, &lost) {
+        let mut startable = crate::legs::startable(&all, &lost);
+        // A row resting on an open row or list starts no leg, one reset or lost
+        // included (`wsp-835`). A start never seated is given back.
+        if !startable.is_empty() && !crate::after::open_on(store, &t).is_empty() {
+            for (name, _) in startable.drain(..).filter(|(_, again)| *again) {
+                crate::leg_seat::unopen(store, row, &name);
+            }
+        }
+        for (name, again) in startable {
             let label = crate::legs::label(row, &name);
             // After a start that did not take: its wait is not over, or its
             // tries are spent (`wsp-335`). A start written down and lost is
@@ -12549,6 +12570,35 @@ fn only_a_working_screen_is_ever_overruled() {
     pub fn seat_leg_open(store: &Store, id: &str, name: &str, seat: &str) {
         crate::leg_seat::open(store, id, name).unwrap();
         seat_leg(store, id, name, seat);
+    }
+
+    /// `wsp-835`: legs ready on a row that rests on an open row start by no
+    /// way the run has, a reset one included, and hold no place of the group;
+    /// they start once that row has finished.
+    #[test]
+    fn a_ready_leg_of_a_row_resting_on_an_open_row_starts_only_once_that_row_finishes() {
+        let (_env, store) = scratch("legs-after");
+        fanned_out(&store, "m-1");
+        task(&store, "held", Status::Todo);
+        let mut other = Worklist::new("elsewhere", "elsewhere");
+        other.set_groups(&[Group { members: vec!["held".into()], agent: "claude".into(), ..Group::default() }]);
+        store.save_worklist(&other).unwrap();
+        seat_leg_open(&store, "m-1", "a", "cpd-2");
+        assert_eq!(crate::after::run(&store, &Args::synth("after", &["m-1", "held"], &[])), 0);
+        assert_eq!(leg_state(&store, "m-1", "a"), crate::legs::State::Running, "the running leg is left");
+        let _ = spawned();
+
+        assert!(start_inside(&store, "m-1", &Blind).is_empty(), "b is ready and not started");
+        assert!(crate::leg_seat::reset(&store, "m-1", "a").is_some());
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "nor is the reset leg reseated");
+        assert_eq!(leg_state(&store, "m-1", "b"), crate::legs::State::Pending);
+        assert_eq!(members_going(&store, &["m-1".into()], "m-2", &store.claims()), 0);
+
+        set(&store, "held", Status::Done);
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["m-1 · a".to_string(), "m-1 · b".to_string()]);
     }
 
     /// With the seat capped at two and a second member ready, the siblings take

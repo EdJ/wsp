@@ -31,7 +31,11 @@
 //!
 //! # What the run does with it
 //!
-//! Only a **same-group** edge holds anything: the run starts a member once
+//! **A row run as legs is held by every edge** (`wsp-835`): while anything it
+//! names is open ([`open_on`]) the run starts no leg of it. A leg already
+//! running runs on, and `wsp spawn --leg` by hand is not held.
+//!
+//! For a whole member only a **same-group** edge holds anything: the run starts it once
 //! each member of its own group it rests on has **landed** ([`landed`]). Not
 //! once it *holds* — that adds a verifier's whole turn to every wait — and
 //! not once it is `done`, which is the person's. A cross-group edge is
@@ -109,8 +113,8 @@ pub fn run(store: &Store, args: &Args) -> i32 {
         true => format!("wsp: {} rests on nothing", t.id),
         false => format!("wsp: {} after {}", t.id, t.after.join(" ")),
     });
-    // A same-group edge cannot change under a started group (refusal 5), so
-    // nothing the run is doing is changed by this. No poke.
+    // A same-group edge cannot change under a started group (refusal 5), and a
+    // leg this holds or frees is read by the run's next step. No poke.
     let waits = wait_elsewhere(store, &t.id, &on);
     if !args.json() {
         for (o, list) in &waits {
@@ -121,6 +125,9 @@ pub fn run(store: &Store, args: &Args) -> i32 {
                 if store.task(o).is_some() { "landed" } else { "finished" }
             );
         }
+        for line in legs_said(store, &t) {
+            eprintln!("note: {line}");
+        }
         for w in store.worklists().iter().filter(|w| w.status() != WorklistStatus::Done) {
             for line in chains(store, w, Some(&t.id)) {
                 eprintln!("note: on `{}`, {line}", w.id);
@@ -128,6 +135,38 @@ pub fn run(store: &Store, args: &Args) -> i32 {
         }
     }
     print(store, args, &t)
+}
+
+/// What `t` rests on that has not landed or finished. While there is any, the
+/// run starts no leg of `t` (`wsp-835`).
+pub fn open_on(store: &Store, t: &Task) -> Vec<String> {
+    let mut repos = None;
+    t.after.iter().filter(|o| !landed(store, &mut repos, o)).cloned().collect()
+}
+
+/// What the edges just written do to a row run as legs: to each leg running,
+/// which they do not stop, and to the ones still to start.
+fn legs_said(store: &Store, t: &Task) -> Vec<String> {
+    use crate::legs::State;
+    let all = crate::legs::legs(t);
+    let open = open_on(store, t).join(" ");
+    let until = format!("until each of {open} has landed or finished");
+    let mut out: Vec<String> = all
+        .iter()
+        .filter(|l| l.state == State::Running)
+        .map(|l| {
+            let seat = l.held_seat().map(|p| format!(" in {p}")).unwrap_or_default();
+            let then = match open.is_empty() {
+                true => "nothing the row rests on is open, so no leg is held".to_string(),
+                false => format!("the run starts no other leg of {}, nor this one again if it is reset or lost, {until}", t.id),
+            };
+            format!("leg {} of {} is running{seat} and runs on, this does not stop it: {then}", l.name, t.id)
+        })
+        .collect();
+    if out.is_empty() && !open.is_empty() && all.iter().any(|l| l.state == State::Pending) {
+        out.push(format!("the run starts no leg of {} {until}", t.id));
+    }
+    out
 }
 
 /// The receipt, which is also the reading: what it rests on now.
@@ -191,6 +230,11 @@ fn wait_elsewhere(store: &Store, task: &str, on: &[String]) -> Vec<(String, Stri
                 || (!mine.is_some_and(|m| holds(m, o))
                     && lists.iter().any(|w| w.status() != WorklistStatus::Done && !holds(w, &t.id) && holds(w, o)));
             if !elsewhere {
+                continue;
+            }
+            // A row run as legs releases nothing: `after` holds its next leg,
+            // which [`legs_said`] says.
+            if crate::legs::staged(&t) {
                 continue;
             }
             // A member is told when it is not to release: nothing would seat it.
@@ -369,8 +413,8 @@ pub fn refuse_stuck(store: &Store, next: &[Worklist]) -> Result<(), String> {
 /// A list finishes after the lists it waits on (`worklist after`) and each of
 /// its members. A row lands after the lists its own list waits on, the earlier
 /// groups there, and what it is waiting on itself: every edge for a member at
-/// `doing`, which may have released for it, and otherwise only the same-group
-/// ones the run holds.
+/// `doing`, which may have released for it, or run as legs, and otherwise only
+/// the same-group ones the run holds.
 fn needs(store: &Store, lists: &[Worklist], on: &str, task: &str) -> Option<String> {
     let holder = |id: &str| lists.iter().find(|w| ordinal_of(&w.groups(), id).is_some()).map(|w| w.id.clone());
     let mut repos = None;
@@ -397,7 +441,8 @@ fn needs(store: &Store, lists: &[Worklist], on: &str, task: &str) -> Option<Stri
             continue;
         }
         let Some(row) = store.find_task(&at) else { continue };
-        let doing = row.status() == Status::Doing;
+        // A row run as legs is held by every edge too, whatever its status.
+        let doing = row.status() == Status::Doing || crate::legs::staged(&row);
         if doing {
             next.extend(row.after.iter().cloned());
         }
@@ -658,7 +703,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     group has landed. A running member that
                                     names a list, or a row another list holds,
                                     releases and is seated again once that has
-                                    finished. --clear empties it, bare reads it.
+                                    finished. A row run as legs starts none while
+                                    any is open; a running leg runs on.
+                                    --clear empties it, bare reads it.
                                     Refused on itself, a cycle, or a list with
                                     <on> in a later group or this group started"##,
             },
@@ -949,6 +996,23 @@ mod tests {
             Group { members: vec!["t-2".into()], ..Group::default() },
         ];
         assert!(refuse_membership(&s, &w, &next).is_ok());
+    }
+
+    #[test]
+    fn after_on_a_row_with_a_running_leg_says_the_leg_runs_on_and_no_other_starts() {
+        use crate::legs::{Leg, State};
+        let s = store_named("legs-said");
+        task(&s, "t-1", &[]);
+        task(&s, "t-2", &["t-1"]);
+        let mut t = s.find_task("t-2").unwrap();
+        let running = Leg { state: State::Running, pane: Some("cpd-1".into()), ..Leg::pending("move", "move it") };
+        crate::legs::write(&mut t, &[running, Leg::pending("time", "time it")]);
+        let said = legs_said(&s, &t).join("\n");
+        assert!(said.starts_with("leg move of t-2 is running in cpd-1 and runs on"), "{said}");
+        assert!(said.contains("nor this one again") && said.contains("until each of t-1 has landed"), "{said}");
+
+        t.after.clear();
+        assert!(legs_said(&s, &t)[0].ends_with("so no leg is held"));
     }
 
     #[test]

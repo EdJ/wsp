@@ -172,7 +172,9 @@ TASKS
                                     group has landed. A running member that
                                     names a list, or a row another list holds,
                                     releases and is seated again once that has
-                                    finished. --clear empties it, bare reads it.
+                                    finished. A row run as legs starts none while
+                                    any is open; a running leg runs on.
+                                    --clear empties it, bare reads it.
                                     Refused on itself, a cycle, or a list with
                                     <on> in a later group or this group started
   wsp tag <id> +dsp -ui             adjust tags

@@ -453,6 +453,12 @@ anything.
   `Gate::admits`. That means under the store lock, with the count taken in
   the same section as the opening write (`room.rs`, `wsp-231`). A staged
   member's legs that wait on nothing are how it starts.
+- **`after` holds the legs** (`wsp-835`). While anything the row names with
+  `wsp after` has not landed or finished, the run opens no leg of it: not a
+  ready one, a reset one or a start that was lost. A leg already running runs
+  on, and `wsp after` says so. With none running, the member takes no place
+  of its group's `xN`. Every edge holds, whatever group or list it is in.
+  `wsp spawn --leg` by hand is not held.
 - **The cap.** The machine's agent cap is `crate::room`, which is `wsp-231`'s
   four on this seat. It is the cap the chain design already started legs
   under. **Each running leg counts as one working agent**, like a member or a
