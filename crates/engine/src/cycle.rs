@@ -6411,6 +6411,10 @@ pub fn passes_finished(store: &Store, seats: &dyn Seats) -> Vec<String> {
 
 /// End the seats of a member's passes that `which` picks, **once each**.
 ///
+/// The despawn is outside the lock, so two processes can both ask for one seat
+/// (`wsp-1132`): the first to write the pass `ended` says so, and the other
+/// writes and says nothing.
+///
 /// The outcome is written on the pass before anything else can ask again:
 /// `ended`, or `end failed: …`. A failure is said in `cycle.log` and told to
 /// the run's governor **once** — wsp-176 item 1, a verifier whose despawn
@@ -6470,10 +6474,16 @@ pub fn end_passes_keeping(
             Ok(()) => Ending::Ended,
             Err(why) => Ending::Failed(why.clone()),
         };
+        // Another process may have ended this pass while the despawn was out.
+        let mut beaten = false;
         let wrote = end_changed(&p.ending, &ending) && store.locked(|| {
             let Some(mut t) = store.find_task(member) else { return false };
             let mut ps = passes(&t);
             let Some(q) = ps.iter_mut().find(|q| q.at == p.at && q.pane == p.pane) else { return false };
+            beaten = q.ending == Ending::Ended;
+            if beaten {
+                return false;
+            }
             q.ending = ending.clone();
             q.spent = spent.clone();
             q.did = did.clone();
@@ -6482,6 +6492,13 @@ pub fn end_passes_keeping(
         });
         if wrote {
             store.git_commit(&format!("wsp: {member}'s verifier in {seat} {}", if outcome.is_ok() { "ended" } else { "would not end" }));
+        }
+        // Its ending is written and said by whoever got there first.
+        if beaten {
+            if outcome.is_ok() {
+                ended.push(seat);
+            }
+            continue;
         }
         match outcome {
             Ok(()) => {
@@ -9566,6 +9583,39 @@ fn only_a_working_screen_is_ever_overruled() {
         crate::verification::name_seat(&store, "m-1", "cpd-2");
         crate::verification::record(&store, "m-1", V::Holds, "def5678 holds", Some("cpd-2"), None).unwrap();
         assert!(verified(&store.tasks(), "m-1"), "the newest pass is what the barrier reads");
+    }
+
+    /// **One ending, one line** (`wsp-1132`, cpd-465): the step that supersedes
+    /// a pass ends its seat, and the daemon's tick, a process of its own, finds
+    /// the same pass superseded and standing while that despawn is still out.
+    #[test]
+    fn a_tick_that_ends_a_superseded_verifier_during_the_steps_despawn_leaves_one_ended_line() {
+        let (_env, store) = scratch("supersedeonce");
+        task(&store, "m-1", Status::Review);
+        let mut m = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut m, &format!("{} abc1234 on master", crate::repair::LANDED)).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        crate::verification::name_seat(&store, "m-1", "cpd-1");
+        let mut m = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut m, &format!("{} def5678 on master", crate::repair::LANDED)).unwrap();
+
+        let (root, state) = (store.root.clone(), store.state.clone());
+        let ticked = std::cell::Cell::new(false);
+        ON_END.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                if !ticked.replace(true) {
+                    passes_finished(&Store::at(root.clone(), state.clone()), &Exits);
+                }
+            }))
+        });
+        step(&store, &w, &Exits);
+        ON_END.with(|h| *h.borrow_mut() = None);
+
+        assert_eq!(drained(&ENDED).len(), 2, "both asked for the seat to be ended");
+        let lines = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        assert_eq!(lines.matches("ended cpd-1, which verified m-1 (superseded)").count(), 1, "{lines}");
+        let _ = spawned();
     }
 
     /// `wsp-136` item 2. A `hold` leaves the barrier row **settled** — the
