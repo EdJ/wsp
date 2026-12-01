@@ -720,7 +720,7 @@ mod tests {
     fn a_put_into_an_approved_initiatives_folder_starts_a_replan_naming_the_artefact() {
         let t = temp("replan");
         let root = t.join("artefacts");
-        let store = crate::testkit::store("artefact-replan");
+        let (_env, store) = crate::testkit::isolated_store("artefact-replan");
         let mut prod = crate::model::Project::new("compound");
         prod.kind = "product".into();
         store.save_project(&prod).unwrap();
