@@ -270,16 +270,14 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
                 // The cost block has a seat for each attempt, in the log's
                 // order. A start that never took is no attempt there, and none
                 // here (`cmd_cost::entries`, `wsp-1120`).
-                let attempt_seats: Vec<&Value> = row_cost.and_then(|x| x["seats"].as_array()).into_iter().flatten().filter(|s| matches!(s["role"].as_str(), Some("worker" | "rework" | "leg"))).collect();
-                let mut at = 0;
+                let mut attempt_seats = row_cost.and_then(|x| x["seats"].as_array()).into_iter().flatten().filter(|s| matches!(s["role"].as_str(), Some("worker" | "rework" | "leg")));
                 for a in crate::cmd_attempts::attempts_of(&t).into_iter().filter(|a| !a.never_took()) {
                     use crate::cmd_attempts::Outcome;
                     // An unmeasured or shared seat has no figures of its own,
-                    // and one whose pane's next seat is shared read that
-                    // attempt's turns too (`wsp-1122`): the attempt keeps what
-                    // its log line says.
-                    let seat = attempt_seats.get(at).filter(|s| s["measured"] == true && attempt_seats[at + 1..].iter().find(|n| n["seat"] == s["seat"]).is_none_or(|n| n["shared"] != true));
-                    at += 1;
+                    // and one whose session a later entry shares read that
+                    // entry's turns too, this row's (`wsp-1122`) or another's
+                    // (`wsp-1142`): the attempt keeps what its log line says.
+                    let seat = attempt_seats.next().filter(|s| s["measured"] == true && s["held_later"] != true);
                     let counts = match a.outcome {
                         Outcome::Blocked => {
                             blocked += 1;
@@ -459,7 +457,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         "generated": util::now_iso(),
         "status": w.status().as_str(),
         "scope": {
-            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, or the pane's next seat on the row is shared (one session, both attempts), and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
+            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, or a later seat is shared with its session (held_later: the same row claimed again, or another row), and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
             "full_suite": "full_suite_runs: full-suite `cargo test` runs started in a member's or verifier's seat (the shim's note, wsp-389), by row and group. The barrier's own run is one per group and is not counted here; the aim is zero in seats.",
             "barrier_scope": "groups[].barrier_scope: the barrier's run scoped to what the group touched (wsp-431) — scoped or full and why, the targets it ran, shared paths that widened it, its seconds against the last full run's, and net_red: scoped barriers a red full run stood behind, which is what scoping let through",
             "governor_wall": "groups[].governor_wall: between a group's barrier pass and the next group's first and last member start (wsp-398) — the seconds to each, the cycle-log line saying why a member waited (held_by), and the governor's turns, model and tool seconds and idle in each window, with the turns that only looked (a watch, a listing) and the model seconds they held, which is what a governor that skips a turn when nothing needs judgement would give back. Totals are over the windows to the last start: governor_wall_windows is how many there were and governor_wall_windows_unread how many had no governor transcript read; the governor_* sums are over the windows read, and null (not measured, never 0) where none was. A window is null where no group follows or no pass is found; the governor figures are null where its transcript is not found; its transcript is the one the seat's burn.json names, for each pane `governor-set` seated, clipped to the stretch it held the slot; burn.json holds only a seat's latest session and goes when the seat stops, and then the session ids the ledger (spent.jsonl) banked at each stop are read, so the figures are a floor",
@@ -1754,6 +1752,42 @@ mod tests {
         // A session before the shared one is its attempt's alone.
         let r = read(claim(8, "review: early", first) + &claim(9, "review: first", first) + &claim(10, "review: good", second), line(8, 700_000) + &line(10, 2_000_000));
         assert_eq!(priced(&r), [700_000, own], "{r}");
+    }
+
+    /// `wsp-1142`: one session that claimed row A and then row B. A's rework is
+    /// A's turns. An ordinary seat's A reads no session, B's claim being the
+    /// pane's next use; a seat governing another project reads it whole, B
+    /// shared, and A keeps what its log line says.
+    #[test]
+    fn a_session_that_claimed_a_second_row_leaves_the_first_rows_rework_its_own_turns() {
+        let (env, store, w) = list("rewrows", &["r-1", "r-2"]);
+        for (id, hour, said) in [("r-1", 9, "blocked: stuck"), ("r-2", 10, "review: good")] {
+            let mut t = store.find_task(id).unwrap();
+            t.body = format!("## Log\n- 2026-10-18T{hour:02}:00:00Z claimed by pane cpd-1\n\
+- 2026-10-18T{hour:02}:10:00Z {said}\n\
+- 2026-10-18T{hour:02}:10:00Z released after 10m · ran sonnet-5-5/high · 9 turns · 1M cache {hour}k in {hour}k out\n");
+            store.save_task(&t).unwrap();
+        }
+        let line = json!({ "seat": "cpd-1", "ended": "2026-10-18T10:11:00Z", "session_id": "s-1", "turns": 40, "input": 10, "output": 100, "cache_read": 5, "cache_write": 2, "cost": 2_000_000 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        let read = || {
+            let v = effort(&store, &w, None);
+            let a = v["rework"]["attempts"][0].clone();
+            let seats: Vec<(bool, bool)> = v["cost"]["groups"][0]["members"].as_array().unwrap().iter().map(|m| (m["seats"][0]["measured"] == true, m["seats"][0]["shared"] == true)).collect();
+            assert_eq!((v["rework"]["attempts"].as_array().unwrap().len(), a["task"].as_str()), (1, Some("r-1")), "{v}");
+            (seats, a["turns"].as_u64(), a["usd_micros"].as_u64().unwrap())
+        };
+
+        let (seats, turns, own) = read();
+        assert_eq!((seats[0], seats[1].1, turns), ((true, false), false, Some(9)));
+        assert!(own < 2_000_000, "{own}");
+
+        let events = store.state_file("events.jsonl");
+        let seated = json!({ "kind": "governor-set", "ts": "2026-10-18T08:00:00Z", "data": { "project": "other", "workspace": "cpd-1" } });
+        std::fs::write(&events, format!("{}{seated}\n", std::fs::read_to_string(&events).unwrap_or_default())).unwrap();
+        let (seats, turns, usd) = read();
+        assert_eq!(seats, [(true, false), (false, true)], "A's seat keeps the reading, B is shared");
+        assert_eq!((turns, usd), (Some(9), own));
     }
 
     #[test]

@@ -68,6 +68,9 @@ pub struct Entry {
     pub by_governor: bool,
     /// Its seat's session was already counted at an earlier entry.
     pub shared: bool,
+    /// A later entry is shared with this one's session: the figures here hold
+    /// that entry's turns too (`wsp-1142`).
+    pub held_later: bool,
     pub through: Option<usize>,
     /// When the entry opened (epoch); 0 where it is not recorded.
     pub opened: i64,
@@ -346,14 +349,18 @@ impl Counted {
     /// The reading for `e`, opened at `opened`; marks it shared, and reads
     /// nothing, where its seat was still in a session already counted.
     fn read(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
-        let seen = self.0.entry(e.seat.clone()).or_default();
-        if seen.iter().any(|&(from, to)| from <= opened && opened < to) {
+        if self.holding(&e.seat, opened).is_some() {
             e.shared = true;
             return None;
         }
         let r = sessions.reading(&e.seat, opened)?;
-        seen.push((opened, ended_of(&r).unwrap_or(i64::MAX)));
+        self.0.entry(e.seat.clone()).or_default().push((opened, ended_of(&r).unwrap_or(i64::MAX)));
         Some(r)
+    }
+
+    /// The opening of the entry whose counted session `seat` was in at `at`.
+    fn holding(&self, seat: &str, at: i64) -> Option<i64> {
+        self.0.get(seat)?.iter().find(|&&(from, to)| from <= at && at < to).map(|w| w.0)
     }
 }
 
@@ -468,6 +475,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
         dropped: false,
         by_governor: false,
         shared: false,
+        held_later: false,
         through: None,
         opened: 0,
         why: None,
@@ -546,6 +554,10 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             }
             out.push(e);
         }
+    }
+    let held: Vec<(String, i64)> = out.iter().filter(|e| e.shared).filter_map(|e| Some((e.seat.clone(), counted.holding(&e.seat, e.opened)?))).collect();
+    for e in out.iter_mut().filter(|e| !e.shared) {
+        e.held_later = held.iter().any(|(seat, from)| *seat == e.seat && *from == e.opened);
     }
     for e in out.iter_mut().filter(|e| !e.fig.measured && !e.shared && !e.by_governor) {
         e.why = Some(sessions.unread_why(&e.seat, e.opened));
@@ -634,7 +646,7 @@ fn entry_json(e: &Entry) -> Value {
     json!({
         "role": e.role, "member": e.member, "leg": (!e.label.is_empty()).then(|| e.label.clone()),
         "seat": e.seat, "tier": e.tier, "dropped": e.dropped, "by_governor": e.by_governor,
-        "shared": e.shared, "through": e.through,
+        "shared": e.shared, "held_later": e.held_later, "through": e.through,
         "measured": f.measured, "why": e.why, "exact": f.exact,
         "input_tokens": f.input, "output_tokens": f.output,
         "cache_tokens": f.cache_read, "cache_write_tokens": f.cache_write,
