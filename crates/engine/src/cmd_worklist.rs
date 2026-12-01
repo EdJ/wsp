@@ -6757,6 +6757,8 @@ fn followup_held(store: &Store, args: &Args, id: &str, at: usize, who: &str, mem
 fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str, members: &[String], said: Said) -> i32 {
     let verdict = said.verdict;
     let start_now = args.has("start-now");
+    // What the hold says, in the list's log and in its event.
+    let why = format!("follow-ups {} wait for a go · {}", members.join(" "), verdict.split_whitespace().collect::<Vec<_>>().join(" "));
     // Under the lock, re-read: a `go` from elsewhere, or a second call by
     // this check, may have moved the list since it was first read.
     let outcome = store.locked(|| -> Result<Worklist, i32> {
@@ -6778,10 +6780,7 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
         ));
         if !start_now {
             w.set_status(WorklistStatus::Held);
-            w.log(&with_caption(
-                &format!("{HELD} follow-ups {} wait for a go · {}", members.join(" "), verdict.split_whitespace().collect::<Vec<_>>().join(" ")),
-                Some(said.caption),
-            ));
+            w.log(&with_caption(&format!("{HELD} {why}"), Some(said.caption)));
         }
         w.set_groups(&groups);
         if let Err(e) = store.save_worklist(&w) {
@@ -6798,6 +6797,10 @@ fn followup_blocking(store: &Store, args: &Args, id: &str, at: usize, row: &str,
         "worklist-followup",
         json!({ "id": w.id, "by": row, "blocking": true, "held": !start_now, "members": members, "verdict": verdict, "caption": said.caption }),
     );
+    // The hold is one `holds_of` books, named as `hold`'s own is (`wsp-1156`).
+    if !start_now {
+        store.log_event("worklist-held", json!({ "id": w.id, "why": why, "caption": said.caption, "by": crate::cmd_message::caller(store) }));
+    }
     store.git_commit(&format!("wsp: worklist {} group {at} holds pending follow-ups {}", w.id, members.join(" ")));
     crate::cycle::tell(
         store,
@@ -9732,6 +9735,36 @@ mod tests {
     }
 
     // ---- followup (`wsp-210`) ----
+
+    /// `wsp-1156`: a blocking follow-up without `--start-now` holds the list,
+    /// and its event says so, by whoever filed it; with it nothing is held.
+    #[test]
+    fn a_blocking_follow_up_that_holds_the_list_logs_the_hold() {
+        let _env = util::isolated("followup-hold-event");
+        let held = |store: &Store| -> Vec<serde_json::Value> {
+            let log = std::fs::read_to_string(store.state_file("events.jsonl")).unwrap();
+            log.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|e| e["kind"] == "worklist-held").map(|e| e["data"].clone()).collect()
+        };
+        let store = at_barrier_one_seated("followup-hold-event");
+        let from = verdict("followup-hold-event", "not yet: one fix first");
+        let me = crate::cmd_message::caller(&store);
+        assert_eq!(follow(&store, &["followup", "run", "wl-003"], &[("blocking", "true"), ("from", &from)], &["cpd-9"]), 0);
+        let events = held(&store);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!((events[0]["id"].as_str(), events[0]["by"].as_str()), (Some("run"), Some(me.as_str())));
+        assert_eq!(events[0]["why"], "follow-ups wl-003 wait for a go · not yet: one fix first");
+        // And `go` writes the event that closes it.
+        assert_eq!(run(&store, &["go", "run", "the", "fix", "can", "start"]), 0);
+        let log = std::fs::read_to_string(store.state_file("events.jsonl")).unwrap();
+        let after = log.lines().skip_while(|l| !l.contains("\"worklist-held\""));
+        assert!(after.skip(1).any(|l| l.contains("\"worklist-go\"") || l.contains("\"worklist-resumed\"")), "{log}");
+
+        let store = at_barrier_one_seated("followup-start-now");
+        let from = verdict("followup-start-now", "not yet: one fix first");
+        let before = held(&store).len();
+        assert_eq!(follow(&store, &["followup", "run", "wl-003"], &[("blocking", "true"), ("start-now", "true"), ("from", &from)], &["cpd-9"]), 0);
+        assert_eq!(held(&store).len(), before, "{:?}", held(&store));
+    }
 
     /// A run standing at group `at`'s barrier, with its check open on `row`.
     fn checking(store: &Store, list: &str, at: usize, row: &str) {
