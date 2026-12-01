@@ -1188,7 +1188,7 @@ pub fn govern(store: &Store, args: &Args) -> i32 {
         return 2;
     };
 
-    if let Err(code) = crate::cmd_role::gate_take(store, &scope, &ws) {
+    if let Err(code) = crate::cmd_role::gate_slot(store, &scope, crate::cmd_role::SlotMove::Take(&ws)) {
         return code;
     }
 
@@ -1412,6 +1412,16 @@ fn stand_down(store: &Store, index: &Index, args: &Args, workspace: Option<&str>
             }
         },
     };
+
+    if let Some(scope) = &held {
+        let act = match remove {
+            true => crate::cmd_role::SlotMove::Remove,
+            false => crate::cmd_role::SlotMove::Clear,
+        };
+        if let Err(code) = crate::cmd_role::gate_slot(store, scope, act) {
+            return code;
+        }
+    }
 
     // **The stand-down is recorded on both branches, and unconditionally on this
     // one.** `vacate` answers whether it emptied anything, and the commonest use

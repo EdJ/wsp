@@ -2568,6 +2568,10 @@ fn seat_primary(place: &dyn Place, seats: &dyn crate::cycle::Seats, store: &Stor
         }
         crate::repair::Occupancy::Vacant(_) => {}
     }
+    // Before the claim, which writes to the record (`wsp-1129`).
+    if let Err(code) = crate::cmd_role::gate_slot(store, scope, crate::cmd_role::SlotMove::Spawn) {
+        return code;
+    }
     if !cmd_govern::claim_seat(store, scope) {
         match args.json() {
             true => println!("{}", json!({ "seat": null, "scope": scope, "seated": false, "held": false, "seating": true })),
@@ -2883,6 +2887,26 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     if args.has("govern") && work.task.is_some() {
         eprintln!("wsp: --govern seats an agent on a project or a worklist — name one, or use -p");
         return 2;
+    }
+
+    // The scope the slot is keyed on, which is a project id or a worklist slug
+    // — see [`crate::governors::seat_for`]. Everything below reads it as a name to
+    // record a seat under and to tell an agent what it is custodian of, and
+    // neither of those cares which of the two it is.
+    let governing: Option<String> = match args.has("govern") {
+        true => work
+            .list
+            .clone()
+            .or_else(|| work.project.clone())
+            .or_else(|| work.primary.then(|| crate::governors::PRIMARY.to_string())),
+        false => None,
+    };
+    // A slot a verb is allowed to takes a new occupant from few (`wsp-1129`).
+    // Asked here, before anything is opened or written.
+    if let Some(scope) = &governing {
+        if let Err(code) = crate::cmd_role::gate_slot(store, scope, crate::cmd_role::SlotMove::Spawn) {
+            return code;
+        }
     }
 
     // The seat's cap (`wsp-231`) holds the run and not a hand: a person or a
@@ -3435,18 +3459,6 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // after the agent starts — the agent's `SessionStart` hook runs `wsp
     // brief`, and a slot recorded a second later is a custodian whose first
     // sight of itself is a brief about holding nothing.
-    // The scope the slot is keyed on, which is a project id or a worklist slug
-    // — see [`crate::governors::seat_for`]. Everything below reads it as a name to
-    // record a seat under and to tell an agent what it is custodian of, and
-    // neither of those cares which of the two it is.
-    let governing: Option<String> = match args.has("govern") {
-        true => work
-            .list
-            .clone()
-            .or_else(|| work.project.clone())
-            .or_else(|| work.primary.then(|| crate::governors::PRIMARY.to_string())),
-        false => None,
-    };
     if let Some(project) = &governing {
         // What this spawn was given goes on the seat it took (`wsp-117`, closed
         // by `wsp-177`). `take` keeps the old tier only for a pane re-taking its
@@ -12199,6 +12211,50 @@ mod tests {
             cmd_govern::claim_seat(&store, crate::governors::PRIMARY),
             "the claim is free for the next press"
         );
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1129`: `--govern` and `--primary` onto the slot a verb is allowed to
+    /// are refused to a seat that does not hold it, before anything is opened or
+    /// written. The holder and the person fill it.
+    #[test]
+    fn a_spawn_onto_the_allowed_slot_is_refused_to_a_seat_that_does_not_hold_it() {
+        let _guard = no_backend();
+        let (store, _) = primary_store("grant-spawn");
+        rooted(&store, "core");
+        store.set_governor("core", json!({ "workspace": "seat-lead", "pane": "seat-lead", "host": util::hostname() }));
+        let allow = |slot: &str| std::fs::write(store.state.join(crate::split::GRANTS_FILE), json!({ "mv": slot }).to_string()).unwrap();
+        let sit = |pane: &str| std::env::set_var(crate::base::seat::SEAT_ENV, pane);
+        let govern = [("project", "core"), ("govern", "true"), ("kind", "opencode")];
+        let spawned = |place: &Started| place_work(place, &store, &Args::synth("spawn", &[], &govern));
+
+        let place = started();
+        standing_in(None);
+        for (slot, call) in [("core", "govern"), (crate::governors::PRIMARY, "primary")] {
+            allow(slot);
+            let before = governors_bytes(&store);
+            sit("seat-member");
+            let code = match call {
+                "govern" => spawned(&place),
+                _ => press(&place, &NOBODY, &store),
+            };
+            assert_eq!(code, 2, "--{call}");
+            std::env::remove_var(crate::base::seat::SEAT_ENV);
+            assert_eq!(governors_bytes(&store), before, "--{call}: nothing was written");
+        }
+        assert!(place.0.borrow().is_empty() && place.1.borrow().is_empty(), "nothing opened or started");
+
+        // The holder, from its own seat.
+        allow("core");
+        sit("seat-lead");
+        assert_eq!(spawned(&place), 0);
+        assert_eq!(store.governors()["core"]["pane"], "w9:p1");
+
+        // The person, from a shell of their own.
+        allow(crate::governors::PRIMARY);
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(press(&started(), &NOBODY, &store), 0);
+        assert!(cmd_govern::seat_held(crate::governors::PRIMARY, &store.governors()).is_some());
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
