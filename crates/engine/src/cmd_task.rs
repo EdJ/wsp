@@ -6464,6 +6464,13 @@ pub mod tests {
         let e = refuse(&["done", "p-001", "--json"], vec![]);
         assert_eq!(e["seats"], seat(serde_json::Value::Null, "unsettled"));
         assert_eq!(e["buttons"], json!([]));
+        assert_eq!(e["by"], json!(crate::cmd_message::Caller::here(&store).by));
+
+        // The same, on a far machine.
+        far(&store, "cpd-9", "box");
+        let e = refuse(&["done", "p-001", "--json"], vec![]);
+        assert_eq!(e["seats"][0]["far"], json!(true), "{e}");
+        std::fs::remove_dir_all(store.state.join(crate::place_compound::SEATS).join("cpd-9")).unwrap();
 
         // A verified row refused for a turn in progress.
         store.clear_binding("cpd-9");
@@ -6471,7 +6478,7 @@ pub mod tests {
         assert_eq!(done_with(&store, &parse(&["done", "p-001"]), &|_| true, &Reads(vec![("cpd-9", State::Working)])), 1);
         let e = store.events_of("done-refused").pop().unwrap();
         assert_eq!((&e["verified"], &e["seats"]), (&json!(true), &seat(json!("working"), "working")), "{e}");
-        assert_eq!(store.events_of("done-refused").len(), 4);
+        assert_eq!(store.events_of("done-refused").len(), 5);
     }
 
     /// `wsp-315`. The finished-rows group as the mirror carries it: a row
