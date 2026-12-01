@@ -18,10 +18,11 @@
 //! | `wsp granted mv …` | if the person allowed it | if the person allowed it | refused |
 //! | `wsp govern <slot> --take`, `<slot>` allowed a verb | if it holds it | if it holds it | refused |
 //! | `wsp spawn --govern`/`--primary`, `wsp govern --clear`/`--remove`, same slot | if it holds it | if it holds it | refused |
+//! | `wsp govern <other> --take` of the room holding it, `wsp resume` of it | if it holds it | if it holds it | refused |
 //!
 //! `wsp granted` runs for the one slot the person named and nowhere else
 //! (`wsp-615`), so who holds that slot is the person's too (`wsp-1028`,
-//! `wsp-1129`).
+//! `wsp-1129`, `wsp-1136`).
 //!
 //! **The role is read from the seat wsp recorded**, never from anything the
 //! caller says: the caller's seat (`WSP_SEAT_ID`, or backend's pane) is looked up
@@ -337,9 +338,15 @@ pub enum SlotMove<'a> {
     Clear,
     /// `wsp govern --remove`.
     Remove,
+    /// `wsp govern <to> --take -w <room>` of the room holding this slot, which
+    /// [`crate::cmd_govern::take`] stands down from it.
+    HandBack { to: &'a str, room: &'a str },
+    /// `wsp resume` of the seat: a new occupant on the old one's session.
+    Resume,
 }
 
-/// The gate on what changes who holds a slot (`wsp-1028`, `wsp-1129`). An
+/// The gate on what changes who holds a slot (`wsp-1028`, `wsp-1129`,
+/// `wsp-1136`). An
 /// allowance names a slot, so taking that slot is taking the verb: whoever else
 /// could write itself into it would grant itself what [`grant`] is refused to
 /// grant it, and whoever could replace or empty it would take the verb from the
@@ -376,6 +383,8 @@ pub fn gate_slot(store: &Store, scope: &str, act: SlotMove) -> Result<(), i32> {
         SlotMove::Spawn => ("spawn --govern", "puts a new occupant in it", format!("wsp spawn {scope} --govern")),
         SlotMove::Clear => ("govern --clear", "empties it", format!("wsp govern {scope} --clear")),
         SlotMove::Remove => ("govern --remove", "empties it", format!("wsp govern {scope} --remove")),
+        SlotMove::HandBack { to, room } => ("govern --take", "empties it", format!("wsp govern {to} --take -w {room}")),
+        SlotMove::Resume => ("resume", "puts a new occupant in it", format!("wsp resume {scope}")),
     };
     let why = format!(
         "the person allowed `wsp {verb}` to the {scope} seat, so only the person, the seat holding it or a rotation's named successor {does}: the person runs `{command}` from a shell of their own. Nothing was written"
@@ -1159,6 +1168,54 @@ mod tests {
         assert_eq!(take("core", &[("workspace", "seat-lead")]), 0);
         assert_eq!(granted_as(&store, &Args::synth("granted", &["mv", "g-1"], &[("parent", "none")]), Some("seat-next")), 2);
         assert_eq!(granted_slot(&store, Some("seat-lead"), "mv").as_deref(), Some("core"), "named by its room, it has the verb");
+    }
+
+    /// `wsp-1136`: a room holds one seat, so `--take` of another slot with the
+    /// holder's room empties the allowed one. It is refused to a seat that does
+    /// not hold it, and writes nothing. A slot with no allowance is handed back
+    /// as before.
+    #[test]
+    fn taking_another_slot_with_the_allowed_seats_room_is_refused() {
+        let (_env, store) = crate::testkit::isolated_store("grant-hand-back");
+        for p in ["core", "data", "web"] {
+            store.save_project(&crate::model::Project::new(p)).unwrap();
+        }
+        store.set_binding("seat-member", json!({ "task_id": "g-1" }));
+        let take = |scope: &str, room: &str| {
+            crate::cmd_govern::govern(&store, &Args::synth("govern", &[scope], &[("take", "true"), ("workspace", room)]))
+        };
+        let sit = |pane: &str| std::env::set_var(crate::base::seat::SEAT_ENV, pane);
+        let holder = |scope: &str| crate::governors::seat_of_scope(scope, &store.governors()).map(|s| s.pane.to_string());
+        let fill = || {
+            crate::cmd_govern::take(&store, "core", "seat-lead", "seat-lead").unwrap();
+        };
+        fill();
+        crate::cmd_govern::take(&store, "data", "seat-data", "seat-data").unwrap();
+        assert_eq!(grant_as(&store, &Args::synth("grant", &["mv", "core"], &[]), &Role::Outside, false), 0);
+        let before = store.governors();
+
+        for seat in ["seat-member", "seat-nobody", "seat-data"] {
+            sit(seat);
+            assert_eq!(take("web", "seat-lead"), 2, "{seat}");
+        }
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        std::env::set_var("CLAUDECODE", "1");
+        assert_eq!(take("web", "seat-lead"), 2, "an agent in no seat");
+        std::env::remove_var("CLAUDECODE");
+        assert_eq!(store.governors(), before, "nothing was written");
+
+        sit("seat-member");
+        assert_eq!(take("web", "seat-data"), 0, "a slot with no allowance is as before");
+        assert_eq!(holder("data"), None);
+
+        // The holder moving itself, and the person.
+        sit("seat-lead");
+        assert_eq!(take("web", "seat-lead"), 0);
+        assert_eq!(holder("core"), None);
+        fill();
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(take("web", "seat-lead"), 0);
+        assert_eq!(holder("core"), None);
     }
 
     /// `wsp-1129`: `--clear` and `--remove` of the slot a verb is allowed to are

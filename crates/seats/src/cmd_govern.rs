@@ -1201,6 +1201,13 @@ pub fn govern(store: &Store, args: &Args) -> i32 {
     // being handed back is a *write*, and a write leaves the coarse reading
     // alone deliberately.
     let handed_back = governs(&governors, &seat_query(&ws, None)).filter(|p| p != &scope);
+    // That hand-back empties a slot, so it is gated as one (`wsp-1136`).
+    if let Some(was) = &handed_back {
+        let act = crate::cmd_role::SlotMove::HandBack { to: &scope, room: &ws };
+        if let Err(code) = crate::cmd_role::gate_slot(store, was, act) {
+            return code;
+        }
+    }
     let displaced = match take(store, &scope, &ws, pane.as_deref().unwrap_or_default()) {
         Ok(d) => d,
         Err(v) => {

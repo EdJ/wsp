@@ -196,14 +196,15 @@ With no allowance, the member asks the person as before.
 - Every other seat is refused, and each call is logged on the row moved.
 - Who holds the allowed slot is not a seat's to change, so the verb is not taken
   by taking the slot (wsp-1028), and not taken from its holder by replacing or
-  emptying it (wsp-1129). `wsp govern <slot> --take`, `wsp spawn --govern` (and
-  `wsp spawn --primary`) and `wsp govern <slot> --clear` (and `--remove`) of that
-  slot are refused to every other seat and agent process. They are left to you
-  from a shell of your own, to the seat already holding it, and to the successor a
-  rotation named; the last two from their own seat only, and `--take` writes that
-  seat only. A rotation and a reseat fill it as before, and every other slot is
-  filled and emptied as before.
-- wsp reads the seat from its own records. It refuses a grant, and those three,
+  emptying it (wsp-1129, wsp-1136). `wsp govern <slot> --take`, `wsp spawn
+  --govern` (and `wsp spawn --primary`), `wsp resume <slot>` and `wsp govern
+  <slot> --clear` (and `--remove`) of that slot are refused to every other seat
+  and agent process, and so is `wsp govern <other> --take -w` of the room holding
+  it, which would empty it. They are left to you from a shell of your own, to the
+  seat already holding it, and to the successor a rotation named; the last two
+  from their own seat only, and `--take` writes that seat only. A rotation and a
+  reseat fill it as before, and every other slot is filled and emptied as before.
+- wsp reads the seat from its own records. It refuses a grant, and those moves,
   from a seat or an agent's process, which guards against habit and not against a
   process that edits its environment. To have Claude Code refuse the grant too,
   add `Bash(wsp grant:*)` to your deny list.
