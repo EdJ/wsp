@@ -2648,6 +2648,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[
   wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
   wsp ask withdraw <hub-id>         take one you sent back, while delivered or
                                     queued; once shown the hub refuses
+  wsp ask correct <hub-id> "…"|-    a new message to the same recipient saying
+                                    it corrects that one, whose text is kept;
+                                    only its sender may, as the hub checks
   wsp ask queue <hub-id> [--why "…"]  from the agent seat: hand one delivered to
                                     it to its person, with your line on why;
                                     it is in their Needs you
@@ -2868,7 +2871,7 @@ impl HubFacts {
 pub fn note_sent(store: &Store, id: &str, user: &str, m: &crate::addon::Outgoing) -> std::io::Result<()> {
     let mut record = serde_json::json!({
         "to": m.to, "from": m.from, "seat": m.seat, "text": m.text, "re": m.re, "user": user,
-        "as_agent": m.as_agent, "at": crate::util::epoch_secs(),
+        "corrects": m.corrects, "as_agent": m.as_agent, "at": crate::util::epoch_secs(),
     });
     let facts = HubFacts {
         by: None,
@@ -2937,7 +2940,7 @@ pub fn note_listed(store: &Store, b: HubBox, m: &crate::addon::Incoming) -> std:
         }
         let mut record = serde_json::json!({
             "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user,
-            "text": m.text, "re": m.re, "listed": true, "at": crate::util::epoch_secs(),
+            "text": m.text, "re": m.re, "corrects": m.corrects, "listed": true, "at": crate::util::epoch_secs(),
         });
         if b == HubBox::Sent {
             let as_agent = matches!(m.by, Some(wsp_store_contract::Principal::Agent(_)));
@@ -3142,7 +3145,7 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
     let who = hub_speaker(m);
     let mut record = serde_json::json!({
         "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "pane": n.pane,
-        "order": order, "re": m.re, "text": m.text, "at": crate::util::epoch_secs(),
+        "order": order, "re": m.re, "corrects": m.corrects, "text": m.text, "at": crate::util::epoch_secs(),
     });
     HubFacts::of_message(m).put(&mut record);
     if let Some(u) = received(store, &m.id).and_then(|r| r.get(URGENT).cloned()) {
@@ -3396,7 +3399,7 @@ pub fn keep_muted(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<
         }
         let mut record = serde_json::json!({
             "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user,
-            "text": m.text, "re": m.re, "listed": true, "muted": true, "at": crate::util::epoch_secs(),
+            "text": m.text, "re": m.re, "corrects": m.corrects, "listed": true, "muted": true, "at": crate::util::epoch_secs(),
         });
         HubFacts::of_message(m).put(&mut record);
         all.insert(m.id.clone(), record);
@@ -3423,7 +3426,7 @@ fn for_the_person(m: &crate::addon::Incoming) -> bool {
 /// what wsp-880 shows the person.
 fn keep_for_the_person(store: &Store, m: &crate::addon::Incoming) -> Result<(), String> {
     let mut record = serde_json::json!({
-        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "re": m.re, "text": m.text,
+        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "re": m.re, "corrects": m.corrects, "text": m.text,
         "for_the_person": true, "at": crate::util::epoch_secs(),
     });
     HubFacts::of_message(m).put(&mut record);
@@ -3625,7 +3628,12 @@ pub fn reply_line(m: &crate::addon::Incoming) -> String {
 /// Send `msg` through the add-on, and keep it in the sent box: the hub's id
 /// and the user it was routed to, or why the hub did not take it (said here).
 fn send_hub(store: &Store, needle: &str, msg: &crate::addon::Outgoing) -> Result<(String, String), String> {
-    let (id, user) = crate::addon::get().send(store, msg.clone()).map_err(|why| format!("`{needle}` is another user's, and the hub did not take it: {why}"))?;
+    send_hub_as_said(store, msg).map_err(|why| format!("`{needle}` is another user's, and the hub did not take it: {why}"))
+}
+
+/// [`send_hub`] with the hub's why as it stands.
+fn send_hub_as_said(store: &Store, msg: &crate::addon::Outgoing) -> Result<(String, String), String> {
+    let (id, user) = crate::addon::get().send(store, msg.clone())?;
     if let Err(e) = note_sent(store, &id, &user, msg) {
         eprintln!("wsp: the hub took it ({id}), and the record of it here was not written: {e}");
     }
@@ -3695,6 +3703,9 @@ fn ask_hub_forms(store: &Store, args: &Args, clock: &dyn Clock) -> Option<i32> {
     }
     if first == "queue" {
         return Some(queue(store, args));
+    }
+    if first == "correct" {
+        return Some(correct(store, args));
     }
     if first == "shown" {
         return Some(shown(store, args));
@@ -3768,6 +3779,7 @@ fn ask_hub(store: &Store, args: &Args, needle: &str, to: &str, book: &crate::add
         as_agent,
         kind: wsp_store_contract::AskKind::Ask,
         deliver,
+        corrects: None,
     };
     let (id, user) = match send_hub(store, needle, &msg) {
         Ok(v) => v,
@@ -3939,12 +3951,16 @@ fn print_where(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json
                 "where": place, "to": record_str(rec, "to"), "user": user,
                 "from": f.by.as_ref().map(crate::sender::id), "answered_by": f.answered_by.as_ref().map(crate::sender::id),
                 "why": f.why, "text": record_str(rec, "text"), "answer": answer_words, "at": util::iso_at(at),
+                "corrects": rec.get("corrects"), "corrections": corrections_json(store, b, id),
             })
         );
         return 0;
     }
     println!("{id} · {} {side} {who} · {place}", leg_kind(&f));
     println!("  {}", quoted(record_str(rec, "text").trim_end()));
+    for line in correction_lines(store, b, id, rec) {
+        println!("{line}");
+    }
     if let Some(words) = answer_words {
         println!("  ↩ {}", quoted(words.trim_end()));
     }
@@ -4046,6 +4062,7 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
                     "id": id, "from": crate::sender::id(&from), "sender": crate::sender::line(&from), "kind": wire_word!(&f.kind),
                     "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg), "why": f.why, "text": record_str(r, "text"),
                     "at": util::iso_at(r.get("at").and_then(|a| a.as_i64()).unwrap_or(0)),
+                    "corrects": r.get("corrects"), "corrections": corrections_json(store, HubBox::Received, id),
                 })
             })
             .collect();
@@ -4057,6 +4074,7 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
                     "id": id, "to": record_str(r, "to"), "user": record_str(r, "user"), "kind": wire_word!(&f.kind),
                     "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg), "where": where_words(&f, record_str(r, "user")),
                     "text": record_str(r, "text"), "at": util::iso_at(r.get("at").and_then(|a| a.as_i64()).unwrap_or(0)),
+                    "corrects": r.get("corrects"), "corrections": corrections_json(store, HubBox::Sent, id),
                 })
             })
             .collect();
@@ -4081,6 +4099,9 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
             let f = HubFacts::of(r);
             let why = f.why.as_deref().map(|w| format!(" · queued: {}", quoted(w))).unwrap_or_default();
             println!("  {id}  {} from {}{why}{} · {}", leg_kind(&f), crate::sender::line(&record_sender(r)), deliver_suffix(&f.deliver), short(record_str(r, "text")));
+            for line in correction_lines(store, HubBox::Received, id, r) {
+                println!("      {line}");
+            }
             println!("{}", p.dim(&format!("        `wsp reply {id} -` answers it")));
         }
     }
@@ -4089,6 +4110,9 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
         for (id, r) in &sent_open {
             let f = HubFacts::of(r);
             println!("  {id}  {} · {} · {}", leg_kind(&f), where_words(&f, record_str(r, "user")), short(record_str(r, "text")));
+            for line in correction_lines(store, HubBox::Sent, id, r) {
+                println!("      {line}");
+            }
         }
     }
     0
@@ -4419,6 +4443,93 @@ fn withdraw(store: &Store, args: &Args) -> i32 {
             1
         }
     }
+}
+
+// ── Corrections (wsp-651) ───────────────────────────────────────────────────
+
+/// `wsp ask correct <id> "…"|-`: a new message to the same recipient naming
+/// `<id>` as what it corrects. Nothing is rewritten. Who may correct what is
+/// the hub's guard, so a message that came here is sent too and refused there.
+fn correct(store: &Store, args: &Args) -> i32 {
+    let Some(needle) = args.rest.get(1).cloned() else {
+        eprintln!("usage: wsp ask correct <id> \"…\"   (or `-` to read it from stdin) · `wsp pending` lists what you sent that is not answered");
+        return 2;
+    };
+    let Some((_, id, rec)) = hub_record(store, &needle) else {
+        eprintln!("wsp: no message `{needle}` was sent from here through the hub — `wsp pending` lists what you sent");
+        return 1;
+    };
+    let text = match crate::prose::prose(args, 2) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    let to = record_str(&rec, "to").to_string();
+    let mut msg = crate::addon::Outgoing::tell(to, sender(store), crate::place::seat_from_env().map(|s| s.to_string()), text, None);
+    msg.kind = HubFacts::of(&rec).kind;
+    msg.corrects = Some(id.clone());
+    msg.as_agent = speaks_as_agent_here(store);
+    match send_hub_as_said(store, &msg) {
+        Ok((new, user)) => {
+            match args.json() {
+                true => {
+                    let mut out = sent_json(&msg, &new, &user);
+                    out["corrects"] = json!(id);
+                    println!("{out}");
+                }
+                false => println!("✎ {new} corrects {id} · through the hub to {user} · leg delivered"),
+            }
+            0
+        }
+        Err(why) => {
+            eprintln!("wsp: {id} is not corrected: {why}");
+            1
+        }
+    }
+}
+
+/// Who sent record `rec` of box `b`: the hub's stamp; for one sent from here
+/// that no listing has stamped yet, this user, or their agent where it spoke.
+fn record_by(b: HubBox, rec: &serde_json::Value) -> wsp_store_contract::Principal {
+    use wsp_store_contract::{Principal, UserName};
+    match b {
+        HubBox::Received => record_sender(rec),
+        HubBox::Sent => HubFacts::of(rec).by.unwrap_or_else(|| {
+            let me = crate::address::logged_in_user().unwrap_or_default();
+            match rec.get("as_agent").and_then(|v| v.as_bool()) == Some(true) {
+                true => Principal::Agent(UserName(me)),
+                false => Principal::Person(me),
+            }
+        }),
+    }
+}
+
+/// The messages in box `b` that correct `id`, oldest first.
+fn corrections_of(store: &Store, b: HubBox, id: &str) -> Vec<(String, serde_json::Value)> {
+    by_at(hub_box(store, b)).into_iter().filter(|(_, r)| record_str(r, "corrects") == id).collect()
+}
+
+/// [`corrections_of`] as `--json` says them.
+fn corrections_json(store: &Store, b: HubBox, id: &str) -> Vec<serde_json::Value> {
+    corrections_of(store, b, id)
+        .iter()
+        .map(|(cid, r)| {
+            json!({
+                "id": cid, "by": crate::sender::line(&record_by(b, r)), "text": record_str(r, "text"),
+                "at": util::iso_at(r.get("at").and_then(|a| a.as_i64()).unwrap_or(0)),
+            })
+        })
+        .collect()
+}
+
+/// What is drawn below message `id` (record `rec`): the message it corrects,
+/// where it is a correction, and each correction of it.
+fn correction_lines(store: &Store, b: HubBox, id: &str, rec: &serde_json::Value) -> Vec<String> {
+    let first = Some(record_str(rec, "corrects")).filter(|c| !c.is_empty()).map(|c| format!("  corrects {}", crate::sender::escape(c)));
+    let later = corrections_of(store, b, id).into_iter().map(|(cid, r)| {
+        let by = crate::sender::line(&record_by(b, &r));
+        format!("  ✎ corrected by {by} ({}): {}", crate::sender::escape(&cid), quoted(record_str(&r, "text").trim_end()))
+    });
+    first.into_iter().chain(later).collect()
 }
 
 // ── The second leg: handed to the person on their own wsp (wsp-880) ─────────
@@ -6319,6 +6430,7 @@ mod hub_record_tests {
             leg: Leg::Delivered,
             answered_by: None,
             why: None,
+            corrects: None,
         }
     }
 
@@ -6546,6 +6658,45 @@ mod hub_record_tests {
         assert!(!from(Some("cpd-a1"), &|_| false).as_agent, "the recorded pane, gone");
     }
 
+    /// wsp-651: both boxes keep `corrects`, the first text stays, and the
+    /// correction is drawn below it with who made it.
+    #[test]
+    fn a_correction_is_drawn_below_the_first_text_which_is_kept() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-correct");
+        for b in [HubBox::Received, HubBox::Sent] {
+            let first = Incoming { text: "the port is 7488".into(), ..to_ed("h-1", Leg::Delivered, None) };
+            let fix = Incoming {
+                text: "no, 7489".into(),
+                by: Some(agent("jesper")),
+                corrects: Some("h-1".into()),
+                ..to_ed("h-2", Leg::Delivered, None)
+            };
+            note_listed(&store, b, &first).unwrap();
+            note_listed(&store, b, &fix).unwrap();
+            let rec = |id: &str| hub_box(&store, b)[id].clone();
+            assert_eq!(
+                correction_lines(&store, b, "h-1", &rec("h-1")),
+                vec!["  ✎ corrected by Jesper's agent (agent:jesper) (h-2): \"no, 7489\"".to_string()]
+            );
+            assert_eq!(correction_lines(&store, b, "h-2", &rec("h-2")), vec!["  corrects h-1".to_string()]);
+            let j = corrections_json(&store, b, "h-1");
+            assert_eq!(
+                (j.len(), j[0]["id"].as_str(), j[0]["by"].as_str(), j[0]["text"].as_str()),
+                (1, Some("h-2"), Some("Jesper's agent (agent:jesper)"), Some("no, 7489"))
+            );
+            assert_eq!(rec("h-1")["text"], "the port is 7488");
+        }
+        let corrects: Vec<Option<String>> = crate::mirror::read_attention(&store)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entity::Ask(a) if a.id.0.ends_with("h-2") => Some(a.corrects.map(|c| c.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(corrects.len(), 2);
+        assert!(corrects.contains(&Some("hub:h-1".into())) && corrects.contains(&Some("hub-sent:h-1".into())), "{corrects:?}");
+    }
+
     #[test]
     fn a_message_received_before_these_facts_reads_as_a_tell_at_delivered() {
         let (_env, store) = crate::testkit::isolated_store("hub-rec-old");
@@ -6590,6 +6741,7 @@ mod untrusted_tests {
             leg: Leg::Delivered,
             answered_by: None,
             why: None,
+            corrects: None,
         }
     }
 
@@ -6803,6 +6955,7 @@ mod agent_guard_tests {
                 leg,
                 answered_by: (leg == Leg::Answered).then(|| agent("ed")),
                 why: (leg == Leg::Queued).then(|| text.unwrap_or_default().to_string()),
+                corrects: rec["corrects"].as_str().map(str::to_string),
             })
         }
         fn agent_usage(&self, _: &Store, _: u64, _: u64) -> Result<AgentUsage, String> {
@@ -6965,6 +7118,7 @@ mod agent_guard_tests {
             leg: Leg::Delivered,
             answered_by: None,
             why: None,
+            corrects: None,
         }
     }
 

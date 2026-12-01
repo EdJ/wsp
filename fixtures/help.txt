@@ -1054,6 +1054,9 @@ PLUMBING
   wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
   wsp ask withdraw <hub-id>         take one you sent back, while delivered or
                                     queued; once shown the hub refuses
+  wsp ask correct <hub-id> "…"|-    a new message to the same recipient saying
+                                    it corrects that one, whose text is kept;
+                                    only its sender may, as the hub checks
   wsp ask queue <hub-id> [--why "…"]  from the agent seat: hand one delivered to
                                     it to its person, with your line on why;
                                     it is in their Needs you

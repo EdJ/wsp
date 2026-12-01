@@ -128,6 +128,7 @@ impl SharedWork for Hub {
             leg: Leg::Delivered,
             answered_by: None,
             why: None,
+            corrects: msg.corrects.clone(),
         };
         self.messages.lock().unwrap().insert(id.clone(), m.clone());
         // The receiving spoke takes it at once, as its sync worker would.

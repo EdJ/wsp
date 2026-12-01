@@ -16,7 +16,7 @@
 //! | verb | line |
 //! |---|---|
 //! | `show`, `ls`, `find`, `pending`, `who`, `whoami` | a read: allowed, and each record it shows passes `may_read`. `show <id>` of a refused row is refused; `ls` and `find` leave such a row out, and `show` a linked row's title ([`listable`]); `pending` leaves out a message `may_read` refuses ([`ask_listable`]) |
-//! | `ask` | `ask <id>` of a hub message is a read of it; `ask withdraw <id>` is `ask.withdraw` (its sender read from the person's message records), `ask queue <id>` is `ask.queue`, `ask shown <id>` is `ask.shown`, `ask --cancel <id>` is `ask.withdraw`; anything else raises, `ask.raise` |
+//! | `ask` | `ask <id>` of a hub message is a read of it; `ask withdraw <id>` is `ask.withdraw` (its sender read from the person's message records), `ask queue <id>` is `ask.queue`, `ask shown <id>` is `ask.shown`, `ask correct <id>` is `ask.raise` of the first one's kind, `ask --cancel <id>` is `ask.withdraw`; anything else raises, `ask.raise` |
 //! | `tell` | `ask.raise` (a tell) |
 //! | `reply`, `answer` | `ask.answer` |
 //! | `spawn` | `seat.spawn` |
@@ -207,7 +207,7 @@ fn no_line(called: &str) -> String {
 fn called(args: &Args, verb: &str) -> String {
     let first = args.rest.first().map(|s| s.trim()).unwrap_or_default();
     let sub = match verb {
-        "ask" => ["withdraw", "queue", "shown"].contains(&first),
+        "ask" => ["withdraw", "queue", "shown", "correct"].contains(&first),
         "worklist" | "agent" | "hub" | "share" | "piece" | "knowledge" | "leg" | "mandate" => {
             !first.is_empty() && first.len() <= 24 && first.chars().all(|c| c.is_ascii_lowercase() || c == '-')
         }
@@ -312,6 +312,11 @@ fn ask(store: &Store, args: &Args) -> Act {
         "withdraw" => Act::Writes(Command::AskWithdraw { ask: second() }),
         "queue" => Act::Writes(Command::AskQueue { ask: second() }),
         "shown" => Act::Writes(Command::AskShown { ask: second() }),
+        // A correction is a new message of the first one's kind (wsp-651).
+        "correct" => {
+            let kind = crate::cmd_message::hub_record(store, &second().0).map(|(_, _, r)| crate::cmd_message::HubFacts::of(&r).kind);
+            Act::Writes(Command::AskRaise { kind: kind.unwrap_or(AskKind::Tell), to: None, about: None, text: args.text(2), deliver: Default::default(), re: None })
+        }
         _ => {
             if args.text(1).trim().is_empty() && !args.flags.contains_key("from") {
                 if let Some((b, id, rec)) = crate::cmd_message::hub_record(store, &first) {

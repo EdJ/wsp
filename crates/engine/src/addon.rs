@@ -165,6 +165,8 @@ pub struct Outgoing {
     pub as_agent: bool,
     pub kind: AskKind,
     pub deliver: Deliver,
+    /// The id of the message this one corrects (wsp-651); who may is the hub's guard.
+    pub corrects: Option<String>,
 }
 
 impl Outgoing {
@@ -172,7 +174,7 @@ impl Outgoing {
     /// person is next active: what every message was before `as_agent`,
     /// `kind` and `deliver`.
     pub fn tell(to: String, from: String, seat: Option<String>, text: String, re: Option<String>) -> Outgoing {
-        Outgoing { to, from, seat, text, re, as_agent: false, kind: AskKind::Tell, deliver: Deliver::WhenActive }
+        Outgoing { to, from, seat, text, re, as_agent: false, kind: AskKind::Tell, deliver: Deliver::WhenActive, corrects: None }
     }
 }
 
@@ -202,6 +204,8 @@ pub struct Incoming {
     pub leg: Leg,
     pub answered_by: Option<Principal>,
     pub why: Option<String>,
+    /// The id of the message this one corrects.
+    pub corrects: Option<String>,
 }
 
 /// What [`SharedWork::leg`] and [`SharedWork::messages`] answer standalone.

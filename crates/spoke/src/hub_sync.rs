@@ -268,6 +268,7 @@ pub fn msg_send(m: wsp_engine::addon::Outgoing) -> MsgSend {
     send.as_agent = m.as_agent;
     send.kind = m.kind;
     send.deliver = m.deliver;
+    send.corrects = m.corrects;
     send
 }
 
@@ -294,6 +295,7 @@ pub fn leg_event(principal: &Principal, payload: &serde_json::Value) -> Option<w
         leg,
         answered_by: (leg == Leg::Answered).then(|| principal.clone()),
         why: None,
+        corrects: None,
     })
 }
 
@@ -341,6 +343,7 @@ pub fn incoming(m: &HubMessage) -> wsp_engine::addon::Incoming {
         leg: m.leg,
         answered_by: m.answered_by.clone(),
         why: m.why.clone(),
+        corrects: m.corrects.clone(),
     }
 }
 

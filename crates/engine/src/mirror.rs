@@ -797,9 +797,7 @@ pub fn hub_asks(
             leg: facts.leg,
             answered_by: facts.answered_by,
             re: re.map(|r| AskId(format!("{re_prefix}{r}"))),
-            // The hub's `corrects` is not on its wire yet (wsp-1073), so no
-            // record here carries one; wsp-651 reads it once one does.
-            corrects: None,
+            corrects: Some(s(v, "corrects")).filter(|c| !c.is_empty()).map(|c| AskId(format!("{prefix}{c}"))),
             fields: f,
         })
     };
