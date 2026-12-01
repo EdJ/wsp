@@ -47,6 +47,16 @@
 //!   is read back and compared, because `committing.md` step 6 asks for exactly
 //!   that check by hand and a check done by hand is a check that gets skipped.
 //!
+//! - **A bad build does not go in, and the last good one is kept.** A source
+//!   whose tree has moved on since it was built is refused unless `--stale` is
+//!   given (`--force` does not cover it). The source is run once before the
+//!   swap, with no `WSP_HOME`/`WSP_STATE`: a build made by `cargo test` carries
+//!   the live-store guard and panics on every command, and no flag lets it in.
+//!   What was live is copied to `<dest>.prev` first. To roll back:
+//!   `mv ~/.local/bin/wsp.prev ~/.local/bin/wsp` (then `codesign` it again if
+//!   the identity is in use, or `wsp install ~/.local/bin/wsp.prev --stale`
+//!   while a wsp still runs).
+//!
 //! # What a binary carries is asked of the binary
 //!
 //! `worklist-042`. Every commit this command prints, records or compares comes
@@ -2554,10 +2564,74 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Signing rewrites the live file, so "already live" is read off the record's
-    /// hash of the unsigned bytes. Through `install()` itself, `codesign` a seam:
-    /// the second install of one build, signing on, does nothing; an unsigned
-    /// live copy of the same build is signed once; a different build is placed.
+    #[test]
+    fn a_stale_build_is_refused_and_stale_lets_it_through() {
+        let dir = scratch("stale-refuse");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("built")).unwrap();
+        let run = |args: &[&str]| {
+            let out = wsp_base::calls::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "--quiet", "-b", "master"]);
+        fs::write(repo.join("a.rs"), "// one\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "--no-gpg-sign", "-m", "one"]);
+        // The binary says a commit that is not the tree's HEAD.
+        let src = repo.join("built/wsp");
+        wsp_testkit::script(&src, "#!/bin/sh\necho 'wsp 0.1.0 (be58dac)'\n");
+        let store = Store::at(dir.join("home"), dir.join("state"));
+        fs::create_dir_all(&store.state).unwrap();
+        let dst = dir.join("bin/wsp");
+        let sign = |_: &Path, _: &str| -> Result<(), String> { Ok(()) };
+        let ok = |_: &Path| -> Result<(), String> { Ok(()) };
+
+        let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t"]);
+        assert_eq!(install_with(&store, &a, &sign, &ok), 1, "a stale build was installed");
+        assert!(!dst.exists(), "a refused install placed something");
+
+        let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t", "--stale"]);
+        assert_eq!(install_with(&store, &a, &sign, &ok), 0);
+        assert!(dst.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_smoke_run_refuses_a_guard_build_and_lets_a_good_one_by() {
+        let dir = scratch("smoke-run");
+        let make = |name: &str, body: &str| {
+            let p = dir.join(name);
+            wsp_testkit::script(&p, &format!("#!/bin/sh\n{body}\n"));
+            p
+        };
+        let good = make("good", "[ \"$1\" = --version ] && echo 'wsp 0.1.0 (c52f3c8)'; exit 0");
+        assert!(smoke(&good).is_ok());
+        let panics = make(
+            "panics",
+            "[ \"$1\" = --version ] && { echo 'wsp 0.1.0 (c52f3c8)'; exit 0; }; echo 'a test opened the live store' >&2; exit 101",
+        );
+        let e = smoke(&panics).expect_err("a guard build was let by");
+        assert!(e.contains("101"), "{e}");
+        let message = make(
+            "message",
+            "[ \"$1\" = --version ] && { echo 'wsp 0.1.0'; exit 0; }; echo 'a test opened the live store' >&2; exit 1",
+        );
+        assert!(smoke(&message).is_err(), "the guard's message alone did not refuse");
+        let mute = make("mute", "exit 3");
+        assert!(smoke(&mute).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_build_that_will_not_run_is_refused_and_what_is_live_is_kept_as_prev() {
         let dir = scratch("smoke-prev");
@@ -2582,6 +2656,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Signing rewrites the live file, so "already live" is read off the record's
+    /// hash of the unsigned bytes. Through `install()` itself, `codesign` a seam:
+    /// the second install of one build, signing on, does nothing; an unsigned
+    /// live copy of the same build is signed once; a different build is placed.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_second_install_of_a_signed_build_is_a_no_op_and_an_unsigned_one_is_signed() {
