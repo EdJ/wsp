@@ -2748,6 +2748,10 @@ pub fn say_to_governor(store: &Store, scope: &str, q: &Message) {
 // the sender reads the leg its message is at here. Each record carries the
 // hub's facts of the message ([`HubFacts`]), and [`note_leg`] writes a leg the
 // hub reports onto whichever of the two holds it.
+//
+// A message handed over is only queued. One whose seat ends before it is typed
+// is settled as `wsp tell`'s own is (the seats' `wake`), and said back to its sender
+// through the hub ([`hub_undelivered`]).
 
 /// The two boxes a hub message is kept in here, by the hub's id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3027,7 +3031,75 @@ pub fn note_listed(store: &Store, b: HubBox, m: &crate::addon::Incoming) -> std:
 /// Whether the hub's message `id` was handed to a seat here: a received record
 /// that [`receive`] wrote, not one [`note_listed`] kept.
 fn told_here(store: &Store, id: &str) -> bool {
-    received(store, id).is_some_and(|r| r.get("listed").and_then(|l| l.as_bool()) != Some(true))
+    received(store, id).is_some_and(|r| r.get("listed").and_then(|l| l.as_bool()) != Some(true) && r.get(UNDELIVERED).is_none())
+}
+
+/// The key of a received record saying why the seat it was handed to never
+/// read it: a record that has it is not told (`wsp-1139`).
+const UNDELIVERED: &str = "undelivered";
+
+/// The key of a received record keeping the dressed sentence its seat was
+/// handed, which is how [`hub_undelivered`] knows it again.
+const HANDED: &str = "handed";
+
+/// The seat the note on an undelivered message is sent from: this wsp's own
+/// word, which is never itself said back, so two wsps cannot answer each other.
+pub const UNDELIVERED_NOTE_SEAT: &str = "wsp:undelivered";
+
+/// `said`, handed to `seat`, which nobody will type there (`wsp-1139`):
+/// `false` where it is no hub message handed here, which is the caller's to say
+/// back. Offered to `next`, the record follows it there; else the record is
+/// marked [`UNDELIVERED`], so it is not told. Either way its sender is sent one
+/// note `re` it through the hub; where the hub does not take that, and for a
+/// note that was itself one of these, this machine's person is told instead.
+pub fn hub_undelivered(store: &Store, seat: &str, next: Option<&str>, said: &str, why: Option<&str>) -> bool {
+    let found = store.locked(|| {
+        let mut all = inbox(store);
+        let (id, r) = all.iter_mut().find(|(_, r)| record_str(r, HANDED) == said && record_str(r, "pane") == seat)?;
+        let (id, was) = (id.clone(), r.clone());
+        match next {
+            Some(n) => r["pane"] = serde_json::json!(n),
+            None => r[UNDELIVERED] = serde_json::json!(why.unwrap_or("the seat ended with it unread")),
+        }
+        if let Err(e) = write_box(store, HubBox::Received, all) {
+            crate::store::log_line(store, &format!("that {id} was not delivered was not written: {e}"));
+        }
+        Some((id, was))
+    });
+    let Some((id, rec)) = found else { return false };
+    let (to, user, from_user) = (record_str(&rec, "to"), record_str(&rec, "user"), record_str(&rec, "from_user"));
+    let how = match why {
+        Some(_) => "it could not be typed at the seat there",
+        None => "the seat there ended with it unread",
+    };
+    let fate = match next {
+        Some(_) => "it was offered to the next seat there".to_string(),
+        None => format!("`wsp tell {to} -` sends it again"),
+    };
+    let words = crate::util::truncate(record_str(&rec, "text"), 120);
+    let note = format!("your message {id} to {to} was not delivered — {how}; {fate}. It said: {words}");
+    let back = match crate::address::parse(record_str(&rec, "from")) {
+        Some(crate::address::Address::Primary) | Some(crate::address::Address::List(_)) | None => crate::governors::primary_of(from_user),
+        Some(_) => record_str(&rec, "from").trim().to_string(),
+    };
+    let sent = match record_str(&rec, "seat") == UNDELIVERED_NOTE_SEAT {
+        true => Err("it is itself such a note".to_string()),
+        false => {
+            let mut m = crate::addon::Outgoing::tell(back.clone(), crate::governors::primary_of(user), Some(UNDELIVERED_NOTE_SEAT.into()), note.clone(), Some(id.clone()));
+            m.kind = wsp_store_contract::AskKind::Note;
+            send_kept(store, &m).map(|_| ())
+        }
+    };
+    let said_to = match sent {
+        Ok(()) => format!("said back to {back} through the hub"),
+        Err(e) => {
+            let here = format!("{from_user}'s message {id} to {to} was not delivered here — {how}, and they were not told ({e}). It said: {words}");
+            let _ = message::raise(store, &Message::new(Party::wsp(), message::Kind::Note, &here));
+            format!("not said back to {back} ({e}), said back to the person here")
+        }
+    };
+    crate::store::log_line(store, &format!("told {seat}: {id} undelivered — {said_to}"));
+    true
 }
 
 /// Who a message from another user's spoke is from, as the receiving seat reads
@@ -3216,8 +3288,9 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
     let order = hand(&wsp_store_contract::SeatId(n.pane.clone()), &text, &hub_sender(m), &format!("hub:{}", m.id))?;
     let who = hub_speaker(m);
     let mut record = serde_json::json!({
-        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "pane": n.pane,
+        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user, "pane": n.pane,
         "order": order, "re": m.re, "corrects": m.corrects, "text": m.text, "at": crate::util::epoch_secs(),
+        (HANDED): text,
     });
     HubFacts::of_message(m).put(&mut record);
     if let Some(u) = received(store, &m.id).and_then(|r| r.get(URGENT).cloned()) {
@@ -3229,8 +3302,15 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
         serde_json::json!({
             "target": m.to, "pane": n.pane, "chars": m.text.len(), "id": m.id, "from": who, "re": m.re,
             "text": m.text, "via": "hub", "order": order, "at": crate::util::epoch_secs(), "turn": false,
+            // An order or a spooled line: typed later, and settled by the daemon.
+            "held": true, "queued": true,
         }),
     );
+    // Settled as `wsp tell`'s orders are (wsp-1121); a spooled one by the spool.
+    if crate::orders::mode() == crate::orders::Mode::Store {
+        let row = store.bindings().get(&n.pane).and_then(|b| b.get("task_id").and_then(|t| t.as_str()).map(str::to_string));
+        crate::sent::note_ordered_tell(store, &n.pane, &order, &text, row.as_deref().filter(|r| !r.is_empty()));
+    }
     crate::store::log_line(store, &format!("told {}: from {who} through the hub ({}), {order}", n.what, m.id));
     Ok(true)
 }

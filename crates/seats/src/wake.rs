@@ -819,50 +819,8 @@ fn lost(store: &Store, seat: &str, row: Option<&str>, next: Option<&str>, text: 
     undelivered(store, seat, row, next, text, why);
 }
 
-/// The watch record of the tells orders carry that are no send-back, one per
-/// seat: what [`settle_ordered_tells`] reads (`wsp-1121`).
-const ORDERED_TELL: &str = "ordered-tell:";
-
-/// A tell `order` carries to a seat: the dressed sentence, and the row the seat
-/// held when it was sent.
-struct OrderedTell {
-    order: String,
-    said: String,
-    row: Option<String>,
-}
-
-/// Records that `order` carries the dressed `said` to `seat`, so it is said back
-/// if nothing types it. A send-back is recorded on its row instead
-/// ([`crate::repair::note_ordered_send_back`]).
-pub fn note_ordered_tell(store: &Store, seat: &str, order: &str, said: &str, row: Option<&str>) {
-    store.update_watch(&format!("{ORDERED_TELL}{seat}"), |rec| {
-        let mut tells = ordered_tells_of(rec);
-        if !tells.iter().any(|t| t.order == order) {
-            tells.push(OrderedTell { order: order.into(), said: said.into(), row: row.map(str::to_string) });
-            keep_ordered_tells(rec, &tells);
-        }
-    });
-}
-
-fn ordered_tells(store: &Store, seat: &str) -> Vec<OrderedTell> {
-    store.watch(&format!("{ORDERED_TELL}{seat}")).map(|rec| ordered_tells_of(&rec)).unwrap_or_default()
-}
-
-fn ordered_tells_of(rec: &Value) -> Vec<OrderedTell> {
-    let read = |t: &Value| {
-        Some(OrderedTell {
-            order: t["order"].as_str()?.to_string(),
-            said: t["said"].as_str()?.to_string(),
-            row: t["row"].as_str().map(str::to_string),
-        })
-    };
-    rec["tells"].as_array().map(|a| a.iter().filter_map(read).collect()).unwrap_or_default()
-}
-
-fn keep_ordered_tells(rec: &mut Value, tells: &[OrderedTell]) {
-    let tells: Vec<Value> = tells.iter().map(|t| json!({ "order": t.order, "said": t.said, "row": t.row })).collect();
-    *rec = json!({ "tells": tells });
-}
+pub use crate::sent::note_ordered_tell;
+use crate::sent::{keep_ordered_tells, ordered_tells, ordered_tells_of, ORDERED_TELL};
 
 /// Takes `order`'s record off `seat`. `false` where another pass already had,
 /// so what follows from it happens once.
@@ -1023,6 +981,10 @@ pub fn settle_ordered_send_backs(
 /// post — the primary's or a governor's spool, a seat's held tells, or the
 /// person's list — so nothing the person's seat sends is lost without a word.
 fn undelivered(store: &Store, seat: &str, row: Option<&str>, next: Option<&str>, text: &str, why: Option<&str>) {
+    // The sender of a hub message is on no address of this machine.
+    if crate::cmd_message::hub_undelivered(store, seat, next, text, why) {
+        return;
+    }
     let from = crate::cmd_agent::speaker(text).unwrap_or("person").to_string();
     let words = util::truncate(crate::cmd_agent::undressed(text), 120);
     let whose = row.map(|r| format!(" ({r})")).unwrap_or_default();
@@ -3276,6 +3238,80 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         assert!(offered[0].1.contains("two"), "{offered:?}");
         let left: Vec<usize> = (1..=5).map(|n| ordered_tells(&store, &format!("cpd-{n}")).len()).collect();
         assert_eq!(left, [0, 0, 0, 1, 1]);
+    }
+
+    /// `wsp-1139`: a hub message handed to a seat is settled as a tell is. Its
+    /// seat gone, it is offered to the row's next seat; that one gone too, its
+    /// record is not told. Each time its sender hears it through the hub, and
+    /// not by any address of this machine.
+    #[test]
+    fn a_hub_message_nothing_will_type_is_offered_on_and_said_back_through_the_hub() {
+        use crate::addon::{Incoming, Outgoing, SharedWork};
+        use wsp_store_contract::{AskKind, Deliver, Leg, OrderState, SeatId};
+        #[derive(Default)]
+        struct Hub(std::sync::Mutex<Vec<Outgoing>>);
+        impl SharedWork for Hub {
+            fn active(&self, _: &Store) -> bool {
+                true
+            }
+            fn send(&self, _: &Store, m: Outgoing) -> Result<(String, String), String> {
+                self.0.lock().unwrap().push(m);
+                Ok(("h-back".into(), "jesper".into()))
+            }
+        }
+        let env = util::isolated("wake-hub-undelivered");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let hub = std::sync::Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        crate::cmd_message::tests_govern(&store, "primary", "cpd-1");
+        store.set_binding("cpd-1", json!({ "pane": "cpd-1", "task_id": "wsp-900" }));
+        let m = Incoming {
+            id: "h-1".into(),
+            to: "primary".into(),
+            user: "ed".into(),
+            from_user: "jesper".into(),
+            from: "seat:wsp-7".into(),
+            seat: Some("cpd-j1".into()),
+            text: "rebase first".into(),
+            re: None,
+            by: None,
+            kind: AskKind::Tell,
+            deliver: Deliver::WhenActive,
+            leg: Leg::Delivered,
+            answered_by: None,
+            why: None,
+            corrects: None,
+        };
+        let handed = std::cell::RefCell::new(String::new());
+        let hand = |_: &SeatId, text: &str, _: &wsp_store_contract::Principal, _: &str| {
+            *handed.borrow_mut() = text.to_string();
+            Ok("o-1".to_string())
+        };
+        assert_eq!(crate::cmd_message::receive(&store, &m, &hand), Ok(true));
+        note_ordered_tell(&store, "cpd-1", "o-1", &handed.borrow(), Some("wsp-900"));
+        store.clear_binding("cpd-1");
+        store.set_binding("cpd-9", json!({ "pane": "cpd-9", "task_id": "wsp-900" }));
+        settle_ordered_tells(&store, &|_| Seen::Missing, &|_| Ok(Some(OrderState::Queued)), &|_| true);
+
+        assert_eq!(held_tells(&store, "cpd-9").len(), 1, "offered on");
+        let rec = crate::cmd_message::received(&store, "h-1").unwrap();
+        assert_eq!((rec["pane"].as_str(), rec.get("undelivered")), (Some("cpd-9"), None), "{rec}");
+        assert_eq!(crate::cmd_message::receive(&store, &m, &hand), Ok(false), "still on its way");
+
+        store.clear_binding("cpd-9");
+        flush_held_tells(&store, &|_| Seen::Missing, &mut |_, _| true);
+        let rec = crate::cmd_message::received(&store, "h-1").unwrap();
+        assert!(rec["undelivered"].is_string(), "{rec}");
+
+        let back = hub.0.lock().unwrap().clone();
+        assert_eq!(back.len(), 2, "{back:?}");
+        assert!(back.iter().all(|b| b.to == "seat:wsp-7" && b.re.as_deref() == Some("h-1") && b.kind == AskKind::Note), "{back:?}");
+        assert!(back[0].text.contains("offered to the next seat") && back[1].text.contains("`wsp tell primary -` sends it again"), "{back:?}");
+        assert!(messages_held(&store, crate::governors::PRIMARY).is_empty() && crate::message::raised(&store).is_empty(), "nothing said here");
+
+        crate::cmd_message::tests_govern(&store, "primary", "cpd-2");
+        assert_eq!(crate::cmd_message::receive(&store, &m, &hand), Ok(true), "not told, so it is handed again");
     }
 }
 

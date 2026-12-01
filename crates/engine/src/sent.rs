@@ -138,6 +138,52 @@ impl Sent {
     }
 }
 
+/// The watch record of the tells orders carry that are no send-back, one per
+/// seat: what the daemon's
+/// `wake::settle_ordered_tells` reads (`wsp-1121`).
+pub const ORDERED_TELL: &str = "ordered-tell:";
+
+/// A tell `order` carries to a seat: the dressed sentence, and the row the seat
+/// held when it was sent.
+pub struct OrderedTell {
+    pub order: String,
+    pub said: String,
+    pub row: Option<String>,
+}
+
+/// Records that `order` carries the dressed `said` to `seat`, so it is said back
+/// if nothing types it. A send-back is recorded on its row instead
+/// ([`crate::repair::note_ordered_send_back`]).
+pub fn note_ordered_tell(store: &Store, seat: &str, order: &str, said: &str, row: Option<&str>) {
+    store.update_watch(&format!("{ORDERED_TELL}{seat}"), |rec| {
+        let mut tells = ordered_tells_of(rec);
+        if !tells.iter().any(|t| t.order == order) {
+            tells.push(OrderedTell { order: order.into(), said: said.into(), row: row.map(str::to_string) });
+            keep_ordered_tells(rec, &tells);
+        }
+    });
+}
+
+pub fn ordered_tells(store: &Store, seat: &str) -> Vec<OrderedTell> {
+    store.watch(&format!("{ORDERED_TELL}{seat}")).map(|rec| ordered_tells_of(&rec)).unwrap_or_default()
+}
+
+pub fn ordered_tells_of(rec: &Value) -> Vec<OrderedTell> {
+    let read = |t: &Value| {
+        Some(OrderedTell {
+            order: t["order"].as_str()?.to_string(),
+            said: t["said"].as_str()?.to_string(),
+            row: t["row"].as_str().map(str::to_string),
+        })
+    };
+    rec["tells"].as_array().map(|a| a.iter().filter_map(read).collect()).unwrap_or_default()
+}
+
+pub fn keep_ordered_tells(rec: &mut Value, tells: &[OrderedTell]) {
+    let tells: Vec<Value> = tells.iter().map(|t| json!({ "order": t.order, "said": t.said, "row": t.row })).collect();
+    *rec = json!({ "tells": tells });
+}
+
 /// A sentence's short handle: the pane and the text, and nothing that changes
 /// between two attempts to send it.
 ///
