@@ -1124,6 +1124,33 @@ fn member_tree_at(store: &Store, t: &Task, sha: &str, named: bool) -> Option<Pat
     v::same_commit(head.trim(), sha).then_some(tree)
 }
 
+/// The tree of a row being worked again, and its HEAD, when that is past the
+/// commit recorded on the row (`wsp-922`): a send-back leaves the old ready
+/// line standing, and a check at it reads the old greens and none of the
+/// rework. `Err` for uncommitted work, which no commit holds. `None` for a row
+/// at review or done, whose recorded commit is the one being judged, and for a
+/// tree with nothing ahead of the trunk or standing at that commit.
+fn reworked(store: &Store, t: &Task, tg: &Target) -> Result<Option<(String, PathBuf)>, String> {
+    if !matches!(t.status(), Status::Doing | Status::Blocked) {
+        return Ok(None);
+    }
+    let Some(tree) = crate::cmd_checkout::member_tree(store, &t.id) else { return Ok(None) };
+    let head = match crate::cmd_checkout::ready_from(store, &t.id, Path::new("/")) {
+        Ok(Some((head, _))) => head,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            return Err(format!(
+                "{} has uncommitted work past {} — commit it (`wsp commit-help`), then `wsp check` again",
+                util::contract(&tree),
+                short(&tg.sha)
+            ))
+        }
+    };
+    // Another repository's tree is not where this row's commit is.
+    let Some(head) = commit_in(&tg.repo, &head) else { return Ok(None) };
+    Ok((!v::same_commit(&head, &tg.sha)).then_some((head, tree)))
+}
+
 pub fn dir_of(store: &Store, tg: &Target) -> PathBuf {
     let repo = tg.repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     store.state_file("checks").join(format!("{}-{repo}", tg.project))
@@ -3346,6 +3373,31 @@ pub fn check(store: &Store, args: &Args) -> i32 {
             return if auto { 0 } else { 1 };
         }
     };
+    // A run wsp launched is of the commit its entry names, never another.
+    let mut tg = tg;
+    let mut unsubmitted = None;
+    if at.is_none() && !auto && args.get("run").is_none() {
+        match reworked(store, &t, &tg) {
+            Ok(Some((head, tree))) => {
+                eprintln!(
+                    "wsp: {} is past {}, the commit recorded on {}: checking its HEAD {}; nothing is written on the row until `wsp submit`",
+                    util::contract(&tree),
+                    short(&tg.sha),
+                    t.id,
+                    short(&head)
+                );
+                tg.sha = head;
+                unsubmitted = Some(tree);
+            }
+            Ok(None) => {}
+            // A plan runs nothing, so it is still of the recorded commit.
+            Err(_) if args.has("plan") || args.has("dry-run") => {}
+            Err(why) => {
+                eprintln!("wsp: {why}");
+                return 1;
+            }
+        }
+    }
     let Plan { steps, changed, narrowed } = plan(store, &t, &tg, at.as_deref());
     if steps.is_empty() {
         if !auto {
@@ -3388,8 +3440,10 @@ pub fn check(store: &Store, args: &Args) -> i32 {
     }
 
     // A named commit is a look at another commit — a replay — and writes
-    // nothing on the row. The landing is the one that is recorded.
-    let record = at.is_none();
+    // nothing on the row. The landing is the one that is recorded. Nor does an
+    // unsubmitted HEAD: a red recorded at it would read to [`gate`] as one that
+    // had already sent the row back, once it is submitted unchanged.
+    let record = at.is_none() && unsubmitted.is_none();
     let entry = match (record, args.get("run")) {
         (true, Some(at)) => Some(at),
         (true, None) => match begin(store, &t.id, &tg.sha, stale_after(&steps), true) {
@@ -3402,7 +3456,7 @@ pub fn check(store: &Store, args: &Args) -> i32 {
         (false, _) => None,
     };
 
-    let own = member_tree_at(store, &t, &tg.sha, at.is_some());
+    let own = unsubmitted.or_else(|| member_tree_at(store, &t, &tg.sha, at.is_some()));
     let (dir, tree) = match &own {
         Some(own) => (store.state_file("checks").join(format!("{}-tree", t.id)), own.clone()),
         None => {
@@ -6695,6 +6749,62 @@ exit 101
         assert_eq!(code, 0, "{:?}", runs.iter().map(|r| &r.text).collect::<Vec<_>>());
         assert!(own.join("web/node_modules/vite").is_dir(), "installed in the member's own tree");
         assert!(git(&own, &["status", "--porcelain"]).unwrap().trim().is_empty(), "and the tree is as clean as the member left it");
+    }
+
+    /// `wsp-922`: a row sent back keeps its old ready line. A `wsp check` of it
+    /// runs the steps at the tree's HEAD, not the green ones of the old commit,
+    /// writes nothing on the row, and refuses uncommitted work.
+    #[test]
+    fn a_reworked_rows_check_runs_at_the_trees_head_and_not_the_submitted_commit() {
+        let env = util::isolated("check-rework");
+        let repo = env.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        crate::testkit::repo(&repo);
+        std::fs::write(repo.join(".gitignore"), ".worktrees\n").unwrap();
+        git_run(&repo, &["add", ".gitignore"]);
+        git_run(&repo, &["commit", "--quiet", "-m", "trunk"]);
+        let own = repo.join(crate::cmd_checkout::WORKTREES).join("pj-001");
+        git_run(&repo, &["worktree", "add", "--quiet", "-b", "pj-001", &own.display().to_string()]);
+        let commit = |text: &str| {
+            std::fs::write(own.join("work"), text).unwrap();
+            git_run(&own, &["add", "work"]);
+            git_run(&own, &["commit", "--quiet", "-m", "pj-001: work"]);
+            git(&own, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        };
+        let old = commit("good");
+        let store = Store::open();
+        let mut p = Project::new("pj");
+        p.roots = vec![repo.display().to_string()];
+        p.body = "## Checks\n- work: grep -q good work\n".into();
+        store.save_project(&p).unwrap();
+        let mut t = Task::new("a row", "pj-001");
+        t.project = Some("pj".into());
+        t.set_status(Status::Review);
+        crate::log::note(&store, &mut t, &format!("{} {old} on pj-001", crate::repair::READY)).unwrap();
+        let run = || check(&store, &Args::synth("check", &["pj-001"], &[]));
+        assert_eq!(run(), 0);
+
+        let mut t = store.find_task("pj-001").unwrap();
+        t.set_status(Status::Doing);
+        store.save_task(&t).unwrap();
+        commit("bad");
+        assert_eq!(run(), 1, "the old commit's green does not answer for the rework");
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(v::runs(&t).len(), 1, "nothing written at a commit nobody submitted");
+
+        std::fs::write(own.join("work"), "good, uncommitted").unwrap();
+        assert_eq!(run(), 1, "no commit holds it");
+        commit("good again");
+        assert_eq!(run(), 0);
+
+        // At review the submitted commit is the one judged.
+        let mut t = store.find_task("pj-001").unwrap();
+        t.set_status(Status::Review);
+        store.save_task(&t).unwrap();
+        let tg = target(&store, &t, None).unwrap();
+        assert_eq!(reworked(&store, &t, &tg), Ok(None));
+        assert_eq!(tg.sha, old);
     }
 
     /// A trunk with a lockfile, an ignored built `target/`, and one commit.
