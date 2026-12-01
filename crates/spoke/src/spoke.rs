@@ -442,9 +442,15 @@ impl SharedWork for Spoke {
 
     /// The day's agent usage counted per person on the hub (wsp-990's caps,
     /// wsp-995's `agent.usage`): [`Spoke::hub_agent_usage`], in core's terms
-    /// ([`addon_usage`]). Its refusal (no login, switched off, unanswered,
-    /// refused) is the `Err`, on which core counts on this machine instead.
+    /// ([`addon_usage`]). With no login, or while the connection is switched
+    /// off, this machine counts, as standalone ([`wsp_engine::addon::local_usage`]):
+    /// there is no hub to ask, and that is no failure (wsp-1052). A hub that
+    /// does not answer, or refuses, is the `Err`, on which core's guard and
+    /// keep-alive count on this machine instead.
     fn agent_usage(&self, store: &Store, turns: u64, spend_micros: u64) -> Result<wsp_engine::addon::AgentUsage, String> {
+        if !logged_in() || hub_switch::off(store) {
+            return Ok(wsp_engine::addon::local_usage(store, turns, spend_micros));
+        }
         self.hub_agent_usage(store, turns, spend_micros).map(addon_usage)
     }
 
@@ -767,45 +773,82 @@ mod tests {
         assert_eq!(addon_usage(silent), wsp_engine::addon::AgentUsage { max_turns: None, max_spend: None, ..core });
     }
 
-    /// With no login the override refuses, so core counts on this machine.
+    /// wsp-1052: with no login, and while switched off, the add-on core
+    /// reaches (`addon::get()`) counts on this machine, as standalone, and
+    /// answers it: no hub to ask is no failure.
     #[test]
-    fn agent_usage_with_no_login_is_refused_for_core_to_count_here() {
+    fn agent_usage_with_no_login_or_switched_off_counts_on_this_machine() {
         let (env, store) = crate::testkit::isolated_store("spoke-usage-none");
         let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
         std::env::set_var(crate::hub_client::HUB_HOME_ENV, env.home().join("hub-home"));
-        let got = Spoke::new().agent_usage(&store, 1, 10);
+        let _addon = wsp_engine::addon::scoped(std::sync::Arc::new(Spoke::new()));
+        let first = wsp_engine::addon::get().agent_usage(&store, 1, 10);
+        let second = wsp_engine::addon::get().agent_usage(&store, 2, 30);
+        // Logged in to a hub that is switched off here: still this machine.
+        let off = {
+            std::env::set_var(crate::hub_client::HUB_HOME_ENV, env.home().join("hub-home-off"));
+            let file = env.home().join("hub-home-off").join(crate::hub_client::HUBS_FILE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            std::fs::write(&file, json_login(&format!("tcp://{gone}"))).unwrap();
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            hub_switch::Switch::edit(&store, |s| s.off = true).unwrap();
+            assert!(logged_in());
+            wsp_engine::addon::get().agent_usage(&store, 0, 0)
+        };
         match was {
             Some(h) => std::env::set_var(crate::hub_client::HUB_HOME_ENV, h),
             None => std::env::remove_var(crate::hub_client::HUB_HOME_ENV),
         }
-        assert_eq!(got.unwrap_err(), wsp_engine::addon::NOT_LOGGED_IN);
+        let (first, second, off) = (first.unwrap(), second.unwrap(), off.unwrap());
+        assert_eq!((first.turns, first.spend_micros), (1, 10));
+        assert_eq!((second.turns, second.spend_micros, second.max_turns, second.max_spend), (3, 40, None, None), "{second:?}");
+        assert_eq!(off, second, "switched off reads the same local count");
+        assert_eq!(wsp_engine::addon::local_usage(&store, 0, 0), second, "the count is this machine's");
     }
 
-    /// Against a real hub: two adds count for the person and a `0, 0` reads
-    /// without adding, the hub's caps coming back as core's (the default
-    /// quotas: 200 turns, 5000000 spend_micros a day).
+    /// wsp-1052, against a real hub: two spokes of one user (two machines,
+    /// each its own login and store) add to the one total through
+    /// `addon::get()`, a `0, 0` reads it without adding, and the hub's caps
+    /// come back as core's `max_turns` and `max_spend` (the default quotas:
+    /// 200 turns, 5000000 spend_micros a day). Neither machine counts locally.
     #[test]
-    fn agent_usage_counts_on_the_hub_and_a_zero_reads() {
-        let (env, store) = crate::testkit::isolated_store("spoke-usage-hub");
+    fn agent_usage_of_two_spokes_of_one_user_adds_to_one_total_on_the_hub() {
+        // One test environment (its lock is taken once); the second machine's
+        // store and hub login beside the first's.
+        let (env, store_a) = crate::testkit::isolated_store("spoke-usage-hub");
+        let store_b = Store::at(env.home().join("b").join("wsp"), env.home().join("b").join("state"));
+        store_b.ensure_dirs().unwrap();
         let Some(hub) = crate::testhub::TestHub::start(crate::testhub::Setup::default()) else { return };
         let tokens = hub.seed(&["mp"], &[("ed", &["mp"])]);
-        let home = env.home().join("hub-home");
-        hub.login(&home, "ed", &tokens["ed"]);
+        let (home_a, home_b) = (env.home().join("hub-home-a"), env.home().join("hub-home-b"));
+        hub.login(&home_a, "ed", &tokens["ed"]);
+        hub.login(&home_b, "ed", &hub.issue("ed"));
         let was = std::env::var_os(crate::hub_client::HUB_HOME_ENV);
-        std::env::set_var(crate::hub_client::HUB_HOME_ENV, &home);
-        let spoke = Spoke::new();
-        let first = spoke.agent_usage(&store, 1, 400);
-        let second = spoke.agent_usage(&store, 2, 600);
-        let read = spoke.agent_usage(&store, 0, 0);
+        let on = |home: &std::path::Path, store: &Store, turns: u64, spend: u64| {
+            std::env::set_var(crate::hub_client::HUB_HOME_ENV, home);
+            let _addon = wsp_engine::addon::scoped(std::sync::Arc::new(Spoke::new()));
+            wsp_engine::addon::get().agent_usage(store, turns, spend)
+        };
+        let a = on(&home_a, &store_a, 1, 400);
+        let b = on(&home_b, &store_b, 2, 600);
+        let read_a = on(&home_a, &store_a, 0, 0);
+        let read_b = on(&home_b, &store_b, 0, 0);
         match was {
             Some(h) => std::env::set_var(crate::hub_client::HUB_HOME_ENV, h),
             None => std::env::remove_var(crate::hub_client::HUB_HOME_ENV),
         }
-        assert_eq!((first.unwrap().turns, second.as_ref().unwrap().turns), (1, 3));
-        let read = read.unwrap();
-        assert_eq!((read.turns, read.spend_micros, read.max_turns, read.max_spend), (3, 1000, Some(200), Some(5_000_000)), "{read:?}");
-        assert_eq!(read.since % 86_400, 0, "the hub's UTC day, in seconds: {read:?}");
-        assert!(!store.state.join(wsp_engine::addon::LOCAL_USAGE_FILE).exists(), "nothing counted on this machine");
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((a.turns, a.spend_micros), (1, 400), "{a:?}");
+        assert_eq!((b.turns, b.spend_micros), (3, 1000), "the second machine adds to the first's: {b:?}");
+        let (read_a, read_b) = (read_a.unwrap(), read_b.unwrap());
+        assert_eq!(read_a, read_b, "one total, whichever machine reads it");
+        assert_eq!((read_a.turns, read_a.spend_micros), (3, 1000), "0, 0 adds nothing: {read_a:?}");
+        assert_eq!((read_a.max_turns, read_a.max_spend), (Some(200), Some(5_000_000)), "the hub's caps: {read_a:?}");
+        assert_eq!(read_a.since % 86_400, 0, "the hub's UTC day, in seconds: {read_a:?}");
+        for store in [&store_a, &store_b] {
+            assert!(!store.state.join(wsp_engine::addon::LOCAL_USAGE_FILE).exists(), "nothing counted on this machine");
+        }
         drop(hub);
     }
 
