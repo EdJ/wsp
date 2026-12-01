@@ -31,7 +31,9 @@
 //! over one record type — and the single most valuable thing any of those six
 //! hand-built monitors reported cannot be expressed in it:
 //!
-//!     worklist-004    task status = doing      agent = STOPPED-blocked
+//! ```text
+//! worklist-004    task status = doing      agent = STOPPED-blocked
+//! ```
 //!
 //! `Moved(seat, Blocked)` is one half. `task.status == doing` is the other and
 //! lives in the store, which no seat event carries. A watch on the task's
@@ -1126,10 +1128,12 @@ fn asking(m: &crate::message::Message, subject: &str, rows: &[cmd_agent::WipRow]
 /// machine as stuck. A seat needs a different predicate, not none, and this is
 /// it:
 ///
-///     the seat is running no turn
-///  && nothing it answers for is running one either
-///  && it answers for an unsettled member of the group a running list stands at
-///  && no agent is bound to any of them, and none is on any member it answers for
+/// ```text
+///    the seat is running no turn
+/// && nothing it answers for is running one either
+/// && it answers for an unsettled member of the group a running list stands at
+/// && no agent is bound to any of them, and none is on any member it answers for
+/// ```
 ///
 /// # The third clause is the whole of it, and the row as filed had another one
 ///

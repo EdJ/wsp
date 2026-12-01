@@ -11,7 +11,9 @@
 //! It needs no new mechanism. Three environment variables wsp has always read,
 //! and one backend feature we had not noticed:
 //!
-//!     backend --session <name> server
+//! ```text
+//! backend --session <name> server
+//! ```
 //!
 //! brings up a second headless server under `~/.config/backend/sessions/<name>/`
 //! with its own socket and log, beside the running one and without disturbing
