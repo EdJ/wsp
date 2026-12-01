@@ -2029,8 +2029,8 @@ fn pick(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
 /// checks, the verifier): a row worked in two repositories can have a tree in
 /// each, and the one that answers is the one whose branch holds work, else the
 /// one with uncommitted files. With neither, and with one tree or none, it is
-/// [`pick`]'s answer. `checkout` and `--rm` keep [`pick`]: they are about where
-/// the caller stands.
+/// [`pick`]'s answer. `checkout` and `--rm` keep [`pick_here`]: they are about
+/// where the caller stands.
 fn pick_work(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
     let mut trees = trees_of(&repos, task);
     if trees.len() > 1 {
@@ -2142,6 +2142,35 @@ fn locate(store: &Store, args: &Args, by: fn(Vec<PathBuf>, &str) -> Result<Where
     by(repos, &task)
 }
 
+/// Where `checkout` and `--rm` act: [`pick`]'s answer, unless the caller stands
+/// in one of the row's own roots, and then that root's tree, made there when
+/// none stands (`wsp-1123`). [`pick`] takes a tree anywhere over making one
+/// where the caller is, which is right for a governor in a seat elsewhere and
+/// wrong for a member of a two-root row whose work is in the root it has gone
+/// to: it was handed the first root's tree back and had to `git worktree add`
+/// by hand. `--rm` takes the root's tree only when one stands there, so it
+/// still finds a tree in the next root along rather than reporting none.
+fn pick_here(store: &Store, args: &Args) -> Result<Where, String> {
+    let w = locate(store, args, pick)?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Some(here) = own_root(store, &cwd, &w.task) else { return Ok(w) };
+    if same_dir(&here, &w.trunk) {
+        return Ok(w);
+    }
+    let Ok(h) = pick(vec![here], &w.task) else { return Ok(w) };
+    if args.has("rm") && !h.dir.join(".git").exists() {
+        return Ok(w);
+    }
+    Ok(Where { looked: w.looked, ..h })
+}
+
+/// The trunk of the repository `cwd` is in, when it is one of `task`'s own
+/// roots ([`candidates`] read without a caller), and `None` anywhere else.
+fn own_root(store: &Store, cwd: &Path, task: &str) -> Option<PathBuf> {
+    let here = trunk(&toplevel(cwd)?)?;
+    candidates(store, Path::new("/"), task).iter().filter_map(|r| trunk(r)).find(|t| same_dir(t, &here))
+}
+
 /// What this module asks of the run engine above it, which installs the answers at
 /// startup ([`install_engine`]): the trees do not name the engine.
 pub struct Engine {
@@ -2198,7 +2227,7 @@ pub fn checkout(store: &Store, args: &Args) -> i32 {
     if args.has("sweep") {
         return swept(store, args);
     }
-    let w = match locate(store, args, pick) {
+    let w = match pick_here(store, args) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("wsp: {e}");
@@ -2356,6 +2385,15 @@ pub fn checkout(store: &Store, args: &Args) -> i32 {
     // After [`ensure`], so a tree it has just made names its own new branch.
     let on = w.on();
     let commits = on.as_deref().map(|b| ahead(&w.repo, &w.branch, b)).unwrap_or_default();
+    // The row's trees in its other roots: a ready line names one commit, so
+    // work in two of them is refused at submit (`left_behind`), and the
+    // caller is told here that the other stands.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let others: Vec<PathBuf> = trees_of(&candidates(store, &cwd, &w.task), &w.task)
+        .into_iter()
+        .filter(|t| !same_dir(&t.dir, &w.dir))
+        .map(|t| t.dir)
+        .collect();
 
     if args.json() {
         println!(
@@ -2368,6 +2406,7 @@ pub fn checkout(store: &Store, args: &Args) -> i32 {
                 "new": fresh,
                 "ahead": commits.len(),
                 "former": made.orphan.as_ref().map(|o| json!({ "branch": o.branch, "commits": o.commits })),
+                "others": others.iter().map(|d| util::contract(d)).collect::<Vec<_>>(),
             })
         );
         return 0;
@@ -2379,6 +2418,9 @@ pub fn checkout(store: &Store, args: &Args) -> i32 {
         util::contract(&w.dir),
         if fresh { p.dim(&format!("  new, from {} {head}", w.branch)) } else { String::new() }
     );
+    for d in &others {
+        println!("{} {}", p.dim("also"), p.dim(&format!("{} — a ready line names one commit, so keep the work in one of them", util::contract(d))));
+    }
     if !commits.is_empty() {
         println!("{} {}", p.dim("ahead"), p.bold(&format!("{} commit(s) to land", commits.len())));
     }
@@ -4529,6 +4571,52 @@ mod tests {
         assert!(matches!(land_verdict(&store, "p-001"), Verdict::Landed { .. }));
         assert_eq!(git(&two, &["rev-parse", "master"]).unwrap().trim(), head);
         assert_eq!(git(&one, &["rev-parse", "master"]), untouched);
+    }
+
+    /// `wsp-1123`: a member of a two-root row whose tree the run made in the
+    /// first root goes to the second and runs `wsp checkout`: it gets a tree
+    /// there, not the first root's back. From the first root it still gets the
+    /// tree that stands, and `--rm` typed in a root with no tree still finds
+    /// the one in the other.
+    #[test]
+    fn checkout_from_a_second_root_cuts_the_rows_tree_there() {
+        let (env, _) = scratch("checkout-here");
+        let one = lane(&env, "one", "p-001");
+        let two = env.path("two");
+        std::fs::create_dir_all(&two).unwrap();
+        repo(&two);
+        let store = Store::open();
+        let mut p = store.project("one").unwrap();
+        p.roots.push(two.display().to_string());
+        store.save_project(&p).unwrap();
+        let first = checkout_dir(&one, "p-001");
+        let second = checkout_dir(&two, "p-001");
+        ensure(&one, &first, "p-001", "master").unwrap();
+
+        let prev = std::env::current_dir().unwrap();
+        let verb = |at: &Path, flags: &[(&str, &str)]| {
+            std::env::set_current_dir(at).unwrap();
+            checkout(&store, &Args::synth("checkout", &["p-001"], flags))
+        };
+        let from_one = verb(&one, &[]);
+        let made_in_one = second.join(".git").exists();
+        let from_two = verb(&two, &[]);
+        let made_in_two = second.join(".git").exists();
+        // From the second root, with a tree in each, `--rm` takes the second's.
+        let rm_two = verb(&two, &[("rm", "true")]);
+        let after = (first.join(".git").exists(), second.join(".git").exists());
+        // With no tree in the second root, `--rm` from there finds the first's.
+        let rm_one = verb(&two, &[("rm", "true")]);
+        std::env::set_current_dir(prev).unwrap();
+
+        assert_eq!(from_one, 0);
+        assert!(!made_in_one, "checkout from the first root made a tree in the second");
+        assert_eq!(from_two, 0);
+        assert!(made_in_two, "checkout from the second root did not cut a tree there");
+        assert_eq!(rm_two, 0);
+        assert_eq!(after, (true, false), "--rm from the second root took the wrong tree");
+        assert_eq!(rm_one, 0);
+        assert!(!first.exists(), "--rm from a root with no tree did not find the other root's");
     }
 
     fn land_verb(store: &Store) -> i32 {
