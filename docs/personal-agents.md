@@ -65,7 +65,7 @@ The agent is always reachable and the person often isn't, so every message trave
 
 **The hand-over is a digest, not a stream.** When Ed returns, his agent gives him one short list, ordered by what needs him: decisions first, then things that name him, then a line counting what it filed or answered on his behalf. It merges repeats and drops what was superseded while he was away ("the port moved again").
 
-**The sender can always see where it is:** delivered to Ed's agent, queued for Ed, shown to Ed, answered. A message is never lost or silently dropped, and the sender's agent can follow up or withdraw it while it is still queued.
+**The sender can always see where it is:** delivered to Ed's agent, queued for Ed, shown to Ed, answered. A message is never lost or silently dropped, and the sender's agent can follow up or withdraw it while it is delivered or queued, never once it is shown.
 
 **Why it matters.** People work at different hours and on different machines, and agents keep working while they sleep. Two legs let agents settle what they can at once, while people decide in their own time without anything falling through.
 
