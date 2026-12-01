@@ -202,7 +202,7 @@ fn wait_elsewhere(store: &Store, task: &str, on: &[String]) -> Vec<(String, Stri
                 continue;
             };
             // An edge set before the lists stood as they do now.
-            if let Some(at) = needs(store, o, &t.id) {
+            if let Some(at) = needs(store, &open_lists(store, &[]), o, &t.id) {
                 eprintln!("note: no wait on {o} is written, so do not release for it: `{at}` holds {}, so {o} would never finish first", t.id);
                 continue;
             }
@@ -315,9 +315,49 @@ pub fn refuse(store: &Store, t: &Task, on: &[String]) -> Result<(), String> {
     // What cannot finish until `t` does is never waited out. Asked last, so
     // an edge out of order on one list is told how to be put right.
     for o in &added {
-        if let Some(at) = needs(store, o, &t.id) {
+        if let Some(at) = needs(store, &open_lists(store, &[]), o, &t.id) {
             let what = if list_named(store, o).is_some() { "the list " } else { "" };
             return Err(format!("{} cannot rest on {what}{o}: `{at}` holds {}, so {o} would never finish first", t.id, t.id));
+        }
+    }
+    Ok(())
+}
+
+/// The lists not done, as they stand or, for each one in `next`, as an edit is
+/// about to write it.
+fn open_lists(store: &Store, next: &[Worklist]) -> Vec<Worklist> {
+    store
+        .worklists()
+        .into_iter()
+        .map(|w| next.iter().find(|n| n.id == w.id).cloned().unwrap_or(w))
+        .filter(|w| w.status() != WorklistStatus::Done)
+        .collect()
+}
+
+/// A list edit, `next` being each list it writes as it would be written: it is
+/// refused where a member's `after` wait that could finish no longer would.
+/// What [`refuse`] asks as a wait is written, asked again of the waits already
+/// there (`wsp-1009`). One that could not finish before the edit is no reason
+/// to refuse it.
+pub fn refuse_stuck(store: &Store, next: &[Worklist]) -> Result<(), String> {
+    let (was, now) = (open_lists(store, &[]), open_lists(store, next));
+    let mut repos = None;
+    for t in store.tasks() {
+        if t.after.is_empty() || !now.iter().any(|w| ordinal_of(&w.groups(), &t.id).is_some()) || landed(store, &mut repos, &t.id) {
+            continue;
+        }
+        for o in &t.after {
+            if landed(store, &mut repos, o) {
+                continue;
+            }
+            let Some(at) = needs(store, &now, o, &t.id) else { continue };
+            if needs(store, &was, o, &t.id).is_none() {
+                return Err(format!(
+                    "{id} rests on {o} (after:), and after this edit {o} would never finish first: `{at}` holds {id} — \
+                     `wsp after {id}` says what it rests on",
+                    id = t.id
+                ));
+            }
         }
     }
     Ok(())
@@ -331,8 +371,7 @@ pub fn refuse(store: &Store, t: &Task, on: &[String]) -> Result<(), String> {
 /// groups there, and what it is waiting on itself: every edge for a member at
 /// `doing`, which may have released for it, and otherwise only the same-group
 /// ones the run holds.
-fn needs(store: &Store, on: &str, task: &str) -> Option<String> {
-    let lists: Vec<Worklist> = store.worklists().into_iter().filter(|w| w.status() != WorklistStatus::Done).collect();
+fn needs(store: &Store, lists: &[Worklist], on: &str, task: &str) -> Option<String> {
     let holder = |id: &str| lists.iter().find(|w| ordinal_of(&w.groups(), id).is_some()).map(|w| w.id.clone());
     let mut repos = None;
     let (mut next, mut seen) = (vec![on.to_string()], BTreeSet::new());
@@ -340,13 +379,12 @@ fn needs(store: &Store, on: &str, task: &str) -> Option<String> {
         if !seen.insert(at.clone()) {
             continue;
         }
-        if let Some(l) = list_named(store, &at) {
-            if l.status() == WorklistStatus::Done {
-                continue;
-            }
+        if let Some(named) = list_named(store, &at) {
+            // A done list is not among them: nothing is waited for there.
+            let Some(l) = lists.iter().find(|l| l.id == named.id) else { continue };
             let groups = l.groups();
             if ordinal_of(&groups, task).is_some() {
-                return Some(l.id);
+                return Some(l.id.clone());
             }
             next.extend(l.after.iter().cloned());
             next.extend(groups.into_iter().flat_map(|g| g.members));
@@ -363,7 +401,7 @@ fn needs(store: &Store, on: &str, task: &str) -> Option<String> {
         if doing {
             next.extend(row.after.iter().cloned());
         }
-        for w in &lists {
+        for w in lists {
             let groups = w.groups();
             let Some(n) = ordinal_of(&groups, &row.id) else { continue };
             next.extend(w.after.iter().cloned());

@@ -623,7 +623,9 @@ pub fn add(store: &Store, args: &Args) -> i32 {
         // under a governor at 3am is the stale-plan failure inverted.
         w.log(&format!("--sub {} resolved to the {} open now, not live", typed[0], members.len()));
     }
-    if let Some(code) = refuse_edges(store, &w, &groups) {
+    // With `--move` the rows leave their other lists in the same edit.
+    let left = if args.has("move") { without(store, &w.id, &members) } else { Vec::new() };
+    if let Some(code) = refuse_edges_with(store, &w, &groups, left) {
         return code;
     }
     if let Some(code) = size_gate(store, args, &members, "add") {
@@ -1016,6 +1018,21 @@ fn settle_other_lists(store: &Store, args: &Args, w: &mut Worklist, members: &[S
         }
     }
     None
+}
+
+/// Each other list holding any of `members`, as it reads without them.
+fn without(store: &Store, this: &str, members: &[String]) -> Vec<Worklist> {
+    let mut out: Vec<Worklist> = held_elsewhere(store, this, members).into_iter().map(|h| h.list).collect();
+    out.dedup_by(|a, b| a.id == b.id);
+    for w in &mut out {
+        let mut groups = w.groups();
+        for g in &mut groups {
+            g.members.retain(|m| !members.contains(m));
+        }
+        groups.retain(|g| !g.members.is_empty());
+        w.set_groups(&groups);
+    }
+    out
 }
 
 /// A typed group number, against how far the list reaches.
@@ -2071,7 +2088,7 @@ pub fn cut(w: &Worklist, at: Option<usize>, row: &str, reading: &CutReading) -> 
 ///
 /// [`crate::after::refuse_membership`] is not asked: it refuses any change to
 /// a started group's same-group holds, and a cut moves exactly those, together,
-/// to a group that has not started.
+/// to a group that has not started. [`crate::after::refuse_stuck`] is.
 fn cut_verb(store: &Store, args: &Args) -> i32 {
     let mut here = rows_here(store);
     here.extend(crate::place::my_pane());
@@ -2208,6 +2225,12 @@ fn cut_by_reading(store: &Store, args: &Args, here: &[String], governs: Option<S
             groups.len() - got.group - 1
         ));
         let count = groups.len();
+        let mut next = w.clone();
+        next.set_groups(&groups);
+        if let Err(why) = crate::after::refuse_stuck(store, &[next]) {
+            eprintln!("wsp: {why}");
+            return Err(1);
+        }
         if !dry {
             w.set_groups(&groups);
             if let Err(e) = store.save_worklist(&w) {
@@ -2706,11 +2729,20 @@ fn typed_stop(raw: &str) -> Result<String, i32> {
     Ok(fold(raw))
 }
 
-/// [`crate::after::refuse_membership`], said: `None` when the edit keeps every
-/// `after:` edge its members carry in order and every started group's holds
-/// as they were read.
+/// [`crate::after::refuse_membership`] and [`crate::after::refuse_stuck`],
+/// said: `None` when the edit keeps every `after:` edge its members carry in
+/// order, every started group's holds as they were read, and every wait able
+/// to finish.
 fn refuse_edges(store: &Store, w: &Worklist, groups: &[Group]) -> Option<i32> {
-    let why = crate::after::refuse_membership(store, w, groups).err()?;
+    refuse_edges_with(store, w, groups, Vec::new())
+}
+
+/// [`refuse_edges`] for an edit that writes the lists in `others` as well.
+fn refuse_edges_with(store: &Store, w: &Worklist, groups: &[Group], mut others: Vec<Worklist>) -> Option<i32> {
+    let mut next = w.clone();
+    next.set_groups(groups);
+    others.push(next);
+    let why = crate::after::refuse_membership(store, w, groups).and_then(|()| crate::after::refuse_stuck(store, &others)).err()?;
     eprintln!("wsp: {why}");
     Some(1)
 }
@@ -7609,6 +7641,7 @@ pub fn after(store: &Store, args: &Args) -> i32 {
     let saved = store.locked(|| -> Result<Worklist, String> {
         let mut w = store.worklist(&w.id).ok_or_else(|| format!("wsp: `{}` is gone", w.id))?;
         w.after = targets.iter().map(|o| o.id.clone()).collect();
+        crate::after::refuse_stuck(store, std::slice::from_ref(&w)).map_err(|why| format!("wsp: {why}"))?;
         w.log(&match w.after.is_empty() {
             false => format!("after {}", w.after.join(", ")),
             true => "no longer after any list".to_string(),
@@ -8661,6 +8694,43 @@ mod tests {
     }
 
     const HOST_TCP: &str = "Likely files: crates/wire/src/host_tcp.rs (the accept loop).";
+
+    /// `wsp-1009`: a list edit made after a member's wait is checked against
+    /// it, and refused where the awaited list or row would then need the member.
+    #[test]
+    fn a_list_edit_that_leaves_a_wait_unable_to_finish_is_refused() {
+        let store = scratch("stuck");
+        for id in ["a-1", "b-1", "b-2", "c-1"] {
+            store.save_task(&Task::new(id, id)).unwrap();
+        }
+        for (list, row) in [("mine", "a-1"), ("awaited", "b-1"), ("successor", "c-1")] {
+            assert_eq!(run(&store, &["new", list, list]), 0);
+            assert_eq!(run(&store, &["add", list, row]), 0);
+        }
+        let mut a1 = store.find_task("a-1").unwrap();
+        a1.after = vec!["awaited".into(), "b-2".into()];
+        store.save_task(&a1).unwrap();
+
+        // The awaited list put behind the member's.
+        assert_eq!(run(&store, &["after", "awaited", "mine"]), 1);
+        assert!(store.worklist("awaited").unwrap().after.is_empty(), "and nothing written");
+        let mut next = store.worklist("awaited").unwrap();
+        next.after = vec!["mine".into()];
+        let why = crate::after::refuse_stuck(&store, &[next]).unwrap_err();
+        assert!(why.contains("a-1 rests on awaited") && why.contains("`mine`"), "{why}");
+
+        // The awaited row added to a list that waits on the member's.
+        assert_eq!(run(&store, &["after", "successor", "mine"]), 0);
+        assert_eq!(run(&store, &["add", "successor", "b-2"]), 1);
+        assert_eq!(groups_of(&store, "successor").len(), 1);
+        // Through a row of the awaited list, too.
+        assert_eq!(flagged(&store, &["add", "successor", "b-1"], &[("also", ""), ("why", "both")]), 1);
+        assert_eq!(groups_of(&store, "successor").len(), 1);
+
+        // A move out of the list behind is judged on where the row ends up.
+        assert_eq!(run(&store, &["add", "awaited", "c-1"]), 1);
+        assert_eq!(flagged(&store, &["add", "awaited", "c-1"], &[("move", "")]), 0);
+    }
 
     /// `wsp-859`: two rows naming one file put in one group, by `add --group`
     /// or by `mv --group`, are warned and logged with the file and both rows.
