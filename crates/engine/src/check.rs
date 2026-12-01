@@ -2426,7 +2426,8 @@ fn run_again_as(dir: &Path, step: &Step, as_run: &Step, log: &Path, reuse: Optio
 // counts only for a test the same step fails at the trunk's tip too ([`at_trunk`],
 // wsp-1001): a note alone is never believed. A red whose row is `inbox`,
 // `parked` or `blocked` is not held over (wsp-1000): no run starts that row, so
-// the hold would have no end.
+// the hold would have no end, and a check that fails on one says so
+// ([`skipped_reds`]).
 
 /// What opens the log line a row declares its trunk red with.
 pub const TRUNK_RED: &str = "trunk red:";
@@ -2458,17 +2459,36 @@ fn declared_reds(t: &Task) -> Vec<String> {
 /// its project that is `todo`, `doing` or `review` and has not landed. Never one
 /// `own` declares itself.
 pub fn known_reds(store: &Store, own: &Task) -> Vec<TrunkRed> {
+    // A run starts `todo` and `doing`, and `review` is on its way to land.
+    others_reds(store, own, |s| matches!(s, Status::Todo | Status::Doing | Status::Review)).into_iter().map(|(_, red)| red).collect()
+}
+
+/// The reds declared by other rows of `own`'s project that have not landed and
+/// whose status is `of` those asked for, each with that status. Never one `own`
+/// declares itself.
+fn others_reds(store: &Store, own: &Task, of: impl Fn(Status) -> bool) -> Vec<(Status, TrunkRed)> {
     let mine = declared_reds(own);
     store
         .tasks_shared()
         .iter()
         .filter(|t| t.id != own.id && t.project == own.project)
-        // A run starts `todo` and `doing`, and `review` is on its way to land.
-        .filter(|t| matches!(t.status(), Status::Todo | Status::Doing | Status::Review))
+        .filter(|t| of(t.status()))
         .filter(|t| crate::repair::landed_since_sent_back(t).is_none())
-        .flat_map(|t| declared_reds(t).into_iter().map(|name| TrunkRed { row: t.id.clone(), name }))
-        .filter(|r| !mine.contains(&r.name))
+        .flat_map(|t| declared_reds(t).into_iter().map(|name| (t.status(), TrunkRed { row: t.id.clone(), name })))
+        .filter(|(_, r)| !mine.contains(&r.name))
         .collect()
+}
+
+/// What to say of the `unstarted` rows' reds a failed step's `log` names: each
+/// red, its row and the status that kept it from being held over (wsp-1115).
+fn skipped_reds(unstarted: &[(Status, TrunkRed)], log: &Path) -> Option<String> {
+    let failed = failures_in(&String::from_utf8_lossy(&std::fs::read(log).ok()?)).tests;
+    let said: Vec<String> = unstarted
+        .iter()
+        .filter(|(_, r)| failed.iter().any(|t| names_red(t, &r.name)))
+        .map(|(status, r)| format!("`{}` ({} is {})", r.name, r.row, status.as_str()))
+        .collect();
+    (!said.is_empty()).then(|| format!("declared trunk red not held over for its row's status: {}", said.join(", ")))
 }
 
 /// Whether `line` names `red` as a whole word, so `a::b` is not `a::bc`.
@@ -2872,6 +2892,7 @@ pub fn at_trunk(store: &Store, row: &str, tree: &Path, reds: &[TrunkRed], step: 
 /// trunk red does not fail it, and does not stop the steps after it.
 pub fn run_row(store: &Store, row: &Task, dir: &Path, steps: &[Step], log: &Path, reuse: Option<&Reuse>, runner: &Runner<'_>, mut each: impl FnMut(&Ran)) -> Vec<Ran> {
     let reds = known_reds(store, row);
+    let unstarted = others_reds(store, row, |s| matches!(s, Status::Inbox | Status::Parked | Status::Blocked));
     let mut out: Vec<Ran> = Vec::new();
     for s in steps {
         let ran = if out.last().is_some_and(|r| r.done.stops()) {
@@ -2883,6 +2904,9 @@ pub fn run_row(store: &Store, row: &Task, dir: &Path, steps: &[Step], log: &Path
                     Weighed::HeldOver(what) => ran.done = Done::HeldOver(what),
                     Weighed::NotOnTrunk(why) | Weighed::Unconfirmed(why) => ran.tail = format!("{}\nwsp: {why}", ran.tail.trim_end()),
                     Weighed::Red => {}
+                }
+                if let (false, Some(why)) = (ran.done.is_green(), skipped_reds(&unstarted, log)) {
+                    ran.tail = format!("{}\nwsp: {why}", ran.tail.trim_end());
                 }
             }
             ran
@@ -5653,15 +5677,22 @@ mod tests {
     }
 
     /// wsp-1000: no run starts an `inbox`, `parked` or `blocked` row, so its
-    /// red is not held over and the row is not pulled in.
+    /// red is not held over and the row is not pulled in. The failure says
+    /// which row's status skipped the declaration (wsp-1115).
     #[test]
     fn a_trunk_red_whose_row_no_run_starts_is_not_held_over() {
         for status in [Status::Inbox, Status::Parked, Status::Blocked] {
             let (_env, store) = trunk_red_world(&format!("trunk-unstarted-{}", status.as_str()), TP1_RED);
             let mut red = store.find_task("pj-002").unwrap();
             red.set_status(status);
+            red.log("trunk red: `a::passes`");
             store.save_task(&red).unwrap();
             assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1, "{}", status.as_str());
+            let t = store.find_task("pj-001").unwrap();
+            let said = format!("wsp: declared trunk red not held over for its row's status: `a::tp1` (pj-002 is {})", status.as_str());
+            assert!(v::runs(&t)[0].text.contains(&said), "{}", v::runs(&t)[0].text);
+            assert!(t.body.contains(&said), "{}", t.body);
+            assert!(!t.body.contains("a::passes"), "only a red the step failed on: {}", t.body);
             assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Doing, "sent back");
             assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-001"], "nothing pulled in");
         }
