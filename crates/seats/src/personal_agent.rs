@@ -612,12 +612,17 @@ pub type Send<'a> = dyn Fn(&SeatId, &str, &str) -> Result<String, String> + 'a;
 /// with the new text through `send`, keyed on the seat and the new grounds,
 /// and the record keeps the key, so a pass that finds the same grounds sends
 /// nothing. A seat started under phase 1's order, which names no grounds, is
-/// sent one too. A send that fails keeps the old key, is said in `cycle.log`
-/// once and is tried again next pass. What was sent, or `None`.
+/// sent one too. A seat still mid-start ([`agent_seat::starting`]) is sent
+/// nothing: its start gives it the order and records the key once it is up.
+/// A send that fails keeps the old key, is said in `cycle.log` once and is
+/// tried again next pass. What was sent, or `None`.
 pub fn reorder(store: &Store, seats: &dyn crate::cycle::Seats, send: &Send) -> Option<String> {
     use crate::place::State as S;
     let user = crate::address::logged_in_user().map(|u| u.trim().to_string()).filter(|u| !u.is_empty())?;
     let rec = agent_seat::read(store)?;
+    if agent_seat::starting(store) {
+        return None;
+    }
     if !matches!(seats.state(&rec.pane), Some(S::Starting | S::Idle | S::Working | S::Blocked)) {
         return None;
     }
@@ -1060,6 +1065,11 @@ mod tests {
         let passes = |n: usize| (0..n).filter_map(|_| reorder(&store, &seat, &send)).count();
 
         assert_eq!(passes(3), 0, "no seat, nothing sent");
+        // Mid-start, the pane is recorded with its claim and its key is not
+        // yet: its start is giving it the order, so nothing is sent.
+        let claim = agent_seat::claim(&store).unwrap();
+        assert!(agent_seat::opened(&store, &claim, "cpd-7"));
+        assert_eq!(passes(3), 0, "a seat mid-start is sent nothing: {:?}", sent.borrow());
         // A seat started under phase 1's order names no grounds: it is given one.
         agent_seat::seat(&store, "cpd-7");
         assert_eq!(passes(3), 1, "{:?}", sent.borrow());

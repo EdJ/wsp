@@ -103,6 +103,14 @@ fn ordered_in(v: &Value, pane: &str) -> Option<String> {
     v.get("ordered").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_string)
 }
 
+/// Whether the recorded pane is still mid-start: [`opened`] recorded it with
+/// its claim, and the start has not yet seated its agent (wsp-652: no order
+/// is sent to a seat its start is still giving one).
+pub fn starting(store: &Store) -> bool {
+    let v = store.read_json_shared(FILE);
+    of(&v).is_some() && v.get("claim").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+}
+
 /// Record that the seat in `pane` was given the order rendered under `key`,
 /// so the keep-alive sends it again only once that key changes. `false`,
 /// writing nothing, when `pane` is no longer the recorded seat.

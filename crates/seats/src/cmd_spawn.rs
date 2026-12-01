@@ -4344,8 +4344,10 @@ fn seat_agent_on(
         let _ = place.stop(&seat);
         return fail(why);
     }
-    wsp_store::agent_seat::seat_under(store, seat.as_str(), Some(&profile.line()));
+    // The key first, onto the record still mid-start, which `seat_under`
+    // carries over: no keep-alive pass reads the seat up and its key unkept.
     wsp_store::agent_seat::set_ordered(store, seat.as_str(), &grounds.key());
+    wsp_store::agent_seat::seat_under(store, seat.as_str(), Some(&profile.line()));
     crate::repair::stamp(store, &format!("{label} seated in {seat} on {}", policy_line(policy)));
     println!("{label} seated in {seat}");
     0
