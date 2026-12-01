@@ -30,14 +30,22 @@ pub fn html(_store: &Store, w: &Worklist, s: &Value) -> String {
     b.push_str("<p class=\"dim\">Time and cost are in <a href=\"effort.html\">effort.html</a>; the work in <a href=\"work.html\">work.html</a>.</p>");
     // A baseline list with no bucket figures (an older `effort.json`) has no figure.
     let base: Vec<&Value> = arr(s, "baseline").iter().filter(|f| f["buckets"].as_object().is_some_and(|o| o.values().filter_map(Value::as_i64).sum::<i64>() > 0)).collect();
-    // Where a person parked the whole list, the wall without the park beside the
-    // full one: a retro attributes the working wall, not a night off (`compounding-464`).
+    // Where a person parked or held the list, the wall without the park and the
+    // hold beside the full one: a retro attributes that, not a night off
+    // (`compounding-464`, `wsp-925`).
     if let Some(cut) = s["cut_at"].as_str().filter(|_| s["still_running"] == true) {
         b.push_str(&format!("<p>Still running, cut at {}: the wall is partial, from the list's start (the first spawn where none is recorded) to the cut, not to a last pass.</p>", esc(cut)));
     }
-    if let Some(wall) = s["wall"].as_i64().filter(|_| s["parked"].as_i64().unwrap_or(0) > 0) {
-        let parked = s["parked"].as_i64().unwrap_or(0);
-        b.push_str(&format!("<p>Wall {}; without the {} a person parked the list, {}.</p>", mins(wall), mins(parked), mins((wall - parked).max(0))));
+    let (parked, held) = (s["parked"].as_i64().unwrap_or(0), s["held"].as_i64().unwrap_or(0));
+    if let Some(wall) = s["wall"].as_i64().filter(|_| parked > 0 || held > 0) {
+        let less = match (parked > 0, held > 0) {
+            (true, true) => format!("the {} a person parked the list and the {} a person held it", mins(parked), mins(held)),
+            (true, false) => format!("the {} a person parked the list", mins(parked)),
+            _ => format!("the {} a person held the list", mins(held)),
+        };
+        let holds: Vec<String> = arr(s, "held_by").iter().map(|h| format!("{} ({})", esc(h["why"].as_str().unwrap_or("")), mins(h["seconds"].as_i64().unwrap_or(0)))).collect();
+        let by = if holds.is_empty() { String::new() } else { format!(" Held: {}.", holds.join("; ")) };
+        b.push_str(&format!("<p>Wall {}; without {less}, {}.{by}</p>", mins(wall), mins((wall - parked - held).max(0))));
     }
     b.push_str("<h2>Where the time went</h2><table><thead><tr><th>bucket</th><th>this list</th><th>baseline</th><th>ratio</th></tr></thead><tbody>");
     for (name, secs) in s["buckets"].as_object().into_iter().flatten() {
@@ -115,6 +123,14 @@ fn seat_row(store: &Store, w: &Worklist, effort: &Value) -> Result<Task, String>
     Ok(t)
 }
 
+/// The wall figures `retro.html`'s wall line reads back from `retro.json`.
+fn set_wall(s: &mut Value, f: &Figures) {
+    s["wall"] = json!(f.wall);
+    s["parked"] = json!(f.parked);
+    s["held"] = json!(f.held);
+    s["held_by"] = json!(f.held_by.iter().map(|(why, secs)| json!({ "why": why, "seconds": secs })).collect::<Vec<_>>());
+}
+
 /// Start a retro seat over `w`: a row carrying the packet, a record on the
 /// list so a clear has one, the evidence file, and the row placed on a retros
 /// list of its own — which the run starts; nothing is spawned here (`wsp-558`).
@@ -148,8 +164,7 @@ pub fn start(store: &Store, w: &Worklist, by_hand: bool) -> Result<String, Strin
     s["row"] = json!(t.id);
     s["retros"] = json!(on);
     s["started"] = json!(util::now_iso());
-    s["wall"] = json!(f.wall);
-    s["parked"] = json!(f.parked);
+    set_wall(&mut s, &f);
     // A list still running has a partial wall, to the cut (`wsp-628`).
     s["still_running"] = json!(f.cut_at.is_some());
     s["cut_at"] = json!(f.cut_at);
@@ -935,6 +950,27 @@ mod tests {
         assert!(h.contains("Wall 120m; without the 67m a person parked the list, 53m."), "{h}");
         let none = html(&store, &w, &json!({ "wall": 7200, "parked": 0, "buckets": {}, "baseline": [] }));
         assert!(!none.contains("parked the list"), "{none}");
+    }
+
+    #[test]
+    fn retro_html_shows_the_wall_without_a_hold_and_names_it() {
+        let w = Worklist::new("h", "A list");
+        let (_env, store) = crate::testkit::isolated_store("retro-html-held");
+        let why = "the list held — since 10:03: the runbook needs <a person>";
+        let page = |parked: i64| {
+            let e = json!({ "totals": { "wall_buckets": {
+                "attributed_seconds": 7200, "parked_seconds": parked,
+                "held_seconds": 1700, "held_by": [{ "why": why, "seconds": 1700 }],
+            }}});
+            let mut s = json!({ "buckets": {}, "baseline": [] });
+            set_wall(&mut s, &Figures::of(&e));
+            html(&store, &w, &s)
+        };
+        let named = "Held: the list held — since 10:03: the runbook needs &lt;a person&gt; (28m).</p>";
+        let held = page(0);
+        assert!(held.contains(&format!("Wall 120m; without the 28m a person held the list, 92m. {named}")), "{held}");
+        let both = page(4000);
+        assert!(both.contains(&format!("Wall 120m; without the 67m a person parked the list and the 28m a person held it, 25m. {named}")), "{both}");
     }
 
     #[test]
