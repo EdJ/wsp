@@ -25,6 +25,44 @@ pub fn row_own_refusal(wrote: &str) -> Option<&str> {
     wrote.lines().find_map(|l| l.find("the files this row names are in none of ").map(|at| &l[at..]))
 }
 
+/// How the `blocked:` line of a row no seat can be started on begins, before
+/// the project it was refused in.
+pub const REFUSED_IN: &str = "blocked: no seat can be started in project ";
+
+/// Whether a decision on the row says it stays in `project`, made since a start
+/// of it there was refused for its project (`wsp-1089`): the answer to that
+/// block, so no later start refuses it again.
+pub fn stays_decided(t: &Task, project: &str) -> bool {
+    let refused = format!("{REFUSED_IN}{project}: ");
+    let since = t.section("Log").and_then(|log| {
+        log.lines().find_map(|l| {
+            let (stamp, rest) = l.trim().strip_prefix("- ")?.split_once(' ')?;
+            (rest.starts_with(&refused) && row_own_refusal(rest).is_some()).then(|| util::epoch_of(stamp))
+        })
+    });
+    let Some(since) = since else { return false };
+    crate::model::live_decisions(&t.body).iter().any(|d| util::epoch_of(&d.at) >= since && says_stays(&d.text, project))
+}
+
+/// Whether a decision's words say the row is not moved out of `project`.
+fn says_stays(text: &str, project: &str) -> bool {
+    // A person's answer to the ask is kept as `answering <id>: <answer>`.
+    let text = text.strip_prefix("answering ").and_then(|r| r.split_once(": ")).map_or(text, |(_, a)| a);
+    let text = text.trim().to_lowercase();
+    let project = project.to_lowercase();
+    let bare = text.strip_prefix("stays").is_some_and(|r| r.is_empty() || r.starts_with(['.', ',', ';', ':', '!']));
+    let named = ["stays in ", "stay in ", "keep it in ", "leave it in ", "released in "].iter().any(|verb| {
+        let phrase = format!("{verb}{project}");
+        text.match_indices(&phrase).any(|(at, _)| {
+            let before = &text[..at];
+            let after = text[at + phrase.len()..].chars().next();
+            !["not ", "n't ", "never "].iter().any(|n| before.ends_with(n))
+                && !after.is_some_and(|c| c.is_alphanumeric() || "-_/".contains(c))
+        })
+    });
+    bare || named || ["not a misfile", "not misfiled", "do not move", "don't move"].iter().any(|p| text.contains(p))
+}
+
 pub struct Index {
     pub projects: Vec<Project>,
 }
@@ -186,6 +224,44 @@ impl Index {
             .filter(|(_, n)| *n > 0)
             .max_by_key(|(_, n)| *n)
             .map(|(id, _)| id)
+    }
+
+    /// The first of `project`'s roots that holds one of `places`
+    /// ([`Task::named_places`]): a directory or file under it, named from it or
+    /// by its whole path.
+    pub fn root_holding(&self, project: &str, places: &[String]) -> Option<String> {
+        self.roots_of(project)?.into_iter().find(|root| {
+            let dir = util::expand(root);
+            places.iter().any(|p| {
+                let path = util::expand(p);
+                // `join` of an absolute path is that path.
+                let full = dir.join(&path);
+                full.starts_with(&dir) && full != dir && full.exists()
+            })
+        })
+    }
+
+    /// [`root_for`](Index::root_for) for a row: by the files it names, else by
+    /// a place its words name under a root, else — decided to stay though no
+    /// root holds either — the first.
+    pub fn root_for_row(&self, project: &str, row: Option<&Task>) -> Option<String> {
+        let named = row.map(Task::named_paths).unwrap_or_default();
+        self.root_for(project, &named).or_else(|| {
+            let row = row?;
+            self.root_holding(project, &row.named_places())
+                .or_else(|| stays_decided(row, project).then(|| self.root_of(project)).flatten())
+        })
+    }
+
+    /// [`elsewhere`](Index::elsewhere) for a row about to be started. A row
+    /// whose words name a place of its own project is not misfiled, whatever
+    /// other project's files it names too (a ref outside the tree, a test run
+    /// in another repository), and neither is one decided to stay.
+    pub fn row_elsewhere(&self, project: &str, row: &Task) -> Option<String> {
+        if stays_decided(row, project) || self.root_holding(project, &row.named_places()).is_some() {
+            return None;
+        }
+        self.elsewhere(project, &row.named_paths())
     }
 
     pub fn ancestors(&self, id: &str) -> Vec<String> {

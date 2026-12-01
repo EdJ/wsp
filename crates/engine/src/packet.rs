@@ -731,7 +731,7 @@ fn render(head: &str, p: &Packet, checks: &str, root: &Path, who: &str, refused:
 fn tree_root(store: &Store, t: &Task) -> PathBuf {
     t.project
         .as_deref()
-        .and_then(|p| crate::resolve::Index::new(store.projects()).root_for(p, &t.named_paths()))
+        .and_then(|p| crate::resolve::Index::new(store.projects()).root_for_row(p, Some(t)))
         .map(|r| util::expand(&r))
         .unwrap_or_default()
 }

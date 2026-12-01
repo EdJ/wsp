@@ -2916,17 +2916,18 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // its `refs` name (wsp-451), which are files it reads outside its own
     // repository: `compounding-125` and `-128` each carried `refs:
     // ~/claude/compound` and were given trees there, where their work was not.
+    // Failing a file, a directory of a root that its words name decides, and so
+    // does a decision that it stays (wsp-1089).
     let task_row = work.task.as_deref().and_then(|t| store.task(t));
-    let named = task_row.as_ref().map(|t| t.named_paths()).unwrap_or_default();
-    let project_root = work.project.as_deref().and_then(|p| index.root_for(p, &named));
+    let project_root = work.project.as_deref().and_then(|p| index.root_for_row(p, task_row.as_ref()));
     if project_root.is_none() && args.get("cwd").is_none() && work.project.as_deref().is_some_and(|p| index.roots_of(p).is_some_and(|r| !r.is_empty())) {
         eprintln!("wsp: not starting it: {}", crate::resolve::NO_ROOT_HOLDS);
         return 1;
     }
     // A row whose files are another project's is in the wrong project: no seat
     // is started in a tree that cannot hold its work (compounding-613).
-    if let (Some(p), None) = (work.project.as_deref(), args.get("cwd")) {
-        if let Some(other) = index.elsewhere(p, &named) {
+    if let (Some(p), Some(row), None) = (work.project.as_deref(), task_row.as_ref(), args.get("cwd")) {
+        if let Some(other) = index.row_elsewhere(p, row) {
             eprintln!("wsp: not starting it: {}", crate::resolve::wrong_project(p, &other));
             return 1;
         }
@@ -2996,7 +2997,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     let mut prepared = crate::leg_tree::Prepared::default();
     let cwd = match (&leg_rec, work.task.as_deref(), cwd.as_deref(), &leg_name) {
         (Some(_), Some(task), Some(row_cwd), Some(name)) if !no_tree => {
-            let root = work.project.as_deref().and_then(|p| index.root_for(p, &named)).unwrap_or_else(|| row_cwd.to_string());
+            let root = work.project.as_deref().and_then(|p| index.root_for_row(p, task_row.as_ref())).unwrap_or_else(|| row_cwd.to_string());
             match crate::leg_tree::prepare(store, &root, row_cwd, task, name) {
                 Ok(p) => {
                     let here = p.cwd.clone().or(cwd.clone());
@@ -3016,7 +3017,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     let mut piece_prepared = crate::piece_seat::Prepared::default();
     let cwd = match (&piece_rec, work.task.as_deref(), cwd.as_deref()) {
         (Some(pc), Some(task), Some(row_cwd)) if !no_tree => {
-            let root = work.project.as_deref().and_then(|p| index.root_for(p, &named)).unwrap_or_else(|| row_cwd.to_string());
+            let root = work.project.as_deref().and_then(|p| index.root_for_row(p, task_row.as_ref())).unwrap_or_else(|| row_cwd.to_string());
             match crate::piece_seat::prepare(store, &root, row_cwd, task, pc.n) {
                 Ok(p) => {
                     let here = p.cwd.clone().or(cwd.clone());
@@ -7599,6 +7600,74 @@ mod tests {
             assert_eq!(place_work(&place, &store, &Args::synth("spawn", &[id], &flags)), want, "{id}");
         }
         assert_eq!(place.1.borrow().len(), 1, "only the row in its own project was seated");
+    }
+
+    /// wsp-1089 (`wsp-hub-006`): a row naming a directory of its own project,
+    /// relative or by its whole path, is seated there though the only files it
+    /// names are another's; so is one a decision since the refusal says stays.
+    #[test]
+    fn a_row_holding_its_seam_or_decided_to_stay_is_seated_though_it_names_another_projects_files() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("own-seam");
+        let (hub, other) = (rooted(&store, "hub"), rooted(&store, "other"));
+        std::fs::create_dir_all(format!("{hub}/crates/ledger")).unwrap();
+        std::fs::create_dir_all(format!("{other}/docs")).unwrap();
+        std::fs::write(format!("{other}/docs/agents.md"), "").unwrap();
+        let place = Told(std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let flags = [("agent", "true"), ("kind", "opencode"), ("no-tree", "true")];
+        let refused = format!("{}hub: {}", crate::resolve::REFUSED_IN, crate::resolve::wrong_project("hub", "other"));
+        let cites = "See docs/agents.md.".to_string();
+        let rows = [
+            ("t-1", format!("{cites} Seam: its crates/ledger."), None, 0),
+            ("t-2", format!("{cites} Seam: `{hub}/crates/ledger/`."), None, 0),
+            ("t-3", format!("{cites} Seam: the send path, and/or its schema."), None, 1),
+            ("t-4", cites.clone(), Some("Stays in hub; do not move it."), 0),
+            ("t-5", cites.clone(), Some("The refusal is right."), 1),
+        ];
+        for (id, overview, decided, want) in rows {
+            let mut m = crate::model::Task::new("a row", id);
+            m.project = Some("hub".into());
+            m.status_raw = crate::model::Status::Todo.as_str().into();
+            m.body = format!("## Overview\n{overview}\n");
+            if let Some(text) = decided {
+                m.log(&refused);
+                crate::decisions::decide_task(&mut m, text, &[]);
+            }
+            store.save_task(&m).unwrap();
+            assert_eq!(place_work(&place, &store, &Args::synth("spawn", &[id], &flags)), want, "{id}");
+        }
+    }
+
+    /// wsp-1089: which words say a row stays, and that they count only after a
+    /// refusal of its project.
+    #[test]
+    fn a_decision_says_stays_only_in_words_that_say_it_and_only_of_a_refused_project() {
+        let row = |project: &str, text: &str| {
+            let mut t = crate::model::Task::new("a row", "t-1");
+            t.log(&format!("{}{project}: {}", crate::resolve::REFUSED_IN, crate::resolve::wrong_project(project, "wsp")));
+            crate::decisions::decide_task(&mut t, text, &[]);
+            t
+        };
+        for text in [
+            "Stays.",
+            "Stays in wsp-hub; do not move it to wsp.",
+            "answering m-1: Not a misfile: the work is in wsp-hub",
+            "Released in wsp-hub, not moved; start it at the next step.",
+            "do not move it",
+        ] {
+            assert!(crate::resolve::stays_decided(&row("wsp-hub", text), "wsp-hub"), "{text}");
+        }
+        for text in ["Move it to wsp.", "It does not stay in wsp-hub.", "stays blocked until it is moved"] {
+            assert!(!crate::resolve::stays_decided(&row("wsp-hub", text), "wsp-hub"), "{text}");
+        }
+        assert!(!crate::resolve::stays_decided(&row("wsp", "It stays in wsp-hub."), "wsp"), "another project's name");
+        assert!(!crate::resolve::stays_decided(&row("wsp-hub", "Stays."), "wsp"), "refused in another project");
+        let mut unrefused = crate::model::Task::new("a row", "t-2");
+        crate::decisions::decide_task(&mut unrefused, "do not move the file", &[]);
+        assert!(!crate::resolve::stays_decided(&unrefused, "wsp-hub"), "no refusal to answer");
     }
 
     /// wsp-999 (`compound-react-127`): a row moved with `wsp mv -p` kept the

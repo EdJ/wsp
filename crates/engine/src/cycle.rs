@@ -5196,10 +5196,6 @@ fn spawn(store: &Store, id: &str, policy: &Policy, undo: Undo, owned: (&str, &st
     false
 }
 
-/// How the `blocked:` line of a row no seat can be started on begins, before
-/// the project it was refused in. [`restart_the_moved`] reads it.
-const REFUSED_IN: &str = "blocked: no seat can be started in project ";
-
 /// A start on a row — the member's, or one of its legs' or pieces' — was
 /// refused for a cause of the row's own (`compound-react-126`, `wsp-965`): it is the same on every try, and `wsp mv`, which clears it, is refused to
 /// agents. So on the first refusal the row is blocked with the refusal's
@@ -5215,12 +5211,13 @@ fn row_refused(store: &Store, list: Option<&str>, id: &str, part: &str, why: &st
         let mut t = store.find_task(id)?;
         let project = t.project.clone().unwrap_or_default();
         t.set_status(Status::Blocked);
-        t.log(&format!("{REFUSED_IN}{project}: {why}. A person runs `{step}`; agents are refused it"));
+        t.log(&format!("{}{project}: {why}. A person runs `{step}`; agents are refused it", crate::resolve::REFUSED_IN));
         t.touch();
         store.save_task(&t).ok()?;
         Some(project)
     });
     let Some(project) = blocked else { return };
+    let stays = format!("If it belongs in {project}, `wsp decide {id} \"stays in {project}: why\"` starts it there.");
     store.log_event("task-blocked", serde_json::json!({ "id": id, "project": project, "status": "blocked" }));
     store.git_commit(&format!("wsp: block {id} — its start is refused"));
     let then = match list {
@@ -5229,7 +5226,7 @@ fn row_refused(store: &Store, list: Option<&str>, id: &str, part: &str, why: &st
     };
     let text = format!(
         "{id} cannot be started in {project}: run `{step}`\n\n{why}\n\n\
-         Agents are refused `wsp mv`. Once it is moved, {then}"
+         Agents are refused `wsp mv`. Once it is moved, {then}\n\n{stays}"
     );
     let q = Message::question(Party::wsp(), Kind::Note, &text, Waiting::new("", id)).about(About::Task(id.to_string())).for_the_person();
     match message::raise(store, &q) {
@@ -5239,9 +5236,26 @@ fn row_refused(store: &Store, list: Option<&str>, id: &str, part: &str, why: &st
     if let Some(w) = list.and_then(|l| store.worklist(l)) {
         tell(store, &w, &format!(
             "wsp blocked {id} in the {} run after one try and asked the person: {why}. \
-             It is not tried again until a person runs `{step}`; the group's other members go on.",
+             It is not tried again until a person runs `{step}`; the group's other members go on. {stays}",
             w.id
         ));
+    }
+}
+
+/// The ask [`row_refused`] raised lapses once a decision says the row stays
+/// where it is (`wsp-1089`): it is answered, and nobody is to move anything.
+pub(crate) fn lapse_stayed_asks(store: &Store, id: &str) {
+    use crate::message::{self, Party, Shape};
+    let Some(t) = store.find_task(id) else { return };
+    let project = t.project.clone().unwrap_or_default();
+    if !crate::resolve::stays_decided(&t, &project) {
+        return;
+    }
+    let mine = format!("{id} cannot be started in {project}: ");
+    for q in message::about_task(store, id) {
+        if q.is_open() && q.shape() == Some(Shape::Question) && q.from.is_wsp() && q.text.starts_with(&mine) {
+            let _ = message::lapse(store, &q.id, &Party::lapsed(), &format!("{id} was decided to stay in {project}"));
+        }
     }
 }
 
@@ -5253,7 +5267,7 @@ fn restart_the_moved(store: &Store, w: &Worklist, at: usize, pos: &worklist::Pos
         let moved = store.locked(|| {
             let mut t = store.find_task(&s.id).filter(|t| t.status() == Status::Blocked)?;
             let line = t.section("Log")?.lines().rev().find(|l| l.contains(" blocked:"))?.to_string();
-            let was = line.split_once(REFUSED_IN)?.1.split_once(':')?.0.to_string();
+            let was = line.split_once(crate::resolve::REFUSED_IN)?.1.split_once(':')?.0.to_string();
             let now = t.project.clone().unwrap_or_default();
             if now == was {
                 return None;
@@ -10699,6 +10713,34 @@ fn only_a_working_screen_is_ever_overruled() {
         assert!(ids(spawned()).contains(&"m-1".to_string()), "the next start after the move");
         assert_eq!(store.find_task("m-1").unwrap().status(), Status::Doing);
         assert!(!crate::message::about_task(&store, "m-1").iter().any(|q| q.id == ask.id && q.is_open()));
+    }
+
+    /// `wsp-1089`: a decision that the row stays answers the refusal. The run
+    /// starts it where it is, and the person's ask about moving it lapses.
+    #[test]
+    fn a_decision_that_a_refused_row_stays_starts_it_and_asks_no_second_time() {
+        let (_env, store) = scratch("wrongproject-stays");
+        task(&store, "m-1", Status::Todo);
+        let mut t = store.find_task("m-1").unwrap();
+        t.project = Some("compound-react".into());
+        store.save_task(&t).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        let said = crate::resolve::wrong_project("compound-react", "wsp");
+        FAIL.with(|f| *f.borrow_mut() = Some(format!("wsp: not starting it: {said}")));
+        step(&store, &w, &Blind);
+        FAIL.with(|f| *f.borrow_mut() = None);
+        let _ = spawned();
+        let asks = crate::message::about_task(&store, "m-1");
+        let ask = asks.iter().find(|q| q.is_open() && q.for_person).expect("an ask");
+        assert!(ask.text.contains("stays in compound-react"), "{}", ask.text);
+
+        let args = Args::synth("decide", &["m-1", "stays in compound-react: it only cites wsp"], &[]);
+        assert_eq!(crate::cmd_task::decide(&store, &args), 0);
+        assert!(crate::resolve::stays_decided(&store.find_task("m-1").unwrap(), "compound-react"), "the spawn reads this");
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["m-1"]);
+        assert_eq!(store.find_task("m-1").unwrap().status(), Status::Doing);
+        assert!(!crate::message::about_task(&store, "m-1").iter().any(|q| q.is_open() && q.for_person));
     }
 
     #[test]

@@ -1280,6 +1280,23 @@ impl Task {
         out
     }
 
+    /// The words of the overview and packet that read as a place on disk, a
+    /// directory (`crates/ledger`) as much as a file, relative or absolute.
+    /// Which of them exist is the reader's to say (`Index::root_holding`):
+    /// they show a row is its own project's, never that it is another's.
+    pub fn named_places(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in ["Overview", "Packet"] {
+            for word in self.section(name).unwrap_or_default().split_whitespace() {
+                let w = bare_word(word).trim_end_matches('/');
+                if w.contains('/') && !w.contains("://") && !w.split('/').any(|s| s == "..") && !out.iter().any(|o| o == w) {
+                    out.push(w.to_string());
+                }
+            }
+        }
+        out
+    }
+
     /// The text under `## <name>`, heading excluded.
     pub fn section(&self, name: &str) -> Option<String> {
         section_of(&self.body, name)
@@ -3975,13 +3992,17 @@ before each build, with a persistent CARGO_TARGET_DIR beside it.\n"
     }
 }
 
+/// A word of prose without the punctuation around it.
+fn bare_word(word: &str) -> &str {
+    word.trim_end_matches(|c: char| "`\"'()[],;:*.".contains(c))
+        .trim_start_matches(|c: char| "`\"'()[],;:*".contains(c))
+}
+
 /// The words of `text` that read as files of a repository (see
 /// [`Task::named_paths`]), added to `out` once each.
 pub fn paths_in(text: &str, out: &mut Vec<String>) {
     for word in text.split_whitespace() {
-        let w = word
-            .trim_end_matches(|c: char| "`\"'()[],;:*.".contains(c))
-            .trim_start_matches(|c: char| "`\"'()[],;:*".contains(c));
+        let w = bare_word(word);
         let last = w.rsplit('/').next().unwrap_or("");
         let ext = last.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && !e.is_empty());
         let looks = (w.contains('/') && ext) || w.ends_with(".rs");

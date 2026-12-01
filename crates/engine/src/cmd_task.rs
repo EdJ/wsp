@@ -2983,6 +2983,7 @@ pub fn decide(store: &Store, args: &Args) -> i32 {
         // A decision made on a blocked row is its answer (`wsp-635`): the run
         // reopens the member, so it is asked now and not at the next tick.
         if code == 0 && blocked {
+            crate::cycle::lapse_stayed_asks(store, &t.id);
             crate::cycle::poke_task(store, &t.id, "decided");
             // A loose row has no run to reopen it (wsp-853): the decision is
             // its answer all the same, so it is sent back here, as `wsp
