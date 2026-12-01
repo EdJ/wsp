@@ -253,3 +253,56 @@ fn a_correction_shows_on_both_ends_with_the_first_text_kept() {
     ed.stop();
     drop(hub);
 }
+
+#[test]
+fn a_withdraw_shows_to_the_recipient_and_a_downgrade_to_the_sender() {
+    let Some(hub) = TestHub::start(Setup::default()) else { return };
+    let tokens = hub.seed(&["mp"], &[("jesper", &["mp"]), ("ed", &["mp"])]);
+    let mut jesper = Side::up("wj", Some((&hub, "jesper", &tokens["jesper"])));
+    let mut ed = Side::up("we", Some((&hub, "ed", &tokens["ed"])));
+    jesper.seat_the_agent("jesper");
+    ed.seat_the_agent("ed");
+
+    // ── Jesper's agent tells @ed, and sends one marked urgent that Ed's mandate does not list ──
+    jesper.say_idle();
+    let told = jesper.json_in(Some(AGENT_PANE), &["tell", "@ed", "the API is on port 7488", "--json"]);
+    let first = told["id"].as_str().unwrap_or_else(|| panic!("{told}")).to_string();
+    jesper.say_idle();
+    let urgent = jesper.json_in(Some(AGENT_PANE), &["tell", "@ed", "the build is on fire", "--urgent", "--json"]);
+    let hot = urgent["id"].as_str().unwrap_or_else(|| panic!("{urgent}")).to_string();
+
+    // ── Ed's agent queues the first for Ed ──
+    ed.start();
+    ed.wait("ed's record of both", Duration::from_secs(60), |e| {
+        e.record("inbox.json", &first)["text"].is_string() && e.record("inbox.json", &hot)["urgent"]["noted"] == true
+    });
+    // A daemon whose agent is not enabled ends the seat recorded here: seat it again.
+    ed.seat_the_agent("ed");
+    ed.ok_in(Some(AGENT_PANE), &["ask", "queue", &first, "--why", "yours to know"]);
+    ed.wait("the first queued", Duration::from_secs(60), |e| e.record("inbox.json", &first)["leg"] == "queued");
+
+    // ── Jesper, at his shell, withdraws it: Ed sees it withdrawn, its words kept ──
+    jesper.ok(&["ask", "withdraw", &first]);
+    ed.wait("ed's record withdrawn", Duration::from_secs(60), |e| e.record("inbox.json", &first)["leg"] == "withdrawn");
+    let waiting = ed.json(&["pending", "--json"]);
+    let w = waiting["waiting"].as_array().unwrap().iter().find(|w| w["id"] == first.as_str()).unwrap_or_else(|| panic!("{waiting}"));
+    assert_eq!((w["leg"].as_str(), w["text"].as_str()), (Some("withdrawn"), Some("the API is on port 7488")), "{waiting}");
+    let yours = ed.json(&["yours", "--json"]);
+    assert!(yours["messages"].as_array().unwrap().iter().any(|m| m["id"] == first.as_str() && m["leg"] == "withdrawn"), "{yours}");
+    let at = ed.ok(&["ask", &first]);
+    assert!(at.contains("withdrawn by its sender") && at.contains("\"the API is on port 7488\"") && at.contains("from Jesper's agent"), "{at}");
+    assert_eq!(ed.json(&["ask", &first, "--json"])["leg"], "withdrawn");
+
+    // ── The note on the urgent one arrives: Jesper's line says why ──
+    jesper.start();
+    jesper.wait("the downgrade on jesper's record", Duration::from_secs(60), |j| j.record("sent.json", &hot)["downgraded"].is_string());
+    let at = jesper.ok(&["ask", &hot]);
+    assert!(at.contains("downgraded: not on Ed's urgent list"), "{at}");
+    let at = jesper.json(&["ask", &hot, "--json"]);
+    assert_eq!(at["downgraded"], "not on Ed's urgent list", "{at}");
+    println!("the urgent one: {at}");
+
+    ed.stop();
+    jesper.stop();
+    drop(hub);
+}

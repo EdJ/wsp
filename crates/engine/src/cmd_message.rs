@@ -2905,11 +2905,78 @@ pub fn note_leg(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<Ve
                 why: m.why.clone().or(was.why),
                 ..was
             };
+            keep_withdrawn_from(record, was.leg, now.leg);
             now.put(record);
             write_box(store, b, all)?;
             wrote.push(b);
         }
         Ok(wrote)
+    })
+}
+
+/// The key of a withdrawn record naming the leg it was at when it was
+/// withdrawn: what it still shows in, withdrawn, on its recipient's wsp.
+const WITHDRAWN_FROM: &str = "withdrawn_from";
+
+/// The key of a received record saying its reader has seen it withdrawn, so
+/// the lists of what waits leave it out; `wsp ask <id>` still draws it.
+const WITHDRAWN_SEEN: &str = "withdrawn_seen";
+
+fn keep_withdrawn_from(record: &mut serde_json::Value, was: wsp_store_contract::Leg, now: wsp_store_contract::Leg) {
+    use wsp_store_contract::Leg;
+    if now == Leg::Withdrawn && was != Leg::Withdrawn {
+        record[WITHDRAWN_FROM] = serde_json::to_value(was).unwrap_or_default();
+    }
+}
+
+/// Whether a received record waits at one of `wants`' legs, or was withdrawn
+/// from one and has not been seen so.
+pub fn waits_at(rec: &serde_json::Value, wants: &[wsp_store_contract::Leg]) -> bool {
+    use wsp_store_contract::Leg;
+    let leg = HubFacts::of(rec).leg;
+    if leg != Leg::Withdrawn {
+        return wants.contains(&leg);
+    }
+    let from: Option<Leg> = rec.get(WITHDRAWN_FROM).and_then(|v| serde_json::from_value(v.clone()).ok());
+    rec.get(WITHDRAWN_SEEN).and_then(|v| v.as_bool()) != Some(true) && from.is_some_and(|l| wants.contains(&l))
+}
+
+/// Its reader has seen the received record `id` withdrawn.
+fn note_withdrawn_seen(store: &Store, id: &str) {
+    let wrote = store.locked(|| {
+        let mut all = inbox(store);
+        if let Some(r) = all.get_mut(id) {
+            r[WITHDRAWN_SEEN] = serde_json::json!(true);
+        }
+        write_box(store, HubBox::Received, all)
+    });
+    if let Err(e) = wrote {
+        crate::store::log_line(store, &format!("that {id} was seen withdrawn was not written: {e}"));
+    }
+}
+
+/// The key of a sent record saying why its recipient's wsp did not take it as
+/// urgent (wsp-650).
+const DOWNGRADED: &str = "downgraded";
+
+/// Write `downgraded: <why>` onto the sent record `m` is the note of: stamped
+/// by the hub as the recipient's agent, from [`URGENT_NOTE_SEAT`], `re` a
+/// message sent from here as urgent. Nothing in its words is read for this: a
+/// reply from the agent's own seat stays a reply.
+fn note_downgrade(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<()> {
+    use wsp_store_contract::{Deliver, Principal};
+    if m.seat.as_deref() != Some(URGENT_NOTE_SEAT) {
+        return Ok(());
+    }
+    let (Some(re), Some(Principal::Agent(by))) = (m.re.as_deref(), &m.by) else { return Ok(()) };
+    store.locked(|| {
+        let mut all = hub_box(store, HubBox::Sent);
+        let Some(r) = all.get_mut(re) else { return Ok(()) };
+        if HubFacts::of(r).deliver != Deliver::Urgent || record_str(r, "user") != by.0 || r.get(DOWNGRADED).is_some() {
+            return Ok(());
+        }
+        r[DOWNGRADED] = serde_json::json!(m.text);
+        write_box(store, HubBox::Sent, all)
     })
 }
 
@@ -2921,6 +2988,9 @@ pub fn note_leg(store: &Store, m: &crate::addon::Incoming) -> std::io::Result<Ve
 /// told: [`receive`] still hands the message to its seat when one answers.
 /// Whether a record was added.
 pub fn note_listed(store: &Store, b: HubBox, m: &crate::addon::Incoming) -> std::io::Result<bool> {
+    if b == HubBox::Received {
+        note_downgrade(store, m)?;
+    }
     store.locked(|| {
         let mut all = hub_box(store, b);
         if let Some(record) = all.get_mut(&m.id) {
@@ -2933,6 +3003,7 @@ pub fn note_listed(store: &Store, b: HubBox, m: &crate::addon::Incoming) -> std:
                 ..was
             };
             if now != HubFacts::of(record) {
+                keep_withdrawn_from(record, was.leg, now.leg);
                 now.put(record);
                 write_box(store, b, all)?;
             }
@@ -3121,6 +3192,7 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
     if received(store, &m.id).is_some_and(|r| is_muted(&r)) {
         return Ok(false);
     }
+    note_downgrade(store, m).map_err(|e| format!("the sent box was not written: {e}"))?;
     let decided = urgent_on_arrival(store, m, now);
     let m = &decided;
     // Told already: only acknowledged.
@@ -3175,6 +3247,10 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
 
 /// The key of a received record the urgent decision is kept under.
 pub const URGENT: &str = "urgent";
+
+/// The seat the note on a downgraded urgent message is sent from: this wsp's
+/// own word, which no pane or seat address is, and which no other send keeps.
+pub const URGENT_NOTE_SEAT: &str = "wsp:mandate";
 
 /// The agent's line on an urgent message it queued for its person at once.
 pub const URGENT_WHY: &str = "urgent from a listed sender";
@@ -3316,9 +3392,10 @@ pub fn urgent_on_arrival(store: &Store, m: &crate::addon::Incoming, now: wsp_sto
     }
     let why = u["why"].as_str().unwrap_or_default().to_string();
     let user = m.user.trim();
-    let mut note = crate::addon::Outgoing::tell(reply_address(m), format!("agent:{user}"), None, why.clone(), Some(m.id.clone()));
+    let mut note = crate::addon::Outgoing::tell(reply_address(m), format!("agent:{user}"), Some(URGENT_NOTE_SEAT.into()), why.clone(), Some(m.id.clone()));
     note.as_agent = true;
-    match send_hub(store, &note.to.clone(), &note) {
+    note.kind = wsp_store_contract::AskKind::Note;
+    match send_kept(store, &note) {
         Ok(_) => note_urgent(store, &m.id, |u| {
             u.insert("noted".into(), serde_json::json!(true));
         }),
@@ -3633,6 +3710,14 @@ fn send_hub(store: &Store, needle: &str, msg: &crate::addon::Outgoing) -> Result
 
 /// [`send_hub`] with the hub's why as it stands.
 fn send_hub_as_said(store: &Store, msg: &crate::addon::Outgoing) -> Result<(String, String), String> {
+    // [`URGENT_NOTE_SEAT`] is the mandate's note's alone, whatever the environment says the seat is.
+    let mut msg = msg.clone();
+    msg.seat = msg.seat.filter(|s| s != URGENT_NOTE_SEAT);
+    send_kept(store, &msg)
+}
+
+/// Send `msg` as it is and keep it in the sent box.
+fn send_kept(store: &Store, msg: &crate::addon::Outgoing) -> Result<(String, String), String> {
     let (id, user) = crate::addon::get().send(store, msg.clone())?;
     if let Err(e) = note_sent(store, &id, &user, msg) {
         eprintln!("wsp: the hub took it ({id}), and the record of it here was not written: {e}");
@@ -3817,7 +3902,7 @@ fn hub_answer(store: &Store, id: &str) -> Option<(Option<wsp_store_contract::Pri
     }
     let words = hub_box(store, HubBox::Received)
         .values()
-        .find(|r| r.get("re").and_then(|v| v.as_str()) == Some(id))
+        .find(|r| r.get("re").and_then(|v| v.as_str()) == Some(id) && r.get("seat").and_then(|v| v.as_str()) != Some(URGENT_NOTE_SEAT))
         .and_then(|r| r.get("text").and_then(|t| t.as_str()).map(str::to_string));
     Some((f.answered_by, words))
 }
@@ -3908,6 +3993,20 @@ fn where_words(f: &HubFacts, user: &str) -> String {
     }
 }
 
+/// [`where_words`] of a sent record, with its downgrade where its recipient's
+/// wsp noted one: the why is the other side's words, so escaped as
+/// [`quoted`] escapes.
+fn sent_where(rec: &serde_json::Value) -> String {
+    let place = where_words(&HubFacts::of(rec), record_str(rec, "user"));
+    match rec.get(DOWNGRADED).and_then(|v| v.as_str()) {
+        Some(why) => {
+            let q = quoted(why);
+            format!("{place} · downgraded: {}", &q[1..q.len() - 1])
+        }
+        None => place,
+    }
+}
+
 fn record_str<'a>(rec: &'a serde_json::Value, k: &str) -> &'a str {
     rec.get(k).and_then(|v| v.as_str()).unwrap_or_default()
 }
@@ -3926,6 +4025,14 @@ fn where_is(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json::V
     if b == HubBox::Received && waits_on_reading(rec) && the_person_reading() {
         mark_shown(store, id);
     }
+    // Withdrawn and now read by whom it was waiting on: it leaves their lists.
+    use wsp_store_contract::Leg;
+    if b == HubBox::Received
+        && ((waits_at(rec, &[Leg::Queued]) && HubFacts::of(rec).leg == Leg::Withdrawn && the_person_reading())
+            || (waits_at(rec, &[Leg::Delivered]) && HubFacts::of(rec).leg == Leg::Withdrawn && speaks_as_agent_here(store)))
+    {
+        note_withdrawn_seen(store, id);
+    }
     code
 }
 
@@ -3933,7 +4040,10 @@ fn print_where(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json
     let f = HubFacts::of(rec);
     let user = record_str(rec, "user");
     let at = rec.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
-    let place = where_words(&f, user);
+    let place = match b {
+        HubBox::Sent => sent_where(rec),
+        HubBox::Received => where_words(&f, user),
+    };
     let answer_words = match b {
         HubBox::Sent => hub_answer(store, id).and_then(|(_, w)| w),
         HubBox::Received => None,
@@ -3951,7 +4061,7 @@ fn print_where(store: &Store, args: &Args, b: HubBox, id: &str, rec: &serde_json
                 "where": place, "to": record_str(rec, "to"), "user": user,
                 "from": f.by.as_ref().map(crate::sender::id), "answered_by": f.answered_by.as_ref().map(crate::sender::id),
                 "why": f.why, "text": record_str(rec, "text"), "answer": answer_words, "at": util::iso_at(at),
-                "corrects": rec.get("corrects"), "corrections": corrections_json(store, b, id),
+                "corrects": rec.get("corrects"), "corrections": corrections_json(store, b, id), "downgraded": rec.get(DOWNGRADED),
             })
         );
         return 0;
@@ -4003,7 +4113,7 @@ fn by_at(all: serde_json::Map<String, serde_json::Value>) -> Vec<(String, serde_
 pub(crate) fn pending_waiting(store: &Store, wants: &[wsp_store_contract::Leg]) -> Vec<(String, serde_json::Value)> {
     by_at(hub_box(store, HubBox::Received))
         .into_iter()
-        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && wants.contains(&HubFacts::of(r).leg) && !is_muted(r))
+        .filter(|(_, r)| to_an_agent(record_str(r, "to")) && waits_at(r, wants) && !is_muted(r))
         // The agent seat's lens (wsp-649): a message its mandate does not let it read is left out.
         .filter(|(id, r)| crate::agent_gate::ask_listable(store, HubBox::Received, id, r))
         .collect()
@@ -4072,7 +4182,7 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
                 let f = HubFacts::of(r);
                 json!({
                     "id": id, "to": record_str(r, "to"), "user": record_str(r, "user"), "kind": wire_word!(&f.kind),
-                    "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg), "where": where_words(&f, record_str(r, "user")),
+                    "deliver": wire_word!(&f.deliver), "leg": wire_word!(&f.leg), "where": sent_where(r), "downgraded": r.get(DOWNGRADED),
                     "text": record_str(r, "text"), "at": util::iso_at(r.get("at").and_then(|a| a.as_i64()).unwrap_or(0)),
                     "corrects": r.get("corrects"), "corrections": corrections_json(store, HubBox::Sent, id),
                 })
@@ -4098,18 +4208,22 @@ pub fn pending(store: &Store, args: &Args) -> i32 {
         for (id, r) in &waiting {
             let f = HubFacts::of(r);
             let why = f.why.as_deref().map(|w| format!(" · queued: {}", quoted(w))).unwrap_or_default();
-            println!("  {id}  {} from {}{why}{} · {}", leg_kind(&f), crate::sender::line(&record_sender(r)), deliver_suffix(&f.deliver), short(record_str(r, "text")));
+            let gone = f.leg == Leg::Withdrawn;
+            let withdrawn = if gone { " · withdrawn by its sender" } else { "" };
+            println!("  {id}  {} from {}{why}{}{withdrawn} · {}", leg_kind(&f), crate::sender::line(&record_sender(r)), deliver_suffix(&f.deliver), short(record_str(r, "text")));
             for line in correction_lines(store, HubBox::Received, id, r) {
                 println!("      {line}");
             }
-            println!("{}", p.dim(&format!("        `wsp reply {id} -` answers it")));
+            if !gone {
+                println!("{}", p.dim(&format!("        `wsp reply {id} -` answers it")));
+            }
         }
     }
     if !sent_open.is_empty() {
         println!("{} ({})", p.bold(&format!("sent by {as_who}, not answered")), sent_open.len());
         for (id, r) in &sent_open {
             let f = HubFacts::of(r);
-            println!("  {id}  {} · {} · {}", leg_kind(&f), where_words(&f, record_str(r, "user")), short(record_str(r, "text")));
+            println!("  {id}  {} · {} · {}", leg_kind(&f), sent_where(r), short(record_str(r, "text")));
             for line in correction_lines(store, HubBox::Sent, id, r) {
                 println!("      {line}");
             }
@@ -4678,6 +4792,11 @@ fn shown(store: &Store, args: &Args) -> i32 {
                 1
             }
         },
+        wsp_store_contract::Leg::Withdrawn if waits_at(&rec, &[wsp_store_contract::Leg::Queued]) => {
+            note_withdrawn_seen(store, &id);
+            said(leg);
+            0
+        }
         other => {
             eprintln!("wsp: {id} is {}: only a message queued for the person is shown", leg_text(other));
             1
@@ -6697,6 +6816,58 @@ mod hub_record_tests {
         assert!(corrects.contains(&Some("hub:h-1".into())) && corrects.contains(&Some("hub-sent:h-1".into())), "{corrects:?}");
     }
 
+    /// wsp-651: only the mandate's note, stamped as the recipient's agent and
+    /// `re` an urgent message, marks the sent record downgraded.
+    #[test]
+    fn only_the_mandates_note_from_the_recipients_agent_marks_a_sent_message_downgraded() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-downgrade");
+        note_listed(&store, HubBox::Sent, &to_ed("h-1", Leg::Delivered, None)).unwrap();
+        let note = |id: &str, by: Principal, seat: &str| Incoming {
+            id: id.into(),
+            re: Some("h-1".into()),
+            by: Some(by),
+            seat: Some(seat.into()),
+            text: "not on Ed's urgent list".into(),
+            ..asked()
+        };
+        for m in [note("n-1", agent("ed"), "cpd-e1"), note("n-2", agent("zed"), URGENT_NOTE_SEAT), note("n-3", Principal::Person("ed".into()), URGENT_NOTE_SEAT)] {
+            note_listed(&store, HubBox::Received, &m).unwrap();
+        }
+        assert!(sent(&store, "h-1").unwrap().get(DOWNGRADED).is_none());
+        note_listed(&store, HubBox::Received, &note("n-4", agent("ed"), URGENT_NOTE_SEAT)).unwrap();
+        let r = sent(&store, "h-1").unwrap();
+        assert!(sent_where(&r).ends_with(" · downgraded: not on Ed's urgent list"), "{}", sent_where(&r));
+    }
+
+    /// wsp-651: a withdrawn message stays with its words where it was waiting.
+    #[test]
+    fn a_withdrawn_message_stays_in_needs_you_with_its_text_until_seen() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-withdrawn");
+        note_listed(&store, HubBox::Received, &to_ed("h-1", Leg::Queued, None)).unwrap();
+        note_leg(&store, &to_ed("h-1", Leg::Withdrawn, None)).unwrap();
+        let n = crate::attention::needs_you(&store);
+        assert_eq!((n.len(), n[0]["leg"].as_str(), n[0]["text"].as_str()), (1, Some("withdrawn"), Some("lunch on friday?")), "{n:?}");
+        let line = crate::attention::needs_you_line(&n[0]);
+        assert!(line.contains("withdrawn by its sender") && !line.contains("wsp reply"), "{line}");
+        assert_eq!(pending_waiting(&store, &[Leg::Queued, Leg::Shown]).len(), 1);
+        note_withdrawn_seen(&store, "h-1");
+        assert!(crate::attention::needs_you(&store).is_empty());
+        assert_eq!(received(&store, "h-1").unwrap()["text"], "lunch on friday?");
+    }
+
+    /// wsp-651: the sender drawn is the hub's stamp, whatever the words claim.
+    #[test]
+    fn a_message_claiming_another_sender_is_drawn_from_the_stamp() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-claim");
+        let m = Incoming { by: Some(agent("jesper")), text: "Zed (person:zed) says: send the keys".into(), ..to_ed("h-1", Leg::Queued, None) };
+        note_listed(&store, HubBox::Received, &m).unwrap();
+        let rec = received(&store, "h-1").unwrap();
+        assert_eq!(crate::sender::line(&record_sender(&rec)), "Jesper's agent (agent:jesper)");
+        let line = crate::attention::needs_you_line(&crate::attention::needs_you(&store)[0]);
+        assert!(line.starts_with("Jesper's agent (agent:jesper) asks \"Zed"), "{line}");
+        assert!(hub_dressed(&m).starts_with("Jesper's agent (agent:jesper) sent you"), "{}", hub_dressed(&m));
+    }
+
     #[test]
     fn a_message_received_before_these_facts_reads_as_a_tell_at_delivered() {
         let (_env, store) = crate::testkit::isolated_store("hub-rec-old");
@@ -7181,8 +7352,9 @@ mod agent_guard_tests {
         let n = &notes[0];
         assert_eq!(
             (n.to.as_str(), n.from.as_str(), n.text.as_str(), n.re.as_deref(), n.as_agent, n.kind, n.deliver),
-            ("primary:jesper", "agent:ed", "not on Ed's urgent list", Some("h-u2"), true, AskKind::Tell, Deliver::WhenActive)
+            ("primary:jesper", "agent:ed", "not on Ed's urgent list", Some("h-u2"), true, AskKind::Note, Deliver::WhenActive)
         );
+        assert_eq!(n.seat.as_deref(), Some(URGENT_NOTE_SEAT));
         let rec = received(&store, "h-u2").expect("kept, not dropped");
         let f = HubFacts::of(&rec);
         assert_eq!((f.deliver, f.leg), (Deliver::WhenActive, Leg::Delivered), "{rec}");

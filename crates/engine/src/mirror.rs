@@ -748,8 +748,8 @@ pub fn hub_asks(
             (None, true) => Principal::Person("person".into()),
         };
         // Handed to the person (wsp-880): whose Needs you it is in.
-        let handed = match (sent_here, facts.leg) {
-            (false, Leg::Queued | Leg::Shown) => crate::cmd_message::agent_user(v),
+        let handed = match (sent_here, crate::cmd_message::waits_at(v, &[Leg::Queued, Leg::Shown])) {
+            (false, true) => crate::cmd_message::agent_user(v),
             _ => None,
         };
         let to = match (sent_here, s(v, "pane"), s(v, "user")) {
