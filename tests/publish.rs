@@ -6,7 +6,7 @@
 //! of `shared:core`.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use wsp_spoke::testhub::{Setup, TestHub};
 

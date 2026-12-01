@@ -5,7 +5,7 @@
 //! call as the agent's.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::{json, Value};
 

@@ -14,7 +14,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 use wsp_spoke::testhub::protocol::{Call, Code, NoArgs, Outcome, SyncCall, Verb, WorkspaceId};
