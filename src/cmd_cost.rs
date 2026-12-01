@@ -69,8 +69,11 @@ pub struct Entry {
     pub dropped: bool,
     /// A verifier pass whose seat is the list's governor, counted there.
     pub by_governor: bool,
-    /// Its seat's session was already counted at an earlier entry.
+    /// Its seat's session is counted at another entry.
     pub shared: bool,
+    /// Where `shared`, the opening of the entry on its seat that its session is
+    /// counted at, listed above it or below.
+    pub counted_at: Option<i64>,
     /// The figures here hold later work's turns too: a later entry is shared
     /// with this one's session (`wsp-1142`), or the session ran on past a
     /// later claim on the seat, of any row, listed or not (`wsp-1143`).
@@ -361,27 +364,36 @@ fn ended_of(r: &Value) -> Option<i64> {
 struct Counted(BTreeMap<String, Vec<(i64, i64)>>);
 
 impl Counted {
-    /// The reading for `e`, opened at `opened`; marks it shared, and reads
-    /// nothing, where its seat was still in a session already counted, or its
-    /// session is one that an entry opened later was read for first: a check or
-    /// pass is read ahead of the claims (`wsp-1148`).
-    fn read(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
-        if self.holding(&e.seat, opened).is_some() {
-            e.shared = true;
-            return None;
+    /// The reading for the entry that opened on `seat` at `opened`. `Err` is
+    /// shared, with the opening of the entry the session is counted at: its seat
+    /// was still in a session already counted, or its session is one that an
+    /// entry opened later was read for first: a check or pass is read ahead of
+    /// the claims (`wsp-1148`).
+    fn read(&mut self, sessions: &Sessions, seat: &str, opened: i64) -> Result<Option<Value>, i64> {
+        if let Some(from) = self.holding(seat, opened) {
+            return Err(from);
         }
-        let r = sessions.session(&e.seat, opened)?;
+        let Some(r) = sessions.session(seat, opened) else { return Ok(None) };
         // A seat's session ends once, so its end names it.
         let to = ended_of(&r).unwrap_or(i64::MAX);
-        if self.0.get(&e.seat).is_some_and(|w| w.iter().any(|w| w.1 == to)) {
+        if let Some(w) = self.0.get(seat).and_then(|w| w.iter().find(|w| w.1 == to)) {
+            return Err(w.0);
+        }
+        if !sessions.all_its_own(seat, opened, &r) {
+            return Ok(None);
+        }
+        self.0.entry(seat.to_string()).or_default().push((opened, to));
+        Ok(Some(r))
+    }
+
+    /// [`read`](Self::read) for `e`: marks it shared, and reads nothing, where
+    /// its session is counted at another entry.
+    fn read_for(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
+        self.read(sessions, &e.seat, opened).unwrap_or_else(|at| {
             e.shared = true;
-            return None;
-        }
-        if !sessions.all_its_own(&e.seat, opened, &r) {
-            return None;
-        }
-        self.0.entry(e.seat.clone()).or_default().push((opened, to));
-        Some(r)
+            e.counted_at = Some(at);
+            None
+        })
     }
 
     /// When the session read by the entry that opened on `seat` at `opened`
@@ -507,6 +519,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
         dropped: false,
         by_governor: false,
         shared: false,
+        counted_at: None,
         held_later: false,
         through: None,
         opened: 0,
@@ -518,7 +531,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
         e.through = through;
         e.opened = spans.first().map_or(0, |s| s.0);
         let opened = e.opened;
-        let r = counted.read(&sessions, &mut e, opened);
+        let r = counted.read_for(&sessions, &mut e, opened);
         e.fig = fig_of(r, None, Some(seconds));
         out.push(e);
     }
@@ -529,7 +542,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             e.tier = c.on.clone().unwrap_or_default();
             let opened = util::epoch_of(&c.at);
             e.opened = opened;
-            if let Some(r) = counted.read(&sessions, &mut e, opened) {
+            if let Some(r) = counted.read_for(&sessions, &mut e, opened) {
                 e.fig = of_reading(&r, 0, check_seconds(&r, opened));
             }
             out.push(e);
@@ -551,7 +564,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             if sessions.governed(pane, opened) == Some(slug) {
                 e.by_governor = true;
             } else {
-                let r = counted.read(&sessions, &mut e, opened);
+                let r = counted.read_for(&sessions, &mut e, opened);
                 if !e.shared {
                     let clause = p.spent.as_ref().map(|s| (s.ran.as_str(), &s.spend, s.turns));
                     e.fig = fig_of(r, clause, seconds);
@@ -590,7 +603,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             e.fig = of_clause(&a.ran, &a.spend, a.turns, Some(a.seconds()));
         } else {
             let opened = e.opened;
-            let r = counted.read(&sessions, e, opened);
+            let r = counted.read_for(&sessions, e, opened);
             if !e.shared {
                 e.fig = fig_of(r, Some((&a.ran, &a.spend, a.turns)), Some(a.seconds()));
             }
@@ -789,11 +802,20 @@ fn render(slug: &str, es: &[Entry], groups: usize) -> String {
         }
         out.push(String::new());
         out.push(p.bold(&format!("group {g}")));
+        // The entry a shared one's session is counted at, by its row and role.
+        let counted_at = |e: &Entry| -> String {
+            let at = es.iter().find(|c| !c.shared && !c.by_governor && c.seat == e.seat && Some(c.opened) == e.counted_at);
+            at.map_or("elsewhere".to_string(), |c| {
+                let of = c.member.clone().unwrap_or_else(|| format!("group {}", c.group));
+                let leg = if c.label.is_empty() { String::new() } else { format!(" {}", c.label) };
+                format!("at {of} {}{leg}", c.role)
+            })
+        };
         let note = |e: &Entry| -> String {
             let mut n = Vec::new();
             if e.dropped { n.push("dropped".to_string()); }
             if e.by_governor { n.push("by the governor".to_string()); }
-            if e.shared { n.push(format!("{} counted above", e.seat)); }
+            if e.shared { n.push(format!("{} counted {}", e.seat, counted_at(e))); }
             if let Some(t) = e.through { n.push(format!("through group {t}")); }
             if !e.fig.measured && !e.by_governor && !e.shared { n.push(e.why.map_or("no reading".to_string(), |w| format!("no reading: {w}"))); }
             if e.fig.measured && !e.fig.exact { n.push("rounded".to_string()); }
@@ -840,25 +862,38 @@ pub fn cost(store: &Store, args: &Args, slug: &str) -> i32 {
     0
 }
 
-/// The tasks' verifier passes as `attempts --json` rows, `role: "verifier"`.
+/// The tasks' verifier passes as `attempts --json` rows, `role: "verifier"`. A
+/// session is listed once among them, at the first pass in it to open; the
+/// others are `shared` and list none of it (`wsp-1150`).
 pub fn verifier_rows(store: &Store, tasks: &[crate::model::Task]) -> Vec<Value> {
     let sessions = Sessions::of(store);
-    tasks
-        .iter()
-        .flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p)))
-        .filter_map(|(t, p)| {
-            let pane = p.pane.as_deref()?;
+    let passes: Vec<(&crate::model::Task, crate::verification::Pass)> =
+        tasks.iter().flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p))).filter(|(_, p)| p.pane.is_some()).collect();
+    // Read in opening order, kept in listed order, as claims are (`wsp-1143`).
+    let mut by_opening: Vec<usize> = (0..passes.len()).collect();
+    by_opening.sort_by_key(|&i| util::epoch_of(&passes[i].1.at));
+    let mut counted = Counted::default();
+    let mut read: Vec<Result<Option<Value>, i64>> = vec![Ok(None); passes.len()];
+    for i in by_opening {
+        let p = &passes[i].1;
+        read[i] = counted.read(&sessions, p.pane.as_deref().unwrap_or_default(), util::epoch_of(&p.at));
+    }
+    passes
+        .into_iter()
+        .zip(read)
+        .map(|((t, p), read)| {
             let seconds = sessions.pass_seconds(&p);
             let clause = p.spent.as_ref().map(|s| (s.ran.as_str(), &s.spend, s.turns));
-            let f = fig_of(sessions.reading(pane, util::epoch_of(&p.at)), clause, seconds);
-            Some(json!({
-                "task": t.id, "role": "verifier", "leg": null, "at": p.at, "pane": pane,
+            let shared = read.is_err();
+            let f = read.map_or_else(|_| Fig::default(), |r| fig_of(r, clause, seconds));
+            json!({
+                "task": t.id, "role": "verifier", "leg": null, "at": p.at, "pane": p.pane,
                 "ran_at": p.spent.as_ref().map(|s| s.ran.clone()).unwrap_or_default(),
                 "turns": f.turns, "cache_tokens": f.cache_read, "input_tokens": f.input,
                 "output_tokens": f.output, "cache_write_tokens": f.cache_write,
-                "usd_micros": f.usd, "exact": f.exact, "seconds": seconds,
+                "usd_micros": f.usd, "exact": f.exact, "seconds": seconds, "shared": shared,
                 "outcome": p.state.as_str(),
-            }))
+            })
         })
         .collect()
 }
@@ -1470,5 +1505,48 @@ mod tests {
         assert_eq!(read_as(&es, "barrier"), [own("cpd-9", 900)]);
         let rework = es.iter().find(|e| e.role == "rework").unwrap();
         assert_eq!((rework.fig.exact, rework.fig.turns), (false, 3), "its own window only: {es:?}");
+    }
+
+    /// `wsp-1150`: one seat verifies a row twice, and a seat governing another
+    /// project verifies two rows, the one listed second first.
+    #[test]
+    fn passes_sharing_a_session_list_its_turns_once_in_attempts_json() {
+        let listed = |store: &Store| -> Vec<(String, u64, Option<u64>, bool)> {
+            let tasks = [store.find_task("m-1").unwrap(), store.find_task("m-2").unwrap()];
+            verifier_rows(store, &tasks).iter().map(|r| (r["task"].as_str().unwrap().to_string(), r["turns"].as_u64().unwrap(), r["usd_micros"].as_u64(), r["shared"] == true)).collect()
+        };
+        // Each fixture holds the test environment until it drops.
+        {
+            let (env, store) = fixture("cost-pass-twice");
+            verifier_at(&store, "m-1", "2026-11-17T10:00:00Z", "cpd-7");
+            verifier_at(&store, "m-1", "2026-11-17T11:00:00Z", "cpd-7");
+            ledger(&env.state(), &[spent("cpd-7", "2026-11-17T12:00:00Z", 8, 900)]);
+            assert_eq!(listed(&store), [("m-1".to_string(), 8, Some(900), false), ("m-1".to_string(), 0, None, true)]);
+        }
+
+        let (env, store) = fixture("cost-pass-two-rows");
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "governor-set", "ts": "2026-11-17T09:00:00Z", "data": { "project": "other", "workspace": "cpd-9" } }).to_string() + "\n").unwrap();
+        verifier_at(&store, "m-1", "2026-11-17T11:00:00Z", "cpd-9");
+        verifier_at(&store, "m-2", "2026-11-17T10:00:00Z", "cpd-9");
+        ledger(&env.state(), &[spent("cpd-9", "2026-11-17T12:00:00Z", 8, 900)]);
+        assert_eq!(listed(&store), [("m-1".to_string(), 0, None, true), ("m-2".to_string(), 8, Some(900), false)]);
+    }
+
+    /// `wsp-1150`: the table names the row a shared claim is counted at, which
+    /// may be listed above it or below.
+    #[test]
+    fn a_shared_claim_names_the_row_its_turns_are_counted_at() {
+        let rework = |store: &Store| render("run", &entries(store, "run").unwrap(), 2).lines().find(|l| l.contains("rework")).unwrap().to_string();
+        {
+            let (env, store) = fixture("cost-note-above");
+            claims(&store, "m-1", &[("cpd-7", true), ("cpd-7", false)]);
+            ledger(&env.state(), &[spent("cpd-7", "2026-10-18T05:00:00Z", 5, 100)]);
+            let l = rework(&store);
+            assert!(l.contains("cpd-7 counted at m-1 worker"), "{l}");
+        }
+        let (_env, store) = governing_claim("cost-note-below", false);
+        verifier_at(&store, "m-2", "2026-11-17T11:00:00Z", "cpd-9");
+        let l = rework(&store);
+        assert!(l.contains("cpd-9 counted at m-2 verifier"), "{l}");
     }
 }
