@@ -885,6 +885,8 @@ KNOWLEDGE
   wsp knowledge ls [scope] [--json]
                                     the documents you may read: scope, layer,
                                     date, version, path, and draft or superseded
+  wsp knowledge list [scope] [--json]
+                                    the same as ls
   wsp knowledge read <doc> [--at VERSION] [--scope S] [--json]
                                     one document whole, by path or id, at its
                                     head or a version; one you may not read is
