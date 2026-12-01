@@ -12,3 +12,10 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = 'test(/past_the_line|events_pages_are_capped_by_bytes/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# wsp-652: the agent seat's sandbox tests against a real hub wait on the daemon's
+# own 20 s tick (seat, re-seat, a mandate change and two passes after it, a hub
+# round trip): two to four minutes of mostly idle waiting. Not a hang.
+[[profile.default.overrides]]
+filter = 'binary(agent_order) | binary(agent_seat)'
+slow-timeout = { period = "60s", terminate-after = 6 }

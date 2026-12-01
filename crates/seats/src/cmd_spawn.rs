@@ -11111,7 +11111,7 @@ mod tests {
         let agent = place.agents.borrow()[0].clone();
         assert!(agent.contains("opus") && agent.contains("high"), "the person's tier: {agent}");
         let order = crate::personal_agent::order_for(&store, "jesper");
-        assert!(order.contains("agent:jesper") && order.contains("`wsp pending`") && order.contains("`wsp ask queue`"), "{order}");
+        assert!(order.contains("agent:jesper") && order.contains("`wsp pending`") && order.contains("`wsp ask queue <id>`"), "{order}");
         assert!(order.contains("You may never: spawn, claim, review, land or commit"), "{order}");
         let rec = std::fs::read_to_string(store.state_file(wsp_store::agent_seat::FILE)).unwrap();
         let grounds = crate::personal_agent::Grounds::read(&store, "jesper");
