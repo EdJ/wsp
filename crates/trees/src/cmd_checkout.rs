@@ -2025,13 +2025,93 @@ fn pick(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
     }
 }
 
+/// [`pick`] for a caller that is after the row's work (submit, the land, the
+/// checks, the verifier): a row worked in two repositories can have a tree in
+/// each, and the one that answers is the one whose branch holds work, else the
+/// one with uncommitted files. With neither, and with one tree or none, it is
+/// [`pick`]'s answer. `checkout` and `--rm` keep [`pick`]: they are about where
+/// the caller stands.
+fn pick_work(repos: Vec<PathBuf>, task: &str) -> Result<Where, String> {
+    let mut trees: Vec<Where> = Vec::new();
+    for repo in &repos {
+        let Ok(w) = pick(vec![repo.clone()], task) else { continue };
+        if w.dir.join(".git").exists() && !trees.iter().any(|t| same_dir(&t.dir, &w.dir)) {
+            trees.push(w);
+        }
+    }
+    if trees.len() > 1 {
+        let holds = |w: &Where| w.on().is_some_and(|on| !unlanded(&w.trunk, &w.branch, &on).is_empty());
+        if let Some(i) = trees.iter().position(holds).or_else(|| trees.iter().position(|w| dirty(&w.dir))) {
+            return Ok(trees.swap_remove(i));
+        }
+    }
+    pick(repos, task)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    util::real(&a.display().to_string()) == util::real(&b.display().to_string())
+}
+
+/// Why `task`'s work cannot be ready or landed as one commit, or `None` when it
+/// can. A ready line names one commit, which a verifier reads and lands, so work
+/// ahead of the trunk in a second repository, or on a branch no tree stands on,
+/// would be left behind with nothing saying so. A row with one repository to be
+/// worked in has no second one to hide work from the first, and is not asked.
+fn left_behind(repos: &[PathBuf], task: &str) -> Option<String> {
+    // The trunk, the branch, how many commits, and whether the row has a tree there.
+    let mut held: Vec<(PathBuf, String, usize, bool)> = Vec::new();
+    let mut asked: Vec<Where> = Vec::new();
+    for repo in repos {
+        let Ok(w) = pick(vec![repo.clone()], task) else { continue };
+        if !asked.iter().any(|a| same_dir(&a.trunk, &w.trunk)) {
+            asked.push(w);
+        }
+    }
+    if asked.len() < 2 {
+        return None;
+    }
+    for w in &asked {
+        let tree = w.dir.join(".git").exists();
+        let Some(branch) = (if tree { w.on() } else { Some(task.to_string()) }) else { continue };
+        let commits = unlanded(&w.trunk, &w.branch, &branch).len();
+        if commits > 0 {
+            held.push((w.trunk.clone(), branch, commits, tree));
+        }
+    }
+    match held.as_slice() {
+        [] | [(.., true)] => None,
+        [(trunk, branch, commits, false)] => {
+            let repo = util::contract(trunk);
+            let dir = util::contract(&checkout_dir(trunk, task));
+            Some(format!(
+                "branch {branch} in {repo} holds {} and {task} has no tree there, so there is nothing to be ready at or to land\n\
+                 wsp: `git -C {repo} worktree add {dir} {branch}`, then `wsp submit` again",
+                n_commits(*commits)
+            ))
+        }
+        many => {
+            let each: Vec<String> = many
+                .iter()
+                .map(|(trunk, branch, commits, _)| format!("{} on {branch} in {}", n_commits(*commits), util::contract(trunk)))
+                .collect();
+            Some(format!(
+                "{task} has work in more than one repository ({}), and a row is ready at one commit that a verifier reads and lands\n\
+                 wsp: keep one repository's work on {task}; file the rest as its own row (`wsp add \"…\" --from {task}`) \
+                 and rename its branch to that row's id (`git -C <repo> branch -m <branch> <new-id>`), then `wsp submit` again",
+                each.join("; ")
+            ))
+        }
+    }
+}
+
 /// The task's checkout when one stands, from the same candidates `discard` reads.
 pub fn tree_of(repos: Vec<PathBuf>, task: &str) -> Option<PathBuf> {
     let w = pick(repos, task).ok()?;
     w.dir.join(".git").exists().then_some(w.dir)
 }
 
-fn locate(store: &Store, args: &Args) -> Result<Where, String> {
+/// Where the verb's task is worked, `by` [`pick`] or [`pick_work`].
+fn locate(store: &Store, args: &Args, by: fn(Vec<PathBuf>, &str) -> Result<Where, String>) -> Result<Where, String> {
     let cwd = std::env::current_dir().map_err(|_| "cannot read the current directory".to_string())?;
     // The task first, because it is what says which repositories to consider.
     let task = task_of(store, args)?;
@@ -2042,7 +2122,7 @@ fn locate(store: &Store, args: &Args) -> Result<Where, String> {
             util::contract(&cwd)
         ));
     }
-    pick(repos, &task)
+    by(repos, &task)
 }
 
 /// What this module asks of the run engine above it, which installs the answers at
@@ -2101,7 +2181,7 @@ pub fn checkout(store: &Store, args: &Args) -> i32 {
     if args.has("sweep") {
         return swept(store, args);
     }
-    let w = match locate(store, args) {
+    let w = match locate(store, args, pick) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("wsp: {e}");
@@ -2561,7 +2641,7 @@ pub fn naming(store: &Store) -> impl Fn(&str) -> crate::cmd_checkout::Whose {
 /// the commit its newest ready line names), asked by the caller.
 pub fn outstanding(store: &Store, task: &str, by_a_run: bool, ready: Option<String>) -> Vec<String> {
     let Ok(cwd) = std::env::current_dir() else { return Vec::new() };
-    match pick(candidates(store, &cwd, task), task) {
+    match pick_work(candidates(store, &cwd, task), task) {
         Ok(w) => holding(&w, by_a_run, ready.as_deref()),
         // Nothing to say and nothing wrong: a task whose project has no root
         // and whose caller is standing outside a repository is most of what
@@ -2596,7 +2676,8 @@ fn holding(w: &Where, by_a_run: bool, ready: Option<&str>) -> Vec<String> {
 /// What `wsp review` records for a member of a run: the commit its clean tree is
 /// at and the branch, when that branch is ahead of the trunk. `Ok(None)` for no
 /// repository or nothing ahead (design-only rows, rows that landed themselves);
-/// `Err` for a tree holding uncommitted work, naming it.
+/// `Err` for a tree holding uncommitted work, naming it, and for work no one
+/// commit stands for ([`left_behind`]).
 pub fn ready_at(store: &Store, task: &str) -> Result<Option<(String, String)>, String> {
     let Ok(cwd) = std::env::current_dir() else { return Ok(None) };
     ready_from(store, task, &cwd)
@@ -2605,7 +2686,11 @@ pub fn ready_at(store: &Store, task: &str) -> Result<Option<(String, String)>, S
 /// [`ready_at`] for a caller that is not standing in the row's tree: the run,
 /// which finds the tree wsp made for the row as [`member_tree`] does.
 pub fn ready_from(store: &Store, task: &str, cwd: &Path) -> Result<Option<(String, String)>, String> {
-    let Ok(w) = pick(candidates(store, cwd, task), task) else { return Ok(None) };
+    let repos = candidates(store, cwd, task);
+    if let Some(why) = left_behind(&repos, task) {
+        return Err(why);
+    }
+    let Ok(w) = pick_work(repos, task) else { return Ok(None) };
     if !w.dir.join(".git").exists() {
         return Ok(None);
     }
@@ -2638,7 +2723,7 @@ pub enum Prepared {
 /// The tree wsp made for `task`, when it is there.
 pub fn member_tree(store: &Store, task: &str) -> Option<PathBuf> {
     let repos = candidates(store, Path::new("/"), task);
-    let w = pick(repos, task).ok()?;
+    let w = pick_work(repos, task).ok()?;
     w.dir.join(".git").exists().then_some(w.dir)
 }
 
@@ -2648,7 +2733,10 @@ pub fn member_tree(store: &Store, task: &str) -> Option<PathBuf> {
 /// aborted so the tree is as the member left it.
 pub fn rebase_ready(store: &Store, task: &str) -> Prepared {
     let repos = candidates(store, Path::new("/"), task);
-    let Ok(w) = pick(repos, task) else { return Prepared::Unchanged };
+    if let Some(why) = left_behind(&repos, task) {
+        return Prepared::Refused(format!("wsp: {why}"));
+    }
+    let Ok(w) = pick_work(repos, task) else { return Prepared::Unchanged };
     if !w.dir.join(".git").exists() {
         return Prepared::Unchanged;
     }
@@ -3255,7 +3343,7 @@ fn checkout_behind(w: &Where, landed: &Landed) -> Option<String> {
 
 pub fn land(store: &Store, args: &Args) -> i32 {
     let p = util::Paint::new();
-    let w = match locate(store, args) {
+    let w = match locate(store, args, pick_work) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("wsp: {e}");
@@ -3465,15 +3553,22 @@ pub const PUSHED_TO: &str = "pushed to";
 /// the branch is rebased onto it and only the checks the rebase can have
 /// affected are rerun ([`crate::check::affected`]), up to [`ROUNDS`] times.
 pub fn land_verdict(store: &Store, task: &str) -> Verdict {
-    let Ok(w) = pick(candidates(store, Path::new("/"), task), task) else { return Verdict::Nothing };
+    let repos = candidates(store, Path::new("/"), task);
+    let Ok(w) = pick_work(repos.clone(), task) else { return Verdict::Nothing };
+    // A branch with work and no tree is not nothing to land, and with work in
+    // two repositories neither is known to be what the verifier read.
+    let left = || left_behind(&repos, task).map(|why| Verdict::Blocked(format!("wsp: the hold could not land {task}: {why}")));
     if !w.dir.join(".git").exists() {
-        return Verdict::Nothing;
+        return left().unwrap_or(Verdict::Nothing);
     }
     if let Some(why) = (engine().refused)(store, &w.task) {
         return Verdict::Blocked(why);
     }
     if let Some(why) = by_merge_refusal(store, &w) {
         return Verdict::ByMerge(why);
+    }
+    if let Some(refused) = left() {
+        return refused;
     }
     let tree = util::contract(&w.dir);
     let moved = |w: &Where| git_ok(&w.dir, &["merge-base", "--is-ancestor", &w.branch, "HEAD"]).is_err();
@@ -4356,6 +4451,92 @@ mod tests {
             util::real(&checkout_dir(&seat, "lane-2").display().to_string()),
             "the caller's own tree lost to the project root's"
         );
+    }
+
+    fn commit(tree: &Path, file: &str) {
+        std::fs::write(tree.join(file), "work\n").unwrap();
+        run(tree, &["add", "."]);
+        run(tree, &["commit", "--quiet", "-m", file]);
+    }
+
+    /// A row of a project with two roots, with a tree in each.
+    fn two_roots(name: &str) -> (util::Isolated, Store, PathBuf, PathBuf) {
+        let (env, _) = scratch(name);
+        let one = lane(&env, "one", "p-001");
+        let two = env.path("two");
+        std::fs::create_dir_all(&two).unwrap();
+        repo(&two);
+        let store = Store::open();
+        let mut p = store.project("one").unwrap();
+        p.roots.push(two.display().to_string());
+        store.save_project(&p).unwrap();
+        for root in [&one, &two] {
+            ensure(root, &checkout_dir(root, "p-001"), "p-001", "master").unwrap();
+        }
+        (env, store, one, two)
+    }
+
+    /// `wsp-967`: the row's first-root tree is level with its trunk and the work
+    /// is on the second root's branch. Submit is ready at that commit, and the
+    /// hold lands it there.
+    #[test]
+    fn work_on_a_second_roots_branch_is_ready_at_its_commit_and_lands_there() {
+        let (_env, store, one, two) = two_roots("second-root");
+        let first = checkout_dir(&one, "p-001");
+        let second = checkout_dir(&two, "p-001");
+        commit(&second, "work.txt");
+        let head = git(&second, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let untouched = git(&one, &["rev-parse", "master"]);
+
+        // Standing in the first root's tree, which is where the seat was spawned.
+        let ready = ready_from(&store, "p-001", &first).unwrap();
+        assert_eq!(ready, Some((head.clone(), "p-001".to_string())));
+        assert!(member_tree(&store, "p-001").is_some_and(|t| same_dir(&t, &second)));
+
+        assert!(matches!(land_verdict(&store, "p-001"), Verdict::Landed { .. }));
+        assert_eq!(git(&two, &["rev-parse", "master"]).unwrap().trim(), head);
+        assert_eq!(git(&one, &["rev-parse", "master"]), untouched);
+    }
+
+    #[test]
+    fn uncommitted_work_in_a_second_roots_tree_is_the_trees_to_answer_for() {
+        let (_env, store, _one, two) = two_roots("second-dirty");
+        let second = checkout_dir(&two, "p-001");
+        std::fs::write(second.join("half.txt"), "half\n").unwrap();
+        assert!(member_tree(&store, "p-001").is_some_and(|t| same_dir(&t, &second)));
+    }
+
+    /// One ready line names one commit, so work in both roots is refused at
+    /// submit, at the rebase and at the hold, and neither trunk moves.
+    #[test]
+    fn work_in_two_roots_is_refused_and_neither_lands() {
+        let (_env, store, one, two) = two_roots("both-roots");
+        let first = checkout_dir(&one, "p-001");
+        commit(&first, "a.txt");
+        commit(&checkout_dir(&two, "p-001"), "b.txt");
+        let before = (git(&one, &["rev-parse", "master"]), git(&two, &["rev-parse", "master"]));
+
+        let said = ready_from(&store, "p-001", &first).unwrap_err();
+        assert!(said.contains("more than one repository"), "{said}");
+        assert!(matches!(rebase_ready(&store, "p-001"), Prepared::Refused(_)));
+        assert!(matches!(land_verdict(&store, "p-001"), Verdict::Blocked(_)));
+        assert_eq!((git(&one, &["rev-parse", "master"]), git(&two, &["rev-parse", "master"])), before);
+    }
+
+    #[test]
+    fn a_second_roots_branch_with_no_tree_is_refused_and_not_nothing_to_land() {
+        let (_env, store, one, two) = two_roots("no-tree");
+        let second = checkout_dir(&two, "p-001");
+        commit(&second, "work.txt");
+        run(&two, &["worktree", "remove", &second.display().to_string()]);
+
+        let said = ready_from(&store, "p-001", &checkout_dir(&one, "p-001")).unwrap_err();
+        assert!(said.contains("has no tree there") && said.contains("worktree add"), "{said}");
+        assert!(matches!(land_verdict(&store, "p-001"), Verdict::Blocked(_)));
+        // And with no tree in either root.
+        run(&one, &["worktree", "remove", &checkout_dir(&one, "p-001").display().to_string()]);
+        assert!(ready_from(&store, "p-001", &one).is_err());
+        assert!(matches!(land_verdict(&store, "p-001"), Verdict::Blocked(_)));
     }
 
     fn names(found: &[Stale]) -> Vec<&str> {
