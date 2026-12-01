@@ -201,11 +201,8 @@ struct Asked {
 
 /// End a seat's whole process group: what its agent started goes with it.
 fn end_group(pgid: u32, signal: &str) {
-    let _ = Command::new("kill")
-        .args([signal, "--", &format!("-{pgid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    use crate::host::Host as _;
+    crate::host::LOCAL.signal_group(pgid, signal.trim_start_matches('-'));
 }
 
 /// One fresh seat for one question, run to its end (or to `timeout`) and
