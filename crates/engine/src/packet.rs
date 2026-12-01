@@ -510,7 +510,7 @@ pub fn build_leg(task: &str, leg: &str, path: &str, root: &Path, last: bool, mv_
     let kind = if last { crate::exit::Kind::Member } else { crate::exit::Kind::Leg };
     let exit = crate::closing::exit_template(kind, task, &[]);
     let refused = crate::split::seat_rule(task, &crate::split::named_in(&p.text, Some(task)), mv_slot);
-    render(&format!("# Packet · {task} · leg {leg}\n"), &p, root, &format!("{task} leg {leg}"), refused.as_deref(), &exit)
+    render(&format!("# Packet · {task} · leg {leg}\n"), &p, "", root, &format!("{task} leg {leg}"), refused.as_deref(), &exit)
 }
 
 /// A leg spawn's decision: the size of its packet when it starts short, `None`
@@ -568,7 +568,7 @@ pub fn build(t: &Task, root: &Path, mv_slot: Option<&str>) -> Result<String, Str
     let exit = crate::closing::exit_template(crate::exit::Kind::Member, &t.id, &crate::cmd_submit::packet_items(t));
     let words = format!("{}\n{}", t.section("Overview").unwrap_or_default(), p.text);
     let refused = crate::split::seat_rule(&t.id, &crate::split::named_in(&words, Some(&t.id)), mv_slot);
-    render(&head, &p, root, &t.id, refused.as_deref(), &exit)
+    render(&head, &p, &t.section("Checks").unwrap_or_default(), root, &t.id, refused.as_deref(), &exit)
 }
 
 /// Bytes of the owed block: the newest reason is always in (cut to this if it
@@ -646,6 +646,28 @@ pub fn owed(t: &Task) -> Option<String> {
 pub const TEST_SCOPE: &str = "Tests: run only the one command above, or a narrower filter of it, for what you changed — never the full `cargo test`, except for a moved name (below). The full suite runs once per group, at the barrier and (where the project declares it) in the verifier's tier; in your seat the full `cargo nextest run --workspace` is refused until you give a reason (`WSP_FULL_SUITE=\"<why>\"`, for a moved name, a shared module, a fixture every test reads or a build-wide setting); the reason goes in the row's log and the verifier sees it, and a run is noted in `wsp wip`. Otherwise run your row's checks (`wsp check <row>`), name the full suite in your review summary and leave it to the barrier.
 A moved name: if your change moves or renames a variable, path or env name, run the whole suite before review (`WSP_FULL_SUITE=\"moves <name>\" cargo nextest run --workspace --no-fail-fast`), because tests that still set the old one are outside every narrow check. Say in your account how it went, and leave it out of your `checks:`, which are not for the full suite.";
 
+/// The moved-name rule (`wsp-871`) for a packet [`TEST_SCOPE`] is not on,
+/// worded for the suites its prose and the row's `## Checks` run (`wsp-1007`):
+/// a renamed path or env name breaks a React row's tests the same way.
+fn moved_name_rule(named: &str) -> String {
+    let mut suites = Vec::new();
+    if named.contains("cargo test") || named.contains("cargo nextest") {
+        suites.push("`WSP_FULL_SUITE=\"moves <name>\" cargo nextest run --workspace --no-fail-fast`");
+    }
+    if named.contains("npm run check") {
+        suites.push("`WSP_FULL_SUITE=\"moves <name>\" npm run check`, in the directory your checks run it in");
+    } else if named.contains("vitest") {
+        suites.push("`npx vitest run`, in the directory your checks run it in");
+    }
+    let how = match suites.is_empty() {
+        true => "the project's whole test command, unfiltered".to_string(),
+        false => suites.join("; and "),
+    };
+    format!(
+        "A moved name: if your change moves or renames a variable, path or env name, run the whole suite before review ({how}), because tests that still set the old one are outside every narrow check. Say in your account how it went, and leave it out of your `checks:`, which are not for the full suite."
+    )
+}
+
 /// The one rule every packet carries on waiting (`wsp-611`): three seats in
 /// eighteen hours held to the tool's 600 s limit by a loop whose `pgrep -f`
 /// found its own shell.
@@ -657,10 +679,11 @@ pub const WAIT_RULE: &str = "Waiting: never wait on `pgrep -f \"<string>\"` — 
 /// on the machine. The Bash hook refuses that form; this says what to do instead.
 pub const KILL_RULE: &str = "Killing: kill by pid, never by a broad pattern — `kill $(cat <pidfile>)` for what you started (`echo $! > <pidfile>`), or the pids `lsof -t -i :<port>` or `lsof -t +D <dir>` gives. `pkill`/`killall` read every word after the first pattern as another pattern on macOS, so `pkill -f \"x\" -P 0` matches nearly every process; the Bash hook refuses that, `killall node` (or claude, wsp, cargo) and a `pkill` pattern under 4 characters. What you leave running in your tree is stopped when you submit.";
 
-/// The print: a heading, the author's words, the verbs the row names that its
+/// The print: a heading, the author's words, how much to test (`checks` are the
+/// row's, for [`moved_name_rule`]), the verbs the row names that its
 /// seat is refused (`refused`, `wsp-312`), the seat's exit template
 /// (`wsp-617`), then each named file inline, refused over [`CAP`].
-fn render(head: &str, p: &Packet, root: &Path, who: &str, refused: Option<&str>, exit: &str) -> Result<String, String> {
+fn render(head: &str, p: &Packet, checks: &str, root: &Path, who: &str, refused: Option<&str>, exit: &str) -> Result<String, String> {
     let mut parts: Vec<(String, String)> = Vec::new();
     for f in &p.files {
         if !inside(f) {
@@ -674,8 +697,9 @@ fn render(head: &str, p: &Packet, root: &Path, who: &str, refused: Option<&str>,
     if !p.text.is_empty() {
         out.push_str(&format!("\n{}\n", p.text));
     }
-    if p.text.contains("cargo test") {
-        out.push_str(&format!("\n{TEST_SCOPE}\n"));
+    match p.text.contains("cargo test") {
+        true => out.push_str(&format!("\n{TEST_SCOPE}\n")),
+        false => out.push_str(&format!("\n{}\n", moved_name_rule(&format!("{}\n{checks}", p.text)))),
     }
     out.push_str(&format!("\n{WAIT_RULE}\n\n{KILL_RULE}\n"));
     if let Some(section) = refused {
@@ -944,6 +968,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `wsp-1007`: a row no `cargo test` is named on is told the moved-name
+    /// rule too, with its own suite's command.
+    #[test]
+    fn a_packet_naming_no_cargo_test_carries_the_moved_name_rule_for_its_own_suite() {
+        let dir = std::env::temp_dir().join(format!("wsp-packet-moved-name-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.tsx"), "export const a = 1;\n").unwrap();
+        let rule = "moves or renames a variable, path or env name, run the whole suite before review";
+        let react = "`WSP_FULL_SUITE=\"moves <name>\" npm run check`";
+        let in_packet = build(&row("file: src/a.tsx\nverify  cd web && npm run check:box -- pane"), &dir, None).unwrap();
+        let mut t = row("file: src/a.tsx\nSave prints ok.");
+        crate::model::set_section_in(&mut t.body, "Checks", "- react (5m): npm run check");
+        let in_checks = build(&t, &dir, None).unwrap();
+        for text in [&in_packet, &in_checks] {
+            assert_eq!(text.matches(rule).count(), 1, "{text}");
+            assert!(text.contains(react) && !text.contains("cargo nextest") && !text.contains(TEST_SCOPE), "{text}");
+        }
+        let unnamed = build(&row("file: src/a.tsx\nSave prints ok."), &dir, None).unwrap();
+        assert!(unnamed.contains(rule) && unnamed.contains("the project's whole test command"), "{unnamed}");
+        let cargo = build(&row("file: src/a.tsx\nverify  cargo test a::"), &dir, None).unwrap();
+        assert_eq!(cargo.matches(rule).count(), 1, "{cargo}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// spec-breakdown's orders named verbs their seats were refused, and each
     /// became an ask and an unfinished done-when (`wsp-312`). A planning row
     /// whose overview says `wsp add --parent` or `wsp leg add`, and a row naming
@@ -1057,7 +1105,8 @@ mod tests {
         let dir = std::env::temp_dir();
         let plain = build(&row("Add the flag."), &dir, None).unwrap();
         let exit = crate::closing::exit_template(crate::exit::Kind::Member, "t-1", &[]);
-        assert_eq!(plain, format!("# Packet · t-1 · Add a flag\n\nAdd the flag.\n\n{WAIT_RULE}\n\n{KILL_RULE}\n\n{exit}"));
+        let moved = moved_name_rule("");
+        assert_eq!(plain, format!("# Packet · t-1 · Add a flag\n\nAdd the flag.\n\n{moved}\n\n{WAIT_RULE}\n\n{KILL_RULE}\n\n{exit}"));
         let mut t = row("Add the flag.");
         t.body.push_str("\n## Log\n- 2026-11-08 sent back: the first gap\n");
         t.set_status(crate::model::Status::Review);

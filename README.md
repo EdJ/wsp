@@ -4751,7 +4751,8 @@ about nine minutes), so a row is checked in **three tiers**:
    calls it and records what it ran. One member runs it too: a row that moves or
    renames a variable, path or env name runs the whole suite in its seat before
    review (`WSP_FULL_SUITE="moves <name>"`), because tests that still set the old
-   one are outside every narrow check.
+   one are outside every narrow check. Every packet says so, with the command of
+   the suites its row names (cargo, `npm run check`, Vitest).
 
 **A step that ran no test is red.** Where a step's output shows cargo test,
 cargo nextest, Vitest or Playwright and that runner ran no test at all, the step
