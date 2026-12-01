@@ -1915,7 +1915,8 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 /// way `reopen` does and says it through the same one path.
 ///
 /// A reason that did not reach the pane earlier is typed ahead of this one, in
-/// the same sentence (`wsp-1040`).
+/// the same sentence (`wsp-1040`) — unless a copy of it is still held in the
+/// seat's spool, which types it first (`wsp-1063`).
 ///
 /// With no pane nothing is typed, so the reason is owed to the next seat's first
 /// order (`wsp-1041`) — unless a rework leg or piece carries it and nothing older
@@ -1928,8 +1929,11 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     let t = store.find_task(id);
     let through = t.as_ref().map(crate::repair::send_backs).unwrap_or_default();
-    let mut reasons = t.map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
-    let carried = !reasons.is_empty();
+    // What a seat's spool still holds is typed from there, ahead of this, and
+    // so is not carried again (`wsp-1063`).
+    let (mut reasons, held) =
+        t.as_ref().map(|t| crate::repair::undelivered_before_newest_unheld(store, t)).unwrap_or_default();
+    let carried = held || !reasons.is_empty();
     let starting = crate::repair::first_order_pending(store, id);
     if starting || store.panes_for_task(id).is_empty() {
         let reworked = store.find_task(id).is_some_and(|t| {
@@ -1940,12 +1944,15 @@ pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
         }
         return;
     }
+    let carried = !reasons.is_empty();
     reasons.push(reason.to_string());
     let line = format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons));
     match deliver_with(store, id, &line, false, Some(through)) {
         Told::Pending | Told::No | Told::NoPane => crate::repair::note_tell_pending(store, id),
         Told::Held => crate::repair::note_tell_held(store, id, through),
-        Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
+        // Not where a held copy was left out: it is owed until the spool types
+        // it, and the mark would say it had been.
+        Told::Yes if carried && !held => crate::repair::note_tell_delivered(store, id, None),
         Told::Yes | Told::Unsayable => {}
     }
 }

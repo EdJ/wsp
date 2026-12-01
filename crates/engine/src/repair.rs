@@ -2198,7 +2198,8 @@ pub fn note_tell_pending(store: &Store, id: &str) {
 /// What the send-backs still owed to the pane said, oldest first, when no
 /// delivery has been recorded since.
 pub fn undelivered_reason(t: &Task) -> Option<String> {
-    let (mut owed, newest, pending) = send_backs_owed(t);
+    let (owed, newest, pending) = send_backs_owed(t);
+    let mut owed: Vec<String> = owed.into_iter().map(|(_, r)| r).collect();
     if pending {
         owed.extend(newest);
     }
@@ -2208,13 +2209,34 @@ pub fn undelivered_reason(t: &Task) -> Option<String> {
 /// The reasons that did not reach the pane before the newest send-back was
 /// written (`wsp-1040`): what its delivery types ahead of it.
 pub(crate) fn undelivered_before_newest(t: &Task) -> Vec<String> {
-    send_backs_owed(t).0
+    send_backs_owed(t).0.into_iter().map(|(_, r)| r).collect()
+}
+
+/// [`undelivered_before_newest`] less what a copy still held in one of the
+/// row's seats' spools carries (`wsp-1063`): that copy is typed first, at the
+/// seat's next idle, so carrying it again ahead of the newest would type it
+/// twice — whole from the spool, then as its `## Log` line. Says too whether
+/// any held copy was left out.
+pub(crate) fn undelivered_before_newest_unheld(store: &Store, t: &Task) -> (Vec<String>, bool) {
+    let held = store
+        .panes_for_task(&t.id)
+        .iter()
+        .flat_map(|seat| held_send_backs(store, seat))
+        .filter(|h| h.row == t.id)
+        .map(|h| h.through)
+        .max();
+    let (owed, _, _) = send_backs_owed(t);
+    let before = owed.len();
+    let unheld: Vec<String> = owed.into_iter().filter(|(n, _)| held.is_none_or(|h| *n > h)).map(|(_, r)| r).collect();
+    let skipped = unheld.len() < before;
+    (unheld, skipped)
 }
 
 /// What is owed that a leg's order does not already say: all of
 /// [`undelivered_reason`], less the newest where `carried`.
 pub(crate) fn undelivered_beside(t: &Task, carried: bool) -> Option<String> {
-    let (mut owed, newest, pending) = send_backs_owed(t);
+    let (owed, newest, pending) = send_backs_owed(t);
+    let mut owed: Vec<String> = owed.into_iter().map(|(_, r)| r).collect();
     if pending && !carried {
         owed.extend(newest);
     }
@@ -2238,8 +2260,9 @@ pub(crate) fn in_order(reasons: &[String]) -> String {
 
 /// The row's `## Log` read for delivery: the superseded reasons still owed, the
 /// newest `sent back:` one, and whether that one is marked undelivered. A
-/// review ends the round, and nothing from before it is owed.
-fn send_backs_owed(t: &Task) -> (Vec<String>, Option<String>, bool) {
+/// review ends the round, and nothing from before it is owed. Each owed reason
+/// comes with its place among the send-backs, counted from 1.
+fn send_backs_owed(t: &Task) -> (Vec<(usize, String)>, Option<String>, bool) {
     // Each owed reason with its place among the send-backs, for [`TELL_THROUGH`].
     let (mut owed, mut newest, mut pending) = (Vec::new(), None, false);
     let mut nth = 0;
@@ -2261,7 +2284,7 @@ fn send_backs_owed(t: &Task) -> (Vec<String>, Option<String>, bool) {
             pending &= nth > through;
         }
     }
-    (owed.into_iter().map(|(_, r)| r).collect(), newest, pending)
+    (owed, newest, pending)
 }
 
 /// How many send-backs the row's `## Log` holds.
@@ -6246,6 +6269,60 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
         crate::cmd_task::deliver_reason(&store, "m-1", "answered by d2: the second (`wsp show m-1` has it whole)");
         TELL_HELD.with(|r| r.set(false));
         typed_from_the_spool();
+    }
+
+    /// `wsp-1063`: a second send-back written while the first is still held in
+    /// the seat's spool does not carry the first: the spool types that whole,
+    /// and the second as itself, so the first is not typed again as its
+    /// `## Log` line ahead of the second. Typed in order, nothing is owed and
+    /// the idle retry types nothing; a seat that ends with both leaves both
+    /// owed, and the next seat is typed both, once.
+    #[test]
+    fn a_second_send_back_held_behind_the_first_does_not_repeat_it() {
+        use crate::cycle::tests::TELL_HELD;
+        let (_env, store) = in_flight("twoheld");
+        let owed = || undelivered_reason(&store.find_task("m-1").unwrap());
+        let block = |verdict: &str| {
+            let mut t = store.find_task("m-1").unwrap();
+            crate::verification::send_back(&mut t, util::now_iso(), "the verifier blocked", Some("abc1234"), verdict, None);
+            store.save_task(&t).unwrap();
+            TELL_HELD.with(|r| r.set(true));
+            crate::verification::deliver_unless_reworked(&store, "m-1", verdict);
+            TELL_HELD.with(|r| r.set(false));
+        };
+        let first = "Checked at abc1234: the diff.\n\nWhat does not hold: the first thing.";
+        let second = "Checked at abc1234: the diff again.\n\nWhat does not hold: the second thing.";
+        block(first);
+        block(second);
+
+        let held = held_send_backs(&store, "cpd-1");
+        let said: Vec<&str> = held.iter().map(|h| h.said.as_str()).collect();
+        assert_eq!(said, [format!("wsp sent m-1 back: {first}"), format!("wsp sent m-1 back: {second}")], "{held:?}");
+        assert_eq!(held.iter().map(|h| h.through).collect::<Vec<_>>(), [1, 2]);
+
+        let _ = (member_told(), ended());
+        held_send_back_typed(&store, "cpd-1", &held[0].said);
+        let left = owed().unwrap_or_default();
+        assert!(left.contains("the second thing") && !left.contains("the first thing"), "{left}");
+        held_send_back_typed(&store, "cpd-1", &held[1].said);
+        assert_eq!(owed(), None);
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-1", Some(State::Idle))]));
+        assert!(member_told().is_empty() && ended().is_empty());
+
+        // Both held again, and the seat ends: both stay owed, and the next seat
+        // is typed each once, in order.
+        block(first);
+        block(second);
+        assert_eq!(forget_held_send_backs(&store, "cpd-1").len(), 2);
+        let left = owed().unwrap_or_default();
+        assert_eq!(left.matches("the verifier blocked").count(), 2, "{left}");
+        assert!(left.find("the first thing") < left.find("the second thing"), "{left}");
+        store.clear_binding("cpd-1");
+        store.set_binding("cpd-2", serde_json::json!({ "task_id": "m-1" }));
+        retry_undelivered_tells(&store, &Fake::new(&[("cpd-2", Some(State::Idle))]));
+        let told = member_told();
+        assert!(told.len() == 1 && told[0].1 == format!("wsp sent m-1 back: {left}"), "{told:?}");
+        assert_eq!(owed(), None);
     }
 
     /// `wsp-1056`: the idle retry that finds the send-back still in the seat's
