@@ -13,7 +13,9 @@
 //! Pane ids are handed out again, so every entry, whatever its role, reads the
 //! session of its id that ran from the entry's opening (see [`Sessions`]), not
 //! the newest one. An entry is *shared* only where its seat was still in a
-//! session already counted when it opened.
+//! session already counted when it opened. Member attempts are read in the
+//! order they were claimed, whatever group or row they are listed under, so the
+//! session is the first claim's (`wsp-1143`).
 //!
 //! **A session that took two rows is split by the windows the claims were open**
 //! (`wsp-956`): where nothing says when the session started, and an earlier row
@@ -68,8 +70,9 @@ pub struct Entry {
     pub by_governor: bool,
     /// Its seat's session was already counted at an earlier entry.
     pub shared: bool,
-    /// A later entry is shared with this one's session: the figures here hold
-    /// that entry's turns too (`wsp-1142`).
+    /// The figures here hold later work's turns too: a later entry is shared
+    /// with this one's session (`wsp-1142`), or the session ran on past a
+    /// later claim on the seat, of any row, listed or not (`wsp-1143`).
     pub held_later: bool,
     pub through: Option<usize>,
     /// When the entry opened (epoch); 0 where it is not recorded.
@@ -284,6 +287,12 @@ impl Sessions {
         }
     }
 
+    /// Whether a row, in the list or not, was claimed on `pane` after `from`
+    /// and before `to`.
+    fn claimed_within(&self, pane: &str, from: i64, to: i64) -> bool {
+        self.claimed.iter().any(|c| c.0 == pane && from < c.1 && c.1 < to)
+    }
+
     /// The reading of the entry that opened on `pane` at `opened` (epoch): its
     /// [`session`](Self::session). A row's attempt reads nothing where that may
     /// hold an earlier row's window too and names no transcript to say when it
@@ -356,6 +365,12 @@ impl Counted {
         let r = sessions.reading(&e.seat, opened)?;
         self.0.entry(e.seat.clone()).or_default().push((opened, ended_of(&r).unwrap_or(i64::MAX)));
         Some(r)
+    }
+
+    /// When the session read by the entry that opened on `seat` at `opened`
+    /// ended; `None` where that entry read none.
+    fn end_of(&self, seat: &str, opened: i64) -> Option<i64> {
+        self.0.get(seat)?.iter().find(|w| w.0 == opened).map(|w| w.1)
     }
 
     /// The opening of the entry whose counted session `seat` was in at `at`.
@@ -528,6 +543,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             out.push(e);
         }
     }
+    let mut attempts = Vec::new();
     for (gi, t) in &tasks {
         let mut claims = 0;
         for a in attempts_of(t).into_iter().filter(|a| !a.never_took()) {
@@ -543,21 +559,32 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             e.tier = Row(a.clone()).tier();
             e.dropped = a.outcome.as_str() == "dropped";
             e.opened = util::epoch_of(&a.at);
-            if a.pane.is_empty() {
-                e.fig = of_clause(&a.ran, &a.spend, a.turns, Some(a.seconds()));
-            } else {
-                let opened = e.opened;
-                let r = counted.read(&sessions, &mut e, opened);
-                if !e.shared {
-                    e.fig = fig_of(r, Some((&a.ran, &a.spend, a.turns)), Some(a.seconds()));
-                }
-            }
-            out.push(e);
+            attempts.push((e, a));
         }
     }
+    // Read in claim order, kept in listed order: a session belongs to the first
+    // claim in it, and a row listed ahead of that one must not read it first
+    // (`wsp-1143`).
+    let mut by_claim: Vec<usize> = (0..attempts.len()).collect();
+    by_claim.sort_by_key(|&i| attempts[i].0.opened);
+    for i in by_claim {
+        let (e, a) = &mut attempts[i];
+        if a.pane.is_empty() {
+            e.fig = of_clause(&a.ran, &a.spend, a.turns, Some(a.seconds()));
+        } else {
+            let opened = e.opened;
+            let r = counted.read(&sessions, e, opened);
+            if !e.shared {
+                e.fig = fig_of(r, Some((&a.ran, &a.spend, a.turns)), Some(a.seconds()));
+            }
+        }
+    }
+    out.extend(attempts.into_iter().map(|(e, _)| e));
     let held: Vec<(String, i64)> = out.iter().filter(|e| e.shared).filter_map(|e| Some((e.seat.clone(), counted.holding(&e.seat, e.opened)?))).collect();
     for e in out.iter_mut().filter(|e| !e.shared) {
-        e.held_later = held.iter().any(|(seat, from)| *seat == e.seat && *from == e.opened);
+        let attempt = matches!(e.role, "worker" | "rework" | "leg");
+        e.held_later = held.iter().any(|(seat, from)| *seat == e.seat && *from == e.opened)
+            || (attempt && counted.end_of(&e.seat, e.opened).is_some_and(|to| sessions.claimed_within(&e.seat, e.opened, to)));
     }
     for e in out.iter_mut().filter(|e| !e.fig.measured && !e.shared && !e.by_governor) {
         e.why = Some(sessions.unread_why(&e.seat, e.opened));

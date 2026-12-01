@@ -633,7 +633,7 @@ Seat  { "role": "worker"|"rework"|"leg"|"verifier"|"barrier"|"governor",
         "dropped": bool,               // the attempt was dropped
         "by_governor": bool,           // verifier pass by the governor's pane; counted there, not summed here
         "shared": bool,                // pane served an earlier attempt; counted at the first, not summed here
-        "held_later": bool,            // a later seat is `shared` with this one's session; these figures hold its turns too
+        "held_later": bool,            // these figures hold later turns too: a later seat is `shared` with this session, or a row was claimed on the pane inside it
         "through": int|null,           // governor only: the later group it sat through
         "measured": bool, "exact": bool,
         "input_tokens": int|null, "output_tokens": int|null,

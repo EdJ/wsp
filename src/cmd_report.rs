@@ -457,7 +457,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         "generated": util::now_iso(),
         "status": w.status().as_str(),
         "scope": {
-            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, or a later seat is shared with its session (held_later: the same row claimed again, or another row), and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
+            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, or its session also holds later turns (held_later: the same row claimed again, or another row, listed or not), and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
             "full_suite": "full_suite_runs: full-suite `cargo test` runs started in a member's or verifier's seat (the shim's note, wsp-389), by row and group. The barrier's own run is one per group and is not counted here; the aim is zero in seats.",
             "barrier_scope": "groups[].barrier_scope: the barrier's run scoped to what the group touched (wsp-431) — scoped or full and why, the targets it ran, shared paths that widened it, its seconds against the last full run's, and net_red: scoped barriers a red full run stood behind, which is what scoping let through",
             "governor_wall": "groups[].governor_wall: between a group's barrier pass and the next group's first and last member start (wsp-398) — the seconds to each, the cycle-log line saying why a member waited (held_by), and the governor's turns, model and tool seconds and idle in each window, with the turns that only looked (a watch, a listing) and the model seconds they held, which is what a governor that skips a turn when nothing needs judgement would give back. Totals are over the windows to the last start: governor_wall_windows is how many there were and governor_wall_windows_unread how many had no governor transcript read; the governor_* sums are over the windows read, and null (not measured, never 0) where none was. A window is null where no group follows or no pass is found; the governor figures are null where its transcript is not found; its transcript is the one the seat's burn.json names, for each pane `governor-set` seated, clipped to the stretch it held the slot; burn.json holds only a seat's latest session and goes when the seat stops, and then the session ids the ledger (spent.jsonl) banked at each stop are read, so the figures are a floor",
@@ -1290,7 +1290,7 @@ pub fn report(store: &Store, args: &Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Task, WorklistStatus};
+    use crate::model::{Group, Task, WorklistStatus};
 
     fn list(slug: &str, members: &[&str]) -> (util::Isolated, Store, Worklist) {
         // The writers, as `main` installs them: the engine's test build installed
@@ -1788,6 +1788,52 @@ mod tests {
         let (seats, turns, usd) = read();
         assert_eq!(seats, [(true, false), (false, true)], "A's seat keeps the reading, B is shared");
         assert_eq!((turns, usd), (Some(9), own));
+    }
+
+    /// `wsp-1143`: a governing seat claims A, then B. Nothing marks B shared
+    /// where B is outside the list, and B must not read the session ahead of A
+    /// where it is listed in an earlier group, or ahead of A in A's own.
+    #[test]
+    fn a_second_rows_turns_stay_out_of_the_first_rows_rework_wherever_it_is_listed() {
+        let (env, store, w) = list("rewwhere", &["r-1", "r-2"]);
+        for (id, hour, said) in [("r-1", 9, "blocked: stuck"), ("r-2", 10, "review: good")] {
+            let mut t = store.find_task(id).unwrap();
+            t.body = format!("## Log\n- 2026-10-18T{hour:02}:00:00Z claimed by pane cpd-1\n\
+- 2026-10-18T{hour:02}:10:00Z {said}\n\
+- 2026-10-18T{hour:02}:10:00Z released after 10m · ran sonnet-5-5/high · 9 turns · 1M cache {hour}k in {hour}k out\n");
+            store.save_task(&t).unwrap();
+        }
+        let line = json!({ "seat": "cpd-1", "ended": "2026-10-18T10:11:00Z", "session_id": "s-1", "turns": 40, "input": 10, "output": 100, "cache_read": 5, "cache_write": 2, "cost": 2_000_000 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        let seated = json!({ "kind": "governor-set", "ts": "2026-10-18T08:00:00Z", "data": { "project": "other", "workspace": "cpd-1" } });
+        let events = store.state_file("events.jsonl");
+        std::fs::write(&events, format!("{}{seated}\n", std::fs::read_to_string(&events).unwrap_or_default())).unwrap();
+
+        for (case, groups) in [
+            ("outside the list", vec![vec!["r-1"]]),
+            ("in an earlier group", vec![vec!["r-2"], vec!["r-1"]]),
+            ("listed first in the same group", vec![vec!["r-2", "r-1"]]),
+        ] {
+            let mut w = w.clone();
+            let groups: Vec<Group> = groups.iter().map(|g| Group { members: g.iter().map(|m| m.to_string()).collect(), ..Group::default() }).collect();
+            w.set_groups(&groups);
+            store.save_worklist(&w).unwrap();
+            let v = effort(&store, &w, None);
+            let attempts = v["rework"]["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 1, "{case}: {v}");
+            let a = &attempts[0];
+            assert_eq!((a["task"].as_str(), a["turns"].as_u64()), (Some("r-1"), Some(9)), "{case}: {v}");
+            let usd = a["usd_micros"].as_u64().unwrap();
+            assert!(usd < 2_000_000, "{case}: {usd}");
+            let seats: Vec<(String, bool, bool, bool)> = v["cost"]["groups"].as_array().unwrap().iter()
+                .flat_map(|g| g["members"].as_array().unwrap())
+                .map(|m| (m["task"].as_str().unwrap().to_string(), m["seats"][0]["measured"] == true, m["seats"][0]["shared"] == true, m["seats"][0]["held_later"] == true))
+                .collect();
+            let first = ("r-1".to_string(), true, false, true);
+            let second = ("r-2".to_string(), false, true, false);
+            let want = if groups.iter().any(|g| g.members.iter().any(|m| m == "r-2")) { vec![second, first] } else { vec![first] };
+            assert_eq!(seats, want, "{case}: {v}");
+        }
     }
 
     #[test]
