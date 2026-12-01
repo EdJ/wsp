@@ -30,6 +30,10 @@ const MACHINE: &str = r#"{"cores": 8, "load": [1.5, 1.25, 1.0], "mem_free": 60, 
 const TURN_MS: &str = "300";
 /// The bound on a wait for something that is not the thing under test.
 const WAIT: Duration = Duration::from_secs(90);
+/// The bound on a wait for two of the keep-alive's passes: it runs in the
+/// repair pass, which is due every 60 s (`wsp_engine::repair`'s `EVERY`), so
+/// two take up to 120 s.
+const TWO_PASSES: Duration = Duration::from_secs(150);
 
 /// The context-pack builder a spawn asks for: a stub that answers `meta` with
 /// no likely files and anything else with one line.
@@ -275,12 +279,16 @@ impl Spoke {
         std::fs::read_to_string(self.state().join("cycle.log")).unwrap_or_default()
     }
 
-    fn wait(&self, step: &str, what: &str, mut done: impl FnMut(&Spoke) -> bool) {
-        let end = Instant::now() + WAIT;
+    fn wait(&self, step: &str, what: &str, done: impl FnMut(&Spoke) -> bool) {
+        self.wait_within(step, what, WAIT, done)
+    }
+
+    fn wait_within(&self, step: &str, what: &str, within: Duration, mut done: impl FnMut(&Spoke) -> bool) {
+        let end = Instant::now() + within;
         while !done(self) {
             assert!(
                 Instant::now() < end,
-                "{step}: {}: {what}, not within {WAIT:?}\ncycle.log (tail):\n{}\ndaemon: {}",
+                "{step}: {}: {what}, not within {within:?}\ncycle.log (tail):\n{}\ndaemon: {}",
                 self.user,
                 tail(&self.cycle_log(), 30),
                 tail(&std::fs::read_to_string(self.dir.join("daemon.out")).unwrap_or_default(), 30),
@@ -449,9 +457,10 @@ fn a_mandate_change_is_one_order_and_a_refusal_is_an_answer_and_a_queued_ask() {
     assert!(ed.typed_holding(CHANGED).is_empty(), "no change yet, no re-order: {:?}", ed.typed());
     ed.ok(&["agent", "mandate", "set", "topic", "+availability"]);
     ed.wait("mandate change", "the new order typed into Ed's agent seat", |s| !s.typed_holding(CHANGED).is_empty());
-    // Two more keep-alive passes, each finding the grounds it was sent: no second.
+    // Two more keep-alive passes, each finding the grounds it was sent: no
+    // second. The keep-alive runs once a minute, so this is the slow wait.
     let from = ed.keep_alive_passes();
-    ed.wait("mandate change", "two more keep-alive passes", |s| s.keep_alive_passes() >= from + 2);
+    ed.wait_within("mandate change", "two more keep-alive passes", TWO_PASSES, |s| s.keep_alive_passes() >= from + 2);
     let orders = ed.typed_holding(CHANGED);
     assert_eq!(orders.len(), 1, "one change, one order: {orders:#?}");
     let order = &orders[0];
