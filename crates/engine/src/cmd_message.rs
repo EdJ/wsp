@@ -3285,7 +3285,15 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
         many => return Err(format!("`{}` names {} seats here", m.to, many.len())),
     };
     let text = hub_dressed(m);
-    let order = hand(&wsp_store_contract::SeatId(n.pane.clone()), &text, &hub_sender(m), &format!("hub:{}", m.id))?;
+    // A repeated key is the first apply's order, and an undelivered message's
+    // will type nothing (`wsp-1145`): handed again, it is keyed past that one.
+    // The key is read off the record, so a retry before it is rewritten meets
+    // the same order.
+    let key = match received(store, &m.id).filter(|r| r.get(UNDELIVERED).is_some()) {
+        Some(r) => format!("hub:{}:after:{}", m.id, record_str(&r, "order")),
+        None => format!("hub:{}", m.id),
+    };
+    let order = hand(&wsp_store_contract::SeatId(n.pane.clone()), &text, &hub_sender(m), &key)?;
     let who = hub_speaker(m);
     let mut record = serde_json::json!({
         "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user, "pane": n.pane,
@@ -6673,6 +6681,60 @@ mod hub_record_tests {
 
     fn hand_ok(_: &SeatId, _: &str, _: &Principal, _: &str) -> Result<String, String> {
         Ok("o-1".into())
+    }
+
+    /// `wsp-1145`: the hub redelivers a message whose ack it lost, after its
+    /// order was cancelled with the seat. It is handed as a fresh order, not
+    /// given the cancelled one back, and its sender has heard of one loss only.
+    #[test]
+    fn a_redelivery_after_its_order_was_cancelled_is_a_fresh_order_said_back_once() {
+        use crate::orders::tests::{db, ed, seat};
+        use wsp_store_contract::{Command, IdempotencyKey, OrderState, SeatState};
+        #[derive(Default)]
+        struct Hub(std::sync::Mutex<usize>);
+        impl SharedWork for Hub {
+            fn active(&self, _: &Store) -> bool {
+                true
+            }
+            fn send(&self, _: &Store, _: crate::addon::Outgoing) -> Result<(String, String), String> {
+                *self.0.lock().unwrap() += 1;
+                Ok(("h-back".into(), "jesper".into()))
+            }
+        }
+        let (_env, store) = crate::testkit::isolated_store("hub-redelivered");
+        let hub = std::sync::Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        tests_govern(&store, "primary", "cpd-e1");
+        let db = db(&store.state.join("orders-db"), wsp_server::Mode::Owned);
+        seat(&db, "cpd-e1", SeatState::Working);
+        let typed = std::cell::RefCell::new(String::new());
+        let hand = |to: &SeatId, text: &str, _: &Principal, key: &str| {
+            *typed.borrow_mut() = text.to_string();
+            crate::orders::send_keyed_in(&db, to, text, &ed(), false, key).map(|o| o.0).map_err(|e| e.to_string())
+        };
+        let order = || received(&store, "h-1").unwrap()["order"].as_str().unwrap().to_string();
+        let state = |o: &str| crate::orders::order_in(&db, &wsp_store_contract::OrderId(o.into())).unwrap().unwrap().state;
+        let lose = |o: &str| {
+            let cancel = Command::OrderCancel { order: wsp_store_contract::OrderId(o.into()) };
+            db.apply(cancel, IdempotencyKey(format!("test:cancel:{o}")), ed()).unwrap();
+            assert!(hub_undelivered(&store, "cpd-e1", None, &typed.borrow(), None));
+        };
+
+        assert_eq!(receive(&store, &asked(), &hand), Ok(true));
+        let first = order();
+        lose(&first);
+        assert_eq!(receive(&store, &asked(), &hand), Ok(true), "handed again");
+        let second = order();
+        assert_ne!(first, second);
+        assert_eq!((state(&first), state(&second)), (OrderState::Cancelled, OrderState::Queued));
+        assert!(received(&store, "h-1").unwrap().get(UNDELIVERED).is_none());
+        assert_eq!(receive(&store, &asked(), &hand), Ok(false), "told once");
+        assert_eq!(*hub.0.lock().unwrap(), 1, "said back once");
+
+        // That one lost too: a third order, not either of the dead ones.
+        lose(&second);
+        assert_eq!(receive(&store, &asked(), &hand), Ok(true));
+        assert_eq!(state(&order()), OrderState::Queued);
     }
 
     /// Jesper, at his shell, asks Ed's agent: message `id` at `leg`, as Ed's wsp keeps it.
