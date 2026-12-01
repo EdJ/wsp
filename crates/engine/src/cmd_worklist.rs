@@ -6204,6 +6204,17 @@ fn may_edit_held(store: &Store, here: &[String]) -> bool {
 /// [`hold`] with the caller's rows given, which makes "from a check seat"
 /// testable without one.
 pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
+    hold_named(store, args, here, None)
+}
+
+/// A hold wsp takes for `seat` from the verdict file it wrote: the event names
+/// the seat and not whoever's process ran it (`wsp-1140`).
+pub(crate) fn hold_for(store: &Store, args: &Args, seat: &str) -> i32 {
+    hold_named(store, args, None, Some(seat))
+}
+
+/// [`hold`], `by` naming who the hold is where that is not this process.
+fn hold_named(store: &Store, args: &Args, here: Option<&[String]>, by: Option<&str>) -> i32 {
     let (mut w, written, seat) = match list_and_words(store, args) {
         Ok(v) => v,
         Err(code) => return code,
@@ -6224,7 +6235,7 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
     // (`wsp-374`), when it opens with `hold` and was written in this run.
     if said.trim().is_empty() {
         if let Some((from_file, written)) = crate::closing::check_args(store, args, "hold", &w) {
-            let code = hold_by(store, &from_file, here);
+            let code = hold_named(store, &from_file, here, by);
             if code == 0 {
                 crate::closing::note_close(store, &w.id, "hold", written, None);
             }
@@ -6310,7 +6321,8 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
     if code != 0 {
         return code;
     }
-    store.log_event("worklist-held", json!({ "id": w.id, "why": said, "caption": caption }));
+    let by = by.map_or_else(|| crate::cmd_message::caller(store), str::to_string);
+    store.log_event("worklist-held", json!({ "id": w.id, "why": said, "caption": caption, "by": by }));
     // The check on the barrier the run stands at, if one is open, held it —
     // or was overruled by whoever did. Its seat is ended by the tick.
     if let Some(at) = pos.at {
@@ -9694,6 +9706,25 @@ mod tests {
         assert_eq!(c[0].state, crate::barrier::State::Holds);
         assert!(checks_ending().is_empty());
         assert_eq!(c[0].standing(), Some("cpd-9"), "still seated until the tick finds it idle");
+    }
+
+    /// `wsp-1140`: the hold's event names who took it, as a park's does: this
+    /// process, or the seat wsp holds for from its verdict file.
+    #[test]
+    fn a_hold_event_names_who_took_it() {
+        let by = |store: &Store| {
+            let log = std::fs::read_to_string(store.state_file("events.jsonl")).unwrap();
+            let last = log.lines().rfind(|l| l.contains("\"worklist-held\"")).expect("a hold event").to_string();
+            serde_json::from_str::<serde_json::Value>(&last).unwrap()["data"]["by"].as_str().map(str::to_string)
+        };
+        let store = at_barrier_one_seated("hold-by");
+        let me = crate::cmd_message::caller(&store);
+        assert_eq!(run(&store, &["hold", "run", "not", "yet"]), 0);
+        assert_eq!(by(&store).as_deref(), Some(me.as_str()));
+
+        let store = at_barrier_one_seated("hold-for");
+        assert_eq!(hold_for(&store, &Args::synth("worklist", &["hold", "run", "not", "yet"], &[]), "cpd-9"), 0);
+        assert_eq!(by(&store).as_deref(), Some("cpd-9"));
     }
 
     // ---- followup (`wsp-210`) ----

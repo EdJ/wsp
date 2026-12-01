@@ -89,10 +89,9 @@ pub(crate) struct Inputs {
     /// `worklist-resumed`), which no row's own log says.
     pub parks: Vec<Park>,
     /// The stretches the row's list stood held (`worklist-held` to the
-    /// `worklist-go` or `worklist-resumed` that took it back), `(start, end,
-    /// why)`: inside a barrier's check seat, a person's step and not the seat's
+    /// `worklist-go` or `worklist-resumed` that took it back): inside a barrier's check seat, a person's step and not the seat's
     /// work (`wsp-090`).
-    pub holds: Vec<(i64, i64, String)>,
+    pub(crate) holds: Vec<Hold>,
     /// The barriers of the row's list that were passed, `(group, when)`, off
     /// the `worklist-go` that recorded each. `go` writes it before the line
     /// telling the pass, and a report read in between has the pass (`wsp-852`).
@@ -247,26 +246,46 @@ pub(crate) fn window_open(groups: &[crate::model::Group], n: usize, passed: Opti
     passed.or(started.filter(|_| at_start))
 }
 
-/// The holds of `list` in an event log's lines, in order, `(start, end, why)`:
-/// from a `worklist-held` to the first `worklist-go` or `worklist-resumed`
-/// after it; one with neither after it runs to `now`. A hold taken again while
-/// held is the same hold.
-pub(crate) fn holds_of(events: &[(i64, String, Value)], list: &str, now: i64) -> Vec<(i64, i64, String)> {
+/// One hold of a list, from its hold event to the go or resume that took it
+/// back.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Hold {
+    pub start: i64,
+    pub end: i64,
+    /// Who took it, as the event names them (`wsp-1140`); empty where it names
+    /// no one, as one written before the event did.
+    pub by: String,
+    pub why: String,
+}
+
+impl Hold {
+    /// What a stretch it covers is booked under ([`hold_words`]).
+    pub(crate) fn words(&self) -> String {
+        hold_words(self.start, &self.by, &self.why)
+    }
+}
+
+/// The holds of `list` in an event log's lines, in order: from a
+/// `worklist-held` to the first `worklist-go` or `worklist-resumed` after it;
+/// one with neither after it runs to `now`. A hold taken again while held is
+/// the same hold.
+pub(crate) fn holds_of(events: &[(i64, String, Value)], list: &str, now: i64) -> Vec<Hold> {
     let mut at: Vec<&(i64, String, Value)> = events.iter().filter(|(_, k, d)| matches!(k.as_str(), "worklist-held" | "worklist-go" | "worklist-resumed") && d["id"].as_str() == Some(list)).collect();
     at.sort_by_key(|e| e.0);
-    let mut out: Vec<(i64, i64, String)> = Vec::new();
-    let mut open: Option<(i64, String)> = None;
+    let mut out: Vec<Hold> = Vec::new();
+    let mut open: Option<Hold> = None;
     for (t, kind, d) in at {
         if kind == "worklist-held" {
             if open.is_none() {
-                open = Some((*t, d["why"].as_str().unwrap_or_default().trim().to_string()));
+                let said = |k: &str| d[k].as_str().unwrap_or_default().trim().to_string();
+                open = Some(Hold { start: *t, end: *t, by: said("by"), why: said("why") });
             }
-        } else if let Some((s, why)) = open.take() {
-            out.push((s, *t, why));
+        } else if let Some(h) = open.take() {
+            out.push(Hold { end: *t, ..h });
         }
     }
-    if let Some((s, why)) = open {
-        out.push((s, now.max(s), why));
+    if let Some(h) = open {
+        out.push(Hold { end: now.max(h.start), ..h });
     }
     out
 }
@@ -451,11 +470,13 @@ fn row_parked_spans(i: &Inputs) -> Vec<(i64, i64)> {
     out
 }
 
-/// What a stretch a hold of the list covers is booked under: the hold, since
-/// when, and the reason it was given (`wsp-902`, `wsp-925`).
-pub(crate) fn hold_words(start: i64, said: &str) -> String {
+/// What a stretch a hold of the list covers is booked under: the hold, who took
+/// it, since when, and the reason it was given (`wsp-902`, `wsp-925`,
+/// `wsp-1140`).
+pub(crate) fn hold_words(start: i64, by: &str, said: &str) -> String {
     let said = if said.trim().is_empty() { "no reason given".to_string() } else { cut_at_word(said, 300) };
-    format!("{LIST_HELD} — since {}: {said}", clock(start))
+    let by = if by.is_empty() { String::new() } else { format!("by {by} ") };
+    format!("{LIST_HELD} — {by}since {}: {said}", clock(start))
 }
 
 /// A member's wait `from..to`, labelled `label`, cut where a hold of the list
@@ -464,14 +485,14 @@ pub(crate) fn hold_words(start: i64, said: &str) -> String {
 /// piece is named by [`wait_name`] for itself.
 fn member_wait(i: &Inputs, label: &str, from: i64, to: i64, who: &str) -> Vec<Phase> {
     let mut cuts = vec![from, to];
-    cuts.extend(i.holds.iter().flat_map(|h| [h.0, h.1]).filter(|t| *t > from && *t < to));
+    cuts.extend(i.holds.iter().flat_map(|h| [h.start, h.end]).filter(|t| *t > from && *t < to));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out: Vec<Phase> = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let phase = match i.holds.iter().find(|h| h.0 <= a && a < h.1) {
-            Some((s, _, said)) => Phase::gap(format!("{label}: list held from {}", clock(a)), a, b, hold_words(*s, said)),
+        let phase = match i.holds.iter().find(|h| h.start <= a && a < h.end) {
+            Some(h) => Phase::gap(format!("{label}: list held from {}", clock(a)), a, b, h.words()),
             None => Phase::gap(label.to_string(), a, b, wait_name(i, a, b, who)),
         };
         match out.last_mut().filter(|p| p.waiting_for == phase.waiting_for && p.label == phase.label) {
@@ -488,10 +509,10 @@ fn member_wait(i: &Inputs, label: &str, from: i64, to: i64, who: &str) -> Vec<Ph
 fn held_after_reset(i: &Inputs, name: &str, end: i64) -> Vec<Phase> {
     i.holds
         .iter()
-        .filter(|h| h.1 > end)
-        .map(|(s, e, said)| {
-            let a = (*s).max(end);
-            Phase::gap(format!("leg {name}: list held from {}", clock(a)), a, *e, hold_words(*s, said))
+        .filter(|h| h.end > end)
+        .map(|h| {
+            let a = h.start.max(end);
+            Phase::gap(format!("leg {name}: list held from {}", clock(a)), a, h.end, h.words())
         })
         .collect()
 }
@@ -502,15 +523,15 @@ fn held_after_reset(i: &Inputs, name: &str, end: i64) -> Vec<Phase> {
 fn between_leg_attempts(i: &Inputs, name: &str, from: i64, to: i64, why: &str) -> Vec<Phase> {
     let parked = row_parked_spans(i);
     let mut cuts = vec![from, to];
-    let edges = i.holds.iter().flat_map(|h| [h.0, h.1]).chain(i.parks.iter().flat_map(|p| [p.start, p.end])).chain(parked.iter().flat_map(|p| [p.0, p.1]));
+    let edges = i.holds.iter().flat_map(|h| [h.start, h.end]).chain(i.parks.iter().flat_map(|p| [p.start, p.end])).chain(parked.iter().flat_map(|p| [p.0, p.1]));
     cuts.extend(edges.filter(|t| *t > from && *t < to));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out: Vec<Phase> = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let (what, cause) = if let Some((s, _, said)) = i.holds.iter().find(|h| h.0 <= a && a < h.1) {
-            ("list held", hold_words(*s, said))
+        let (what, cause) = if let Some(h) = i.holds.iter().find(|h| h.start <= a && a < h.end) {
+            ("list held", h.words())
         } else if let Some(p) = i.parks.iter().find(|p| p.start <= a && a < p.end) {
             ("list parked", format!("{PARKED_LIST} — {}", p.words()))
         } else if let Some((s, _)) = parked.iter().find(|p| p.0 <= a && a < p.1) {
@@ -1584,8 +1605,8 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
     let hhmm = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
     let mut out = Vec::new();
     let mut cur = from;
-    for (a, b, why) in i.holds.iter().filter(|(a, b, _)| *b > from && *a < to) {
-        let (written, b) = ((*a).max(cur), (*b).min(to));
+    for h in i.holds.iter().filter(|h| h.end > from && h.start < to) {
+        let (written, b) = (h.start.max(cur), h.end.min(to));
         // The seat that wrote the hold stays the check seat until it stops.
         let a = seat_stop(i, list, at, written, b).map_or(written, |e| e.max(written));
         if b <= a {
@@ -1595,10 +1616,11 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
         if a > cur {
             out.push(Phase::work(label.clone(), cur, a).shared());
         }
-        let why = cut_at_word(why, 200);
+        let why = cut_at_word(&h.why, 200);
+        let by = if h.by.is_empty() { String::new() } else { format!(" by {}", h.by) };
         let until = if b < to { format!("started again at {}", hhmm(b)) } else { "still held at the pass".to_string() };
         let cause = format!(
-            "{}{HELD_FOR_STEP} — barrier {at} of {list} held at {}{stopped}, {until}{}",
+            "{}{HELD_FOR_STEP} — barrier {at} of {list} held{by} at {}{stopped}, {until}{}",
             crate::wallbuckets::BARRIER_HOLD,
             hhmm(written),
             if why.is_empty() { String::new() } else { format!(": {why}") }
@@ -3444,7 +3466,7 @@ mod tests {
             leg_panes: panes.iter().map(|(t, p)| (at(t), "move".to_string(), p.to_string())).collect(),
             leg_seats: vec![LegSeat { leg: "move".into(), pane: "cpd-984".into(), start: at("07:45:15"), end: Some(at("08:01:15")) }],
             leg_marks: marks,
-            holds: vec![(at("02:15:11"), at("05:39:03"), "/tmp inodes near full".into())],
+            holds: vec![Hold { start: at("02:15:11"), end: at("05:39:03"), why: "/tmp inodes near full".into(), ..Default::default() }],
             ..Default::default()
         };
         let ph = build(&i);
@@ -3491,7 +3513,7 @@ mod tests {
             cycle: vec![(start, format!("mp-coord group 18: starting leg two-machines of {id}"))],
             legs: vec![LegIn { name: "two-machines".into(), ..Default::default() }],
             window: Some(go),
-            holds: vec![(held, freed, "the runbook needs a person on both machines".into())],
+            holds: vec![Hold { start: held, end: freed, why: "the runbook needs a person on both machines".into(), ..Default::default() }],
             ..Default::default()
         };
         let ph = build(&i);
@@ -3502,7 +3524,7 @@ mod tests {
 
         // In the wall: the hold's seconds are waiting, named for the hold, and
         // in `held`, so the wall can be read without them.
-        let words = hold_words(held, "the runbook needs a person on both machines");
+        let words = hold_words(held, "", "the runbook needs a person on both machines");
         let m = crate::wallbuckets::MemberIn { id: id.clone(), spans: ph.iter().filter(|p| p.start >= go).map(crate::wallbuckets::Span::of).collect(), measured: true, ..Default::default() };
         let g = crate::wallbuckets::group_wall_for(&[m], Some(go), Some(start + 100), &[], &[(held, freed, words.clone())], false).unwrap();
         assert_eq!(g.held, [(words.clone(), freed - held)].into_iter().collect(), "{g:?}");
@@ -4503,7 +4525,7 @@ mod tests {
             (go, "worklist-go".to_string(), json!({"id": "list", "passed": null, "started": true})),
         ];
         i.holds = holds_of(&evs, "list", 99_999_999);
-        assert_eq!(i.holds, vec![(held, go, "the migration needs a person to run it on the box".to_string())]);
+        assert_eq!(i.holds, vec![Hold { start: held, end: go, why: "the migration needs a person to run it on the box".into(), ..Default::default() }]);
         let ph = build(&i);
         let hold = ph.iter().find(|p| p.label == "barrier 3 held → started again").unwrap_or_else(|| panic!("{ph:?}"));
         assert!(hold.gap && hold.shared && (hold.start, hold.end) == (held, go), "{hold:?}");
@@ -4574,7 +4596,7 @@ mod tests {
         i.cycle.push((1000, "list group 3: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
         i.cycle.push((1010, "spawn list --agent --check 3 --kind claude".into()));
         i.cycle.push((9000, "tell list: Barrier 3 of list passed".into()));
-        i.holds = vec![(2000, 8000, why.into())];
+        i.holds = vec![Hold { start: 2000, end: 8000, why: why.into(), ..Default::default() }];
         let ph = build(&i);
         let cause = ph.iter().find_map(|p| p.waiting_for.as_deref().filter(|w| w.contains(HELD_FOR_STEP))).unwrap_or_else(|| panic!("{ph:?}"));
         assert!(cause.ends_with("is not running it yet.…"), "{cause}");
@@ -4674,13 +4696,14 @@ mod tests {
     #[test]
     fn a_hold_with_no_go_after_it_runs_to_now_and_a_second_hold_while_held_is_the_same() {
         let evs = vec![
-            (10, "worklist-held".to_string(), json!({"id": "l", "why": "a"})),
+            (10, "worklist-held".to_string(), json!({"id": "l", "why": "a", "by": "person:ed"})),
             (20, "worklist-held".to_string(), json!({"id": "l", "why": "b"})),
             (30, "worklist-resumed".to_string(), json!({"id": "l"})),
             (40, "worklist-go".to_string(), json!({"id": "l"})),
             (50, "worklist-held".to_string(), json!({"id": "l", "why": "c"})),
         ];
-        assert_eq!(holds_of(&evs, "l", 90), vec![(10, 30, "a".to_string()), (50, 90, "c".to_string())]);
+        let hold = |start, end, by: &str, why: &str| Hold { start, end, by: by.into(), why: why.into() };
+        assert_eq!(holds_of(&evs, "l", 90), vec![hold(10, 30, "person:ed", "a"), hold(50, 90, "", "c")]);
     }
 
     #[test]

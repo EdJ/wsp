@@ -1251,7 +1251,7 @@ fn settle_check(store: &Store, w: &Worklist, at: usize, seat: &str, start: Optio
     let a = crate::base::args::Args::synth("worklist", &[word.as_str(), &w.id], &[("from", &from), ("caption", &v.caption)]);
     let code = match word.as_str() {
         "go" => crate::cmd_worklist::go(store, &a),
-        _ => crate::cmd_worklist::hold(store, &a),
+        _ => crate::cmd_worklist::hold_for(store, &a, seat),
     };
     if code == 0 {
         note_close(store, &w.id, &format!("barrier {at} {word}"), at_written, Some(&why.words()));
