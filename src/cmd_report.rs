@@ -212,7 +212,8 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             if let Some(o) = open.filter(|o| f.end > *o) {
                 f.start = f.start.max(o);
             }
-            let seat_filled = fill_from_seat(&mut f, cost["groups"].get(gi).and_then(|c| c["members"].as_array()).and_then(|ms| ms.iter().find(|x| x["task"] == m.as_str())).map(|x| &x["total"]));
+            let row_cost = cost["groups"].get(gi).and_then(|c| c["members"].as_array()).and_then(|ms| ms.iter().find(|x| x["task"] == m.as_str()));
+            let seat_filled = fill_from_seat(&mut f, row_cost.map(|x| &x["total"]));
             name_untimed(&mut f, seat_filled);
             sweep.push(crate::wallbuckets::MemberIn { id: m.clone(), spans: f.spans.clone(), active: f.active.clone(), blocked: f.blocked.clone(), blocked_on: f.blocked_on.clone(), measured: f.measured, markers: f.markers.clone(), shells: f.shells.clone() });
             if f.end > 0 && f.start > 0 && (gstart == 0 || f.start < gstart) {
@@ -260,8 +261,14 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
                 *tools.entry(k.clone()).or_insert(0) += v;
             }
             if let Ok(t) = crate::timeline::read_row(store, m) {
+                // The cost block has a seat for each attempt, in the log's
+                // order, bar a start that never took (`cmd_cost::entries`).
+                let mut attempt_seats = row_cost.and_then(|x| x["seats"].as_array()).into_iter().flatten().filter(|s| matches!(s["role"].as_str(), Some("worker" | "rework" | "leg")));
                 for a in crate::cmd_attempts::attempts_of(&t) {
                     use crate::cmd_attempts::Outcome;
+                    // An unmeasured or shared seat has no figures of its own:
+                    // the attempt keeps what its log line says.
+                    let seat = (!a.never_took()).then(|| attempt_seats.next()).flatten().filter(|s| s["measured"] == true);
                     let counts = match a.outcome {
                         Outcome::Blocked => {
                             blocked += 1;
@@ -278,12 +285,13 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
                         _ => false,
                     };
                     if counts {
-                        let u = crate::cmd_attempts::priced(&a.ran, &a.spend);
+                        let u = seat.and_then(|s| s["usd_micros"].as_u64()).or_else(|| crate::cmd_attempts::priced(&a.ran, &a.spend));
+                        let turns = seat.and_then(|s| s["turns"].as_u64()).unwrap_or(a.turns as u64);
                         rework_usd += u.unwrap_or(0);
                         rework_unpriced += usize::from(u.is_none());
                         rework_rows.push(json!({
                             "group": gi + 1, "task": m, "outcome": a.outcome.as_str(),
-                            "seconds": a.seconds(), "turns": a.turns, "usd_micros": u,
+                            "seconds": a.seconds(), "turns": turns, "usd_micros": u,
                         }));
                     }
                 }
@@ -440,7 +448,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         "generated": util::now_iso(),
         "status": w.status().as_str(),
         "scope": {
-            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
+            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
             "full_suite": "full_suite_runs: full-suite `cargo test` runs started in a member's or verifier's seat (the shim's note, wsp-389), by row and group. The barrier's own run is one per group and is not counted here; the aim is zero in seats.",
             "barrier_scope": "groups[].barrier_scope: the barrier's run scoped to what the group touched (wsp-431) — scoped or full and why, the targets it ran, shared paths that widened it, its seconds against the last full run's, and net_red: scoped barriers a red full run stood behind, which is what scoping let through",
             "governor_wall": "groups[].governor_wall: between a group's barrier pass and the next group's first and last member start (wsp-398) — the seconds to each, the cycle-log line saying why a member waited (held_by), and the governor's turns, model and tool seconds and idle in each window, with the turns that only looked (a watch, a listing) and the model seconds they held, which is what a governor that skips a turn when nothing needs judgement would give back. Totals are over the windows to the last start: governor_wall_windows is how many there were and governor_wall_windows_unread how many had no governor transcript read; the governor_* sums are over the windows read, and null (not measured, never 0) where none was. A window is null where no group follows or no pass is found; the governor figures are null where its transcript is not found; its transcript is the one the seat's burn.json names, for each pane `governor-set` seated, clipped to the stretch it held the slot; burn.json holds only a seat's latest session and goes when the seat stops, and then the session ids the ledger (spent.jsonl) banked at each stop are read, so the figures are a floor",
@@ -1639,6 +1647,41 @@ mod tests {
 
         let (r, _) = read(String::new());
         assert_eq!((&r["usd_micros"], &r["floor"]), (&json!(0), &json!(false)), "no rework costs nothing: {r}");
+    }
+
+    /// `wsp-1117`: the release lines carry no spend, and the ledger has what
+    /// each seat spent. Each rework attempt reads its own seat's turns and
+    /// price, past a leg start that never took and so has no seat.
+    #[test]
+    fn a_rework_attempt_reads_the_turns_and_price_its_seat_has_in_the_cost_block() {
+        let (env, store, w) = list("rewseat", &["r-1"]);
+        let at = |hm: &str| format!("2026-10-18T{hm}:00Z");
+        let claim = |pane: &str, from: &str, said: &str, to: &str| {
+            format!("- {} claimed by pane {pane} · spawned at sonnet/high\n- {} {said}\n- {} released after 10m\n", at(from), at(to), at(to))
+        };
+        let log = claim("cpd-1", "09:00", "review: first", "09:10") + &claim("cpd-2", "10:00", "blocked: stuck", "10:10");
+        let save = |log: &str| {
+            let mut t = store.find_task("r-1").unwrap();
+            t.body = format!("## Log\n{log}");
+            store.save_task(&t).unwrap();
+        };
+        save(&log);
+        let ledger: String = [("cpd-1", "09:11", 7, 3000), ("cpd-2", "10:11", 11, 5000)]
+            .iter()
+            .map(|(p, end, turns, cost)| format!("{}\n", json!({ "seat": p, "ended": at(end), "session_id": p, "turns": turns, "input": 10, "output": 100, "cache_read": 5, "cache_write": 2, "cost": cost })))
+            .collect();
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), ledger).unwrap();
+        let read = || effort(&store, &w, None)["rework"].clone();
+        let figures = |r: &Value| r["attempts"].as_array().unwrap().iter().map(|a| (a["outcome"].as_str().unwrap().to_string(), a["turns"].as_u64(), a["usd_micros"].as_u64())).collect::<Vec<_>>();
+        let row = |o: &str, turns: u64, usd: Option<u64>| (o.to_string(), Some(turns), usd);
+
+        let r = read();
+        assert_eq!(figures(&r), [row("reopened", 7, Some(3000)), row("blocked", 11, Some(5000))], "{r}");
+        assert_eq!((r["usd_micros"].as_u64(), &r["floor"], &r["why"]), (Some(8000), &json!(false), &Value::Null), "{r}");
+
+        save(&format!("- {} leg a started by pane cpd-3 · spawned at sonnet/high\n- {} wsp could not spawn leg a (try 1)\n{log}", at("08:00"), at("08:01")));
+        let r = read();
+        assert_eq!(figures(&r), [row("dropped", 0, None), row("reopened", 7, Some(3000)), row("blocked", 11, Some(5000))], "{r}");
     }
 
     #[test]
