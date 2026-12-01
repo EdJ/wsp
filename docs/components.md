@@ -90,6 +90,8 @@ modules (wsp-020), below the store because it uses none of it; the same file's
 rather than `crate::` paths. Every upward use the code
 has today is listed in `docs/components-upward.txt`; the test fails on one not listed and on a listed one the code
 no longer has, and that file may only lose lines. `cargo test --test layering -- --nocapture` prints the per-pair count.
+It counts product code only: not an item under `#[cfg(test)]` or the `test-support` feature, nor a file declared as such
+a module (wsp-841; the figures in this document dated before it were counted up to a file's first `#[cfg(test)] mod`).
 
 Measured by it on 6 Nov (`ad10223`), with nothing moved yet: **171 upward edges, 335 symbols** (the spike gives the same 171
 with this map; the 80 / 207 of try 3 assume `p1` and `p2` have moved their symbols), and **890 distinct

@@ -60,6 +60,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod rust_src;
+use rust_src::{matching, test_files, Src};
+
 const ALLOW: &str = "docs/host-seam-allowed.txt";
 /// The one crate allowed to do all of it: the in-process host.
 const HOST: &str = "crates/host/src/";
@@ -129,282 +132,6 @@ const HOST_MODS: &[&str] = &["wsp_host", "inproc", "host", "place_super", "place
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-// ---------------------------------------------------------------- the lexer
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum K {
-    Code,
-    Str,
-    Comment,
-}
-
-/// One kind per byte: code, inside a string or char literal (its quotes
-/// included), or inside a comment.
-fn lex(s: &str) -> Vec<K> {
-    let b = s.as_bytes();
-    let mut k = vec![K::Code; b.len()];
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                k[i] = K::Comment;
-                i += 1;
-            }
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let mut depth = 0;
-            while i < b.len() {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    k[i] = K::Comment;
-                    k[i + 1] = K::Comment;
-                    i += 2;
-                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    k[i] = K::Comment;
-                    k[i + 1] = K::Comment;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    k[i] = K::Comment;
-                    i += 1;
-                }
-            }
-        } else if c == b'r' && (i == 0 || !ident(b[i - 1])) && matches!(b.get(i + 1), Some(b'"') | Some(b'#')) {
-            // r"…" or r#"…"#
-            let mut j = i + 1;
-            while b.get(j) == Some(&b'#') {
-                j += 1;
-            }
-            if b.get(j) != Some(&b'"') {
-                i += 1;
-                continue;
-            }
-            let hashes = j - i - 1;
-            let mut end = j + 1;
-            loop {
-                if end >= b.len() {
-                    break;
-                }
-                if b[end] == b'"' && b[end + 1..].iter().take(hashes).filter(|&&h| h == b'#').count() == hashes {
-                    end += 1 + hashes;
-                    break;
-                }
-                end += 1;
-            }
-            for x in &mut k[i..end.min(b.len())] {
-                *x = K::Str;
-            }
-            i = end;
-        } else if c == b'"' {
-            let start = i;
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
-            for x in &mut k[start..i.min(b.len())] {
-                *x = K::Str;
-            }
-        } else if c == b'\'' {
-            // a char literal, or a lifetime / label
-            let start = i;
-            if b.get(i + 1) == Some(&b'\\') {
-                let mut j = i + 2;
-                while j < b.len() && b[j] != b'\'' {
-                    j += 1;
-                }
-                for x in &mut k[start..(j + 1).min(b.len())] {
-                    *x = K::Str;
-                }
-                i = j + 1;
-            } else {
-                let ch = s[i + 1..].chars().next().map(char::len_utf8).unwrap_or(1);
-                if b.get(i + 1 + ch) == Some(&b'\'') {
-                    for x in &mut k[start..i + 2 + ch] {
-                        *x = K::Str;
-                    }
-                    i += 2 + ch;
-                } else {
-                    i += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    k
-}
-
-/// One source file, read for the guard.
-struct Src {
-    text: String,
-    kind: Vec<K>,
-    /// Whether each byte is product code (not under a test `cfg`).
-    product: Vec<bool>,
-    /// `mod x;` declared under a test `cfg`.
-    test_mods: Vec<String>,
-}
-
-impl Src {
-    fn new(text: String) -> Src {
-        let kind = lex(&text);
-        let mut s = Src { product: vec![true; text.len()], kind, text, test_mods: Vec::new() };
-        s.mark_tests();
-        s
-    }
-
-    fn code(&self, i: usize) -> bool {
-        self.kind[i] == K::Code
-    }
-
-    /// Code with every literal and comment blanked to spaces, byte offsets
-    /// kept (a blanked character becomes as many spaces as it had bytes).
-    fn skeleton(&self) -> String {
-        let mut out = String::with_capacity(self.text.len());
-        for (i, c) in self.text.char_indices() {
-            if self.kind[i] == K::Code || c == '\n' {
-                out.push(c);
-            } else {
-                out.extend(std::iter::repeat_n(' ', c.len_utf8()));
-            }
-        }
-        out
-    }
-
-    /// Every string literal in product code: its byte range and its text,
-    /// quotes and prefixes dropped.
-    fn literals(&self) -> Vec<(usize, usize, &str)> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        let b = self.text.as_bytes();
-        while i < b.len() {
-            if self.kind[i] == K::Str && (i == 0 || self.kind[i - 1] != K::Str) {
-                let mut j = i;
-                while j < b.len() && self.kind[j] == K::Str {
-                    j += 1;
-                }
-                let raw = &self.text[i..j];
-                if let (Some(open), Some(close)) = (raw.find('"'), raw.rfind('"')) {
-                    if close > open && self.product[i] {
-                        out.push((i, j, &raw[open + 1..close]));
-                    }
-                }
-                i = j;
-            } else {
-                i += 1;
-            }
-        }
-        out
-    }
-
-    /// Mark each item under a test `cfg` as not product, and note the test
-    /// modules declared out of line.
-    fn mark_tests(&mut self) {
-        let sk = self.skeleton();
-        let b = sk.as_bytes();
-        // `#![cfg(test)]` at the top: the whole file.
-        if let Some(at) = sk.find("#![cfg(") {
-            if sk[..at].trim().is_empty() && test_cfg(&self.text, at + 2) {
-                self.product.iter_mut().for_each(|p| *p = false);
-                return;
-            }
-        }
-        let mut from = 0;
-        while let Some(i) = sk[from..].find("#[cfg") {
-            let at = from + i;
-            from = at + 1;
-            if !test_cfg(&self.text, at + 1) {
-                continue;
-            }
-            let Some(end) = item_end(b, at) else { continue };
-            let item = &sk[at..end];
-            if let Some(name) = out_of_line_mod(item) {
-                self.test_mods.push(name);
-            }
-            for p in &mut self.product[at..end] {
-                *p = false;
-            }
-            from = end;
-        }
-    }
-}
-
-/// Whether the attribute at `at` (pointing at its `[`) is a `cfg` that holds
-/// for tests only: it names `test` or the `test-support` feature, and is not
-/// a `not(...)`.
-fn test_cfg(text: &str, at: usize) -> bool {
-    let rest = &text[at..];
-    let Some(close) = matching(rest.as_bytes(), 0, b'[', b']') else { return false };
-    let attr = &rest[..close];
-    let pred = attr.trim_start_matches('[').trim_start();
-    if !pred.starts_with("cfg") || pred.starts_with("cfg_attr") {
-        return false;
-    }
-    if pred.contains("not(") {
-        return false;
-    }
-    let words = pred.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
-    let named = words.clone().any(|w| w == "test");
-    named || pred.contains("\"test-support\"")
-}
-
-/// The index of the bracket closing the one at `open`.
-fn matching(b: &[u8], open: usize, l: u8, r: u8) -> Option<usize> {
-    let mut depth = 0i32;
-    for (j, &c) in b.iter().enumerate().skip(open) {
-        if c == l {
-            depth += 1;
-        } else if c == r {
-            depth -= 1;
-            if depth == 0 {
-                return Some(j);
-            }
-        }
-    }
-    None
-}
-
-/// Where the item that an attribute at `at` (its `#`) belongs to ends: past
-/// its block, or past its `;`. Read on the skeleton, so braces in strings and
-/// comments are gone.
-fn item_end(b: &[u8], at: usize) -> Option<usize> {
-    let mut j = matching(b, at + 1, b'[', b']')? + 1;
-    let (mut paren, mut square) = (0i32, 0i32);
-    while j < b.len() {
-        match b[j] {
-            b'(' => paren += 1,
-            b')' => paren -= 1,
-            b'[' => square += 1,
-            b']' => square -= 1,
-            b';' if paren == 0 && square == 0 => return Some(j + 1),
-            b'{' if paren == 0 && square == 0 => {
-                let close = matching(b, j, b'{', b'}')?;
-                let mut k = close + 1;
-                while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
-                    k += 1;
-                }
-                return Some(if b.get(k) == Some(&b';') { k + 1 } else { close + 1 });
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    None
-}
-
-/// `mod name;` (any visibility) in an item: its name.
-fn out_of_line_mod(item: &str) -> Option<String> {
-    let after_attr = item[item.find(']')? + 1..].trim();
-    let t = after_attr.trim_start_matches("pub(crate) ").trim_start_matches("pub ");
-    let t = t.strip_prefix("mod ")?;
-    let name: String = t.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-    t[name.len()..].trim_start().starts_with(';').then_some(name)
 }
 
 // ---------------------------------------------------------------- the hits
@@ -666,16 +393,6 @@ fn roots(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The directory a file's child modules live in.
-fn child_dir(file: &Path) -> PathBuf {
-    let stem = file.file_stem().unwrap().to_string_lossy();
-    let parent = file.parent().unwrap();
-    if matches!(&*stem, "lib" | "main" | "mod") {
-        parent.to_path_buf()
-    } else {
-        parent.join(&*stem)
-    }
-}
 
 /// `path: kind` → hit, over every product file outside the host crate.
 fn scan(root: &Path) -> BTreeSet<(String, String)> {
@@ -686,18 +403,10 @@ fn scan(root: &Path) -> BTreeSet<(String, String)> {
         for f in &files {
             srcs.insert(f.clone(), Src::new(fs::read_to_string(f).unwrap()));
         }
-        // Files declared as test modules, and everything under them.
-        let mut test_files: BTreeSet<PathBuf> = BTreeSet::new();
-        for (f, s) in &srcs {
-            for m in &s.test_mods {
-                let dir = child_dir(f);
-                test_files.insert(dir.join(format!("{m}.rs")));
-                test_files.insert(dir.join(m));
-            }
-        }
+        let test_files = test_files(&srcs);
         for (f, s) in &srcs {
             let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-            if rel.starts_with(HOST) || test_files.iter().any(|t| f == t || f.starts_with(t)) {
+            if rel.starts_with(HOST) || test_files.iter().any(|t| f.starts_with(t)) {
                 continue;
             }
             for h in hits(s) {
@@ -825,18 +534,11 @@ fn scan_tree_work(root: &Path) -> BTreeSet<(String, String)> {
         for f in &files {
             srcs.insert(f.clone(), Src::new(fs::read_to_string(f).unwrap()));
         }
-        let mut test_files: BTreeSet<PathBuf> = BTreeSet::new();
-        for (f, s) in &srcs {
-            for m in &s.test_mods {
-                let dir = child_dir(f);
-                test_files.insert(dir.join(format!("{m}.rs")));
-                test_files.insert(dir.join(m));
-            }
-        }
+        let test_files = test_files(&srcs);
         for (f, s) in &srcs {
             let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
             let tree_work = TREE_WORK.iter().any(|t| rel.starts_with(t));
-            if !tree_work || TREE_WORK_KEPT.contains(&rel.as_str()) || test_files.iter().any(|t| f == t || f.starts_with(t)) {
+            if !tree_work || TREE_WORK_KEPT.contains(&rel.as_str()) || test_files.iter().any(|t| f.starts_with(t)) {
                 continue;
             }
             for h in tree_hits(s, rel == PLACES) {
