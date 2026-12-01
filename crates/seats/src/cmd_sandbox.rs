@@ -682,6 +682,11 @@ fn fake_command(sb: &Sandbox, stage: &Path) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     forget(&mut c);
+    // Its own process group (wsp-873). Left in the caller's, it is a member of a
+    // test run's group, and `stop_session` STOPs it before ending it: a stopped
+    // member of a group the kernel counts as orphaned gets the whole group a
+    // SIGHUP, which ended `cargo test` at tests/knowledge_brief.rs.
+    c.process_group(0);
     for (k, v) in sb.store_env() {
         c.env(k, v);
     }
@@ -1259,6 +1264,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    extern "C" {
+        fn getpgrp() -> i32;
+    }
+
+    /// wsp-873: the fake server is not left in its caller's process group. A stand-in
+    /// for the binary writes the group it was started in; it must not be ours.
+    #[test]
+    fn the_fake_is_started_in_a_group_of_its_own() {
+        let dir = scratch("fake-group");
+        let out = dir.join("pgid");
+        let bin = dir.join("standin");
+        std::fs::write(&bin, format!("#!/bin/sh\nps -o pgid= -p $$ > {}\n", out.display())).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let store = Store::at(dir.join("wsp"), dir.join("state"));
+        let sb = Sandbox::new(&store, "wsp-w1", bin);
+        let mut child = fake_command(&sb, &stage_file(&sb.dir)).spawn().unwrap();
+        let _ = child.wait();
+        let theirs: i32 = std::fs::read_to_string(&out).unwrap().trim().parse().unwrap();
+        // SAFETY: getpgrp(2) cannot fail.
+        let ours = unsafe { getpgrp() };
+        assert_ne!(theirs, ours, "the fake shares this process's group, so STOPping it can HUP the run");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sandbox_at(dir: &Path, name: &str) -> Sandbox {
