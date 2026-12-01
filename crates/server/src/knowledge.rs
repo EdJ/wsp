@@ -10,9 +10,9 @@
 //! [`Repos`] reads them: [`Repos::open`], [`Repos::list`], [`Repos::read`] (at
 //! head, at a commit, or at a document's version, for a citation),
 //! [`Repos::load`] (a layer whole, with its token estimate) and
-//! [`Repos::grep`]. These run `git` and are for a verb, never the timer;
-//! [`head_of`] reads a head from the refs with no child, for the daemon's
-//! watch (the root's `src/knowledge.rs`).
+//! [`Repos::grep`]. All but `open` run `git` and are for a verb, never the
+//! timer; [`head_of`] reads a head from the refs with no child, for the
+//! daemon's watch (the root's `src/knowledge.rs`).
 //!
 //! **The read verbs** ([`answer`], wsp-664): `knowledge.list`, `.read`,
 //! `.load` and `.grep` read only the scopes [`scopes_for`] gives the

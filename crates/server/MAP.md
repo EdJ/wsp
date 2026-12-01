@@ -16,7 +16,7 @@ record's reader (`src/knowledge.rs`): a document's front matter, layer and lint,
 
 ## Holds
 
-- `src/lib.rs`: `Server::start(store, Config { addrs, state_dir, port, instance, beat, views })`, `Views` (the
+- `src/lib.rs`: `Server::start(store, Config { addrs, state_dir, port, instance, beat, views, person, members })`, `Views` (the
   view verbs' documents, handed in by whatever starts the server: the daemon passes the CLI's own functions,
   wsp-307), `Server::{addrs,
   token, clients, log_path, stop}`, `StartError`. `Config::person` (whose private knowledge scope the store holds;
@@ -49,9 +49,9 @@ record's reader (`src/knowledge.rs`): a document's front matter, layer and lint,
   and a command with no key is `invalid`.
 - `src/knowledge.rs`: the repos of record's reader (wsp-663, moved here by wsp-1093) and the read verbs over it
   (wsp-664). A scope's repo is a git checkout, at the root the store records or `default_root`
-  (`$WSP_KNOWLEDGE/<dir_name>`, else `~/wsp-knowledge/<dir_name>`). `Repos::{new, root, open, list, read, find, load,
-  grep}` run `git`, as do `files_at` and `lint_at`; `head_of` reads a head from the refs with no child, for the
-  daemon's watch. `answer` and `answer_with` serve `knowledge.list`, `.read`, `.load` and `.grep`, only in the scopes
+  (`$WSP_KNOWLEDGE/<dir_name>`, else `~/wsp-knowledge/<dir_name>`). `Repos::{list, read, find, load, grep}` run `git`,
+  as do `files_at` and `lint_at`. `Repos::{new, root, open}` start no child, and neither does `head_of`, which reads a
+  head from the refs, for the daemon's watch. `answer` and `answer_with` serve `knowledge.list`, `.read`, `.load` and `.grep`, only in the scopes
   `scopes_for` gives the principal: a person's private one (when they are `Config::person`), their groups' and the
   org's; a person's agent the same, without the private one while `answering` another's message; a seat what
   `Config::person` reads; anyone else none. A scope that may not be read is `not_found`, never `forbidden`, and every
