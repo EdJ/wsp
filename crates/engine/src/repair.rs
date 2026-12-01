@@ -561,6 +561,12 @@ fn seat_scopes_owing(store: &Store, owed: Vec<(String, usize)>) -> Vec<(String, 
     for scope in crate::stand_down::expired_holds(store, util::epoch_secs()) {
         add(scope, "its hold has expired".to_string(), &mut out);
     }
+    // And at once, whatever the hold, for a member's open question (`wsp-1026`):
+    // a member blocked on its governor does not sit out a 24-hour hold. A tell
+    // or a flag to the post still waits for the pass or the expiry.
+    for scope in crate::stand_down::asked_while_away(store) {
+        add(scope, "a member's question waits on it".to_string(), &mut out);
+    }
     let governors = store.governors();
     // **`scopes_owed`, which is `wsp-178`'s question** — held is not owed:
     // `wsp-166` withholds a governor's non-decisions from its seat, and a scope
@@ -3417,6 +3423,47 @@ pub mod tests {
         assert_eq!(reseated(), vec!["run".to_string()]);
         let log = stamped();
         assert!(log.iter().any(|l| l.contains("its hold has expired — seating a successor")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("how it ended")), "{log:?}");
+    }
+
+    /// A member's question to a list whose seat was ended for a 24-hour hold
+    /// (`wsp-1026`) seats a successor on the next pass, the hold still
+    /// standing; tells in the spool and a flag on the member still wait.
+    #[test]
+    fn a_members_question_to_a_list_away_for_a_hold_seats_a_successor_and_an_fyi_waits() {
+        let (_env, store) = in_flight("seat-held-asked");
+        seated(&store, "run", "w1", "cpd-1", "", "");
+        crate::governors::vacate(&store, "run");
+        store.edit_governor("run", |r| {
+            r.as_object_mut().map(|o| o.insert(crate::stand_down::AWAY.into(), serde_json::json!(util::now_iso()))).is_some()
+        });
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Held);
+        w.held_until = Some(util::iso_at(util::epoch_secs() + 86_400));
+        store.save_worklist(&w).unwrap();
+        let gone = Fake::new(&[("cpd-1", Some(State::Gone))]);
+
+        // FYI: two tells in the post's spool, and a flag on the member.
+        crate::cycle::install_tests::OWED.with(|o| o.borrow_mut().insert("run".into(), 2));
+        let flag = crate::message::Message::new(crate::message::Party::pane("cpd-9", ""), crate::message::Kind::Note, "fyi")
+            .about(crate::message::About::Task("m-1".into()));
+        store.save_message(&flag).unwrap();
+        a_pass(&store, &gone);
+        assert!(reseated().is_empty(), "an FYI waits for the pass or the expiry");
+
+        let q = crate::message::Message::question(
+            crate::message::Party::pane("cpd-1", ""),
+            crate::message::Kind::Note,
+            "which of the two?",
+            crate::message::Waiting::new("cpd-1", "m-1"),
+        )
+        .about(crate::message::About::Task("m-1".into()));
+        store.save_message(&q).unwrap();
+        a_pass(&store, &gone);
+        crate::cycle::install_tests::OWED.with(|o| o.borrow_mut().clear());
+        assert_eq!(reseated(), vec!["run".to_string()], "the hold still stands, and the question is answered now");
+        let log = stamped();
+        assert!(log.iter().any(|l| l.contains("a member's question waits on it — seating a successor")), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("how it ended")), "{log:?}");
     }
 
