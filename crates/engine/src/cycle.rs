@@ -1171,7 +1171,7 @@ fn told_unlanded(store: &Store, w: &Worklist, t: &Task) {
     if s.owes_a_verifier() || !s.settlement.settled() {
         return;
     }
-    tell(store, w, &format!("In the {} run, {}", w.id, unlanded(&s.id, &s.settlement, &s.note())));
+    tell(store, w, &format!("In the {} run, {}", w.id, unlanded(store, &s.id, &s.settlement, &s.note())));
 }
 
 /// The sentence for a reviewed member that has not landed, in the log and
@@ -1180,11 +1180,15 @@ fn told_unlanded(store: &Store, w: &Worklist, t: &Task) {
 /// **The status it has, not `review` always** (`wsp-338`): compound-react-040
 /// was at `done`, and this said "at review" on the line above the repair's "at
 /// done" every minute — one row, two states.
-fn unlanded(id: &str, at: &Settlement, note: &str) -> String {
+///
+/// **What is owed follows how the row lands**: a by-merge row is landed by its
+/// PR's merge, and no verifier lands it (`wsp-1025`). Both callers are in a run
+/// wsp runs, so that half of the flow is given.
+fn unlanded(store: &Store, id: &str, at: &Settlement, note: &str) -> String {
     format!(
         "{id} is at {} with {note}, so it has no verifier yet. {}",
         at.word(),
-        crate::cmd_checkout::Flow::Verified.owes(id)
+        crate::cmd_checkout::Flow::landing(crate::lands::by_merge(store, id), true).owes(id)
     )
 }
 
@@ -1431,7 +1435,7 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
     // changed reason — fewer commits, a new status, a new wait — is said again.
     if all && !barrier_only {
         for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
-            let line = unlanded(&s.id, &s.settlement, &s.note());
+            let line = unlanded(store, &s.id, &s.settlement, &s.note());
             let kind = format!("{} {} is at ", crate::repair::LOGGED_WHY, s.id);
             if crate::repair::said_once_per_reason(store, &s.id, &kind, &format!("{} {line}", crate::repair::LOGGED_WHY)) {
                 log_line(store, &format!("{} group {at}: {line}", w.id));
@@ -11523,6 +11527,23 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("m-1 is at review with 1 commit not on master"), "{}", told[0]);
         assert!(told[0].contains("`wsp submit m-1`") && !told[0].contains("`wsp land m-1`"), "{}", told[0]);
+
+        // `wsp-1025`: by merge, the seat's line and the log's both name the PR's
+        // merge as what lands it, and neither a verifier.
+        p.lands = crate::lands::BY_MERGE.into();
+        store.save_project(&p).unwrap();
+        told_about_task(&store, "m-1", "review");
+        let told = drained(&TOLD);
+        step(&store, &w, &Blind);
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        let logged = log.lines().rfind(|l| l.contains("m-1 is at review")).unwrap();
+        for said in [told[0].as_str(), logged] {
+            assert!(said.contains("It lands when its PR is merged"), "{said}");
+            assert!(!said.contains("verifier lands it"), "{said}");
+        }
+        let _ = drained(&TOLD);
+        p.lands = String::new();
+        store.save_project(&p).unwrap();
 
         git(&["merge", "--ff-only", "--quiet", "m-1"]);
         told_about_task(&store, "m-1", "review");
