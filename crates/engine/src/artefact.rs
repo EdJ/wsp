@@ -468,10 +468,10 @@ fn say_put(what: &str, file: &str, owner: &str, p: &Put) {
     println!("{}", p.path.display());
 }
 
-pub fn artefact(_store: &crate::store::Store, args: &Args) -> i32 {
+pub fn artefact(store: &crate::store::Store, args: &Args) -> i32 {
     let root = root();
     let result = match args.rest.first().map(String::as_str) {
-        Some("put") => cmd_put(&root, args),
+        Some("put") => cmd_put(store, &root, args),
         Some("versions") | Some("ls") => cmd_versions(&root, args),
         Some("restore") => cmd_restore(&root, args),
         _ => Err(USAGE.to_string()),
@@ -485,13 +485,16 @@ pub fn artefact(_store: &crate::store::Store, args: &Args) -> i32 {
     }
 }
 
-fn cmd_put(root: &Path, args: &Args) -> Result<(), String> {
+fn cmd_put(store: &crate::store::Store, root: &Path, args: &Args) -> Result<(), String> {
     let (Some(owner), Some(file)) = (args.rest.get(1), args.rest.get(2)) else { return Err(USAGE.into()) };
     let note = note_of(args)?;
     let name = args.get("as");
     let p = put(root, owner, Path::new(file), name.as_deref(), &note, &Who::here())?;
     let shown = p.path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     say_put("put", &shown, owner, &p);
+    if !p.unchanged && !args.has("no-replan") {
+        crate::cmd_initiative::artefact_put(store, owner, &shown, p.n);
+    }
     Ok(())
 }
 
@@ -709,5 +712,34 @@ mod tests {
         assert_eq!(fs::read_to_string(&cur).unwrap(), "edited in place");
         assert!(!versions(&root, "wsp-376", "a.html").last().unwrap().edited);
         let _ = fs::remove_dir_all(&t);
+    }
+
+    /// `wsp-801`: an artefact put into an approved initiative's folder starts
+    /// a replan naming it; into a draft one, or with --no-replan, none.
+    #[test]
+    fn a_put_into_an_approved_initiatives_folder_starts_a_replan_naming_the_artefact() {
+        let t = temp("replan");
+        let root = t.join("artefacts");
+        let store = crate::testkit::store("artefact-replan");
+        let mut prod = crate::model::Project::new("compound");
+        prod.kind = "product".into();
+        store.save_project(&prod).unwrap();
+        let run = |rest: &[&str], flags: &[(&str, &str)]| crate::cmd_initiative::initiative(&store, &Args::synth("initiative", rest, flags));
+        assert_eq!(run(&["add", "Plan"], &[("product", "compound")]), 0);
+        let rows = || crate::cmd_initiative::find(&store, "init-1").unwrap().tasks.len();
+        let put = |text: &str, flags: &[(&str, &str)]| {
+            let f = src(&t, "spec.md", text);
+            cmd_put(&store, &root, &Args::synth("artefact", &["put", "init-1", f.to_str().unwrap()], flags)).unwrap();
+        };
+        put("one", &[]);
+        assert_eq!(rows(), 0, "a draft starts none");
+        assert_eq!(run(&["set", "init-1", "state=planned"], &[]), 0);
+        put("two", &[("no-replan", "true")]);
+        assert_eq!(rows(), 0, "--no-replan skips it");
+        put("three", &[]);
+        assert_eq!(rows(), 1);
+        let task = crate::cmd_initiative::find(&store, "init-1").unwrap().tasks[0].clone();
+        let body = store.find_task(&task).unwrap().body;
+        assert!(body.contains("spec.md") && body.contains("version 3"), "{body}");
     }
 }

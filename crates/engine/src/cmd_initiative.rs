@@ -97,6 +97,7 @@ impl Initiative {
             "questions": self.section("Questions"),
             "assumptions": self.section("Assumptions"),
             "sources": self.section("Sources"),
+            "replan": serde_json::Value::Null,
         })
     }
 }
@@ -574,7 +575,7 @@ fn list_or_dash(v: &[String]) -> String {
 }
 
 fn edit(store: &Store, args: &Args) -> i32 {
-    const USAGE: &str = "wsp initiative edit <id> --brief|--requirements|--questions|--assumptions|--sources [--from F|-]";
+    const USAGE: &str = "wsp initiative edit <id> --brief|--requirements|--questions|--assumptions|--sources [--from F|-] [--no-replan]";
     let mut i = match need(store, args, USAGE) {
         Ok(i) => i,
         Err(c) => return c,
@@ -599,8 +600,110 @@ fn edit(store: &Store, args: &Args) -> i32 {
             return 1;
         }
     };
+    let before = i.section(section).unwrap_or_default();
     crate::model::set_section_in_order(&mut i.body, section, &text, &SECTIONS);
-    finish(store, &i, &format!("{} edited", section.to_lowercase()), args)
+    let code = finish(store, &i, &format!("{} edited", section.to_lowercase()), args);
+    if code == 0 && matches!(section, "Requirements" | "Brief" | "Sources") && !args.has("no-replan") {
+        let after = i.section(section).unwrap_or_default();
+        if before.trim() != after.trim() {
+            let why = format!("the {} section changed:\n{}", section.to_lowercase(), section_diff(&before, &after));
+            replan_on_change(store, &i.id, &why);
+        }
+    }
+    code
+}
+
+/// The lines a section lost (`-`) and gained (`+`), in order.
+fn section_diff(before: &str, after: &str) -> String {
+    let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let mut out: Vec<String> = b.iter().filter(|l| !a.contains(l)).map(|l| format!("- {l}")).collect();
+    out.extend(a.iter().filter(|l| !b.contains(l)).map(|l| format!("+ {l}")));
+    out.join("\n")
+}
+
+/// Where a replan's state is kept, beside the initiative's own file.
+fn replan_path(store: &Store, id: &str) -> PathBuf {
+    dir(store).join(format!("{id}.replan.json"))
+}
+
+fn replan_read(store: &Store, id: &str) -> serde_json::Value {
+    std::fs::read_to_string(replan_path(store, id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+}
+
+fn replan_write(store: &Store, id: &str, v: &serde_json::Value) {
+    let p = replan_path(store, id);
+    if crate::store::write_atomic(&p, &v.to_string()).is_ok() {
+        store.wrote(p);
+    }
+}
+
+/// `{state, since, why}`: `idle`, `running` (a replan row is open), or
+/// `queued` (one runs and a change waits for the next).
+fn replan_json(store: &Store, id: &str) -> serde_json::Value {
+    let r = replan_read(store, id);
+    let queued = r["queue"].as_array().is_some_and(|q| !q.is_empty());
+    let state = match (r["state"].as_str().unwrap_or("idle"), queued) {
+        ("running", true) => "queued",
+        (s, _) => s,
+    };
+    json!({ "state": state, "since": r["since"], "why": r["why"] })
+}
+
+/// A running replan whose planner row is done ends; the changes queued
+/// meanwhile then start as one next replan.
+fn settle_replan(store: &Store, id: &str) {
+    let mut r = replan_read(store, id);
+    if r["state"] != "running" {
+        return;
+    }
+    let open = r["row"].as_str().and_then(|t| store.find_task(t)).is_some_and(|t| t.status().is_open());
+    if open {
+        return;
+    }
+    let queue: Vec<String> = r["queue"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    r["state"] = json!("idle");
+    r["queue"] = json!([]);
+    replan_write(store, id, &r);
+    if !queue.is_empty() {
+        start_replan(store, id, &queue.join("\n\n"));
+    }
+}
+
+fn start_replan(store: &Store, id: &str, why: &str) {
+    let code = plan_seat(store, &Args::synth("initiative", &["plan", id], &[("changes", why)]), id);
+    if code != 0 {
+        eprintln!("wsp: the replan of {id} did not start (exit {code}); `wsp initiative plan {id} --changes -` starts it");
+        return;
+    }
+    let row = find(store, id).and_then(|i| i.tasks.last().cloned());
+    replan_write(store, id, &json!({ "state": "running", "since": util::now_iso(), "why": why, "row": row, "queue": [] }));
+}
+
+/// A source of an approved initiative changed: start one replan naming it, or
+/// queue it behind the one that runs. Nothing in `draft` or `requirements`.
+pub fn replan_on_change(store: &Store, id: &str, why: &str) {
+    let Some(i) = find(store, id) else { return };
+    if !matches!(i.state.as_str(), "planned" | "building") {
+        return;
+    }
+    settle_replan(store, id);
+    let mut r = replan_read(store, id);
+    if r["state"] == "running" {
+        let mut q = r["queue"].as_array().cloned().unwrap_or_default();
+        q.push(json!(why));
+        r["queue"] = json!(q);
+        replan_write(store, id, &r);
+        println!("◇ {id}  a replan runs; this change is queued for the next");
+        return;
+    }
+    start_replan(store, id, why);
+}
+
+/// An artefact put into `<id>/` after approval: its name and version.
+pub fn artefact_put(store: &Store, owner: &str, file: &str, n: u64) {
+    if find(store, owner).is_some_and(|i| i.id == owner) {
+        replan_on_change(store, owner, &format!("the artefact {file} was put into {owner}/, now version {n}"));
+    }
 }
 
 fn set(store: &Store, args: &Args) -> i32 {
@@ -1968,7 +2071,9 @@ pub fn file_showcase_passes(store: &Store) -> Vec<String> {
 
 /// The initiative as JSON with each increment's align state beside it.
 fn json_with_aligns(store: &Store, i: &Initiative) -> serde_json::Value {
+    settle_replan(store, &i.id);
     let mut v = i.json();
+    v["replan"] = replan_json(store, &i.id);
     for (k, inc) in i.increments().iter().enumerate() {
         v["increments"][k]["align"] = align_json(store, i, inc);
     }
@@ -2317,7 +2422,7 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
         section: crate::verbs::Section::Projects,
         order: 26,
         text: r##"  wsp initiative add "title" --product P [-p proj]… | ls [--product P] | show <id>
-                                    | edit <id> --brief|--requirements|… [--from F|-]
+                                    | edit <id> --brief|--requirements|… [--from F|-] [--no-replan]
                                     | set <id> k=v… | link <id> --list L|--task T [--clear]
                                     | criterion add|edit|rm <id> …  | assume add|edit|accept|rm <id> …
                                     | increment add <id> ["caption"] [--criteria C1,C2] [--list L]…
@@ -2514,6 +2619,55 @@ mod tests {
     /// `wsp-731`: increments over 2 lists, 5 groups, 2 increments — the verbs'
     /// refusals, the `after` they keep, and the plan graph's JSON shape.
     /// Two increments of one list each, `n1` and `n2`, and an initiative
+    /// `wsp-801`: an edit of a source after approval starts one replan naming
+    /// the change; a second while it runs is queued; draft starts none;
+    /// `--no-replan` skips it; `show --json` carries `replan`.
+    #[test]
+    fn an_edit_of_a_source_after_approval_starts_one_replan_and_a_second_is_queued() {
+        let store = two_increments("replan-edit", false);
+        let f = std::env::temp_dir().join(format!("wsp-801-{}.md", std::process::id()));
+        let edit = |text: &str, flags: &[(&str, &str)]| {
+            std::fs::write(&f, text).unwrap();
+            let mut fl = vec![("requirements", "true"), ("from", f.to_str().unwrap())];
+            fl.extend_from_slice(flags);
+            run(&store, &["edit", "init-1"], &fl)
+        };
+        let rows = || find(&store, "init-1").unwrap().tasks.len();
+        let replan = || {
+            let mut a = Args::synth("initiative", &["show", "init-1"], &[]);
+            a.flags.insert("json".into(), vec!["true".into()]);
+            replan_json(&store, "init-1")
+        };
+        assert_eq!(run(&store, &["set", "init-1", "state=draft"], &[]), 0);
+        assert_eq!(edit("- the board splits\n", &[]), 0);
+        assert_eq!((rows(), replan()["state"].clone()), (0, json!("idle")), "draft starts nothing");
+        assert_eq!(run(&store, &["set", "init-1", "state=planned"], &[]), 0);
+        assert_eq!(edit("- the board splits\n- and has a footer\n", &["no-replan"].map(|k| (k, "true"))), 0);
+        assert_eq!(rows(), 0, "--no-replan skips it");
+        assert_eq!(edit("- the board splits in three\n- and has a footer\n", &[]), 0);
+        assert_eq!(rows(), 1, "one replan");
+        let r = replan();
+        assert_eq!(r["state"], json!("running"));
+        assert!(r["since"].is_string());
+        let why = r["why"].as_str().unwrap();
+        assert!(why.contains("requirements") && why.contains("+ - the board splits in three") && why.contains("- - the board splits"), "{why}");
+        assert!(find(&store, "init-1").unwrap().tasks.iter().all(|t| store.find_task(t).unwrap().body.contains("the board splits in three")));
+        assert_eq!(edit("- the board splits in four\n", &[]), 0);
+        assert_eq!(rows(), 1, "a change while one runs starts none");
+        assert_eq!(replan()["state"], json!("queued"));
+        // The first replan ends: the queued change starts the next.
+        let row = find(&store, "init-1").unwrap().tasks[0].clone();
+        let mut t = store.find_task(&row).unwrap();
+        t.status_raw = "done".into();
+        store.save_task(&t).unwrap();
+        settle_replan(&store, "init-1");
+        assert_eq!(rows(), 2);
+        assert!(replan()["why"].as_str().unwrap().contains("four"));
+        assert_eq!(replan()["state"], json!("running"));
+        assert_eq!(json_with_aligns(&store, &find(&store, "init-1").unwrap())["replan"]["state"], json!("running"));
+        let _ = std::fs::remove_file(&f);
+    }
+
     /// `init-1` with a criterion that has a check; `n1`'s list `done` as asked.
     fn two_increments(tag: &str, n1_done: bool) -> Store {
         use crate::model::{Group, Task, Worklist};
