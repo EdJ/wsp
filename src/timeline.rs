@@ -940,6 +940,8 @@ fn check_wait_cause(checks: &[(i64, i64, &Value)], secs: i64) -> String {
 struct Pass {
     /// The review that spawned it, else its spawn line.
     from: i64,
+    /// Its own spawn line, which no other pass has.
+    spawn: i64,
     /// Its verdict, or its `ended` line when it recorded none. `None` is
     /// still reading.
     to: Option<i64>,
@@ -966,86 +968,82 @@ impl Pass {
     }
 }
 
-/// Every verifier's run for the row, in time order.
+/// Every verifier's run for the row, in time order: one per spawn line.
 ///
-/// A judged one starts at the latest review since the verdict before that
-/// spawned one: a review typed again while the verifier read spawns none
-/// (`compound-react-122`: cr-fixes' group 1 booked its 291 s as nobody
-/// working). With no such review it starts at its spawn line (`wsp-970`:
-/// wsp-559's verifier, started by the run, read inside a wait). A verdict no
-/// spawned verifier gave has none. One that ended with no verdict runs from its
-/// own review to its `ended` line (`compound-react-123`). A last spawn nothing
-/// has judged or ended is still reading. A review starts one pass: a verifier
-/// started again with none typed since the one before's starts at its own spawn
-/// line (`wsp-548`).
+/// A run ends at the first verdict or `ended` line after its own spawn and no
+/// later than the next one, which may be stamped the same second
+/// (`compound-react-046`). With neither it was gone when the next was started
+/// (`wsp-991`), and the last of them is still reading. A verdict no spawned
+/// verifier gave has none.
+///
+/// It starts at the latest review that asked for it: one typed after the verdict
+/// before, or after the start of a run that recorded none, since the review that
+/// supersedes a run is typed before that run ends. A review typed again while
+/// the verifier read spawns none (`compound-react-122`: cr-fixes' group 1
+/// booked its 291 s as nobody working). With no such review it starts at its
+/// spawn line: the run starts a verifier unasked when it finds the work already
+/// on the trunk (`wsp-559`), or in place of one that came to nothing
+/// (`wsp-548`).
 fn verifier_passes(i: &Inputs, reviews: &[i64]) -> Vec<Pass> {
     let id = i.id.as_str();
     let verify = format!("spawn {id} --agent --verify");
-    let spawns: Vec<i64> = i.cycle.iter().filter(|(_, l)| l.starts_with(&verify)).map(|(t, _)| *t).collect();
-    let mut verdicts: Vec<(i64, Outcome)> = i
-        .kind("task-verified", id)
-        .into_iter()
+    let mut spawns: Vec<i64> = i.cycle.iter().filter(|(_, l)| l.starts_with(&verify)).map(|(t, _)| *t).collect();
+    spawns.sort_unstable();
+    spawns.dedup();
+    let verdicts = i.kind("task-verified", id);
+    let mut ends: Vec<(i64, Outcome)> = verdicts
+        .iter()
         .map(|(t, d)| {
             let outcome = match d["verdict"].as_str() {
                 Some("blocks") => Outcome::Blocks,
                 Some("holds") | None => Outcome::Holds,
                 Some(_) => Outcome::Other,
             };
-            (t, outcome)
+            (*t, outcome)
         })
         .collect();
-    verdicts.sort_by_key(|(t, _)| *t);
-    verdicts.dedup_by_key(|(t, _)| *t);
-    // The review that spawned the run seen by `by`, typed after `before`. The
-    // spawn line may be stamped a second before the review that asked for it.
-    let spawning = |before: i64, by: i64| {
-        reviews.iter().copied().filter(|r| *r <= by && *r > before).filter(|r| spawns.iter().any(|s| *s >= r - 1 && *s <= by)).max()
-    };
-    let judged_before = |t: i64| verdicts.iter().map(|(v, _)| *v).filter(|v| *v <= t).max().unwrap_or(0);
-    // The latest start of an unjudged run ended by `by`: no review up to it is
-    // left to start another. Its start, not its end: a review that supersedes a
-    // run is typed before that run ends.
-    let started = |unjudged: &[Pass], by: i64| unjudged.iter().filter(|p| p.end() <= by).map(|p| p.from).max().unwrap_or(0);
 
     // `on a later try` says when the seat was got rid of, not when it stopped.
     let named = format!(", which verified {id} (");
-    let mut out: Vec<Pass> = Vec::new();
     // The line is sometimes written twice, a second apart and either side of
     // the next spawn (`compound-react-071`): the first one is the end.
     let mut said: Vec<(i64, &str)> = Vec::new();
     for (e, l) in i.cycle.iter().filter(|(_, l)| l.starts_with("ended ") && l.contains(&named) && l.ends_with(')')) {
         let again = said.iter().any(|(t, x)| x == l && e - t <= 60);
         said.push((*e, l));
-        if again {
-            continue;
+        // A seat that recorded a verdict ended there. Its line comes later,
+        // often after the next spawn (`compound-react-046`). A seat id is
+        // handed out again, so only a verdict of the hour before is its own.
+        let seat = l.strip_prefix("ended ").and_then(|r| r.split(',').next());
+        let judged = verdicts.iter().any(|(v, d)| d["pane"].as_str() == seat && *v <= *e && e - v <= 3600);
+        if !(again || judged || l.ends_with("(holds)") || l.ends_with("(blocks)")) {
+            ends.push((*e, Outcome::Unjudged));
         }
-        let Some(s) = spawns.iter().copied().filter(|s| s < e).max() else { continue };
-        if verdicts.iter().any(|(v, _)| *v >= s && v <= e) || l.ends_with("(holds)") || l.ends_with("(blocks)") {
-            continue;
-        }
-        let review = spawning(judged_before(s).max(started(&out, *e)), s + 1);
-        out.push(Pass { from: review.unwrap_or(s), to: Some(*e), reviewed: review.is_some(), outcome: Outcome::Unjudged });
     }
-    // A spawn after `before` and after every unjudged run that ended by `by`.
-    let first_spawn = |unjudged: &[Pass], before: i64, by: i64| {
-        let ended = unjudged.iter().map(Pass::end).filter(|e| *e <= by).max().unwrap_or(0);
-        spawns.iter().copied().find(|s| *s > before && *s >= ended && *s <= by)
-    };
-    let mut before = 0;
-    let mut judged = Vec::new();
-    for &(v, outcome) in &verdicts {
-        let review = spawning(before.max(started(&out, v)), v);
-        if let Some(from) = review.or_else(|| first_spawn(&out, before, v)) {
-            judged.push(Pass { from, to: Some(v), reviewed: review.is_some(), outcome });
-        }
-        before = v;
+    // A verdict comes before an `ended` line of the same second.
+    ends.sort_by_key(|(t, o)| (*t, *o == Outcome::Unjudged));
+
+    let mut out: Vec<Pass> = Vec::new();
+    // A review up to here asked for an earlier run, or for none.
+    let mut after = 0;
+    for (n, &spawn) in spawns.iter().enumerate() {
+        let next = spawns.get(n + 1).copied();
+        let end = ends.iter().copied().find(|(t, _)| *t > spawn && next.is_none_or(|x| *t <= x));
+        let (to, outcome) = match (end, next) {
+            (Some((t, outcome)), _) => (Some(t), outcome),
+            (None, Some(x)) => (Some(x), Outcome::Unjudged),
+            (None, None) => (None, Outcome::Reading),
+        };
+        // The spawn line may be stamped a second before the review that asked
+        // for it.
+        let review = reviews.iter().copied().filter(|r| *r > after && *r <= spawn + 1).max();
+        let from = review.unwrap_or(spawn);
+        after = match (outcome, to) {
+            (Outcome::Unjudged, _) | (_, None) => from,
+            (_, Some(verdict)) => verdict,
+        };
+        out.push(Pass { from, spawn, to, reviewed: review.is_some(), outcome });
     }
-    let review = spawning(before.max(started(&out, i64::MAX)), i64::MAX);
-    if let Some(from) = review.or_else(|| first_spawn(&out, before, i64::MAX)) {
-        judged.push(Pass { from, to: None, reviewed: review.is_some(), outcome: Outcome::Reading });
-    }
-    out.extend(judged);
-    out.sort_by_key(|p| p.from);
     out
 }
 
@@ -1085,10 +1083,7 @@ fn cut_waits(passes: &[Pass], phases: Vec<Phase>) -> Vec<Phase> {
 fn verifier_phases(i: &Inputs, pass: &Pass, out: &mut Vec<Phase>) {
     let id = i.id.as_str();
     let (r, verdict) = (pass.from, pass.to);
-    // The line may be stamped a second before the review that asked for it.
-    let line = i.first_line(r.saturating_sub(1), |l| l.starts_with(&format!("spawn {id} --agent --verify")));
-    let Some(s) = line.filter(|s| verdict.is_none_or(|v| *s <= v)) else { return };
-    let s = s.max(r);
+    let s = pass.spawn.max(r);
     // `wsp review` runs the row's own check before it spawns the verifier;
     // the last `task-checked` between the two ends it. With no review there is
     // neither: the run's own spawn line is where the pass starts.
@@ -2953,7 +2948,7 @@ pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64
     // Only a phase that ends at the seat's own first line is that figure, and
     // only the last verifier's: an earlier one's is not read in its place.
     let reviews: Vec<i64> = i.kind("task-review", &i.id).into_iter().map(|(t, _)| t).collect();
-    let last = verifier_passes(i, &reviews).last().map_or(0, |p| p.from);
+    let last = verifier_passes(i, &reviews).last().map_or(0, |p| p.spawn.max(p.from));
     let verifier = phases.iter().find(|p| p.label == VERIFIER_START && p.start >= last).map(|p| p.seconds());
     let held = holds_after_verdict(i, phases).into_iter().map(|(_, s)| s).max();
     (member, verifier, i.verifiers.iter().map(|v| v.test_secs).sum(), held)
@@ -3899,6 +3894,55 @@ mod tests {
             let reads = ph.iter().find(|p| p.label.starts_with("verifier reads")).unwrap();
             assert!(reads.label.ends_with("(sent back on a block)"), "{reads:?}");
         }
+    }
+
+    /// `compound-react-046`: `could not verify` and the next spawn are stamped
+    /// the same second. The spawn starts the next run, and the late `ended`
+    /// line of the seat that recorded the verdict ends nothing.
+    #[test]
+    fn a_verifier_spawned_in_the_second_of_the_last_verdict_has_its_own_run() {
+        let spawn = |t: i64| (t, "spawn r-1 --agent --verify --kind claude".to_string());
+        let up = |t: i64| (t, "list group 1: started r-1 · verifying".to_string());
+        let gone = |t: i64, seat: &str| (t, format!("ended {seat}, which verified r-1 (could not verify)"));
+        let verdict = |t: i64, seat: &str, said: &str| ev(t, "task-verified", json!({"id": "r-1", "pane": seat, "verdict": said}));
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.legs.clear();
+        i.events.extend([
+            ev(400, "task-review", json!({"id": "r-1"})),
+            verdict(500, "cpd-2", "could not verify"),
+            verdict(620, "cpd-3", "could not verify"),
+            verdict(700, "cpd-4", "holds"),
+        ]);
+        i.cycle.retain(|(t, _)| *t < 300);
+        i.cycle.extend([spawn(410), up(411), spawn(500), up(501), gone(524, "cpd-2"), spawn(620), up(621), gone(644, "cpd-3")]);
+        let ph = build(&i);
+        no_wait_over_a_verifier(&ph);
+        let reads: Vec<(i64, i64)> = ph.iter().filter(|p| p.label.starts_with("verifier reads")).map(|p| (p.start, p.end)).collect();
+        assert_eq!(reads, vec![(411, 500), (501, 620), (621, 700)], "{ph:#?}");
+        assert!(!ph.iter().any(|p| p.label.starts_with("verifier") && p.start == p.end), "{ph:#?}");
+        i.verifiers = vec![VerifierSeat { learned: 500, first: 504, test_secs: 0 }];
+        assert_eq!(fixed_of(&i, &build(&i)).1, None);
+        i.verifiers.push(VerifierSeat { learned: 620, first: 623, test_secs: 0 });
+        assert_eq!(fixed_of(&i, &build(&i)).1, Some(3));
+    }
+
+    /// `wsp-991`: the verifier goes away with no `ended` line and the run
+    /// starts another. The first ends where the second is spawned.
+    #[test]
+    fn a_verifier_gone_with_no_ended_line_is_not_one_run_with_its_successor() {
+        let spawn = |t: i64| (t, "spawn r-1 --agent --verify --kind claude".to_string());
+        let up = |t: i64| (t, "list group 1: started r-1 · verifying".to_string());
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.legs.clear();
+        i.events.extend([ev(400, "task-review", json!({"id": "r-1"})), ev(620, "task-verified", json!({"id": "r-1", "verdict": "blocks"}))]);
+        i.cycle.retain(|(t, _)| *t < 300);
+        i.cycle.extend([spawn(410), up(411), spawn(520), up(521)]);
+        let ph = build(&i);
+        no_wait_over_a_verifier(&ph);
+        let reads: Vec<(i64, i64)> = ph.iter().filter(|p| p.label.starts_with("verifier reads")).map(|p| (p.start, p.end)).collect();
+        assert_eq!(reads, vec![(411, 520), (521, 620)], "{ph:#?}");
     }
 
     /// `compound-react-123`: reviewed again while the verifier read, which
