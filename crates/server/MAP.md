@@ -16,19 +16,18 @@ record's reader (`src/knowledge.rs`): a document's front matter, layer and lint,
 
 ## Holds
 
-- `src/lib.rs`: `Server::start(store, Config { addrs, state_dir, port, instance, beat, views, person, members })`, `Views` (the
-  view verbs' documents, handed in by whatever starts the server: the daemon passes the CLI's own functions,
-  wsp-307), `Server::{addrs,
-  token, clients, log_path, stop}`, `StartError`. `Config::person` (whose private knowledge scope the store holds;
-  `None` reads it to nobody) and `Config::members`, a `Membership` that keeps shared workspaces' members outside the
-  store (wsp-1095). Also `allowed` (the peer and bind rule: `127.0.0.0/8`, `::1`,
-  `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, copied from the manager), `ensure_token` (`api.token`: 32 random bytes as
-  hex, 0600, narrowed back and logged when widened), `DEFAULT_PORT` (7488, one past the manager's), `LOG_FILE`
-  (`api.log`). The listener writes `api.json` whole (a temporary file, then a rename), loopback first. Before it
-  binds a fixed port, it dials the port with its own token and refuses to start if anything answers, naming it ("a
-  wsp server with this token (instance …, head …)", "a wsp server with another token", "something that is not a
-  wsp server"). Accepting is non-blocking with a 25 ms poll, so `stop` needs no self-connect. A peer outside
-  `allowed` is closed before it is read.
+- `src/lib.rs`: `Server::start(store, Config { addrs, state_dir, port, instance, beat, views, person, members })`,
+  `Views` (the view verbs' documents, handed in by whatever starts the server: the daemon passes the CLI's own
+  functions, wsp-307), `Server::{addrs, token, clients, log_path, stop}`, `StartError`. `Config::person` (whose
+  private knowledge scope the store holds; `None` reads it to nobody) and `Config::members`, a `Membership` that keeps
+  shared workspaces' members outside the store (wsp-1095). Also `allowed` (the peer and bind rule: `127.0.0.0/8`,
+  `::1`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, copied from the manager), `ensure_token` (`api.token`: 32 random
+  bytes as hex, 0600, narrowed back and logged when widened), `DEFAULT_PORT` (7488, one past the manager's),
+  `LOG_FILE` (`api.log`). The listener writes `api.json` whole (a temporary file, then a rename), loopback first.
+  Before it binds a fixed port, it dials the port with its own token and refuses to start if anything answers, naming
+  it ("a wsp server with this token (instance …, head …)", "a wsp server with another token", "something that is not a
+  wsp server"). Accepting is non-blocking with a 25 ms poll, so `stop` needs no self-connect. A peer outside `allowed`
+  is closed before it is read.
 - `src/conn.rs`: one connection. `hello` comes first: a wrong token is `refused unauthorised`, another protocol
   is `refused protocol`, and any other first frame is `refused malformed`. Each of these closes the connection. A
   good hello gets `welcome { server, protocol, head, by }`, `by` the connection's principal. After that, each request gets one reply by id. A read verb
@@ -51,11 +50,12 @@ record's reader (`src/knowledge.rs`): a document's front matter, layer and lint,
   (wsp-664). A scope's repo is a git checkout, at the root the store records or `default_root`
   (`$WSP_KNOWLEDGE/<dir_name>`, else `~/wsp-knowledge/<dir_name>`). `Repos::{list, read, find, load, grep}` run `git`,
   as do `files_at` and `lint_at`. `Repos::{new, root, open}` start no child, and neither does `head_of`, which reads a
-  head from the refs, for the daemon's watch. `answer` and `answer_with` serve `knowledge.list`, `.read`, `.load` and `.grep`, only in the scopes
-  `scopes_for` gives the principal: a person's private one (when they are `Config::person`), their groups' and the
-  org's; a person's agent the same, without the private one while `answering` another's message; a seat what
-  `Config::person` reads; anyone else none. A scope that may not be read is `not_found`, never `forbidden`, and every
-  item carries its `KnowledgeMeta`. `conn.rs` calls it on the store's `snapshot` as it is when asked.
+  head from the refs, for the daemon's watch. `answer` and `answer_with` serve `knowledge.list`, `.read`, `.load` and
+  `.grep`, only in the scopes `scopes_for` gives the principal: a person's private one (when they are
+  `Config::person`), their groups' and the org's; a person's agent the same, without the private one while `answering`
+  another's message; a seat what `Config::person` reads; anyone else none. A scope that may not be read is
+  `not_found`, never `forbidden`, and every item carries its `KnowledgeMeta`. `conn.rs` calls it on the store's
+  `snapshot` as it is when asked.
 - `src/domain.rs`: `Composed`, the one `Domain` over the mirror and the machines of `wsp-machines`, plus `Mode` and
   `OWNED`. `Mode` says who decides orders. Under `Mode::Mirrored` (the default, step 1's behaviour) the mirror puts
   orders, and the `order.*` verbs are refused `illegal`, state `mirrored`. Under `Mode::Owned` the orders machine
