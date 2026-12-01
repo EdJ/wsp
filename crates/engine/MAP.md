@@ -19,7 +19,7 @@ before dispatch, and a call that `speaks_as` the agent seat is checked against t
 `wsp_machines::mandate::{may_do, may_read}` through its verb table (`LINES`; a verb with no line is refused), each
 refusal recorded as `mandate.refused` in `agent_mandate.json`; `cmd_task`'s list filter reads its lens (`listable`).
 A refusal's second line (`refusal`, `refused_answer`, wsp-652) says what the agent's order says to do: queue the
-question for its person and tell the asker why. `fake_agent` (wsp-652, only under `test-support`, so not among the 86,
+question for its person and tell the asker why. `fake_agent` (wsp-652, built only for tests and `test-support`,
 reached as `testkit::fake_agent`) is the test kit's scripted agent, which acts on those lines.
 
 ## Does not hold
