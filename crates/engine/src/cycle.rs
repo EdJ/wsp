@@ -1469,6 +1469,16 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
                         _ => true,
                     }
             }) => {}
+            // Held on the person (`wsp-921`): a check would only wait for the
+            // answer, so none is opened until it comes. Said every pass, as the
+            // waits below are.
+            None if !crate::message::holding_group(store, &w.id, at).is_empty() => {
+                let owed = held_on_the_person(store, &w, at);
+                if all {
+                    let ids: Vec<&str> = owed.iter().map(|m| m.id.as_str()).collect();
+                    log_line(store, &format!("{} group {at}: barrier waits on the person: {} — no check is seated", w.id, ids.join(", ")));
+                }
+            }
             None => {
                 let on = Some(policy.label());
                 let label = crate::barrier::seat_label(&w.id, at);
@@ -5392,6 +5402,50 @@ pub fn check_gave_up(store: &Store, w: &Worklist, at: usize, tries: u32, last: &
     ));
 }
 
+/// The person's open items that hold barrier `at` of `w`
+/// ([`crate::message::holding_group`]), with the governor and the person told
+/// that no check is seated on it, once for each item.
+///
+/// **A check can only wait there** (`wsp-921`): `wsp worklist go` refuses a
+/// barrier held on the person, and a check seated on it sits until the answer.
+/// pa1-tell's barrier 3 seated cpd-1310 seven minutes after the person's item
+/// was raised, and it held its seat 37298 s, 97 % of the list's check-seat
+/// memory, waiting on the answer. So the run seats nothing while an item
+/// holds it, and reads the barrier again once the person has answered: the
+/// answer is told to the list's seat, and the next step opens the check.
+///
+/// **Told on the item**, as a wsp note on the person's own question rather than
+/// a new item beside it, so `wsp yours` says why the run is standing without
+/// counting one more thing for the person. The note is the marker too: an item
+/// that already carries it was told, and only a new item tells again.
+pub fn held_on_the_person(store: &Store, w: &Worklist, at: usize) -> Vec<crate::message::Message> {
+    use crate::message::{self, Party};
+    let owed = message::holding_group(store, &w.id, at);
+    let note = held_note(&w.id, at);
+    let wsp = Party::wsp();
+    let fresh: Vec<&message::Message> = owed.iter().filter(|m| !m.via.iter().any(|h| h.by == wsp && h.note == note)).collect();
+    if fresh.is_empty() {
+        return owed;
+    }
+    for m in &fresh {
+        let _ = message::note(store, &m.id, &wsp, &note);
+    }
+    tell(store, w, &format!(
+        "Barrier {at} of {list} is held on the person — {n} open: {items}. wsp seats no check on it while it is, \
+         since a check could only wait for the answer. Once the person answers, the run reads the barrier again: \
+         it passes by wsp or seats its check then.",
+        list = w.id,
+        n = owed.len(),
+        items = owed.iter().map(|m| format!("{} ({})", m.id, util::truncate(&m.title(), 80))).collect::<Vec<_>>().join("; "),
+    ));
+    owed
+}
+
+/// What [`held_on_the_person`] notes on each item holding barrier `at`.
+fn held_note(list: &str, at: usize) -> String {
+    format!("barrier {at} of {list} waits on this answer: wsp seats no check on it until you answer")
+}
+
 /// What a barrier check that never started would have read, and whether that
 /// already meets the stop's mechanical parts (`wsp-600`): the barrier run's
 /// result, and each member's landing and verdict. retro-2's group 4 waited
@@ -7765,6 +7819,55 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(checks(&store, 1).len(), 1, "a tick later, and it opens");
     }
 
+    /// `wsp-921`: a barrier held on the person seats no check, since `go`
+    /// refuses it and a check could only wait for the answer (pa1-tell barrier 3,
+    /// 37298 s seated). The governor is told and a note goes on the person's own
+    /// item, once each; a second item tells again; the answer opens the check.
+    #[test]
+    fn a_barrier_held_on_the_person_seats_no_check_and_tells_the_governor_and_the_person_once() {
+        use crate::message::{self, About, Kind, Message, Party, Waiting};
+        let (_env, store) = scratch("held-on-person");
+        task(&store, "m-1", Status::Review);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        hold_all(&store);
+        let _ = spawned();
+        let ask = |text: &str, about: About| {
+            let q = Message::question(Party::seat("run"), Kind::Note, text, Waiting::new("w1:p9", "")).about(about).for_the_person();
+            message::raise(&store, &q).unwrap();
+            q.id
+        };
+        let q1 = ask("read parity.md first", About::Group { scope: "run".into(), group: 1 });
+        let notes = |id: &str| store.message(id).unwrap().via.iter().filter(|h| h.by == Party::wsp()).count();
+        let _ = drained(&TOLD);
+        let _ = drained(&SAID);
+
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "no check seated on a barrier held on the person");
+        assert!(checks(&store, 1).is_empty(), "and no entry opened");
+        let told = drained(&TOLD);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("Barrier 1 of run is held on the person — 1 open: ") && told[0].contains(&q1), "{told:?}");
+        assert_eq!(notes(&q1), 1, "the person is told on their own item");
+        assert!(drained(&SAID).iter().any(|l| l.contains(&format!("run group 1: barrier waits on the person: {q1} — no check is seated"))));
+
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty() && drained(&TOLD).is_empty(), "told once");
+        assert_eq!(notes(&q1), 1);
+
+        // A member's own question for the person holds the group too, and is new.
+        let q2 = ask("keep the VERSION bump?", About::Task("m-1".into()));
+        step(&store, &w, &Blind);
+        let told = drained(&TOLD);
+        assert!(told.len() == 1 && told[0].contains("2 open") && told[0].contains(&q2), "{told:?}");
+        assert_eq!((notes(&q1), notes(&q2)), (1, 1), "only the new item is noted");
+
+        message::answer(&store, &q1, &Party::Human(None), "read it").unwrap();
+        message::answer(&store, &q2, &Party::Human(None), "keep it").unwrap();
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["run · barrier 1"], "answered, the check is seated");
+    }
+
     /// `wsp-172`. A barrier opens only when every member is idle or gone, and a
     /// member that is **waiting** is neither: on a prompt, or behind its own
     /// open `wsp ask`, it stopped in the middle of something. Held with no
@@ -7875,9 +7978,18 @@ fn only_a_working_screen_is_ever_overruled() {
         let mut t = store.find_task("m-1").unwrap();
         t.log(&format!("{} 340f83ed2f", crate::log::LANDED));
         store.save_task(&t).unwrap();
+        tests::SAID.with(|s| s.borrow_mut().clear());
         step(&store, &w, &Fixed::new(&[("cpd-1", State::Idle)]));
-        assert_eq!(checks(&store, 1).len(), 1, "landed: the question is its governor's, and the group goes on");
+        let said = tests::SAID.with(|s| s.borrow().clone());
+        assert!(!said.iter().any(|l| l.contains("barrier waits:")), "landed: the member no longer holds it: {said:?}");
         assert!(store.message(&q.id).unwrap().wants_answering(), "and the question itself is still open for whoever owes it");
+        // `wsp-921`: but with nobody seated over m-1 it is the person's, and
+        // `go` refuses a barrier held on the person, so a check would only wait.
+        assert!(checks(&store, 1).is_empty(), "the person's question still holds `go`, so no check is seated");
+        assert!(said.iter().any(|l| l.contains(&format!("barrier waits on the person: {}", q.id))), "{said:?}");
+        crate::message::answer(&store, &q.id, &crate::message::Party::Human(None), "noted").unwrap();
+        step(&store, &w, &Fixed::new(&[("cpd-1", State::Idle)]));
+        assert_eq!(checks(&store, 1).len(), 1, "answered, and the group goes on");
 
         // A prompt on a landed member's screen still holds: that is a keypress
         // somebody owes now, not a report.

@@ -570,13 +570,25 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
             }
             Err(why) => {
                 barrier::note_run(store, list, at, suite, Some(""));
-                log_line(store, &not_recorded_line(list, at, &why));
+                let person = !crate::message::holding_group(store, list, at).is_empty();
+                log_line(store, &not_recorded_line(list, at, &why, person));
             }
         }
     } else {
         barrier::note_run(store, list, at, suite, None);
     }
     let Some(policy) = g.policy() else { return 0 };
+    // Held on the person (`wsp-921`): an item of theirs came while the run ran.
+    // A check seated now could only wait for the answer, so the entry is let go
+    // and the step opens a fresh one once the answer has come: its run reuses
+    // these steps, and passes by wsp or seats the check then.
+    let owed = crate::cycle::held_on_the_person(store, &w, at);
+    if !owed.is_empty() {
+        barrier::settle(store, list, at, barrier::State::Abandoned);
+        let ids: Vec<&str> = owed.iter().map(|m| m.id.as_str()).collect();
+        log_line(store, &format!("{list} group {at}: held on the person ({}) — no check is seated; the barrier is read again once they answer", ids.join(", ")));
+        return 0;
+    }
     let label = barrier::seat_label(list, at);
     if let Some(why) = crate::cycle::start_check(store, list, at, &policy) {
         log_line(store, &format!("FAILED spawn the check on {label}: {why}"));
@@ -794,8 +806,13 @@ struct Answer {
     err: String,
 }
 
-fn not_recorded_line(list: &str, at: usize, why: &str) -> String {
-    format!("{list} group {at}: wsp could not record the pass, so its agent is asked — {why}")
+/// The line for a pass `go` did not record. Its agent is asked, unless the
+/// person holds the barrier (`wsp-921`), when nobody is seated to wait with them.
+fn not_recorded_line(list: &str, at: usize, why: &str, person: bool) -> String {
+    match person {
+        false => format!("{list} group {at}: wsp could not record the pass, so its agent is asked — {why}"),
+        true => format!("{list} group {at}: wsp could not record the pass, and it waits on the person, so no agent is asked — {why}"),
+    }
 }
 
 /// Read `go`'s answer for group `at`. A member still holding the group (its
@@ -1028,8 +1045,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(asked, 1, "a refusal is not asked again");
         assert_eq!(
-            not_recorded_line("run", 2, &why),
+            not_recorded_line("run", 2, &why, false),
             "run group 2: wsp could not record the pass, so its agent is asked — `worklist go` exit 1: wsp: barrier 2 of run is held on the person — 1 open m-1 which?"
+        );
+        // `wsp-921`: with the person's item open, nobody is asked to wait with them.
+        assert_eq!(
+            not_recorded_line("run", 2, &why, true),
+            "run group 2: wsp could not record the pass, and it waits on the person, so no agent is asked — `worklist go` exit 1: wsp: barrier 2 of run is held on the person — 1 open m-1 which?"
         );
         let why = record(2, now, || Err(std::io::Error::other("no such file"))).unwrap_err();
         assert_eq!(why, "`worklist go` did not start: no such file");
@@ -1095,6 +1117,50 @@ mod tests {
         assert!(!said.iter().any(|l| l.contains("its agent is asked") || l.contains("spawn")), "{said:?}");
         assert_eq!(asked.len(), 1, "`go` was asked once");
         assert!(asked[0].starts_with("Passed by wsp with no agent. All 2 member(s) hold (pj-001, pj-002)"), "{}", asked[0]);
+    }
+
+    /// `wsp-921`: the person's item raised while the barrier's run ran (pa1-tell
+    /// barrier 3: raised 20:19:57Z, its check spawned 20:26:55Z and waited
+    /// 37298 s). The run seats no check, lets its entry go and tells; once the
+    /// answer has come, a fresh entry's run seats the check as it always did.
+    #[test]
+    fn a_barrier_run_that_ends_held_on_the_person_seats_no_check_and_the_answer_lets_the_next_one() {
+        use crate::message::{self, About, Kind, Message, Party, Waiting};
+        let (_env, store) = world("held-person", "exit 0\n", "");
+        let mut w = store.worklist("run").unwrap();
+        let mut groups = w.groups();
+        groups[0].stop = "the docs read well to a newcomer".into();
+        w.set_groups(&groups);
+        store.save_worklist(&w).unwrap();
+        for id in ["pj-001", "pj-002"] {
+            crate::verification::record(&store, id, crate::verification::State::Holds, "holds", None, None).unwrap();
+        }
+        let open = |store: &Store| {
+            let w = store.worklist("run").unwrap();
+            barrier::open_within(store, &w, 1, Some("abc".into()), None, barrier::Mechanical::Yes, &|_: &str| false, &|| true).is_some()
+        };
+        assert!(open(&store));
+        let q = Message::question(Party::seat("run"), Kind::Note, "which reader?", Waiting::new("w1:p9", ""))
+            .about(About::Group { scope: "run".into(), group: 1 })
+            .for_the_person();
+        message::raise(&store, &q).unwrap();
+        let spawned = || crate::cycle::tests::drained(&crate::cycle::tests::SPAWNED);
+        let _ = (spawned(), crate::cycle::tests::drained(&crate::cycle::tests::SAID), crate::cycle::tests::drained(&crate::cycle::tests::TOLD));
+
+        assert_eq!(run(&store, "run", 1), 0);
+        let said = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        assert!(spawned().is_empty(), "no check seated: {said:?}");
+        assert!(said.iter().any(|l| l == &format!("run group 1: held on the person ({}) — no check is seated; the barrier is read again once they answer", q.id)), "{said:?}");
+        let told = crate::cycle::tests::drained(&crate::cycle::tests::TOLD);
+        assert!(told.len() == 1 && told[0].starts_with("Barrier 1 of run is held on the person"), "{told:?}");
+        let checks = store.worklist("run").unwrap().groups()[0].checks.clone();
+        assert_eq!((checks.len(), checks[0].state, checks[0].pane.clone()), (1, barrier::State::Abandoned, None), "the entry is let go");
+        assert!(barrier::would_open(&store.worklist("run").unwrap().groups()[0], &|_: &str| false), "and a fresh one may open");
+
+        message::answer(&store, &q.id, &Party::Human(None), "a newcomer to the CLI").unwrap();
+        assert!(open(&store));
+        assert_eq!(run(&store, "run", 1), 0);
+        assert_eq!(spawned().into_iter().map(|(l, _)| l).collect::<Vec<_>>(), ["run · barrier 1"], "answered, the check is seated");
     }
 
     fn facts<'a>(stop: &'a str) -> Facts<'a> {
