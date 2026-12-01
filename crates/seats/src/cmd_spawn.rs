@@ -3208,10 +3208,12 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
             }
         }
     }
+    // Whether the open of a leg or a piece below moves the row from `todo`: a
+    // start that does not happen after all puts it back.
+    let was_todo = work.task.as_deref().and_then(|t| store.find_task(t)).is_some_and(|t| t.status() == crate::model::Status::Todo);
     // The leg is written `running` under the store lock before its seat exists,
     // so it is the key a retried spawn finds, and taken back if no seat comes.
     if let (Some(name), Some(task)) = (&leg_name, work.task.as_deref()) {
-        let was_todo = store.find_task(task).is_some_and(|t| t.status() == crate::model::Status::Todo);
         if let Err(why) = leg_seat::open(store, task, name) {
             eprintln!("wsp: {why}");
             return 1;
@@ -3227,7 +3229,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         if let Err(why) = crate::addon::get().before_claim(store, task) {
             leg_seat::unopen(store, task, name);
             if was_todo {
-                put_back_todo(store, task, "leg");
+                put_back_todo(store, task, "leg", REFUSED);
             }
             eprintln!("wsp: not starting leg {name} of {task}: {why}");
             return 1;
@@ -3239,7 +3241,6 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // It claims nothing either, so the row's hub lease is taken as a leg's is
     // (wsp-911).
     if let (Some(pc), Some(task)) = (&piece_rec, work.task.as_deref()) {
-        let was_todo = store.find_task(task).is_some_and(|t| t.status() == crate::model::Status::Todo);
         if let Err(why) = crate::piece_seat::open(store, task, pc.n) {
             eprintln!("wsp: {why}");
             return 1;
@@ -3247,7 +3248,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         if let Err(why) = crate::addon::get().before_claim(store, task) {
             crate::piece_seat::unopen(store, task, pc.n);
             if was_todo {
-                put_back_todo(store, task, "piece");
+                put_back_todo(store, task, "piece", REFUSED);
             }
             eprintln!("wsp: not starting piece {} of {task}: {why}", pc.n);
             return 1;
@@ -3263,6 +3264,22 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
             }
             if let (Some(pc), Some(task)) = (&piece_rec, work.task.as_deref()) {
                 crate::piece_seat::unopen(store, task, pc.n);
+            }
+            // The lease the leg's or piece's start took above goes back with the
+            // start (wsp-1126): the row put back to `todo` as a refused lease
+            // leaves it, which is over as far as the lease goes, and the add-on
+            // gives it back now rather than at its expiry. A row that was
+            // `doing` already keeps the lease its earlier parts run under.
+            let part = match (&leg_name, &piece_rec) {
+                (Some(_), _) => Some("leg"),
+                (None, Some(_)) => Some("piece"),
+                (None, None) => None,
+            };
+            if let (Some(part), Some(task)) = (part, work.task.as_deref()) {
+                if was_todo {
+                    put_back_todo(store, task, part, "its seat did not open");
+                }
+                crate::addon::get().row_moved(store, task);
             }
             eprintln!("wsp: {e}");
             return 1;
@@ -6445,16 +6462,20 @@ impl Fleet {
 }
 
 
+/// Why a leg or a piece did not start when its row's hub lease was refused.
+const REFUSED: &str = "the hub lease was refused";
+
 /// A row the open of a leg or a piece (`part`) moved from `todo` to `doing`, put
-/// back when it did not start after all (its hub lease was refused): `todo`, said
-/// in its log. Not under a sibling piece opened since, which is still running.
-fn put_back_todo(store: &Store, id: &str, part: &str) {
+/// back when it did not start after all (its hub lease was refused, or its seat
+/// did not open, `why`): `todo`, said in its log. Not under a sibling piece
+/// opened since, which is still running.
+fn put_back_todo(store: &Store, id: &str, part: &str, why: &str) {
     store.locked(|| {
         let Some(mut t) = store.find_task(id) else { return };
         let sibling = crate::pieces::record(&t).pieces.iter().any(|p| p.state == crate::pieces::State::Running);
         if t.status() == crate::model::Status::Doing && !sibling {
             t.set_status(crate::model::Status::Todo);
-            t.log(&format!("→ todo: its {part} did not start, the hub lease was refused"));
+            t.log(&format!("→ todo: its {part} did not start, {why}"));
             let _ = store.save_task(&t);
         }
     });

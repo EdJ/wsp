@@ -539,3 +539,64 @@ fn a_row_run_as_pieces_on_one_spoke_is_refused_to_the_other_while_a_piece_runs()
     ed.wait(PIECES, &format!("{row} at review"), |s| s.row(&row)["status"] == "review");
     given_back(&rig, &ed, PIECES, &row);
 }
+
+const FAILED: &str = "wsp-1126 (a leg or piece seat that fails to open gives its row's hub lease back)";
+
+/// Ed's spoke's seats directory, unwritable while `f` runs: compound cannot
+/// mint a seat in it, so a spawn's `open` fails after the lease is taken.
+fn seats_unwritable<T>(ed: &Spoke, f: impl FnOnce() -> T) -> T {
+    let seats = ed.state().join(wsp_wire::place_compound::SEATS);
+    std::fs::create_dir_all(&seats).unwrap();
+    std::fs::set_permissions(&seats, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = f();
+    std::fs::set_permissions(&seats, std::fs::Permissions::from_mode(0o755)).unwrap();
+    out
+}
+
+/// After a part of `row` failed to open: the row is where a failed start
+/// leaves it (`todo`, nothing running), and its lease is gone from the hub and
+/// from Ed's book.
+fn put_back(rig: &HubRig, ed: &Spoke, row: &str, part: &str, said: &str) {
+    let shown = ed.row(row);
+    assert_eq!(shown["status"].as_str(), Some("todo"), "{FAILED}: {row} is back at todo after its {part}'s seat failed to open: {shown}\nspawn: {said}\n{}", ed.show(row));
+    ed.wait(FAILED, &format!("{row}'s lease gone from the hub after its {part} failed to open"), |_| rig.holder(row).is_none());
+    assert!(!ed.book().contains(row), "{FAILED}: Ed's book holds no lease on {row}: {}", ed.book());
+}
+
+/// A leg's or a piece's spawn takes the row's hub lease before its seat
+/// opens. When the open then fails, the leg or piece goes back to pending,
+/// the row back to `todo` and the lease back to the hub, so the run can seat
+/// it again: the next spawn opens and takes the lease anew.
+#[test]
+fn a_leg_or_piece_whose_seat_fails_to_open_gives_its_rows_lease_back() {
+    let Some(rig) = HubRig::up("f") else { return };
+    let mut ed = Spoke::up(&rig, "ed");
+    ed.start_daemon();
+    ed.wait(FAILED, "a first sync turn", |s| s.turns() >= 1);
+
+    // A leg.
+    let row = shared_row(&rig, &ed, FAILED, "Legged row whose seat fails");
+    let order = ed.dir.join("build.order");
+    std::fs::write(&order, "Write legs.txt in the row's tree and review it.\n").unwrap();
+    ed.ok(&["leg", "add", &row, "build", "--order", order.to_str().unwrap()]);
+    let (ok, said) = seats_unwritable(&ed, || ed.run(&["spawn", &row, "-p", "alpha", "--agent", "--leg", "build"]));
+    assert!(!ok, "{FAILED}: the leg's spawn fails with no seat to open: {said}");
+    let legs: Value = serde_json::from_str(&ed.ok(&["leg", "show", &row, "--json"])).unwrap();
+    assert_eq!(legs[0]["state"], "pending", "{FAILED}: leg build is pending again: {legs}");
+    put_back(&rig, &ed, &row, "leg", &said);
+    let out = ed.ok(&["spawn", &row, "-p", "alpha", "--agent", "--leg", "build"]);
+    assert_eq!(rig.holder(&row).as_deref(), Some("ed"), "{FAILED}: the leg seated again takes {row}'s lease: {out}\n{}", rig.leases());
+
+    // A piece.
+    let row = shared_row(&rig, &ed, FAILED, "Pieced row whose seat fails");
+    let overview = ed.dir.join("part.overview");
+    std::fs::write(&overview, "Write pieces.txt in the row's tree.\n").unwrap();
+    ed.ok(&["piece", "add", &row, "part", "--batch", "1", "--overview", overview.to_str().unwrap(), "--done-when", "pieces.txt is committed"]);
+    let (ok, said) = seats_unwritable(&ed, || ed.run(&["spawn", &row, "-p", "alpha", "--agent", "--piece", "1"]));
+    assert!(!ok, "{FAILED}: the piece's spawn fails with no seat to open: {said}");
+    let shown: Value = serde_json::from_str(&ed.ok(&["show", &row, "--json"])).unwrap();
+    assert_eq!(shown["pieces"][0]["state"], "pending", "{FAILED}: piece 1 is pending again: {}", shown["pieces"]);
+    put_back(&rig, &ed, &row, "piece", &said);
+    let out = ed.ok(&["spawn", &row, "-p", "alpha", "--agent", "--piece", "1"]);
+    assert_eq!(rig.holder(&row).as_deref(), Some("ed"), "{FAILED}: the piece seated again takes {row}'s lease: {out}\n{}", rig.leases());
+}
