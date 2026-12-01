@@ -4,9 +4,9 @@
 //! any `dyn Store`, and [`mirror::Mirror`], the domain step 1's store runs.
 //! Step 2 (wsp-121) adds [`domain::Composed`], the mirror and the orders
 //! machine under a [`domain::Mode`], and the orders machine's commands over
-//! the API (`conn`'s module docs): `order.send` and `order.cancel` from a
-//! person or a seat, the answers and `order.deliver` from the instance itself
-//! or a manager. Every other command verb is answered `unsupported` until its
+//! the API (`conn`'s module docs): `order.send` from a person, a seat or the
+//! instance itself, `order.cancel` from a person or a seat, the answers and
+//! `order.deliver` from the instance itself or a manager. Every other command verb is answered `unsupported` until its
 //! step. See `MAP.md`.
 //!
 //! **Listening** ([`Server::start`]). It binds loopback and the tailnet
@@ -65,6 +65,11 @@ pub type SharedStore = Arc<dyn Store + Send + Sync>;
 /// The port the server listens on unless told otherwise: the one after the
 /// agent manager's (7487).
 pub const DEFAULT_PORT: u16 = 7488;
+
+/// The instance a server serves unless [`Config::instance`] says another: what
+/// this wsp signs its own commands as, `wsp:<instance>`. A sender that names
+/// itself anything else is refused ([`conn`]).
+pub const INSTANCE: &str = "wsp";
 
 /// The server's log, under `state_dir`: one line per start, refusal, and
 /// connection that ends other than by its client.
@@ -144,7 +149,7 @@ impl Config {
             addrs: Vec::new(),
             state_dir: state_dir.to_path_buf(),
             port: DEFAULT_PORT,
-            instance: "wsp".into(),
+            instance: INSTANCE.into(),
             beat: Duration::from_secs(wsp_api::BEAT_SECS),
             views: None,
             person: None,

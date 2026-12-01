@@ -70,9 +70,12 @@ pub fn refusing(store: &Store) -> BTreeMap<String, (u64, String)> {
 
 // ---- the daemon's own tells, under the orders machine (wsp-125) -------------
 
-/// Who the daemon's own tells are from in the orders machine.
+/// Who the daemon's own tells are from in the orders machine: the instance.
+/// The daemon sends through its open store, but a `wsp answer` or a run's job
+/// sends the same tell through the API, which takes `order.send` from no other
+/// `wsp:` name (wsp-1105).
 fn by() -> Principal {
-    Principal::Wsp("daemon".into())
+    Principal::Wsp(wsp_server::INSTANCE.into())
 }
 
 /// The door the daemon's own tells go through once `orders::mode()` is
@@ -233,6 +236,32 @@ pub mod tests {
             let then = |_| vec![Command::OrderRefused { order: id.clone(), why: why.to_string(), counts: true }];
             attempt(db, id, &then, n);
         }
+    }
+
+    /// Outside the daemon the door sends through the API, as `wsp answer` does
+    /// when it tells a list's seat what the person said: accepted, not refused
+    /// and left owed (wsp-1105). Another `wsp:` name is still refused.
+    #[test]
+    fn the_daemons_own_tell_is_accepted_through_the_api() {
+        let env = util::isolated("refusals-api");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let db = crate::orders::tests::db(&store.state, wsp_server::Mode::Owned);
+        crate::orders::tests::seat(&db, "cpd-1", SeatState::Idle);
+        let mut cfg = wsp_server::Config::new(&store.state);
+        cfg.port = 0;
+        let server = wsp_server::Server::start(db.clone(), cfg).unwrap();
+
+        let door = Door { store: &store, db: None };
+        let sent = door.send("cpd-1", "the person answered", "k1").unwrap();
+        assert!(sent.fresh);
+        assert_eq!(crate::orders::order_in(&db, &sent.id).unwrap().unwrap().state, OrderState::Queued);
+
+        let other = Principal::Wsp("someone".into());
+        let refused = orders::send_keyed(&store, &SeatId("cpd-1".into()), "go", &other, false, "k2").unwrap_err();
+        assert!(refused.to_string().contains("order.send is sent by"), "{refused}");
+        assert_eq!(crate::orders::orders_of_in(&db, &SeatId("cpd-1".into()), &[]).unwrap().len(), 1);
+        server.stop();
     }
 
     #[test]

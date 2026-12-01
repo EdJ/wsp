@@ -322,7 +322,7 @@ pub fn start_with(store: &Store, db: SharedStore, ask: Box<Ask>) -> Option<(Join
             // The store is opened on the thread: its caches are this thread's.
             let (root, state) = (root, state);
             let log = move |line: &str| wsp_store::store::log_line(&Store::at(root.clone(), state.clone()), line);
-            Worker::new(db, "wsp", ask).logging(log).run(&flag)
+            Worker::new(db, wsp_server::INSTANCE, ask).logging(log).run(&flag)
         })
         .ok()?;
     Some((thread, stop))
