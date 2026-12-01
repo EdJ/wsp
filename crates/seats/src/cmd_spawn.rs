@@ -5290,7 +5290,8 @@ fn standing_of(store: &Store, pane: Option<&str>) -> (Option<String>, bool) {
 ///
 /// Who may run it is who may end that seat with a plain despawn
 /// ([`gate_caller`], `wsp-1147`), and a seat holding a governor slot wants
-/// `--force` as it does there ([`gate_slot`], `wsp-1149`).
+/// `--force` as it does there ([`gate_slot`], `wsp-1149`). Forced, the slot is
+/// vacated and the scope's brief removed, so it is seated again (`wsp-1152`).
 fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     let p = Paint::new();
     let index = Index::new(store.projects());
@@ -5311,9 +5312,10 @@ fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
         eprintln!("wsp: {seat} is on this seat, not on a machine that is gone — `wsp despawn` ends it; --lost is for a far seat");
         return 2;
     }
-    if let Err(code) = gate_slot(store, args, &seat, "--lost --force", "release") {
-        return code;
-    }
+    let held = match gate_slot(store, args, &seat, "--lost --force", "release") {
+        Ok(held) => held,
+        Err(code) => return code,
+    };
     let why = format!("lost with {machine} (seat {seat}) — the last checkpoint is in the seat's worktree");
     let lost = match &task {
         Some(row) => match release_lost(store, row, &why) {
@@ -5331,6 +5333,17 @@ fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
             None
         }
     };
+    // The slots the seat held. A plain despawn leaves the record naming the
+    // seat, which the reconciler then reads as gone; a lost seat reads as
+    // unreachable, which is somebody there. So the slot is emptied, and the
+    // pane it remembers with it: a vacated record is still read through `last`.
+    for scope in &held {
+        cmd_govern::vacate(store, scope);
+        store.edit_governor(scope, |rec| {
+            rec.pointer_mut("/last/pane").map(|pane| *pane = json!("")).is_some()
+        });
+        let _ = std::fs::remove_file(brief_path(store, scope));
+    }
     // The claim is let go of, so the despawn has happened: its line, as
     // [`end_work`] writes one.
     crate::store::log_line(store, &format!("{line} [--lost, with {machine}]"));
@@ -10972,6 +10985,42 @@ mod tests {
         assert_eq!(despawn_lines(&store), ["despawn cpd-far (t-260816-095) by a caller outside any seat [--lost, with mb2]"]);
 
         let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1152`: a forced `--lost` on a governing seat, holding a row or
+    /// none, vacates the slot and removes the scope's brief, and the slot reads
+    /// as nobody's: the lost pane is not one the reconciler asks after.
+    #[test]
+    fn despawn_lost_vacates_the_governor_slot_and_removes_its_brief() {
+        let _env = no_backend();
+        for (tag, row) in [("despawn-lost-vacate", true), ("despawn-lost-vacate-bare", false)] {
+            let store = seat(tag);
+            working_far(&store, "t-260816-095", "cpd-far");
+            if !row {
+                store.clear_binding("cpd-far");
+            }
+            store.set_governor("core", json!({ "workspace": "cpd-far", "pane": "cpd-far", "model": "opus" }));
+            let brief = brief_path(&store, "core");
+            std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+            std::fs::write(&brief, "govern core").unwrap();
+
+            let refused = Args::synth("despawn", &[], &[("pane", "cpd-far"), ("lost", "true")]);
+            assert_eq!(despawn_lost(&store, &refused, Caller::default()), 1);
+            assert!(cmd_govern::seat_held("core", &store.governors()).is_some(), "{tag}");
+            assert!(brief.exists(), "{tag}");
+
+            let forced = Args::synth("despawn", &[], &[("pane", "cpd-far"), ("lost", "true"), ("force", "true")]);
+            assert_eq!(despawn_lost(&store, &forced, Caller::default()), 0);
+            let rec = store.governors().get("core").cloned().expect("the post stays");
+            assert!(rec.get("vacated").is_some(), "{tag}: {rec}");
+            assert!(rec.get("pane").is_none() && rec.get("workspace").is_none(), "{tag}: {rec}");
+            assert_eq!(rec["last"]["model"], "opus", "{tag}: the successor's tier is kept");
+            assert!(cmd_govern::seat_held("core", &store.governors()).is_none(), "{tag}: {rec}");
+            assert!(cmd_govern::stood_at(&store.governors(), "core").is_none(), "{tag}: {rec}");
+            assert!(!brief.exists(), "{tag}: the scope brief is removed");
+
+            let _ = std::fs::remove_dir_all(&store.root);
+        }
     }
 
     // ---- rotation ----------------------------------------------------------
