@@ -408,11 +408,20 @@ mod tests {
     #[test]
     fn a_hung_command_reports_a_timeout_and_its_group_is_killed() {
         let env = util::isolated("at-stop-timeout");
-        let marker = env.path("late");
-        let ran = run_command(&env.path(""), &format!("(sleep 2; touch {}) & sleep 60", marker.display()), Duration::from_millis(300));
+        let pidfile = env.path("child.pid");
+        // The child's pid is read, not its side effect timed: a cut-off that comes late under load
+        // (the job's limit is a whole second) must not let a fixed sleep run out first (wsp-870).
+        let ran = run_command(&env.path(""), &format!("sleep 60 & echo $! > {}; wait", pidfile.display()), Duration::from_millis(300));
         assert_eq!(ran.ended, Ended::TimedOut);
-        std::thread::sleep(Duration::from_millis(2500));
-        assert!(!marker.exists(), "the command's child outlived the cut-off");
+        let pid = std::fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse::<u32>().ok());
+        let alive = |pid: u32| std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        if let Some(pid) = pid {
+            let until = Instant::now() + Duration::from_secs(10);
+            while alive(pid) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!alive(pid), "the command's child outlived the cut-off");
+        }
     }
 
     #[test]

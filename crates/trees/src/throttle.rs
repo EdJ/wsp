@@ -3609,8 +3609,10 @@ mod manager_tests {
         let mut cfg = Config::new(&rig.exec, "test-host");
         cfg.port = 0;
         cfg.tree_root = rig.root.clone();
-        // Not shorter: a shim that starts under load and is not heard for 3 beats is dropped, and its job TERMed (exit 143). 2s: the checks under load have lost a shim for 3s at 1s.
-        cfg.beat = Duration::from_millis(2000);
+        // The beat stays the default, never shorter (wsp-870): the manager drops a client it has not heard
+        // for 3 of its beats and TERMs its undetached jobs (the shim's exit 143), and the shim these tests
+        // spawn (`shim_at`, a real `Tcp` from the record) beats every `BEAT_SECS`. A 2 s beat here dropped any
+        // shim slower than 6 s under load, a 1 s one any slower than 3 s.
         let since = Instant::now();
         loop {
             match Manager::start(cfg.clone()) {

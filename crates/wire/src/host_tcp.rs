@@ -610,6 +610,12 @@ impl Tcp {
         };
         let frame = Frame { id: None, req: Some(req), msg };
         let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        // A connection quiet for most of the manager's patience (`MISSED_BEATS` of its beats) may be one
+        // the manager has dropped already: a send on it is taken by the kernel and the answer is a reset
+        // ("dropped before an answer"). Dial afresh rather than lean on it (wsp-870).
+        if guard.as_ref().is_some_and(|l| l.sent.elapsed() >= self.beat * (MISSED_BEATS - 1)) {
+            *guard = None;
+        }
         let sent = match self.connected(&mut guard)?.conn.send(&frame) {
             Ok(()) => Ok(()),
             Err(_) => {
