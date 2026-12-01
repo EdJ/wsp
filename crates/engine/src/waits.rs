@@ -23,7 +23,8 @@
 //!    only the person can close) with no seat of its own working does not count
 //!    as executing (`wsp-435`); it counts again when a seat of it starts.
 //!    Nor does one, for a planned list, whose open members all released their
-//!    seats to wait on that list (`wsp after`, `wsp-1008`): it cannot move
+//!    seats to wait on that list (`wsp after`, `wsp-1008`), or are not started
+//!    and held by `after:` behind one of those (`wsp-1114`): it cannot move
 //!    until that list has run, so holding it would hold both for ever.
 //! 5. **manual group** — its next group has no `agent:` line, so wsp would not
 //!    run it.
@@ -168,7 +169,8 @@ pub struct World {
     pub idle: BTreeSet<String>,
     /// Each executing list stood still on planned lists (`wsp-1008`): every
     /// member of its group still to land released its seat to wait on each of
-    /// these (`wsp after`), and no seat of it works. It **does not hold
+    /// these (`wsp after`), or is not started and held behind another member
+    /// ([`crate::after::waiting`]), and no seat of it works. It **does not hold
     /// `alone` against those lists**, which it cannot move without; against
     /// any other list it holds as before.
     pub stood_on: std::collections::BTreeMap<String, BTreeSet<String>>,
@@ -446,9 +448,11 @@ fn stood_on(
 
 /// The planned lists that every member of `l`'s current group still to land
 /// waits on, having released its seat for it: the list itself named with
-/// `wsp after`, or a row of it. `None` when a member does anything else — works,
-/// is still to start, waits for a verifier — or no planned list is common to
-/// them all, or the group has no member left to land.
+/// `wsp after`, or a row of it. A member not yet started that the run holds
+/// behind another of the group ([`crate::after::waiting`]) says nothing of its
+/// own (`wsp-1114`): what it rests on is a member judged here. `None` when a
+/// member does anything else — works, is free to start, waits for a verifier —
+/// or no planned list is common to them all, or no member is left that waits.
 fn waits_only_on(
     store: &Store,
     l: &Listed,
@@ -459,9 +463,10 @@ fn waits_only_on(
     let groups = l.list.groups();
     let g = groups.get(l.at.at?.checked_sub(1)?)?;
     let holds = |w: &Worklist, row: &str| w.groups().iter().any(|g| g.members.iter().any(|m| m == row));
+    let held = crate::after::waiting(store, g);
     let mut common: Option<BTreeSet<String>> = None;
     for m in &g.members {
-        if crate::after::landed(store, repos, m) {
+        if held.contains_key(m) || crate::after::landed(store, repos, m) {
             continue;
         }
         let t = store.find_task(m)?;
@@ -523,6 +528,7 @@ pub fn line(wait: &Option<Wait>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Group, Status, Task, WorklistStatus};
 
     fn entry(id: &str) -> Entry {
         Entry {
@@ -683,6 +689,47 @@ mod tests {
         assert!(idle_lists(&store, &listed, &Vec::new).is_empty(), "a running list holds alone as before, seat or none");
     }
 
+    /// A row of [`OWN_SOURCE`] as the stood-on tests need it.
+    fn save_row(store: &Store, id: &str, status: Status, after: &[&str], log: &[&str]) {
+        let mut t = Task::new(id, id);
+        t.project = Some(OWN_SOURCE.into());
+        t.set_status(status);
+        t.after = after.iter().map(|s| s.to_string()).collect();
+        for l in log {
+            t.log(l);
+        }
+        store.save_task(&t).unwrap();
+    }
+
+    /// A list of one group on [`OWN_SOURCE`]: planned at `planned`, else running.
+    fn save_list(store: &Store, id: &str, members: &[&str], planned: Option<&str>) {
+        let mut w = Worklist::new(id, id);
+        w.project = Some(OWN_SOURCE.into());
+        let g = Group { members: members.iter().map(|s| s.to_string()).collect(), agent: "claude".into(), ..Group::default() };
+        w.set_groups(&[g]);
+        match planned {
+            Some(at) => {
+                w.set_planned();
+                w.planned = Some(at.into());
+            }
+            None => w.set_status(WorklistStatus::Running),
+        }
+        store.save_worklist(&w).unwrap();
+    }
+
+    /// The log line of a member that released its seat to wait on `on`.
+    fn waits_on(on: &str) -> String {
+        format!("{} {on} waited on from run: release the seat", crate::cycle::PREREQUISITE)
+    }
+
+    /// Each planned list in queue order with what it waits on, on a machine
+    /// with room.
+    fn read_lines(store: &Store) -> Vec<(String, String)> {
+        let free = Some(Machine { free: None, cap: None, throttled: None });
+        let listed = worklist::listing(store, store.worklists());
+        read_on(store, &listed, free).into_iter().map(|r| (r.id, line(&r.wait))).collect()
+    }
+
     /// A member that released its seat to wait on a planned `alone` list of its
     /// own project, by `wsp after`, held that list from starting, and so held
     /// itself for ever (`wsp-1008`). A running list whose members still to land
@@ -691,36 +738,11 @@ mod tests {
     /// counts against any other planned list.
     #[test]
     fn a_running_list_whose_members_only_wait_on_a_planned_list_does_not_hold_it_alone() {
-        use crate::model::{Group, Task, WorklistStatus};
         let env = util::isolated("waits-stood-on");
         let store = Store::at(env.home(), env.state());
         store.ensure_dirs().unwrap();
-        let row = |id: &str, status: Status, after: &[&str], log: &[&str]| {
-            let mut t = Task::new(id, id);
-            t.project = Some(OWN_SOURCE.into());
-            t.set_status(status);
-            t.after = after.iter().map(|s| s.to_string()).collect();
-            for l in log {
-                t.log(l);
-            }
-            store.save_task(&t).unwrap();
-        };
-        let list = |id: &str, members: &[&str], planned: Option<&str>| {
-            let mut w = Worklist::new(id, id);
-            w.project = Some(OWN_SOURCE.into());
-            let g = Group { members: members.iter().map(|s| s.to_string()).collect(), agent: "claude".into(), ..Group::default() };
-            w.set_groups(&[g]);
-            match planned {
-                Some(at) => {
-                    w.set_planned();
-                    w.planned = Some(at.into());
-                }
-                None => w.set_status(WorklistStatus::Running),
-            }
-            store.save_worklist(&w).unwrap();
-        };
-        let waits_on = |on: &str| format!("{} {on} waited on from run: release the seat", crate::cycle::PREREQUISITE);
-        use crate::model::Status;
+        let row = |id: &str, status: Status, after: &[&str], log: &[&str]| save_row(&store, id, status, after, log);
+        let list = |id: &str, members: &[&str], planned: Option<&str>| save_list(&store, id, members, planned);
         row("m-1", Status::Doing, &["fixes"], &["started by wsp: run group 1", &waits_on("fixes")]);
         row("m-2", Status::Doing, &["f-1"], &["started by wsp: run group 1", &waits_on("f-1")]);
         row("f-1", Status::Todo, &[], &[]);
@@ -728,11 +750,7 @@ mod tests {
         list("run", &["m-1", "m-2"], None);
         list("fixes", &["f-1"], Some("2026-12-01T10:00:00Z"));
         list("other", &["o-1"], Some("2026-12-01T09:00:00Z"));
-        let free = Some(Machine { free: None, cap: None, throttled: None });
-        let read = || -> Vec<(String, String)> {
-            let listed = worklist::listing(&store, store.worklists());
-            read_on(&store, &listed, free).into_iter().map(|r| (r.id, line(&r.wait))).collect()
-        };
+        let read = || read_lines(&store);
         assert_eq!(
             read(),
             [("other".to_string(), "alone: run executing".to_string()), ("fixes".into(), "may start".into())],
@@ -751,6 +769,33 @@ mod tests {
             [("other".to_string(), "may start".to_string()), ("fixes".into(), "alone: run executing".into())],
             "the wait moved to other"
         );
+    }
+
+    /// A member not yet started, held by `after:` on a member of its own group,
+    /// cannot move before that one does (`wsp-1114`): it does not have the list
+    /// count again, through a chain of such holds. Beside a member that works,
+    /// or with its hold gone, it does.
+    #[test]
+    fn a_member_held_unstarted_behind_one_that_waits_does_not_hold_the_list_alone() {
+        let env = util::isolated("waits-stood-on-held");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let row = |id: &str, status: Status, after: &[&str], log: &[&str]| save_row(&store, id, status, after, log);
+        row("m-1", Status::Doing, &["fixes"], &["started by wsp: run group 1", &waits_on("fixes")]);
+        row("m-2", Status::Todo, &["m-1"], &[]);
+        row("m-3", Status::Todo, &["m-2"], &[]);
+        row("f-1", Status::Todo, &[], &[]);
+        save_list(&store, "run", &["m-1", "m-2", "m-3"], None);
+        save_list(&store, "fixes", &["f-1"], Some("2026-12-01T10:00:00Z"));
+        let fixes = || read_lines(&store)[0].1.clone();
+        assert_eq!(fixes(), "may start", "m-2 and m-3 are held behind m-1, which waits on fixes");
+
+        row("m-3", Status::Todo, &[], &[]);
+        assert_eq!(fixes(), "alone: run executing", "m-3 is still to start");
+
+        row("m-3", Status::Todo, &["m-2"], &[]);
+        row("m-1", Status::Doing, &[], &["started by wsp: run group 1"]);
+        assert_eq!(fixes(), "alone: run executing", "m-1 works, whatever is held behind it");
     }
 
     #[test]
