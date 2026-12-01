@@ -1188,6 +1188,10 @@ pub fn govern(store: &Store, args: &Args) -> i32 {
         return 2;
     };
 
+    if let Err(code) = crate::cmd_role::gate_take(store, &scope, &ws) {
+        return code;
+    }
+
     // What this workspace is giving up by taking this, read before the write
     // rather than after it. One agent holds one governorship, so `take` hands
     // the old one back — and a hand-over that happens silently is one you find

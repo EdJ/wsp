@@ -194,10 +194,16 @@ With no allowance, the member asks the person as before.
 - A seat started before `wsp install` wrote the new primary and governor settings
   does not have the allow rule yet.
 - Every other seat is refused, and each call is logged on the row moved.
-- wsp reads the seat from its own records. It refuses a grant from a seat or an
-  agent's process, which guards against habit and not against a process that edits
-  its environment or takes the slot with `wsp govern`. To have Claude Code refuse
-  the grant too, add `Bash(wsp grant:*)` to your deny list.
+- `wsp govern <slot> --take` of the allowed slot is refused to every seat and
+  agent process, so the verb is not taken by taking the slot (wsp-1028). It is
+  left to you (`wsp govern <slot> --take -w <seat>` from a shell of your own), to
+  the seat already holding it, and to the successor a rotation named; the last two
+  for their own seat only. `wsp spawn --govern`, a rotation and a reseat fill it
+  as before, and every other slot is taken as before.
+- wsp reads the seat from its own records. It refuses a grant, and that `--take`,
+  from a seat or an agent's process, which guards against habit and not against a
+  process that edits its environment. To have Claude Code refuse the grant too,
+  add `Bash(wsp grant:*)` to your deny list.
 
 ## A done-when that waits on another list's run (wsp-870)
 

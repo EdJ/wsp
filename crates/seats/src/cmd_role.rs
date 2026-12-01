@@ -16,9 +16,10 @@
 //! | `wsp check <row> --set --why …` (gated in `check`) | any row | rows on a list it governs, any change | its own row: raise a budget, add or correct a `cd`, narrow to its files, add a step |
 //! | `wsp grant mv <slot>` | refused | refused | refused |
 //! | `wsp granted mv …` | if the person allowed it | if the person allowed it | refused |
+//! | `wsp govern <slot> --take`, `<slot>` allowed a verb | if it holds it | if it holds it | refused |
 //!
 //! `wsp granted` runs for the one slot the person named and nowhere else
-//! (`wsp-615`).
+//! (`wsp-615`), so `--take` of that slot is the person's too (`wsp-1028`).
 //!
 //! **The role is read from the seat wsp recorded**, never from anything the
 //! caller says: the caller's seat (`WSP_SEAT_ID`, or backend's pane) is looked up
@@ -300,10 +301,49 @@ pub fn grant_allowed(role: &Role, agent: bool) -> Result<(), String> {
 
 /// `wsp grant <verb> <slot>` and `wsp grant <verb> --end`.
 pub fn grant(store: &Store, args: &Args) -> i32 {
-    let agent = ["CLAUDECODE", "OPENCODE", crate::base::seat::SEAT_ENV]
+    grant_as(store, args, &role(store), agent_process())
+}
+
+/// Whether this process is an agent's, or stands in a seat.
+fn agent_process() -> bool {
+    ["CLAUDECODE", "OPENCODE", crate::base::seat::SEAT_ENV]
         .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-    grant_as(store, args, &role(store), agent)
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// The gate on `wsp govern <scope> --take` (`wsp-1028`). An allowance names a
+/// slot, so taking that slot is taking the verb: whoever else could write itself
+/// into it would grant itself what [`grant`] is refused to grant it. For such a
+/// slot `--take` is left to the person, to the seat already holding it (a
+/// re-take after a `/clear`), and to the successor a rotation named, which
+/// finishes a move wsp could not — the last two for their own room only, so
+/// neither hands the slot on. Every other slot is taken as before.
+///
+/// `room` is what is about to be written. `Err` carries the exit code, after the
+/// refusal has been said and logged.
+pub fn gate_take(store: &Store, scope: &str, room: &str) -> Result<(), i32> {
+    let allowed: Vec<&str> = GRANTABLE
+        .iter()
+        .copied()
+        .filter(|v| crate::split::allowed_slot(store, v).as_deref() == Some(scope))
+        .collect();
+    let Some(verb) = allowed.first() else { return Ok(()) };
+    let role = role(store);
+    if grant_allowed(&role, agent_process()).is_ok() {
+        return Ok(());
+    }
+    let me = crate::cmd_agent::my_pane().filter(|p| p == room);
+    let own = me.as_deref().is_some_and(|p| {
+        crate::place::governs(&store.governors(), &crate::place::Seat::new(p)).as_deref() == Some(scope)
+            || crate::cmd_govern::incoming(&store.handovers(), Some(p)).is_some_and(|(s, _)| s == scope)
+    });
+    if own {
+        return Ok(());
+    }
+    let why = format!(
+        "the person allowed `wsp {verb}` to the {scope} seat, so only the person puts a new occupant in it: from a shell of their own, `wsp govern {scope} --take -w <seat>`. Nothing was written"
+    );
+    Err(refuse(store, "govern --take", &role, &why))
 }
 
 fn grant_as(store: &Store, args: &Args, role: &Role, agent: bool) -> i32 {
@@ -355,7 +395,7 @@ fn grant_as(store: &Store, args: &Args, role: &Role, agent: bool) -> i32 {
     println!("{said}");
     if let Some(s) = &slot {
         if crate::governors::seat_of_scope(s, &store.governors()).is_none() {
-            println!("nobody is in the {s} seat now: a row waits until somebody takes it");
+            println!("nobody is in the {s} seat now: a row waits until you fill it, with `wsp spawn` or `wsp govern {s} --take -w <seat>`");
         }
     }
     0
@@ -1029,6 +1069,60 @@ pub const VERBS: &[crate::verbs::Verb] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `wsp-1028`: `--take` of the slot a verb is allowed to is the person's,
+    /// the holder's and a rotation successor's, so nobody takes the verb by
+    /// taking the slot. Every other slot is taken as before.
+    #[test]
+    fn taking_the_allowed_slot_is_refused_to_a_seat_that_does_not_hold_it() {
+        let (_env, store) = crate::testkit::isolated_store("grant-take");
+        for p in ["core", "data"] {
+            store.save_project(&crate::model::Project::new(p)).unwrap();
+        }
+        store.set_binding("seat-member", json!({ "task_id": "g-1" }));
+        let take = |scope: &str, flags: &[(&str, &str)]| {
+            let mut all = vec![("take", "true")];
+            all.extend_from_slice(flags);
+            crate::cmd_govern::govern(&store, &Args::synth("govern", &[scope], &all))
+        };
+        let sit = |pane: &str| std::env::set_var(crate::base::seat::SEAT_ENV, pane);
+        let holder = |scope: &str| crate::governors::seat_of_scope(scope, &store.governors()).map(|s| s.pane.to_string());
+        sit("seat-lead");
+        assert_eq!(take("core", &[]), 0, "nothing allowed yet");
+        let grant = Args::synth("grant", &["mv", "core"], &[]);
+        assert_eq!(grant_as(&store, &grant, &Role::Outside, false), 0);
+
+        // The holder keeps it, and does not hand it on.
+        assert_eq!(take("core", &[]), 0, "a re-take");
+        assert_eq!(take("core", &[("workspace", "seat-member")]), 2);
+        for seat in ["seat-member", "seat-nobody"] {
+            sit(seat);
+            assert_eq!(take("core", &[]), 2, "{seat}");
+            assert_eq!(take("core", &[("workspace", seat)]), 2, "{seat}");
+        }
+        assert_eq!(holder("core").as_deref(), Some("seat-lead"));
+        assert_eq!(granted_as(&store, &Args::synth("granted", &["mv", "g-1"], &[]), Some("seat-member")), 2);
+        assert_eq!(take("data", &[]), 0, "another slot is as before");
+
+        // Holding another slot is no way in, and nor is an agent in no seat.
+        assert_eq!(take("core", &[]), 2);
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        std::env::set_var("CLAUDECODE", "1");
+        assert_eq!(take("core", &[("workspace", "seat-member")]), 2);
+        std::env::remove_var("CLAUDECODE");
+
+        // A rotation's successor finishes the move from its own seat.
+        store.set_handover("core", json!({ "from": "seat-lead", "to": "seat-next" }));
+        sit("seat-next");
+        assert_eq!(take("core", &[]), 0);
+        assert_eq!(holder("core").as_deref(), Some("seat-next"));
+
+        // The person, from a shell of their own.
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(take("core", &[("workspace", "seat-lead")]), 0);
+        assert_eq!(granted_as(&store, &Args::synth("granted", &["mv", "g-1"], &[("parent", "none")]), Some("seat-next")), 2);
+        assert_eq!(granted_slot(&store, Some("seat-lead"), "mv").as_deref(), Some("core"), "named by its room, it has the verb");
+    }
 
     /// `wsp-615`: the person allows `mv` once to one slot; its occupant moves a
     /// member's row with nobody else acting, every other seat is refused, and a
