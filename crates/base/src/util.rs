@@ -340,6 +340,8 @@ impl Drop for Isolated {
         for key in ["WSP_HOME", "WSP_STATE", "WSP_BACKEND_SOCKET_PATH", "WSP_HOST"] {
             std::env::remove_var(key);
         }
+        // What a test set to be a seat of some kind goes with it (wsp-770).
+        clear_seat_vars();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -1385,6 +1387,7 @@ mod tests {
     /// wsp-372: a suite run inside a check seat starts with the seat's five
     /// variables set, and every test under [`isolated`] must see none of them.
     /// wsp-502: nor the marks of the Claude seat the check was started from.
+    /// wsp-770: and what a test sets under the guard does not outlive it.
     #[test]
     fn isolation_clears_a_check_seats_environment() {
         assert!(SEAT_VARS.contains(&"WSP_SEAT_ID") && SEAT_VARS.contains(&"WSP_SEAT_EPOCH"));
@@ -1395,9 +1398,17 @@ mod tests {
                 std::env::set_var(key, value);
             }
         }
-        let _iso = isolated("seat-env");
+        let iso = isolated("seat-env");
         for key in SEAT_VARS.iter().chain(AGENT_VARS.iter()) {
             assert_eq!(std::env::var(key).ok(), None, "{key} survives the isolation");
+        }
+        for (key, value) in CHECK_SEAT {
+            std::env::set_var(key, value);
+        }
+        drop(iso);
+        let _env = env_lock();
+        for key in SEAT_VARS.iter().chain(AGENT_VARS.iter()) {
+            assert_eq!(std::env::var(key).ok(), None, "{key} outlives the guard");
         }
     }
 
