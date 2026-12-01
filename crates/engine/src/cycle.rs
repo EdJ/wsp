@@ -2773,7 +2773,7 @@ fn prerequisites_named(t: &Task) -> Vec<String> {
 /// [`PREREQUISITE`] line is newer than the last start or claim on its row — read
 /// as [`sent_back_unseated`] reads its own mark, so a member that took its seat
 /// again is no longer one that waits.
-fn awaiting_prerequisite(store: &Store, t: &Task, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> Option<Vec<String>> {
+pub(crate) fn awaiting_prerequisite(store: &Store, t: &Task, claims: &std::collections::BTreeMap<String, serde_json::Value>) -> Option<Vec<String>> {
     if t.status() != Status::Doing || !unseated_since(store, t, claims, PREREQUISITE) {
         return None;
     }
