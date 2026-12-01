@@ -244,6 +244,45 @@ impl wsp_server::Views for Views {
     }
 }
 
+/// The spoke's membership (wsp-1095), handed to the server: the shared
+/// workspaces `$WSP_STATE/hub/members.json` says its user is a member of, and
+/// the other members of each. The store's fold never writes `State::members`
+/// (the mirror refuses `hub.member.set`), so without this no principal reads a
+/// `shared:<name>` knowledge scope over the API. Read afresh for each scope
+/// resolved, so a membership the sync worker keeps after start is seen
+/// without a restart; no file (never synced) is no membership.
+struct SpokeMembers {
+    root: std::path::PathBuf,
+    state: std::path::PathBuf,
+}
+
+impl wsp_server::Membership for SpokeMembers {
+    fn members(&self) -> wsp_server::knowledge::Members {
+        spoke_members(&Store::at(self.root.clone(), self.state.clone()))
+    }
+}
+
+/// The spoke's membership as [`SpokeMembers`] reads it, for the knowledge
+/// verbs' own answer when no API is up (`cmd_knowledge::ask`), so a
+/// `shared:<name>` member reads the group's scope with or without a daemon.
+pub(crate) fn spoke_members(store: &Store) -> wsp_server::knowledge::Members {
+    wsp_spoke::hub_members::Members::read(store).map(|m| membership_of(&m)).unwrap_or_default()
+}
+
+/// `members.json` as the store would keep it: each `shared:<name>` the user
+/// is in, with the user and its other members.
+fn membership_of(m: &wsp_spoke::hub_members::Members) -> wsp_server::knowledge::Members {
+    use wsp_store_contract::{SharedName, UserName};
+    let mut out = wsp_server::knowledge::Members::new();
+    for w in &m.workspaces {
+        let Some(name) = w.strip_prefix("shared:").filter(|n| !n.is_empty()) else { continue };
+        let users = out.entry(SharedName(name.to_string())).or_default();
+        users.insert(UserName(m.user.clone()));
+        users.extend(m.with.get(w).into_iter().flatten().map(|u| UserName(u.clone())));
+    }
+    out
+}
+
 /// What `start_api` started; ended with the daemon.
 pub(crate) struct Api {
     pub(crate) db: wsp_server::SharedStore,
@@ -325,6 +364,9 @@ pub(crate) fn start_api(store: &Store) -> Option<Api> {
     // private knowledge scope the store holds. No login is no person, and the
     // private scope is `not_found` to everyone, failing closed.
     cfg.person = wsp_engine::address::logged_in_user().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    // Who is in which shared workspace (wsp-1095): the spoke's members.json,
+    // which the store does not fold, read beside `State::members`.
+    cfg.members = Some(std::sync::Arc::new(SpokeMembers { root: store.root.clone(), state: store.state.clone() }));
     let server = match wsp_server::Server::start(db.clone(), cfg) {
         Ok(s) => Some(s),
         Err(e) => {

@@ -31,6 +31,7 @@ mod cmd_verifications;
 mod cmd_piece;
 mod daemon;
 mod knowledge;
+mod knowledge_test;
 mod readings;
 mod detail;
 mod draw;
@@ -525,6 +526,16 @@ fn main() {
     }
     if args.cmd.is_empty() || args.cmd == "help" || args.has("help") {
         help();
+        wsp_base::calls::set_code(0);
+        return;
+    }
+    // The agent seat's Bash gate (wsp-1091), its harness's `PreToolUse` hook:
+    // a function of the payload on stdin, so before the store and before the
+    // agent seat's door, which would judge it as the agent's own call.
+    if args.cmd == "agent" && args.rest.first().map(String::as_str) == Some("bash-gate") {
+        let mut payload = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut payload);
+        println!("{}", wsp_seats::personal_agent::bash_gate(&payload));
         wsp_base::calls::set_code(0);
         return;
     }

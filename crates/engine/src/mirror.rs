@@ -748,8 +748,8 @@ pub fn hub_asks(
             (None, true) => Principal::Person("person".into()),
         };
         // Handed to the person (wsp-880): whose Needs you it is in.
-        let handed = match (sent_here, facts.leg) {
-            (false, Leg::Queued | Leg::Shown) => crate::cmd_message::agent_user(v),
+        let handed = match (sent_here, crate::cmd_message::waits_at(v, &[Leg::Queued, Leg::Shown])) {
+            (false, true) => crate::cmd_message::agent_user(v),
             _ => None,
         };
         let to = match (sent_here, s(v, "pane"), s(v, "user")) {
@@ -797,9 +797,7 @@ pub fn hub_asks(
             leg: facts.leg,
             answered_by: facts.answered_by,
             re: re.map(|r| AskId(format!("{re_prefix}{r}"))),
-            // The hub's `corrects` is not on its wire yet (wsp-1073), so no
-            // record here carries one; wsp-651 reads it once one does.
-            corrects: None,
+            corrects: Some(s(v, "corrects")).filter(|c| !c.is_empty()).map(|c| AskId(format!("{prefix}{c}"))),
             fields: f,
         })
     };

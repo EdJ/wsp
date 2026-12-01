@@ -80,8 +80,66 @@ pub fn seat_under(store: &Store, pane: &str, profile: Option<&str>) {
         if let Some(p) = profile {
             rec["profile"] = json!(p);
         }
+        // The order the same seat was given stays its own (wsp-652).
+        if let Some(k) = ordered_in(&v, pane) {
+            rec["ordered"] = json!(k);
+        }
         let _ = write(store, &rec);
     });
+}
+
+/// The key the recorded seat's order was rendered under (wsp-652): what it
+/// was told its mandate is, as `wsp_seats::personal_agent`'s grounds key it.
+/// `None` with no seat, or for a seat never given an order rendered from the
+/// mandate (one started before wsp-652, or recorded by hand).
+pub fn ordered(store: &Store) -> Option<String> {
+    let v = store.read_json_shared(FILE);
+    let pane = of(&v)?.pane;
+    ordered_in(&v, &pane)
+}
+
+fn ordered_in(v: &Value, pane: &str) -> Option<String> {
+    of(v).filter(|s| s.pane == pane)?;
+    v.get("ordered").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_string)
+}
+
+/// Whether the recorded pane is still mid-start: [`opened`] recorded it with
+/// its claim, and the start has not yet seated its agent (wsp-652: no order
+/// is sent to a seat its start is still giving one).
+pub fn starting(store: &Store) -> bool {
+    let v = store.read_json_shared(FILE);
+    of(&v).is_some() && v.get("claim").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+}
+
+/// Record that the seat in `pane` was given the order rendered under `key`,
+/// so the keep-alive sends it again only once that key changes. `false`,
+/// writing nothing, when `pane` is no longer the recorded seat.
+pub fn set_ordered(store: &Store, pane: &str, key: &str) -> bool {
+    store.locked(|| {
+        let mut v = (*store.read_json_shared(FILE)).clone();
+        if of(&v).is_none_or(|s| s.pane != pane) {
+            return false;
+        }
+        v["ordered"] = json!(key);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("order_failed");
+        }
+        write(store, &v).is_ok()
+    })
+}
+
+/// Record that giving the seat in `pane` its order under `key` failed:
+/// `true` the first time for that key, so a failure is said once and tried
+/// again every pass without saying it again.
+pub fn order_failed(store: &Store, pane: &str, key: &str) -> bool {
+    store.locked(|| {
+        let mut v = (*store.read_json_shared(FILE)).clone();
+        if of(&v).is_none_or(|s| s.pane != pane) || v.get("order_failed").and_then(Value::as_str) == Some(key) {
+            return false;
+        }
+        v["order_failed"] = json!(key);
+        write(store, &v).is_ok()
+    })
 }
 
 /// Clear the agent seat: it ended, or the agent was disabled. A start in

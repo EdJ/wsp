@@ -20,6 +20,10 @@
 //!   scope's root as they are on disk (what is about to be committed): a
 //!   finding a line, exit 1 where there is one. `over_budget` names what to
 //!   move to Layer 2.
+//! - `test <scope> --questions FILE` is wsp-667's question harness
+//!   (`crate::knowledge_test`): one fresh seat per question, one at a time.
+//!   Each of the four reading verbs above notes its call for that harness
+//!   (`knowledge_test::note_call`) when the seat's environment asks.
 //!
 //! A scope is written `me` (or `private`), `org`, `shared:<name>`, or a bare
 //! group name for `shared:<name>`. wsp-knowledge's `Scope` and the contract's
@@ -42,7 +46,8 @@ use crate::base::args::Args;
 use crate::store::Store;
 
 const USAGE: &str = "usage: wsp knowledge init [me|<group>|org] [--root PATH] | ls [scope] | read <doc> [--at VERSION] [--scope S] \
-| load <scope> [--layer 1|2] | grep <pattern> [scope] | lint [scope] [--root PATH]   (each takes --json)";
+| load <scope> [--layer 1|2] | grep <pattern> [scope] | lint [scope] [--root PATH]   (each takes --json) \
+| test <scope> --questions FILE [--baseline RESULTS.json] [--out DIR] [--timeout SECS] | test --judge RESULTS.json <n> <verdict>";
 
 /// What `read` prints for a document in no scope the caller may read, the
 /// same whether it exists elsewhere or nowhere, so the line says nothing of
@@ -128,7 +133,8 @@ fn state_of(store: &Store) -> State {
 }
 
 /// One `knowledge.*` verb, asked of the daemon's API as the caller; with no
-/// API answering, answered here by the server's own code over `state.db`.
+/// API answering, answered here by the server's own code over `state.db` and
+/// the spoke's membership, as the daemon hands it the server (wsp-1095).
 fn ask(store: &Store, verb: Verb) -> Result<Answer, Fail> {
     let by = caller(store);
     if let Ok(mut client) = wsp_client::Client::dial(&store.state, by.clone(), DIAL_WAIT) {
@@ -145,7 +151,19 @@ fn ask(store: &Store, verb: Verb) -> Result<Answer, Fail> {
     }
     let state = state_of(store);
     // The instance the daemon's server names itself (wsp_server::Config's default).
-    wsp_server::knowledge::answer(&state, login().as_deref(), "wsp", &by, verb).map_err(from_failure)
+    let members = crate::daemon::spoke_members(store);
+    wsp_server::knowledge::answer_with(&state, &members, login().as_deref(), "wsp", &by, verb).map_err(from_failure)
+}
+
+/// `scope`'s Layer 1 as `(path, text)`, read as the caller through the same
+/// path the knowledge verbs take ([`ask`]: the API, else in-process), and
+/// noted as no call: the question harness briefs its seats with it (wsp-667).
+pub fn layer1_docs(store: &Store, scope: &KnowledgeScope) -> Result<Vec<(String, String)>, String> {
+    match ask(store, Verb::KnowledgeLoad { scope: scope.clone(), layer: 1 }) {
+        Ok(Answer::KnowledgeLoad { docs, .. }) => Ok(docs.into_iter().filter_map(|d| Some((d.path, d.text?))).collect()),
+        Ok(other) => Err(format!("answered {other:?}")),
+        Err(f) => Err(f.text().to_string()),
+    }
 }
 
 // ---- lines -----------------------------------------------------------------
@@ -162,6 +180,26 @@ fn line(meta: &KnowledgeMeta, path: &str) -> String {
         out.push_str(s);
     }
     out
+}
+
+/// A call the question harness's seat made, with the documents it answered
+/// with (wsp-667); nothing unless the seat's environment asks for it. A grep's
+/// documents are named once each, however many of their lines matched.
+fn noted<'a>(verb: &str, docs: impl IntoIterator<Item = (&'a str, &'a KnowledgeMeta)>) {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for (path, meta) in docs {
+        if !seen.contains(&path) {
+            seen.push(path);
+            out.push(crate::knowledge_test::document(path, meta));
+        }
+    }
+    crate::knowledge_test::note_call(verb, out, false);
+}
+
+/// A call that found nothing the caller may read.
+fn missed(verb: &str) {
+    crate::knowledge_test::note_call(verb, Vec::new(), true);
 }
 
 fn print_json(v: &Value) {
@@ -188,6 +226,7 @@ pub fn knowledge(store: &Store, args: &Args) -> i32 {
         "load" => load(store, args, &rest),
         "grep" => grep(store, args, &rest),
         "lint" => lint(store, args, &rest),
+        "test" => crate::knowledge_test::test(store, args, &rest),
         _ => {
             eprintln!("{USAGE}");
             2
@@ -207,6 +246,7 @@ fn ls(store: &Store, args: &Args, rest: &[&str]) -> i32 {
     };
     match ask(store, Verb::KnowledgeList { scope }) {
         Ok(Answer::KnowledgeList(docs)) => {
+            noted("ls", docs.iter().map(|d| (d.path.as_str(), &d.meta)));
             match json {
                 true => print_json(&json!(docs)),
                 false if docs.is_empty() => println!("no knowledge documents you may read"),
@@ -215,7 +255,10 @@ fn ls(store: &Store, args: &Args, rest: &[&str]) -> i32 {
             0
         }
         Ok(other) => fail(json, "ls", &format!("answered {other:?}"), 2),
-        Err(f @ Fail::NotFound(_)) => fail(json, "ls", f.text(), 1),
+        Err(f @ Fail::NotFound(_)) => {
+            missed("ls");
+            fail(json, "ls", f.text(), 1)
+        }
         Err(f) => fail(json, "ls", f.text(), 2),
     }
 }
@@ -230,6 +273,7 @@ fn read(store: &Store, args: &Args, rest: &[&str]) -> i32 {
     let verb = Verb::KnowledgeRead { doc: doc.to_string(), at: args.get("at"), scope };
     match ask(store, verb) {
         Ok(Answer::KnowledgeRead(d)) => {
+            noted("read", [(d.path.as_str(), &d.meta)]);
             match json {
                 true => print_json(&json!(d)),
                 false => {
@@ -243,6 +287,7 @@ fn read(store: &Store, args: &Args, rest: &[&str]) -> i32 {
         Ok(other) => fail(json, "read", &format!("answered {other:?}"), 2),
         // One line and one exit for out of scope and missing alike.
         Err(Fail::NotFound(_)) => {
+            missed("read");
             match json {
                 true => print_json(&json!({ "error": NO_DOCUMENT })),
                 false => eprintln!("{NO_DOCUMENT}"),
@@ -267,6 +312,7 @@ fn load(store: &Store, args: &Args, rest: &[&str]) -> i32 {
     };
     match ask(store, Verb::KnowledgeLoad { scope, layer }) {
         Ok(Answer::KnowledgeLoad { docs, tokens, fits }) => {
+            noted("load", docs.iter().map(|d| (d.path.as_str(), &d.meta)));
             match json {
                 true => print_json(&json!({ "docs": docs, "tokens": tokens, "fits": fits })),
                 false => {
@@ -286,7 +332,10 @@ fn load(store: &Store, args: &Args, rest: &[&str]) -> i32 {
             0
         }
         Ok(other) => fail(json, "load", &format!("answered {other:?}"), 2),
-        Err(f @ Fail::NotFound(_)) => fail(json, "load", f.text(), 1),
+        Err(f @ Fail::NotFound(_)) => {
+            missed("load");
+            fail(json, "load", f.text(), 1)
+        }
         Err(f) => fail(json, "load", f.text(), 2),
     }
 }
@@ -300,6 +349,7 @@ fn grep(store: &Store, args: &Args, rest: &[&str]) -> i32 {
     };
     match ask(store, Verb::KnowledgeGrep { pattern: pattern.to_string(), scope }) {
         Ok(Answer::KnowledgeGrep(hits)) => {
+            noted("grep", hits.iter().map(|h| (h.path.as_str(), &h.meta)));
             match json {
                 true => print_json(&json!(hits)),
                 false => hits.iter().for_each(|h: &KnowledgeHit| println!("{}:{}: {}", line(&h.meta, &h.path), h.line, h.text)),
@@ -308,7 +358,10 @@ fn grep(store: &Store, args: &Args, rest: &[&str]) -> i32 {
             i32::from(hits.is_empty())
         }
         Ok(other) => fail(json, "grep", &format!("answered {other:?}"), 2),
-        Err(f @ Fail::NotFound(_)) => fail(json, "grep", f.text(), 1),
+        Err(f @ Fail::NotFound(_)) => {
+            missed("grep");
+            fail(json, "grep", f.text(), 1)
+        }
         Err(f) => fail(json, "grep", f.text(), 2),
     }
 }
@@ -602,7 +655,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
             order: 20,
             text: r##"  wsp knowledge ls [scope] [--json]
                                     the documents you may read: scope, layer,
-                                    date, version, path, and draft or superseded"##,
+                                    date, version, path, and draft or superseded
+  wsp knowledge list [scope] [--json]
+                                    the same as ls"##,
         },
         crate::verbs::Help {
             section: crate::verbs::Section::Knowledge,
@@ -633,6 +688,26 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
                                     they are on disk, one a line; exits 1 on any.
                                     over_budget names what to move to Layer 2.
                                     A scope is me, <group>, shared:<group> or org"##,
+        },
+        crate::verbs::Help {
+            section: crate::verbs::Section::Knowledge,
+            order: 70,
+            text: r##"  wsp knowledge test <scope> --questions FILE [--baseline RESULTS.json] [--out DIR] [--timeout SECS]
+                                    ask each question of a fresh seat, one at a
+                                    time ($WSP_KNOWLEDGE_AGENT, else claude -p
+                                    --allowedTools 'Bash(wsp knowledge:*)'),
+                                    briefed with the Layer 1 of the org, the
+                                    group (for shared:<g>) and the person, as
+                                    you may read it; write results.json and
+                                    results.md: answer, knowledge calls, seconds
+                                    and an empty verdict. --baseline prints the
+                                    questions whose verdict changed
+  wsp knowledge test --judge RESULTS.json <n> <verdict>
+                                    set one verdict: right, wrong_routing,
+                                    lacked_recall, retrieval_miss,
+                                    conflict_unnamed or private_quoted
+  wsp knowledge test --baseline BASE.json RESULTS.json
+                                    the questions whose verdict changed"##,
         },
     ],
 }];

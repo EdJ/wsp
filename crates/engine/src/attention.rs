@@ -742,7 +742,8 @@ fn flag_unready(store: &Store, ledger: &Ledger, unready: &[Signal]) {
 /// What the agent seat queued for its person (`wsp ask queue`), as Needs you
 /// on the person's own wsp lists it: each message received here to
 /// `agent:<user>` at leg `queued` (not yet read) or `shown` (read, not yet
-/// answered), oldest first. Only the receiving end's inbox holds one, so it
+/// answered), oldest first, and one of those its sender then withdrew, until
+/// the person has seen it so. Only the receiving end's inbox holds one, so it
 /// is in this user's Needs you and nobody else's: the sender's wsp keeps it
 /// in its sent box, and a seat's `wsp pending` lists the agent's inbox.
 ///
@@ -752,12 +753,11 @@ fn flag_unready(store: &Store, ledger: &Ledger, unready: &[Signal]) {
 /// `text`, `at`, and the verbs: `reply` answers it as the person, `shown` is
 /// what the app runs once it has drawn it in focus.
 pub fn needs_you(store: &Store) -> Vec<Value> {
-    use crate::cmd_message::{agent_user, hub_box, HubBox, HubFacts};
+    use crate::cmd_message::{agent_user, hub_box, waits_at, HubBox};
     use wsp_store_contract::Leg;
     let mut out: Vec<(i64, String, Value)> = Vec::new();
     for (id, rec) in hub_box(store, HubBox::Received) {
-        let f = HubFacts::of(&rec);
-        if agent_user(&rec).is_none() || !matches!(f.leg, Leg::Queued | Leg::Shown) || crate::cmd_message::is_muted(&rec) {
+        if agent_user(&rec).is_none() || !waits_at(&rec, &[Leg::Queued, Leg::Shown]) || crate::cmd_message::is_muted(&rec) {
             continue;
         }
         let at = rec.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
@@ -779,7 +779,7 @@ pub fn needs_you_entry(id: &str, rec: &Value) -> Value {
         "from": crate::sender::id(&from), "sender": crate::sender::line(&from),
         "kind": serde_json::to_value(f.kind).unwrap_or_default(), "leg": serde_json::to_value(f.leg).unwrap_or_default(),
         "why": f.why, "text": rec.get("text").and_then(|t| t.as_str()).unwrap_or_default(), "at": util::iso_at(at),
-        "reply": format!("wsp reply {id} -"), "shown": format!("wsp ask shown {id}"),
+        "reply": (f.leg != wsp_store_contract::Leg::Withdrawn).then(|| format!("wsp reply {id} -")), "shown": format!("wsp ask shown {id}"),
     })
 }
 
@@ -795,7 +795,11 @@ pub fn needs_you_line(entry: &Value) -> String {
         Some(w) => format!(" · your agent: {}", crate::cmd_message::quoted(w)),
         None => String::new(),
     };
-    format!("{} {verb} {}{why} · `{}` answers it as you", s("sender"), crate::cmd_message::quoted(s("text").trim_end()), s("reply"))
+    let then = match s("leg").as_str() {
+        "withdrawn" => "withdrawn by its sender".to_string(),
+        _ => format!("`{}` answers it as you", s("reply")),
+    };
+    format!("{} {verb} {}{why} · {then}", s("sender"), crate::cmd_message::quoted(s("text").trim_end()))
 }
 
 /// The fields an entry of [`needs_you`] carries on its ask in the local API
@@ -817,7 +821,8 @@ pub fn needs_you_fields(entry: &Value) -> Vec<(&'static str, String)> {
         then: Vec::new(),
     };
     let action = Action { verb: "reply".into(), args, sentence: Sentence::Needed, buttons: vec![reply], items: Vec::new(), open: 0 };
-    Attention { kind: Attn::NeedsYou, text: needs_you_line(entry), waiting_on: Vec::new(), due: None, action: Some(action) }.fields()
+    let action = (entry["leg"] != "withdrawn").then_some(action);
+    Attention { kind: Attn::NeedsYou, text: needs_you_line(entry), waiting_on: Vec::new(), due: None, action }.fields()
 }
 
 #[cfg(test)]

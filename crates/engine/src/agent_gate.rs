@@ -16,7 +16,7 @@
 //! | verb | line |
 //! |---|---|
 //! | `show`, `ls`, `find`, `pending`, `who`, `whoami` | a read: allowed, and each record it shows passes `may_read`. `show <id>` of a refused row is refused; `ls` and `find` leave such a row out, and `show` a linked row's title ([`listable`]); `pending` leaves out a message `may_read` refuses ([`ask_listable`]) |
-//! | `ask` | `ask <id>` of a hub message is a read of it; `ask withdraw <id>` is `ask.withdraw` (its sender read from the person's message records), `ask queue <id>` is `ask.queue`, `ask shown <id>` is `ask.shown`, `ask --cancel <id>` is `ask.withdraw`; anything else raises, `ask.raise` |
+//! | `ask` | `ask <id>` of a hub message is a read of it; `ask withdraw <id>` is `ask.withdraw` (its sender read from the person's message records), `ask queue <id>` is `ask.queue`, `ask shown <id>` is `ask.shown`, `ask correct <id>` is `ask.raise` of the first one's kind, `ask --cancel <id>` is `ask.withdraw`; anything else raises, `ask.raise` |
 //! | `tell` | `ask.raise` (a tell) |
 //! | `reply`, `answer` | `ask.answer` |
 //! | `spawn` | `seat.spawn` |
@@ -32,7 +32,10 @@
 //!
 //! A verb that writes is asked of `may_do` with the contract command it maps
 //! to; a refusal is `outside_mandate { why }` ([`OutsideMandate`]), printed as
-//! `wsp: outside the mandate: <why>` with exit 1, and the verb never runs.
+//! `wsp: outside the mandate: <why>` with exit 1, and the verb never runs. A
+//! second line ([`refusal`], wsp-652) repeats what the agent's order says to
+//! do with one: `wsp ask queue` the question for its person and tell the
+//! asker the why ([`refused_answer`]), so a refusal is never silence.
 //!
 //! **Every refusal is recorded** on the person's wsp, `mandate.refused { verb,
 //! why }` by `agent:<user>` at its time (`agent_mandate::refused`), so the
@@ -125,10 +128,40 @@ pub fn door(store: &Store, args: &Args, verb: &str) -> Option<i32> {
     match gate(store, args, verb, &agent) {
         Ok(()) => None,
         Err(o) => {
-            eprintln!("wsp: {o}");
+            eprintln!("{}", refusal(&agent, &o));
             Some(1)
         }
     }
+}
+
+/// What the door prints on a refusal (wsp-652): the rule's why, then the two
+/// things the agent's order tells it to do with one, so a refusal never ends
+/// in silence: queue the question for its person, and tell the asker why.
+pub fn refusal(agent: &UserName, o: &OutsideMandate) -> String {
+    let person = person_name(agent);
+    format!(
+        "wsp: {o}\n\
+         wsp: a refusal is never silence — if a message asked for this, do both: \
+         `wsp ask queue <id> --why \"{why}\"` hands it to {person}, then \
+         `wsp tell agent:<asker> --re <id> \"{answer}\"` tells the asker why \
+         (<asker> is the user in the message's sender line)",
+        why = o.why,
+        answer = refused_answer(agent, &o.why),
+    )
+}
+
+/// The agent's answer to an asker it was refused for (wsp-652): wsp's why and
+/// that its person is asked. It names no sender: the hub labels the message
+/// as the agent's from its stamp, so it never reads as the person's own.
+pub fn refused_answer(agent: &UserName, why: &str) -> String {
+    format!("That is outside my mandate: {why}. I have asked {}.", person_name(agent))
+}
+
+/// The person's name as a message reads it (`ed` is `Ed`), from the
+/// principal's text as the sender line has it.
+pub fn person_name(agent: &UserName) -> String {
+    let line = crate::sender::line(&Principal::Person(agent.0.clone()));
+    line.split(" (").next().unwrap_or(&line).to_string()
 }
 
 /// [`check`], with a refusal recorded as `mandate.refused` on the person's wsp.
@@ -174,7 +207,7 @@ fn no_line(called: &str) -> String {
 fn called(args: &Args, verb: &str) -> String {
     let first = args.rest.first().map(|s| s.trim()).unwrap_or_default();
     let sub = match verb {
-        "ask" => ["withdraw", "queue", "shown"].contains(&first),
+        "ask" => ["withdraw", "queue", "shown", "correct"].contains(&first),
         "worklist" | "agent" | "hub" | "share" | "piece" | "knowledge" | "leg" | "mandate" => {
             !first.is_empty() && first.len() <= 24 && first.chars().all(|c| c.is_ascii_lowercase() || c == '-')
         }
@@ -279,6 +312,11 @@ fn ask(store: &Store, args: &Args) -> Act {
         "withdraw" => Act::Writes(Command::AskWithdraw { ask: second() }),
         "queue" => Act::Writes(Command::AskQueue { ask: second() }),
         "shown" => Act::Writes(Command::AskShown { ask: second() }),
+        // A correction is a new message of the first one's kind (wsp-651).
+        "correct" => {
+            let kind = crate::cmd_message::hub_record(store, &second().0).map(|(_, _, r)| crate::cmd_message::HubFacts::of(&r).kind);
+            Act::Writes(Command::AskRaise { kind: kind.unwrap_or(AskKind::Tell), to: None, about: None, text: args.text(2), deliver: Default::default(), re: None })
+        }
         _ => {
             if args.text(1).trim().is_empty() && !args.flags.contains_key("from") {
                 if let Some((b, id, rec)) = crate::cmd_message::hub_record(store, &first) {
@@ -426,6 +464,12 @@ impl Lens {
             .collect();
         let members = shared.into_iter().filter(|ws| member(store, ws)).collect();
         Lens { agent: agent.clone(), mandate, marks: crate::agent_mandate::marked(store), members }
+    }
+
+    /// The shared workspaces held here whose records the agent may read: its
+    /// person is a member (the agent's order lists them, wsp-652).
+    pub fn members(&self) -> &BTreeSet<SharedName> {
+        &self.members
     }
 
     /// Whether `t` passes `may_read` under this lens.

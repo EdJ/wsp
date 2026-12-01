@@ -94,6 +94,22 @@ impl std::fmt::Debug for dyn Views {
     }
 }
 
+/// Who is a member of which shared workspace, as someone outside the store
+/// keeps it (wsp-1095): the daemon's spoke keeps its user's membership in
+/// `$WSP_STATE/hub/members.json`, which the store's fold never writes into
+/// [`wsp_store_contract::State::members`]. Read each time a knowledge scope is
+/// resolved, so a member added after the server started is seen without a
+/// restart; [`knowledge::scopes_for`] reads it beside the store's own.
+pub trait Membership: Send + Sync {
+    fn members(&self) -> knowledge::Members;
+}
+
+impl std::fmt::Debug for dyn Membership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Membership(..)")
+    }
+}
+
 /// What a server is started with.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -114,11 +130,15 @@ pub struct Config {
     /// holds (wsp-664; the scope names no engineer). `None` reads the private
     /// scope to nobody over the API: it fails closed.
     pub person: Option<String>,
+    /// Shared workspaces' members kept outside the store (wsp-1095), read
+    /// beside `State::members` when a knowledge scope is resolved. None reads
+    /// the store's alone.
+    pub members: Option<Arc<dyn Membership>>,
 }
 
 impl Config {
     /// Loopback alone, on [`DEFAULT_PORT`], instance `wsp`, a 10 s beat, no
-    /// [`Views`], no person.
+    /// [`Views`], no person, no [`Membership`].
     pub fn new(state_dir: &Path) -> Config {
         Config {
             addrs: Vec::new(),
@@ -128,6 +148,7 @@ impl Config {
             beat: Duration::from_secs(wsp_api::BEAT_SECS),
             views: None,
             person: None,
+            members: None,
         }
     }
 }

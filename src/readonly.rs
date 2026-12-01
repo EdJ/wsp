@@ -51,7 +51,7 @@ pub const ACTIONS: &[&str] = &[
 ];
 
 /// Verbs that write except for the listed sub-verbs.
-pub const MIXED: &[(&str, &[&str])] = &[("worklist", &["ls", "show"]), ("piece", &["show"]), ("hub", &["status"]), ("agent", &["status"]), ("share", &["ls"]), ("knowledge", &["ls", "read", "load", "grep", "lint"])];
+pub const MIXED: &[(&str, &[&str])] = &[("worklist", &["ls", "show"]), ("piece", &["show"]), ("hub", &["status"]), ("agent", &["status"]), ("share", &["ls"]), ("knowledge", &["ls", "list", "read", "load", "grep", "lint"])];
 
 /// The name the registry lists first for a word (`wl` → `worklist`).
 fn canonical(word: &str) -> &str {
@@ -106,6 +106,15 @@ mod tests {
         assert!(!is_read_only("tell", ""));
         assert!(!is_read_only("spawn", ""));
         assert!(!is_read_only("no-such", ""));
+    }
+
+    /// `wsp knowledge list` is the alias `cmd_knowledge` accepts for `ls`; a
+    /// read-only seat typing it reads, as it does with `ls` (wsp-1096).
+    #[test]
+    fn knowledge_list_reads_as_knowledge_ls_does() {
+        assert!(is_read_only("knowledge", "ls"));
+        assert!(is_read_only("knowledge", "list"));
+        assert!(!is_read_only("knowledge", "init"));
     }
 
     /// The sub-verbs named here are ones the help documents, which is what

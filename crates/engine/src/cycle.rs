@@ -306,6 +306,16 @@ pub trait Seats {
         0
     }
 
+    /// Give this wsp's agent seat its order again where what the order is
+    /// rendered from (the person's mandate, their share marks) has changed
+    /// since the seat was last given one (wsp-652) —
+    /// `personal_agent::reorder`. What was sent, or `None`. **Does nothing by
+    /// default**, for [`Seats::rotate`]'s reason: a fake that typed orders
+    /// would be typing them out of a fixture.
+    fn reorder_agent(&self, _store: &Store) -> Option<String> {
+        None
+    }
+
     /// Arrange the seat's ending for once it is not mid-turn —
     /// `cmd_spawn::end_seat_when_idle`. Does nothing by default, and says so as
     /// success: a fake that ended panes would be ending them out of a fixture.

@@ -680,6 +680,12 @@ pub fn local_hm(at: i64) -> String {
     format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)
 }
 
+/// The midnight, epoch seconds, that began the reader's own day at `at`.
+pub fn local_midnight(at: i64) -> i64 {
+    let offset = local_offset(at);
+    (at + offset).div_euclid(86_400) * 86_400 - offset
+}
+
 /// The inverse of `civil_from_days`: (year, month, day) -> days since epoch.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let yy = if m <= 2 { y - 1 } else { y };

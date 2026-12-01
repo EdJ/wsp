@@ -1172,8 +1172,11 @@ pub fn agent_seat_owed(store: &Store) -> bool {
 ///   is tried again once the claim goes stale.
 /// - **Not owed, and a pane recorded**: its ending is arranged for its next
 ///   idle ([`end_agent_seat`]), as `wsp hub disable` ends shared rows' seats.
+/// - **Owed, and the recorded pane alive**: the seat is given its order again
+///   where the mandate or the share marks changed since its last one
+///   ([`Seats::reorder_agent`], wsp-652), keyed so a change is sent once.
 /// - **A pane nobody can read** is left alone, as a governor's is.
-fn agent_seat_tick(store: &Store, seats: &dyn Seats) {
+pub fn agent_seat_tick(store: &Store, seats: &dyn Seats) {
     use wsp_store::agent_seat;
     let owed = agent_seat_owed(store);
     if let Some(rec) = agent_seat::read(store) {
@@ -1183,8 +1186,15 @@ fn agent_seat_tick(store: &Store, seats: &dyn Seats) {
             Some(State::Empty) => "empty",
             Some(_) => {
                 agent_seat::forget_empty(store);
-                if !owed {
-                    end_agent_seat(store, seats, "no longer owed");
+                match owed {
+                    // A seat that reads alive and is owed is told a changed
+                    // mandate, once per change (wsp-652).
+                    true => {
+                        seats.reorder_agent(store);
+                    }
+                    false => {
+                        end_agent_seat(store, seats, "no longer owed");
+                    }
                 }
                 return;
             }

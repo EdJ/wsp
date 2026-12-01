@@ -448,6 +448,9 @@ AGENTS
   wsp agent seat-hook               the seat hook (claude-code/wsp-session.sh) this
                                     binary carries, which `wsp install` writes to
                                     ~/.claude/hooks for every seat's kill guard
+  wsp agent bash-gate               the agent seat's Bash gate, run by its Claude
+                                    Code as a hook: allows a call that is only wsp,
+                                    refuses the rest (a glob, a pipe, `$`)
   wsp agent enable [--kind K] [--model M] [--effort E]
                                     your own agent on this wsp, which speaks as
                                     agent:<you>; needs `wsp login`. The flags set
@@ -455,6 +458,13 @@ AGENTS
   wsp agent disable                 turn your agent off on this wsp
   wsp agent status [--json]         whether it is enabled here, what it runs on
                                     and the seat it is in
+  wsp agent order [<user>]          the order your agent seat is given, rendered
+                                    from your mandate: what it may share and agree
+                                    to, what it never does, what it asks you
+  wsp agent said [--since T] [--json]
+                                    what your agent said for you here, oldest
+                                    first. T: today (the default, from local
+                                    midnight), a date, or 2026-11-30T09:00:00Z
   wsp agent mandate [--json|--form] what your agent may share, agree to, who may
                                     interrupt you and your quiet hours; kept on
                                     this machine. Not `wsp mandate` (a seat's)
@@ -885,6 +895,8 @@ KNOWLEDGE
   wsp knowledge ls [scope] [--json]
                                     the documents you may read: scope, layer,
                                     date, version, path, and draft or superseded
+  wsp knowledge list [scope] [--json]
+                                    the same as ls
   wsp knowledge read <doc> [--at VERSION] [--scope S] [--json]
                                     one document whole, by path or id, at its
                                     head or a version; one you may not read is
@@ -899,6 +911,22 @@ KNOWLEDGE
                                     they are on disk, one a line; exits 1 on any.
                                     over_budget names what to move to Layer 2.
                                     A scope is me, <group>, shared:<group> or org
+  wsp knowledge test <scope> --questions FILE [--baseline RESULTS.json] [--out DIR] [--timeout SECS]
+                                    ask each question of a fresh seat, one at a
+                                    time ($WSP_KNOWLEDGE_AGENT, else claude -p
+                                    --allowedTools 'Bash(wsp knowledge:*)'),
+                                    briefed with the Layer 1 of the org, the
+                                    group (for shared:<g>) and the person, as
+                                    you may read it; write results.json and
+                                    results.md: answer, knowledge calls, seconds
+                                    and an empty verdict. --baseline prints the
+                                    questions whose verdict changed
+  wsp knowledge test --judge RESULTS.json <n> <verdict>
+                                    set one verdict: right, wrong_routing,
+                                    lacked_recall, retrieval_miss,
+                                    conflict_unnamed or private_quoted
+  wsp knowledge test --baseline BASE.json RESULTS.json
+                                    the questions whose verdict changed
 
 PLUMBING
   wsp panel [--full]                the sidebar replacement (runs in a pane);
@@ -1033,6 +1061,9 @@ PLUMBING
   wsp ask <hub-id> --wait [--timeout S]  wait again on one you sent
   wsp ask withdraw <hub-id>         take one you sent back, while delivered or
                                     queued; once shown the hub refuses
+  wsp ask correct <hub-id> "…"|-    a new message to the same recipient saying
+                                    it corrects that one, whose text is kept;
+                                    only its sender may, as the hub checks
   wsp ask queue <hub-id> [--why "…"]  from the agent seat: hand one delivered to
                                     it to its person, with your line on why;
                                     it is in their Needs you
