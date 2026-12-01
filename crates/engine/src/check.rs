@@ -517,6 +517,20 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     their tier and any green already held, --at
                                     runs another commit and writes nothing"##,
             },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 145,
+                text: r##"  wsp check <id|project> --set [--why "…"] -
+                                    replace its whole ## Checks with the list
+                                    on stdin (or --from FILE), one `- name
+                                    (limit): command` a line. A change to a
+                                    row's says why. A member seat, a planner's
+                                    too, sets its own row's only, within limits;
+                                    another row's are set by its list's governor,
+                                    the primary seat or the person: a re-plan
+                                    puts `wsp check <row> --set` lines in its
+                                    apply script for the governor to run"##,
+            },
         ],
     },
 ];
@@ -4201,7 +4215,7 @@ pub fn checks_allowed(role: &Setter, row: &str, list: Option<&str>, project: Opt
             who_may(list)
         )),
         Setter::Member(own) if own.as_deref() != Some(row) => Err(format!(
-            "a member sets the checks of its own row only ({}); {row}'s are set by {}",
+            "a member sets the checks of its own row only ({}); {row}'s are set by {}. A re-plan puts `wsp check {row} --set --why \"…\" --from FILE` in its apply script for them to run",
             own.as_deref().unwrap_or("this seat is bound to none"),
             who_may(list)
         )),
@@ -7284,6 +7298,8 @@ exit 101
         }
         let raise = "- tests (90s): ls .\n- build (5m): true\n";
         assert_eq!(set_by(&store, &env, &Setter::Member(Some("pj-002".into())), "pj-001", raise, why), 2, "another row's checks");
+        let planner = checks_allowed(&Setter::Member(Some("pj-002".into())), "pj-001", Some("l"), Some("pj"), &[]).unwrap_err();
+        assert!(planner.contains("the governor of l") && planner.contains("`wsp check pj-001 --set") && planner.contains("apply script"), "a planner is told how to hand it on: {planner}");
         assert_eq!(set_by(&store, &env, &Setter::Member(None), "pj-001", raise, why), 2, "a seat bound to no row");
         assert_eq!(set_by(&store, &env, &seat, "pj", raise, why), 2, "a project's checks");
         assert_eq!(declared(&store).trim(), BEFORE.trim());

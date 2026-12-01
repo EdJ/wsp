@@ -260,6 +260,16 @@ AGENTS
                                     row, before any verifier. --plan lists the steps with
                                     their tier and any green already held, --at
                                     runs another commit and writes nothing
+  wsp check <id|project> --set [--why "…"] -
+                                    replace its whole ## Checks with the list
+                                    on stdin (or --from FILE), one `- name
+                                    (limit): command` a line. A change to a
+                                    row's says why. A member seat, a planner's
+                                    too, sets its own row's only, within limits;
+                                    another row's are set by its list's governor,
+                                    the primary seat or the person: a re-plan
+                                    puts `wsp check <row> --set` lines in its
+                                    apply script for the governor to run
   wsp verify [<path>…] [--check] [--release] [--rm [--all] [-n]]
                                     build and test (cargo nextest where it is
                                     installed) your change at HEAD, in one
