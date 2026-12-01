@@ -480,14 +480,18 @@ fn between_leg_attempts(i: &Inputs, name: &str, from: i64, to: i64, why: &str) -
 
 /// One attempt at leg `name`, started at `s`, that did not close the leg, and
 /// the stretch after it up to `next` (the leg's next start; `None` where there
-/// is none yet). It ran to its own end: the reset, or the line that ended its
-/// seat, whichever came first. Returns the phases and where they stop.
+/// is none yet). It ran to its own end: the reset, the line that ended its
+/// seat, or the seat letting go of the row (`wsp-927`: a seat that never got a
+/// session has no line naming the row), whichever came first. Returns the phases and where they stop.
 fn ended_attempt(i: &Inputs, name: &str, s: i64, next: Option<i64>, nth: String) -> (Vec<Phase>, i64) {
     let bound = next.unwrap_or(i64::MAX);
     // The row log's start line is written within a moment of the cycle log's.
     let logged = i.leg_panes.iter().find(|(t, l, _)| l == name && *t >= s - 2 && *t < bound).map(|(_, _, p)| p.clone());
     let learned = i.kind("session-learned", &i.id).into_iter().find(|(t, _)| *t >= s && *t < bound);
     let seated = logged.is_some() || learned.is_some();
+    let up = i.leg_panes.iter().find(|(t, l, _)| l == name && *t >= s - 2 && *t < bound).map(|(t, _, _)| *t).or_else(|| learned.as_ref().map(|(t, _)| *t));
+    // A release before this seat was up is the seat before it letting go.
+    let released = up.and_then(|u| i.kind("task-released", &i.id).into_iter().map(|(t, _)| t).filter(|t| *t >= u && *t < bound).min());
     let pane = logged.or_else(|| learned.and_then(|(_, d)| d["pane"].as_str().map(str::to_string)));
     let mark = i.leg_marks.iter().find(|m| m.leg == name && m.at > s && m.at <= bound);
     let gone = pane.as_deref().and_then(|p| {
@@ -495,6 +499,7 @@ fn ended_attempt(i: &Inputs, name: &str, s: i64, next: Option<i64>, nth: String)
         let despawned = i.cycle.iter().find(|(t, l)| *t >= s && l.starts_with(&despawn)).map(|(t, _)| *t);
         pane_ended_after(i, p, s).into_iter().chain(despawned).min().filter(|e| *e <= bound)
     });
+    let gone = gone.into_iter().chain(released).min();
     let end = match gone.into_iter().chain(mark.map(|m| m.at)).min().or(next) {
         Some(e) if seated => e,
         _ => s,

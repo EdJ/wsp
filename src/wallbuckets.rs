@@ -641,6 +641,42 @@ mod tests {
         assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the window tiles");
     }
 
+    /// cr-events-3's `rework` (`wsp-927`): the leg's seat took the row, let it go
+    /// 8 s later with no turn, and the leg's line read `running` until a reset by
+    /// hand 6 h on. No `ended` line names the row; the release is what says the
+    /// seat was gone, and nothing past it is working.
+    #[test]
+    fn a_leg_whose_seat_released_the_row_is_waiting_up_to_the_reset_not_working() {
+        use crate::timeline::{build, Inputs, LegIn, LegMark};
+        use serde_json::json;
+        let b = 1_763_350_000i64;
+        let reset = b + 22_200;
+        let ev = |at: i64, kind: &str| (b + at, kind.to_string(), json!({"id": "r-1"}));
+        let i = Inputs {
+            id: "r-1".into(),
+            events: vec![
+                // The seat before's release, written after the leg's start line:
+                // it is not this seat letting go.
+                ev(101, "task-released"),
+                ev(110, "task-released"),
+                (reset, "session-learned".to_string(), json!({"id": "r-1", "pane": "cpd-499"})),
+                (reset + 600, "leg-done".to_string(), json!({"id": "r-1", "leg": "rework"})),
+                ev(22_805, "task-review"),
+            ],
+            cycle: vec![(b + 100, "list group 1: starting leg rework of r-1".into()), (reset, "list group 1: starting leg rework of r-1".into())],
+            leg_panes: vec![(b + 102, "rework".into(), "cpd-360".into()), (reset, "rework".into(), "cpd-499".into())],
+            leg_marks: vec![LegMark { at: reset, leg: "rework".into(), said: "reset by hand: its seat ended".into() }],
+            legs: vec![LegIn { name: "rework".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let spans: Vec<Span> = build(&i).iter().map(Span::of).collect();
+        let m = MemberIn { id: "r-1".into(), spans, measured: true, ..Default::default() };
+        let g = group_wall(&[m], Some(b + 100), Some(reset + 600)).unwrap();
+        assert_eq!(g.legs, 10 + 600, "the first seat up to its release, and the second leg: {:?}", g.waits);
+        assert_eq!(g.seconds("working"), 10 + 600);
+        assert_eq!(g.seconds("waiting"), reset - (b + 110) + 5, "the dead leg, and the review typed 5 s after the close: {:?}", g.waits);
+    }
+
     #[test]
     fn a_blocked_row_is_waiting_even_with_a_leg_span_over_it() {
         let mut m = seat("r-1", 0, 100, &[(10, 100)], &[(200, 300)]);
