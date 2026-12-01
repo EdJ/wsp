@@ -3,11 +3,14 @@
 The state core's server (`docs/state-core.md` section 6's `wsp-server` row; state-core step 1, wsp-073). Step 1
 serves the read verbs of 4.2 and `subscribe` (4.3), over TCP on loopback and the tailnet from the start (D19,
 agent-manager 3.4), on any `Arc<dyn Store + Send + Sync>`, plus the mirror domain. Step 2 (wsp-121) adds the orders
-machine, composed beside the mirror, and its `order.*` commands. Leased once-only work (tick, barriers, sweeps,
-delivery) and the executor half come at later steps. Nothing starts the server until step 1's group 6 (wsp-075, the
-daemon).
+machine, composed beside the mirror, and its `order.*` commands. The `knowledge.*` read verbs (wsp-664) are served
+over the scopes' repos of record. Leased once-only work (tick, barriers, sweeps,
+delivery) and the executor half come at later steps. The daemon starts it (wsp-075; not under
+`WSP_API=off`).
 
-Its dependencies include `wsp-api`, `wsp-store-contract`, `wsp-machines` (the orders machine) and `serde_json`.
+Its dependencies are `wsp-api`, `wsp-store-contract`, `wsp-machines` (the orders and knowledge machines),
+`wsp-base`, `wsp-knowledge` and `serde_json`. The pure `wsp-knowledge` and `wsp-base` are there for the repos of
+record's reader (`src/knowledge.rs`): a document's front matter, layer and lint, and `slugify`.
 `wsp-store-conformance` (for `MemStore`) is a dev-dependency. It never links `wsp-store-sqlite`, `wsp-store`,
 `wsp-wire`, `wsp-host` or `wsp-manager`: section 6 allows the sqlite crate "in `main`" only. `tests/layering.rs` walks its path dependencies to hold this.
 
@@ -16,7 +19,9 @@ Its dependencies include `wsp-api`, `wsp-store-contract`, `wsp-machines` (the or
 - `src/lib.rs`: `Server::start(store, Config { addrs, state_dir, port, instance, beat, views })`, `Views` (the
   view verbs' documents, handed in by whatever starts the server: the daemon passes the CLI's own functions,
   wsp-307), `Server::{addrs,
-  token, clients, log_path, stop}`, `StartError`. Also `allowed` (the peer and bind rule: `127.0.0.0/8`, `::1`,
+  token, clients, log_path, stop}`, `StartError`. `Config::person` (whose private knowledge scope the store holds;
+  `None` reads it to nobody) and `Config::members`, a `Membership` that keeps shared workspaces' members outside the
+  store (wsp-1095). Also `allowed` (the peer and bind rule: `127.0.0.0/8`, `::1`,
   `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, copied from the manager), `ensure_token` (`api.token`: 32 random bytes as
   hex, 0600, narrowed back and logged when widened), `DEFAULT_PORT` (7488, one past the manager's), `LOG_FILE`
   (`api.log`). The listener writes `api.json` whole (a temporary file, then a rename), loopback first. Before it
@@ -42,6 +47,15 @@ Its dependencies include `wsp-api`, `wsp-store-contract`, `wsp-machines` (the or
   `order.send` and `order.cancel` a person or a seat (`order.send` also the instance itself, `wsp:<instance>`, for
   the daemon's own tells, wsp-842), the rest only the instance or a manager. Anyone else is refused `unauthorised`,
   and a command with no key is `invalid`.
+- `src/knowledge.rs`: the repos of record's reader (wsp-663, moved here by wsp-1093) and the read verbs over it
+  (wsp-664). A scope's repo is a git checkout, at the root the store records or `default_root`
+  (`$WSP_KNOWLEDGE/<dir_name>`, else `~/wsp-knowledge/<dir_name>`). `Repos::{new, root, open, list, read, find, load,
+  grep}` run `git`, as do `files_at` and `lint_at`; `head_of` reads a head from the refs with no child, for the
+  daemon's watch. `answer` and `answer_with` serve `knowledge.list`, `.read`, `.load` and `.grep`, only in the scopes
+  `scopes_for` gives the principal: a person's private one (when they are `Config::person`), their groups' and the
+  org's; a person's agent the same, without the private one while `answering` another's message; a seat what
+  `Config::person` reads; anyone else none. A scope that may not be read is `not_found`, never `forbidden`, and every
+  item carries its `KnowledgeMeta`. `conn.rs` calls it on the store's `snapshot` as it is when asked.
 - `src/domain.rs`: `Composed`, the one `Domain` over the mirror and the machines of `wsp-machines`, plus `Mode` and
   `OWNED`. `Mode` says who decides orders. Under `Mode::Mirrored` (the default, step 1's behaviour) the mirror puts
   orders, and the `order.*` verbs are refused `illegal`, state `mirrored`. Under `Mode::Owned` the orders machine
@@ -65,6 +79,8 @@ Its dependencies include `wsp-api`, `wsp-store-contract`, `wsp-machines` (the or
   event. Puts are decided first, then gones, each against the drafts before it. Every other verb is
   refused `illegal`, with the state `mirrored`. `evolve` folds both mirror kinds, `machine.beat` as a put, and the
   store's own `lease.*` and `claim.*` events. `text.set` changes nothing. It is pure.
+- `tests/knowledge_reads.rs`: the `knowledge.*` read verbs on loopback over `MemStore` with a git repo per scope: who
+  reads which scope, the agent's fail-closed rule, a scope that may not be read, and the metadata on every item.
 - `tests/server.rs`: the done list, on loopback over `MemStore` (domain `Mirror`). It covers hello and tokens,
   each read verb against the store, commands `unsupported`, malformed lines, `subscribe {}` (the snapshot, then
   every event, no gap, two subscribers in one order), `subscribe {from}` across a restart, `too_old` (a

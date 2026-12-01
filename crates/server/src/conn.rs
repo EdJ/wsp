@@ -21,7 +21,8 @@
 //!   the request's key and the connection's principal, and answered `applied`
 //!   with the events it wrote (none for a repeat of a key: the first result).
 //!   Who may send it is checked first ([`may_command`]): `order.send` and
-//!   `order.cancel` a person or a seat; `order.deliver` and the executor's
+//!   `order.cancel` a person or a seat (`order.send` also the instance itself,
+//!   for the daemon's own tells, wsp-842); `order.deliver` and the executor's
 //!   answers (`order.delivered`, `order.acked`, `order.refused`,
 //!   `order.done`) only the instance itself (`wsp:<instance>`) or a manager,
 //!   because delivery and the fold apply them in process. Anyone else is
@@ -397,7 +398,8 @@ fn verb_of(cmd: &Command) -> String {
 }
 
 /// Whether `by` may send `cmd` over the API, on the instance `instance`:
-/// `order.send` and `order.cancel` a person or a seat; the orders machine's
+/// `order.send` and `order.cancel` a person or a seat, and `order.send` also
+/// the instance itself (the daemon's own tells, wsp-842); the orders machine's
 /// other verbs (`order.deliver` and the executor's answers) the instance
 /// itself or a manager. Any other command, nobody.
 pub(crate) fn may_command(instance: &str, by: &Principal, cmd: &Command) -> bool {
