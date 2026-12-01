@@ -1391,13 +1391,17 @@ fn check_rules_of(text: &str) -> Result<Exit, Vec<Refusal>> {
 }
 
 /// The text a barrier's `go`/`hold` records from a check's exit: its account,
-/// with what it checked and its cause after.
+/// with what it checked after and its cause last, so the record, folded to one
+/// line, ends with the cause's sentence and nothing else (`wsp-909`).
 fn check_body(e: &Exit) -> String {
-    let mut j = judged_of(e);
+    let mut text = judged_of(&Exit { cause: None, ..e.clone() }).text;
     for d in e.done_when.iter().flatten() {
-        j.text.push_str(&format!("\n- {}: {} — {}", if d.held { "held" } else { "not held" }, d.item, d.reason));
+        text.push_str(&format!("\n- {}: {} — {}", if d.held { "held" } else { "not held" }, d.item, d.reason));
     }
-    j.text
+    if let Some((c, why)) = &e.cause {
+        text.push_str(&format!("\n\ncause: {} — {why}", c.word()));
+    }
+    text
 }
 
 /// The barrier a check's submit is for, and its seat's entry on it: the one
@@ -2450,5 +2454,42 @@ mod tests {
         let (exits, log) = check_records(&store);
         assert!(exits.contains("run-check-1") && !exits.contains("run-check-2"), "{exits}");
         assert!(log.contains("run barrier 1 was already decided — this `hold` moved nothing"), "{log}");
+    }
+
+    /// The newest hold in `run`'s log, its caption off.
+    fn recorded_hold(store: &Store) -> String {
+        let w = store.worklist("run").unwrap();
+        assert_eq!(w.status(), WorklistStatus::Held);
+        let log = w.section("Log").unwrap_or_default();
+        let line = log.lines().rev().find(|l| l.contains(" held — ")).expect("a hold in the log");
+        crate::cmd_worklist::uncaptioned(line).0.trim_end().to_string()
+    }
+
+    /// `wsp-909`: the `cause:` line sits after the prose, through `submit`.
+    #[test]
+    fn a_checks_submitted_hold_takes_its_cause_after_the_prose_and_records_that_sentence() {
+        let (env, store) = checked("submit-check-hold-cause");
+        std::env::set_var(crate::throttle::SEAT_KIND, "check");
+        let file = env.path("exit.md");
+        std::fs::write(&file, "verdict: hold\nsummary: the suite is red\n\nIt read group one.\n\ndone-when:\n- not held: the suite passes — one test fails\n\nchecked:\n- suite (2m): cargo test — fail\n\ncause: work — a test fails\n").unwrap();
+        let from = file.display().to_string();
+        let args = Args::synth("submit", &["run"], &[("from", &from)]);
+        assert_eq!(submit_from(&store, &args, Some("check"), Some("cpd-4".into())), 0);
+        let said = recorded_hold(&store);
+        assert!(said.contains("It read group one.") && said.ends_with(" cause: work — a test fails"), "{said}");
+    }
+
+    /// `wsp-909`: the same through `worklist hold --from`.
+    #[test]
+    fn a_checks_hold_from_a_file_takes_its_cause_after_the_prose_and_records_that_sentence() {
+        let (env, store) = checked("hold-from-cause");
+        std::env::set_var(crate::throttle::SEAT_KIND, "check");
+        let file = env.path("why.md");
+        std::fs::write(&file, "It read group one.\nThe suite is red.\n\ncause: work — a test fails\n").unwrap();
+        let from = file.display().to_string();
+        let args = Args::synth("worklist", &["hold", "run"], &[("from", &from), ("caption", "The suite is red")]);
+        assert_eq!(crate::cmd_worklist::hold(&store, &args), 0);
+        let said = recorded_hold(&store);
+        assert!(said.ends_with(" held — It read group one. The suite is red. cause: work — a test fails"), "{said}");
     }
 }

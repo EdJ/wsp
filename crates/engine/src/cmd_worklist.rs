@@ -4409,6 +4409,9 @@ fn verdict_of(said: &str) -> String {
 /// answers "there is no such list" in the only direction that loses nothing —
 /// the sentence is refused, not silently filed against the wrong list.
 ///
+/// The words come back **as written**, lines and all: a check seat's `cause:`
+/// is a line, so it is read before the caller [`fold`]s them (`wsp-909`).
+///
 /// `-` as the whole of the words reads the sentence from a stream and
 /// `--from FILE` reads it out of a file, for the reason `--stop` takes both: a
 /// verdict is written in the vocabulary of the work, which means backticks and
@@ -4418,11 +4421,11 @@ fn list_and_words(store: &Store, args: &Args) -> Result<(Worklist, String, bool)
     let first = args.rest.get(1).cloned().unwrap_or_default();
     if !first.is_empty() {
         if let Some(w) = find(store, &first) {
-            return Ok((w, words(args, 2)?, false));
+            return Ok((w, as_written(args, 2)?, false));
         }
     }
     match seated(store, args) {
-        Some(w) => Ok((w, words(args, 1)?, true)),
+        Some(w) => Ok((w, as_written(args, 1)?, true)),
         None => {
             if first.is_empty() {
                 eprintln!("wsp: no worklist named, and this workspace is the seat for none");
@@ -4453,6 +4456,11 @@ fn list_and_words(store: &Store, args: &Args) -> Result<(Worklist, String, bool)
 /// verdicts arrived for one barrier and only one of them is going on the
 /// record; choosing is the same silent loss `cmd_agent::from_source` refuses.
 fn words(args: &Args, from: usize) -> Result<String, i32> {
+    as_written(args, from).map(|text| fold(&text))
+}
+
+/// [`words`] before the fold.
+fn as_written(args: &Args, from: usize) -> Result<String, i32> {
     let typed = args.text(from);
     let (src, named) = match args.get("from") {
         Some(path) => {
@@ -4482,7 +4490,7 @@ fn words(args: &Args, from: usize) -> Result<String, i32> {
                 eprintln!("     a backtick inside double quotes runs a command. `--from FILE` reads the sentence out of a file, where a shell never sees it");
                 return Err(2);
             }
-            return Ok(fold(&typed));
+            return Ok(typed);
         }
     };
     if src == "-" && util::stdin_is_tty() {
@@ -4491,8 +4499,7 @@ fn words(args: &Args, from: usize) -> Result<String, i32> {
     }
     match crate::util::read_source(&src) {
         Ok(text) => {
-            let text = fold(&text);
-            if text.is_empty() {
+            if fold(&text).is_empty() {
                 // No words at all is a legal thing to say to `go` — a barrier
                 // with no prose at it asks for no judgement — but a *named*
                 // source that turned out to hold nothing is a caller whose
@@ -5238,10 +5245,11 @@ pub fn start_planned(store: &Store, id: &str, why: &str, caption: &str) -> i32 {
 /// what it would record, what it would sweep, and what the group that landed
 /// touched, with nothing written and nothing removed.
 pub fn go(store: &Store, args: &Args) -> i32 {
-    let (w, said, seat) = match list_and_words(store, args) {
+    let (w, written, seat) = match list_and_words(store, args) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let said = fold(&written);
     // Given no words: the verdict the check wrote at the place wsp keeps for it
     // (`wsp-374`, `$WSP_VERDICT`), when it opens with `go` and was written in this run.
     if said.trim().is_empty() {
@@ -5254,7 +5262,7 @@ pub fn go(store: &Store, args: &Args) -> i32 {
         }
     }
     // From a check's seat the words run the check's exit validator (`wsp-614`).
-    if let Err(code) = crate::cmd_submit::check_seat_words("go", &said) {
+    if let Err(code) = crate::cmd_submit::check_seat_words("go", &written) {
         return code;
     }
     go_with(store, args, w, said, seat, crate::barrier::State::Passes, None)
@@ -6147,10 +6155,11 @@ fn may_edit_held(store: &Store, here: &[String]) -> bool {
 /// [`hold`] with the caller's rows given, which makes "from a check seat"
 /// testable without one.
 pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
-    let (mut w, said, seat) = match list_and_words(store, args) {
+    let (mut w, written, seat) = match list_and_words(store, args) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let said = fold(&written);
     // `wsp-095`: what the hold waits on — a time, rows, the person's act.
     let wait = match hold_wait(args, util::epoch_secs()) {
         Ok(v) => v,
@@ -6179,7 +6188,7 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
         return 2;
     }
     // From a check's seat the reason runs the check's exit validator: a hold names its cause (`wsp-614`).
-    if let Err(code) = crate::cmd_submit::check_seat_words("hold", &said) {
+    if let Err(code) = crate::cmd_submit::check_seat_words("hold", &written) {
         return code;
     }
     if w.status() == WorklistStatus::Done {
@@ -7105,6 +7114,7 @@ pub fn park(store: &Store, args: &Args) -> i32 {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let said = fold(&said);
     if said.trim().is_empty() {
         eprintln!("wsp: {} \"why\" — a pause with no reason on it is a list nobody knows when to resume", how("park", &w, seat));
         eprintln!("     `--from FILE` reads the sentence out of a file and `-` off a stream, where a shell never sees it");
@@ -7196,6 +7206,7 @@ pub fn resume(store: &Store, args: &Args) -> i32 {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let said = fold(&said);
     match w.status() {
         WorklistStatus::Parked => {}
         WorklistStatus::Running => {
