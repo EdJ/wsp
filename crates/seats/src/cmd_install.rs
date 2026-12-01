@@ -651,6 +651,53 @@ fn against(stamp: &Stamp, roots: &[PathBuf]) -> String {
 
 // ---- the copy ----------------------------------------------------------
 
+/// Run `bin` the way a shipped wsp is run — no `WSP_HOME`, no `WSP_STATE` — and
+/// say why it cannot. `--version` must answer, and a read of the store must not
+/// panic (exit 101 is the test-only live-store guard, or any panic).
+fn smoke(bin: &Path) -> Result<(), String> {
+    let run = |args: &[&str]| {
+        wsp_base::calls::Command::new(bin)
+            .args(args)
+            .env_remove("WSP_HOME")
+            .env_remove("WSP_STATE")
+            .env_remove("WSP_BIN")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot be run: {e}"))
+    };
+    let v = run(&["--version"])?;
+    if !v.status.success() {
+        return Err(format!("`--version` exited {}", v.status.code().map(|c| c.to_string()).unwrap_or("by signal".into())));
+    }
+    let o = run(&["ls"])?;
+    let err = String::from_utf8_lossy(&o.stderr);
+    if o.status.code() == Some(101) || o.status.code().is_none() || err.contains("a test opened the live store") {
+        return Err(format!(
+            "a read of the store panicked or was killed (exit {}) — a test-guard build?",
+            o.status.code().map(|c| c.to_string()).unwrap_or("signal".into())
+        ));
+    }
+    Ok(())
+}
+
+/// Keep what is live as `<dst>.prev` before it is replaced, so a bad install is
+/// undone with one `mv`. Best effort: a failed copy does not stop the install.
+fn keep_prev(dst: &Path) {
+    if !dst.is_file() {
+        return;
+    }
+    let mut name = dst.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".prev");
+    let prev = dst.with_file_name(name);
+    let mut tmp_name = prev.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    tmp_name.push(format!(".{}", std::process::id()));
+    let tmp = prev.with_file_name(tmp_name);
+    if fs::copy(dst, &tmp).is_ok() && fs::rename(&tmp, &prev).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&tmp);
+}
+
 /// Put `bytes` at `dst` and prove they arrived.
 ///
 /// Through a temporary in the destination's own directory — same filesystem,
@@ -1052,12 +1099,17 @@ fn piped() -> Result<String, i32> {
 }
 
 pub fn install(store: &Store, args: &Args) -> i32 {
-    install_with(store, args, &codesign)
+    install_with(store, args, &codesign, &smoke)
 }
 
 /// [`install`] with `sign` standing for `codesign`, so a test goes through the
 /// whole `same` decision with no keychain.
-fn install_with(store: &Store, args: &Args, sign: &dyn Fn(&Path, &str) -> Result<(), String>) -> i32 {
+fn install_with(
+    store: &Store,
+    args: &Args,
+    sign: &dyn Fn(&Path, &str) -> Result<(), String>,
+    smoke: &dyn Fn(&Path) -> Result<(), String>,
+) -> i32 {
     let p = util::Paint::new();
     let json_out = args.json();
     let dry = args.has("dry-run");
@@ -1352,6 +1404,43 @@ fn install_with(store: &Store, args: &Args, sign: &dyn Fn(&Path, &str) -> Result
         return 0;
     }
 
+    // Refused before anything is touched. A build its tree has walked away from
+    // is not what the person meant to ship (wsp-884: a bare install shipped the
+    // verify target's last good build, not master), and `--force` is for the
+    // revert check, not for this: `--stale` is the way to mean it.
+    if ours.left_behind() && !args.has("stale") {
+        if json_out {
+            println!(
+                "{}",
+                json!({"ok": false, "installed": false, "reason": "stale", "source": util::contract(&src)})
+            );
+        } else {
+            eprintln!(
+                "{} {} is stale — the tree has changed since it was built",
+                p.red("✗"),
+                util::contract(&src)
+            );
+            eprintln!("  {}", p.dim("`wsp verify --release` to rebuild, or --stale if you mean it"));
+        }
+        return 1;
+    }
+    // Run it once before it replaces anything. A build made by `cargo test`
+    // carries the test-only live-store guard and panics on every command, the
+    // daemon's included; no flag lets that one in, since the wsp that would undo
+    // it is the wsp being replaced.
+    if let Err(e) = smoke(&src) {
+        if json_out {
+            println!(
+                "{}",
+                json!({"ok": false, "installed": false, "reason": "smoke", "source": util::contract(&src), "error": e})
+            );
+        } else {
+            eprintln!("{} {} will not run — {e}", p.red("✗"), util::contract(&src));
+            eprintln!("  {}", p.dim("nothing was installed; the live wsp is untouched"));
+        }
+        return 1;
+    }
+
     let lock = match take(&dst, &why) {
         Ok(l) => l,
         Err(held) => {
@@ -1392,6 +1481,7 @@ fn install_with(store: &Store, args: &Args, sign: &dyn Fn(&Path, &str) -> Result
         return 1;
     }
 
+    keep_prev(&dst);
     if let Err(e) = place(&bytes, &dst) {
         drop(lock);
         eprintln!("wsp: {e}");
@@ -2468,6 +2558,30 @@ mod tests {
     /// hash of the unsigned bytes. Through `install()` itself, `codesign` a seam:
     /// the second install of one build, signing on, does nothing; an unsigned
     /// live copy of the same build is signed once; a different build is placed.
+    #[test]
+    fn a_build_that_will_not_run_is_refused_and_what_is_live_is_kept_as_prev() {
+        let dir = scratch("smoke-prev");
+        let store = Store::at(dir.join("home"), dir.join("state"));
+        fs::create_dir_all(&store.state).unwrap();
+        let dst = dir.join("bin/wsp");
+        let src = dir.join("built/wsp");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t", "--force"]);
+        let sign = |_: &Path, _: &str| -> Result<(), String> { Ok(()) };
+        let bad = |_: &Path| -> Result<(), String> { Err("panicked".into()) };
+        assert_eq!(install_with(&store, &a, &sign, &bad), 1);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert!(!dir.join("bin/wsp.prev").exists());
+        assert_eq!(install_with(&store, &a, &sign, &|_| Ok(())), 0);
+        assert_eq!(fs::read(dir.join("bin/wsp.prev")).unwrap(), b"old");
+        // And a real smoke-run refuses what is not an executable at all.
+        assert!(smoke(&src).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_second_install_of_a_signed_build_is_a_no_op_and_an_unsigned_one_is_signed() {
@@ -2491,7 +2605,7 @@ mod tests {
         };
         let run = || {
             let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "test"]);
-            install_with(&store, &a, &sign)
+            install_with(&store, &a, &sign, &|_| Ok(()))
         };
 
         assert_eq!(run(), 0);
