@@ -415,6 +415,16 @@ impl Share {
         cmd.env(k, v);
     }
 
+    /// Mark the registration fresh, for a reader whose job table has no job of
+    /// this run: its file's time is then all that says it holds
+    /// ([`run_holds`]). A registration already removed is not made again.
+    pub fn touch(&self) {
+        if let Some(p) = &self.slot {
+            let f = std::fs::OpenOptions::new().append(true).open(p);
+            let _ = f.and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+    }
+
     /// The same, as the `K=V` a job's env prefix carries under
     /// `WSP_JOBS=manager`.
     pub fn env(&self) -> (&'static str, String) {

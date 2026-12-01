@@ -1310,6 +1310,9 @@ shim also does not stop and say how to proceed, because nothing it could say wou
 - **`wsp verify` (wsp-861).** Each of its jobs whose directory is outside the root, a warm tree under the state
   directory among them, runs on the in-process runner. No table another verify reads holds such a job, so the
   warm tree's lock is touched while it runs.
+  So is the build's registration (`building/run-*`), and both are touched under the root too where the run's
+  jobs are in this process (`WSP_JOBS=inproc`, a host with no manager; wsp-916): that table is no other
+  verify's either, and the 120 s setup grace would otherwise end a long build's hold.
 - **`throttle run`.** `Jobs::outside` is `wsp-host`'s runner in this process (`inproc_anywhere`, its root `/`).
   `as_job` sends a run whose cwd is not under the manager's root there, and a run under the root still goes to the
   manager. The decision (slots, nice, job cap) is the same. A heavy run's holds are marked `here`, and `live_by`

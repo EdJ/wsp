@@ -262,8 +262,7 @@ use crate::sharing::{self, Share};
 struct Jobs<'a> {
     host: &'a dyn wsp_wire::host::Host,
     /// Where a job in a directory outside the tree root goes: `wsp-host`'s
-    /// runner in this process, its tree root `/`. Its table is this process's
-    /// alone, so [`keeping`] holds a warm tree for such a job.
+    /// runner in this process, its tree root `/`.
     outside: &'a dyn wsp_wire::host::Host,
     /// The key's row and attempt and the mark every job name ends with
     /// (`verify:<what>:<n>@<mark>`); also what a warm lock names.
@@ -373,23 +372,29 @@ impl<'a> Jobs<'a> {
 // path on wsp's machine.
 use crate::job_place::{dir_under, host_of, outside_tree_root, place_of, TreeKind, Whose};
 
-/// How often [`keeping`] touches a warm tree's lock: well inside
+/// How often [`keeping`] touches what a run holds: well inside
 /// [`sharing::SETUP_GRACE`], which is all that holds it for a reader whose
 /// table has no job of this run.
 const KEEP_EVERY: Duration = Duration::from_secs(20);
 
-/// Run `job` in `tree`, holding `warm`'s lock while it runs where the job is
-/// in no table another verify reads (`tree` outside the tree root, wsp-861):
-/// the lock is touched every `every`, so it is not taken for free once the
-/// setup grace is past, and is free a grace after this process is killed. A
-/// job the manager runs is read from its table and nothing is touched.
-fn keeping<T>(warm: Option<&sharing::Warm>, tree: &Path, every: Duration, job: impl FnOnce() -> T) -> T {
-    let Some(warm) = warm.filter(|_| outside_tree_root(tree)) else { return job() };
+/// Run `job` in `tree`, holding `warm`'s lock and `share`'s registration while
+/// it runs where the job is in no table another verify reads
+/// ([`Jobs::unlisted`], wsp-861, wsp-916): both files are touched every
+/// `every`, so neither is taken for dead once the setup grace is past, and
+/// both are free a grace after this process is killed. A job the manager runs
+/// is read from its table and nothing is touched.
+fn keeping<T>(runs: &Jobs, warm: Option<&sharing::Warm>, share: &Share, tree: &Path, every: Duration, job: impl FnOnce() -> T) -> T {
+    if !runs.unlisted(tree) {
+        return job();
+    }
     std::thread::scope(|s| {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         s.spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(every) {
-                warm.touch();
+                if let Some(w) = warm {
+                    w.touch();
+                }
+                share.touch();
             }
         });
         let out = job();
@@ -459,6 +464,15 @@ fn jobs_host(state: &Path, run: &sharing::Run) -> Result<&'static dyn wsp_wire::
 }
 
 impl Jobs<'_> {
+    /// Whether a job in `tree` is in no job table another verify reads: it
+    /// runs in this process, whose table is this process's alone, because
+    /// `tree` is outside the tree root or because the run's host is the
+    /// in-process runner (`WSP_JOBS=inproc`, a host with no manager), which
+    /// names no job host.
+    fn unlisted(&self, tree: &Path) -> bool {
+        outside_tree_root(tree) || self.host.job_host().is_none()
+    }
+
     /// How a warm lock's holder is asked whether it is still there: by the
     /// job table of the host the run's jobs go to.
     fn live<'s>(&'s self, table: &'s dyn Fn(&str) -> Option<Vec<sharing::Seen>>) -> sharing::Live<'s> {
@@ -1357,7 +1371,7 @@ fn alone(
             }
             println!("{} cargo test --workspace --no-run", p.dim("→"));
         }
-        match test_binaries(runs, tree, target, &share) {
+        match keeping(runs, None, &share, tree, KEEP_EVERY, || test_binaries(runs, tree, target, &share)) {
             Ok(e) => e,
             Err(msg) => {
                 eprintln!("{msg}");
@@ -1700,7 +1714,7 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
                 break;
             }
         }
-        let (ok, text) = keeping(warm.as_ref(), &tree, KEEP_EVERY, || cargo_job(&runs, &tree, &target, argv, !json_out, &share));
+        let (ok, text) = keeping(&runs, warm.as_ref(), &share, &tree, KEEP_EVERY, || cargo_job(&runs, &tree, &target, argv, !json_out, &share));
         output.push_str(&text);
         if !ok {
             failed = Some(name);
@@ -1726,7 +1740,7 @@ pub fn verify(store: &Store, args: &Args) -> i32 {
         if let Some(first) = failed_tests.first() {
             let held = warm.as_ref().is_none_or(|w| w.touch());
             if held {
-                alone = keeping(warm.as_ref(), &tree, KEEP_EVERY, || rerun_alone(&runs, &tree, &target, &first.name, &share));
+                alone = keeping(&runs, warm.as_ref(), &share, &tree, KEEP_EVERY, || rerun_alone(&runs, &tree, &target, &first.name, &share));
             }
         }
     }
@@ -2918,35 +2932,62 @@ mod jobs_tests {
         m.stop();
     }
 
-    /// wsp-861: a job in this process is in no table another verify reads, so
-    /// the warm tree's lock is touched while it runs; under the root the
-    /// manager's table answers and the lock is left alone.
+    /// wsp-861, wsp-916: a job in this process is in no table another verify
+    /// reads, so the warm tree's lock and the build's registration are touched
+    /// while it runs: outside the tree root, and under it too where the run's
+    /// host is the in-process runner. Under the root the manager's table
+    /// answers and both are left alone.
     #[test]
-    fn a_warm_trees_lock_is_kept_while_a_job_outside_the_tree_root_runs() {
+    fn a_warm_lock_and_a_registration_are_kept_while_an_unlisted_job_runs() {
         let place = Place::new("keep");
         rooted(&place);
-        let me = run("wsp-861", "k1");
+        std::fs::create_dir_all(place.tree()).unwrap();
+        let (m, tcp) = manager(&place);
+        let me = run("wsp-916", "k1");
+        let inproc: &'static crate::host::InProcess =
+            Box::leak(Box::new(crate::host::InProcess::new().with_jobs(&place.top.join("inproc"), &place.root)));
+        let listed = jobs_for(&tcp, me.clone());
+        let unlisted = jobs_for(inproc, me.clone());
+        // Another verify's reading: its own table holds no job of `me`.
         let none = |_: &str| Some(Vec::new());
         let live = sharing::Live { me: &me, table: &none };
+        let other = run("wsp-916", "k2");
+        let other = sharing::Live { me: &other, table: &none };
         let warm = sharing::warm(&place.state(), Path::new("t"), 1, live).unwrap();
+        let share = sharing::take(&place.state(), live);
         let lock = std::fs::read_dir(place.state().join("warm"))
             .unwrap()
             .flat_map(|h| std::fs::read_dir(h.unwrap().path()).unwrap())
             .map(|e| e.unwrap().path())
             .find(|p| p.extension().is_some_and(|x| x == "lock"))
             .unwrap();
+        let registration = place.state().join("building").join("run-k1");
         let old = std::time::SystemTime::now() - sharing::SETUP_GRACE * 2;
-        let backdate = || std::fs::OpenOptions::new().append(true).open(&lock).unwrap().set_modified(old).unwrap();
-        let touched = || std::fs::metadata(&lock).unwrap().modified().unwrap() > old + sharing::SETUP_GRACE;
+        let backdate = || {
+            for p in [&lock, &registration] {
+                std::fs::OpenOptions::new().append(true).open(p).unwrap().set_modified(old).unwrap();
+            }
+        };
+        let touched = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap() > old + sharing::SETUP_GRACE;
+        let both = || touched(&lock) && touched(&registration);
         let every = Duration::from_millis(10);
 
         backdate();
-        std::fs::create_dir_all(place.root.join("w").join("tree")).unwrap();
-        keeping(Some(&warm), &place.tree(), every, || std::thread::sleep(Duration::from_millis(100)));
-        assert!(!touched(), "under the root: the manager's table answers");
+        keeping(&listed, Some(&warm), &share, &place.tree(), every, || std::thread::sleep(Duration::from_millis(100)));
+        assert!(!touched(&lock) && !touched(&registration), "under the root: the manager's table answers");
 
-        assert!(keeping(Some(&warm), &place.state(), every, || within(Duration::from_secs(5), touched)), "touched while it ran");
-        assert!(sharing::warm(&place.state(), Path::new("t"), 1, live).is_none(), "and so still held");
+        for (runs, tree, case) in [
+            (&listed, place.state(), "outside the root"),
+            (&unlisted, place.tree(), "in process, under the root"),
+            (&unlisted, place.state(), "in process, outside the root"),
+        ] {
+            backdate();
+            assert!(keeping(runs, Some(&warm), &share, &tree, every, || within(Duration::from_secs(5), both)), "{case}: touched while it ran");
+            assert!(sharing::warm(&place.state(), Path::new("t"), 1, other).is_none(), "{case}: the tree is still held");
+            let theirs = sharing::take(&place.state(), other);
+            assert_eq!(theirs.live, 2, "{case}: and the build still counted");
+        }
+        m.stop();
     }
 
     /// The build's output is handed on while the job runs, not when it ends:
