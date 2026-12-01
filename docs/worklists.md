@@ -96,15 +96,25 @@ daemon fetches the remote's trunk and records the landing.
 ## A red the trunk has
 
 A row owns a red on the trunk by saying so in its log: `wsp note <row> "trunk red: <test>"`,
-the test or `file:line` as the runner prints it. While that row is open and not landed:
+the test or `file:line` as the runner prints it. The note alone is not believed (wsp-1001): a
+declared red counts only where the same step, run at the trunk's tip, fails that test too. A check
+that is red on a declared red asks the trunk once per trunk commit: a green in the greens ledger
+at the tip, else what `<state>/trunk-reds/<project>-<repo>/failed.jsonl` records there, else a run
+of the step in the trunk's own warm tree beside it (its own lock, never the check or barrier
+tree), recorded for the next ask. A declared red the trunk's tip runs green on, or that its run
+does not name, is not held over and pulls no row in; the check says so and fails. A trunk that
+cannot be asked (no trunk branch, a run that hung or named no test) confirms nothing, and the
+check fails saying why. The review rule steps in a seat run nothing on the trunk: they read only
+what is recorded, and a red on a declared red with nothing recorded is said and passed on to the
+verifier's check. While that row is open and not landed:
 
-- the first check in its project that names the red pulls the row into the current group of the
+- the first check in its project that names a confirmed red pulls the row into the current group of the
   running list that holds the checked row. The barrier waits on it, and it starts beside the
   group's `xN` (the seat cap still holds). It runs on the group's agent line, or on the one it had
   in a later group of that list. A row another list holds stays there, and the checked row's log
   says so.
 - a row's check (`wsp check`, the review rule steps, the rerun at a land, piece checks) passes over a step whose only
-  failures are named ones. It still fails on any other failing test, a build error, a crash, a run
+  failures are named, confirmed ones. It still fails on any other failing test, a build error, a crash, a run
   cut short, output it cannot count, or a line chaining several commands. While a red is known,
   cargo steps run with `--no-fail-fast` (after `env`, `NAME=value` and `+toolchain` too). A cargo
   run that stopped at a failed target all the same, as one inside a script can, is not held over.

@@ -4866,6 +4866,12 @@ kept and moved forward in place (`checkout --detach --force`, `clean -fdq`),
 never cloned. `wsp check --barrier-tree` says where it stands. A second look at
 the same tip reruns nothing: every step is in the ledger.
 
+**The trunk-reds tree** (wsp-1001). A check red only on a declared `trunk red:`
+([worklists](docs/worklists.md), "A red the trunk has") asks the trunk's tip
+whether that step fails the test there too, in `trunk-reds/<project>-<repo>/tree`
+under its own lock. A pass goes in the greens ledger, the tests a red run failed
+in `failed.jsonl` beside the tree, so each trunk commit is asked once.
+
 **The cold build** (`crates/engine/src/cold.rs`). `wsp cold <list|project> [--plan] [--at
 COMMIT] [--keep]` runs the project's `at barrier` steps then its `at end` steps,
 for each repository the list's members landed in, at the trunk tip, in a fresh

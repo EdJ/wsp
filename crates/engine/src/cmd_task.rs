@@ -2667,10 +2667,17 @@ fn rule_gate(store: &Store, t: &Task, anyway: Option<&str>) -> Result<Vec<String
         match crate::check::run_at_review(&tree, &crate::check::past_failures(&reds, step), &log) {
             crate::check::AtReview::Green => said.push(format!("{} green in the seat at {short} (`{}`)", step.name, step.command)),
             crate::check::AtReview::Skipped(why) => said.push(why),
-            crate::check::AtReview::Red(tail, failed) => match failed.then(|| crate::check::weigh_red(store, &t.id, &reds, &tree, step, &log)).flatten() {
-                Some(what) => said.push(format!("{} red only on the trunk red {what}, held over until that row lands", step.name)),
-                None => red.push((step.clone(), tail)),
-            },
+            crate::check::AtReview::Red(tail, failed) => {
+                use crate::check::Weighed;
+                // The seat reads what the trunk is recorded to do and runs nothing there.
+                let weighed = if failed { crate::check::weigh_red(store, &t.id, &reds, &tree, step, &log, crate::check::OnTrunk::Recorded) } else { Weighed::Red };
+                match weighed {
+                    Weighed::HeldOver(what) => said.push(format!("{} red only on the trunk red {what}, held over until that row lands", step.name)),
+                    Weighed::Unconfirmed(why) => said.push(format!("{} red only on a declared trunk red, not judged in the seat: {why} — the verifier's check asks the trunk", step.name)),
+                    Weighed::NotOnTrunk(why) => red.push((step.clone(), format!("{}\n{why}", tail.trim_end()))),
+                    Weighed::Red => red.push((step.clone(), tail)),
+                }
+            }
         }
     }
     if red.is_empty() {
@@ -5200,10 +5207,12 @@ pub mod tests {
     }
 
     /// compound-react-127: a rule step cut short is not held over, whatever it
-    /// had printed of a known trunk red.
+    /// had printed of a known trunk red. wsp-1001: the seat runs nothing on the
+    /// trunk; it holds over only a red a check recorded there, says one with
+    /// nothing recorded and goes on, and refuses one the trunk passed.
     #[test]
     fn a_hung_rule_step_that_printed_only_a_known_trunk_red_is_not_held_over() {
-        let (_env, store, _tree) = a_member_adding_a_module("review-layering-hung", false, &[]);
+        let (env, store, tree) = a_member_adding_a_module("review-layering-hung", false, &[]);
         let own = store.task("wsp-101").unwrap();
         let mut red = Task::new("tp1 is red on the trunk", "wsp-102");
         red.project = own.project.clone();
@@ -5212,6 +5221,13 @@ pub mod tests {
         let printed = "echo 'test a::tp1 ... FAILED'; echo 'test result: FAILED. 3 passed; 1 failed;'";
         rule_run(&format!("{printed}; exit 101"), 30);
         let said = rule_gate(&store, &own, None).unwrap();
+        assert!(said.iter().any(|l| l.contains("not judged in the seat") && l.contains("not yet run at the trunk's tip")), "{said:?}");
+        let trunk = git_at(&env.path("repo"), &["rev-parse", "master"]);
+        let tip = git_at(&tree, &["rev-parse", "HEAD"]);
+        let layering = crate::check::rule_steps_at(&tree, &trunk, &tip).into_iter().find(|s| s.name == "layering").unwrap();
+        let at = crate::check::trunk_dir(&store, "p", &env.path("repo"));
+        crate::check::record_at_trunk(&at, &trunk, &layering.command, &["a::tp1".to_string()]);
+        let said = rule_gate(&store, &own, None).unwrap();
         assert!(said.iter().any(|l| l.contains("held over until that row lands")), "{said:?}");
 
         crate::check::HUNG_AFTER.with(|h| h.set(Some(std::time::Duration::from_secs(1))));
@@ -5219,6 +5235,16 @@ pub mod tests {
         let refused = rule_gate(&store, &own, None);
         crate::check::HUNG_AFTER.with(|h| h.set(None));
         assert!(refused.is_err(), "{refused:?}");
+
+        // The trunk recorded green on it: the declaration is not believed. A
+        // new commit, as the hung one's red is on the record for this one.
+        std::fs::write(tree.join("src/old.rs"), "// more\n").unwrap();
+        git_at(&tree, &["commit", "--quiet", "-am", "wsp-101: more"]);
+        rule_run(&format!("{printed}; exit 101"), 30);
+        crate::check::record_at_trunk(&at, &trunk, &layering.command, &[]);
+        assert!(rule_gate(&store, &own, None).is_err());
+        let log = store.task("wsp-101").unwrap().section("Log").unwrap();
+        assert!(log.contains("is not red on the trunk"), "{log}");
     }
 
     /// compounding-617: a `## Checks` line that runs `wsp check` on its own row

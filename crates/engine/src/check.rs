@@ -2440,7 +2440,9 @@ fn run_again_as(dir: &Path, step: &Step, as_run: &Step, log: &Path, reuse: Optio
 // <row> "trunk red: <test>"`. While that row is open, another row's check that
 // fails on nothing but the named tests passes over them, and the first check
 // that names one pulls the row into the running group
-// ([`crate::cycle::pull_trunk_red`]). Decision d1, 2026-11-23.
+// ([`crate::cycle::pull_trunk_red`]). Decision d1, 2026-11-23. A declaration
+// counts only for a test the same step fails at the trunk's tip too ([`at_trunk`],
+// wsp-1001): a note alone is never believed.
 
 /// What opens the log line a row declares its trunk red with.
 pub const TRUNK_RED: &str = "trunk red:";
@@ -2704,19 +2706,57 @@ fn may_have_skipped(dir: &Path, test: &str) -> bool {
     found.peek().is_none() || found.any(|f| std::fs::read_to_string(dir.join(f)).map_or(true, |s| runs_serially(&s)))
 }
 
-/// What a red step's `log` says of the known reds: the rows it names are pulled
-/// into `row`'s running group, and `Some` says what the step is held over,
-/// where those are all that failed and none is in a serial-mode spec file of
-/// `tree`, the checkout the step ran in.
-pub fn weigh_red(store: &Store, row: &str, reds: &[TrunkRed], tree: &Path, step: &Step, log: &Path) -> Option<String> {
+/// How a red is asked of the trunk: [`OnTrunk::Run`] runs the step at the
+/// trunk's tip where nothing is recorded there yet (a check's run); a review in
+/// the member's seat ([`OnTrunk::Recorded`]) reads only what is recorded, as a
+/// trunk build of minutes is not the seat's to pay for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnTrunk {
+    Run,
+    Recorded,
+}
+
+/// What a red step's failures come to against the known trunk reds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Weighed {
+    /// Red on its own account: a failure no trunk red names, output that cannot
+    /// be counted, or a failure the trunk does not share.
+    Red,
+    /// Red on reds the trunk was seen red on, and on nothing else: what it is
+    /// held over.
+    HeldOver(String),
+    /// Red on declared reds alone, which the trunk's tip ran green on: what
+    /// was found there. Red, as nothing confirms the declaration (wsp-1001).
+    NotOnTrunk(String),
+    /// Red on declared reds alone, which the trunk has not been asked about:
+    /// why. Red in a check; said at review, where the verifier's check asks.
+    Unconfirmed(String),
+}
+
+/// What a red step's `log` says of the known reds, checked against the trunk
+/// (wsp-1001): a declaration is believed only for a test that failed in the same
+/// step at the trunk's tip ([`at_trunk`]). The rows of the confirmed reds it
+/// names are pulled into `row`'s running group, and it is held over where those
+/// are all that failed and none is in a serial-mode spec file of `tree`, the
+/// checkout the step ran in.
+pub fn weigh_red(store: &Store, row: &str, reds: &[TrunkRed], tree: &Path, step: &Step, log: &Path, how: OnTrunk) -> Weighed {
     if reds.is_empty() {
-        return None;
+        return Weighed::Red;
     }
-    let output = std::fs::read(log).ok()?;
+    let Ok(output) = std::fs::read(log) else { return Weighed::Red };
     let failed = failures_in(&String::from_utf8_lossy(&output));
     let named: Vec<&TrunkRed> = reds.iter().filter(|r| failed.tests.iter().any(|t| names_red(t, &r.name))).collect();
-    let mut rows: Vec<&str> = named.iter().map(|r| r.row.as_str()).collect();
-    rows.dedup();
+    if named.is_empty() {
+        return Weighed::Red;
+    }
+    let trunk = at_trunk(store, row, tree, reds, step, how);
+    let seen = |r: &TrunkRed| trunk.as_ref().is_ok_and(|at| at.failed.iter().any(|t| names_red(t, &r.name)));
+    let mut rows: Vec<&str> = Vec::new();
+    for r in named.iter().filter(|r| seen(r)) {
+        if !rows.contains(&r.row.as_str()) {
+            rows.push(&r.row);
+        }
+    }
     for red in rows {
         crate::cycle::pull_trunk_red(store, row, red);
     }
@@ -2725,7 +2765,120 @@ pub fn weigh_red(store: &Store, row: &str, reds: &[TrunkRed], tree: &Path, step:
         && one_command(&step.command)
         && failed.tests.iter().all(|t| named.iter().any(|r| names_red(t, &r.name)))
         && !failed.tests.iter().any(|t| may_have_skipped(&ran_in, t));
-    all.then(|| named.iter().map(|r| format!("`{}` ({})", r.name, r.row)).collect::<Vec<_>>().join(", "))
+    if !all {
+        return Weighed::Red;
+    }
+    let list = |of: &[&&TrunkRed]| of.iter().map(|r| format!("`{}` ({})", r.name, r.row)).collect::<Vec<_>>().join(", ");
+    let all_named: Vec<&&TrunkRed> = named.iter().collect();
+    match &trunk {
+        Err(why) => Weighed::Unconfirmed(format!("trunk red {} not confirmed on the trunk: {why}", list(&all_named))),
+        Ok(at) => {
+            let unseen: Vec<&&TrunkRed> = named.iter().filter(|r| !seen(r)).collect();
+            if unseen.is_empty() {
+                return Weighed::HeldOver(list(&all_named));
+            }
+            let there = match at.failed.len() {
+                0 => format!("{} ran green", step.name),
+                n => format!("{} failed {n} other test(s)", step.name),
+            };
+            Weighed::NotOnTrunk(format!("declared trunk red {} is not red on the trunk: at its tip {} {there}", list(&unseen), short(&at.sha)))
+        }
+    }
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
+
+/// What a step did at the trunk's tip: the commit, and the tests that failed
+/// there (none: it passed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtTrunk {
+    pub sha: String,
+    pub failed: Vec<String>,
+}
+
+/// Where the trunk's own warm tree, its lock and its record of what each step
+/// failed there are kept for a repository, apart from the check and barrier
+/// trees, so asking the trunk moves neither's `target/`.
+pub fn trunk_dir(store: &Store, project: &str, repo: &Path) -> PathBuf {
+    let repo = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    store.state_file("trunk-reds").join(format!("{project}-{repo}"))
+}
+
+/// The most lines [`record_at_trunk`] keeps; the oldest go first.
+const TRUNK_KEEP: usize = 200;
+
+/// What is recorded of `command` at trunk commit `sha` under `dir`: a green in
+/// `greens`, or the tests a run there failed.
+fn recorded_at_trunk(dir: &Path, greens: &greens::Greens, sha: &str, command: &str) -> Option<Vec<String>> {
+    if greens.lookup(sha, command, greens::Env::Warm).is_some() {
+        return Some(Vec::new());
+    }
+    let text = std::fs::read_to_string(dir.join("failed.jsonl")).ok()?;
+    text.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|v| {
+        (v["sha"] == sha && v["command"] == command).then(|| v["failed"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()))?
+    })
+}
+
+/// Record that `command` failed `failed` at trunk commit `sha`, under `dir`.
+pub fn record_at_trunk(dir: &Path, sha: &str, command: &str, failed: &[String]) {
+    let _ = std::fs::create_dir_all(dir);
+    let file = dir.join("failed.jsonl");
+    let mut lines: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_string).collect();
+    lines.push(serde_json::json!({ "sha": sha, "command": command, "failed": failed, "when": util::now_iso() }).to_string());
+    let from = lines.len().saturating_sub(TRUNK_KEEP);
+    let tmp = file.with_extension("jsonl.tmp");
+    if std::fs::write(&tmp, lines[from..].join("\n") + "\n").is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
+}
+
+/// What `step` does at the tip of the trunk of the repository `tree` belongs
+/// to (wsp-1001): what is recorded there, or with [`OnTrunk::Run`], a run of
+/// the step in the trunk's warm tree ([`trunk_dir`]), recorded for the next ask
+/// at that commit. A pass is a green in the ledger. A run that did not end in
+/// its own failing exit, or failed naming no test, says nothing of the reds,
+/// and is an `Err`, as is a trunk that cannot be found.
+pub fn at_trunk(store: &Store, row: &str, tree: &Path, reds: &[TrunkRed], step: &Step, how: OnTrunk) -> Result<AtTrunk, String> {
+    let repo = crate::base::git::trunk(tree).ok_or_else(|| format!("no trunk found for {}", util::contract(tree)))?;
+    let branch = crate::base::git::trunk_branch(&repo).ok_or_else(|| format!("the trunk at {} is not on a branch", util::contract(&repo)))?;
+    let sha = git(&repo, &["rev-parse", &branch]).map(|s| s.trim().to_string()).filter(|s| s.len() == 40).ok_or_else(|| format!("no tip read for {branch}"))?;
+    let project = store.find_task(row).as_ref().and_then(project_of).ok_or_else(|| format!("{row} belongs to no project"))?;
+    let dir = trunk_dir(store, &project, &repo);
+    let greens = greens::Greens::open(store, &project, &repo);
+    let known = || recorded_at_trunk(&dir, &greens, &sha, &step.command).map(|failed| AtTrunk { sha: sha.clone(), failed });
+    if let Some(at) = known() {
+        return Ok(at);
+    }
+    if how == OnTrunk::Recorded {
+        return Err(format!("{} not yet run at the trunk's tip {}", step.name, short(&sha)));
+    }
+    let lock = TreeLock::take(dir.join("lock"), TREE_WAIT)?;
+    // Another check may have asked while this one waited for the tree.
+    if let Some(at) = known() {
+        return Ok(at);
+    }
+    let trunk_tree = dir.join("tree");
+    let mut start = checkout_started(&repo, &trunk_tree, &sha).map_err(|why| format!("could not put {} in {}: {why}", short(&sha), util::contract(&trunk_tree)))?;
+    let runner = Runner::chosen(store, Whose::Row(row), TreeKind::Check, &trunk_tree, Some(&dir.join("lock")))?;
+    let log = dir.join("last.log");
+    start.install(&trunk_tree, &log, &runner);
+    let reuse = Reuse { greens: &greens, sha: &sha, env: greens::Env::Warm, who: row };
+    let ran = run_again_as(&trunk_tree, step, &past_failures(reds, step), &log, Some(&reuse), &runner);
+    let failed = match &ran.done {
+        Done::Passed => Vec::new(),
+        Done::Failed { timed_out: false, .. } => failures_in(&String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default())).tests,
+        _ => Vec::new(),
+    };
+    drop(lock);
+    match &ran.done {
+        // A pass from a tree left with changes wrote no green: recorded here too.
+        Done::Passed => record_at_trunk(&dir, &sha, &step.command, &[]),
+        Done::Failed { timed_out: false, .. } if !failed.is_empty() => record_at_trunk(&dir, &sha, &step.command, &failed),
+        _ => return Err(format!("{} at the trunk's tip {}: {}", step.name, short(&sha), why_failed(&ran))),
+    }
+    Ok(AtTrunk { sha, failed })
 }
 
 /// [`run_all`] for the row `row`'s own check: a step red on nothing but a known
@@ -2739,8 +2892,10 @@ pub fn run_row(store: &Store, row: &Task, dir: &Path, steps: &[Step], log: &Path
         } else {
             let mut ran = run_again_as(dir, s, &past_failures(&reds, s), log, reuse, runner);
             if matches!(ran.done, Done::Failed { timed_out: false, .. }) {
-                if let Some(what) = weigh_red(store, &row.id, &reds, dir, s, log) {
-                    ran.done = Done::HeldOver(what);
+                match weigh_red(store, &row.id, &reds, dir, s, log, OnTrunk::Run) {
+                    Weighed::HeldOver(what) => ran.done = Done::HeldOver(what),
+                    Weighed::NotOnTrunk(why) | Weighed::Unconfirmed(why) => ran.tail = format!("{}\nwsp: {why}", ran.tail.trim_end()),
+                    Weighed::Red => {}
                 }
             }
             ran
@@ -5481,6 +5636,56 @@ mod tests {
         red.set_status(Status::Done);
         store.save_task(&red).unwrap();
         assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[("again", "true")])), 1);
+    }
+
+    /// wsp-1001: the trunk's tip is asked once. A confirmed red is recorded
+    /// there, and the next ask at that commit reads the record.
+    #[test]
+    fn a_held_over_red_was_seen_on_the_trunk_and_is_recorded_there() {
+        let (env, store) = trunk_red_world("trunk-recorded", TP1_RED);
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 0);
+        let repo = env.path("repo");
+        let tip = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let reds = known_reds(&store, &store.find_task("pj-001").unwrap());
+        let at = at_trunk(&store, "pj-001", &repo, &reds, &step("- script: sh check.sh"), OnTrunk::Recorded).unwrap();
+        assert_eq!(at, AtTrunk { sha: tip, failed: vec!["a::tp1".into()] });
+        assert!(trunk_dir(&store, "pj", &repo).join("tree/check.sh").is_file(), "run in the trunk's own tree");
+    }
+
+    /// wsp-1001: a declared red the trunk's tip runs green on is not believed:
+    /// the check fails, says why, and pulls no row in.
+    #[test]
+    fn a_declared_trunk_red_the_trunk_runs_green_is_not_held_over_and_pulls_nothing() {
+        let (env, store) = trunk_red_world("trunk-green", TP1_RED);
+        let repo = env.path("repo");
+        let runs = env.path("trunk-runs");
+        std::fs::write(repo.join("check.sh"), format!("echo ran >> {}\n", runs.display())).unwrap();
+        git_run(&repo, &["commit", "--quiet", "-am", "pj-003: tp1 green again"]);
+        let tip = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1);
+        let t = store.find_task("pj-001").unwrap();
+        assert_eq!(t.status(), Status::Doing, "sent back");
+        assert!(t.body.contains(&format!("declared trunk red `a::tp1` (pj-002) is not red on the trunk: at its tip {} script ran green", &tip[..12])), "{}", t.body);
+        assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-001"], "nothing pulled in");
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+
+        // A green in the ledger at the tip: asked again, nothing runs.
+        assert!(greens::Greens::open(&store, "pj", &repo).lookup(&tip, "sh check.sh", greens::Env::Warm).is_some());
+        let reds = known_reds(&store, &t);
+        let at = at_trunk(&store, "pj-001", &repo, &reds, &step("- script: sh check.sh"), OnTrunk::Run).unwrap();
+        assert!(at.failed.is_empty());
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1, "read from the ledger");
+    }
+
+    /// wsp-1001: a trunk that cannot be asked confirms nothing.
+    #[test]
+    fn a_declared_trunk_red_with_no_trunk_to_ask_is_not_held_over() {
+        let (env, store) = trunk_red_world("trunk-detached", TP1_RED);
+        git_run(&env.path("repo"), &["checkout", "--quiet", "--detach"]);
+        assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1);
+        let t = store.find_task("pj-001").unwrap();
+        assert!(t.body.contains("trunk red `a::tp1` (pj-002) not confirmed on the trunk: the trunk at"), "{}", t.body);
+        assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-001"]);
     }
 
     #[test]
