@@ -455,6 +455,9 @@ AGENTS
   wsp agent disable                 turn your agent off on this wsp
   wsp agent status [--json]         whether it is enabled here, what it runs on
                                     and the seat it is in
+  wsp agent order [<user>]          the order your agent seat is given, rendered
+                                    from your mandate: what it may share and agree
+                                    to, what it never does, what it asks you
   wsp agent mandate [--json|--form] what your agent may share, agree to, who may
                                     interrupt you and your quiet hours; kept on
                                     this machine. Not `wsp mandate` (a seat's)
