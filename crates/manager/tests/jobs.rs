@@ -9,7 +9,7 @@
 //! test kills the groups it started however it ends ([`Sweep`]).
 
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -373,16 +373,25 @@ fn a_dropped_connection_stops_its_job_unless_detached() {
     m.stop();
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-/// The manager as its own process, so it can be killed with SIGKILL.
-fn run_manager(dir: &Path, root: &Path, port: u16) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_wsp-manager"))
+/// The manager as its own process, so it can be killed with SIGKILL, and the
+/// port it bound.
+///
+/// Port 0, read back from the manager's log, on a restart too: a port picked
+/// here and let go can be taken before the manager binds it (wsp-548).
+fn run_manager(dir: &Path, root: &Path) -> (Child, u16) {
+    let log = dir.join(wsp_manager::LOG_DIR).join(wsp_manager::log::FILE);
+    let ports = || -> Vec<u16> {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        text.lines()
+            .filter(|l| l.contains(" started: "))
+            .filter_map(|l| l.split("127.0.0.1:").nth(1)?.split([' ', ',']).next()?.parse().ok())
+            .collect()
+    };
+    let before = ports().len();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wsp-manager"))
         .arg("--exec-dir")
         .arg(dir)
-        .args(["--host", HOST, "--port", &port.to_string(), "--no-tailnet", "--compound-sup", "/usr/bin/false"])
+        .args(["--host", HOST, "--port", "0", "--no-tailnet", "--compound-sup", "/usr/bin/false"])
         .arg("--inproc-run")
         .arg(dir.parent().unwrap().join("inproc"))
         .arg("--tree-root")
@@ -392,7 +401,20 @@ fn run_manager(dir: &Path, root: &Path, port: u16) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("wsp-manager runs")
+        .expect("wsp-manager runs");
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(port) = ports().get(before) {
+            return (child, *port);
+        }
+        let exited = child.try_wait().unwrap();
+        if exited.is_some() || Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the manager did not start ({exited:?}): {}", fs::read_to_string(&log).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Dial until the manager answers.
@@ -412,8 +434,8 @@ fn reach(port: u16, dir: &Path) -> (Client, ManagerHello) {
 fn a_manager_killed_mid_job_reports_its_end_once_and_resumes_from_the_last_id() {
     let (dir, root) = place("kill");
     let mut sweep = Sweep::new(&dir);
-    let port = free_port();
-    sweep.manager = Some(run_manager(&dir, &root, port));
+    let (manager, port) = run_manager(&dir, &root);
+    sweep.manager = Some(manager);
     let (mut c, hello) = reach(port, &dir);
     assert_eq!((hello.capacity.build, hello.capacity.check), (3, 1), "the flags set the capacity");
     c.subscribe(None);
@@ -432,7 +454,8 @@ fn a_manager_killed_mid_job_reports_its_end_once_and_resumes_from_the_last_id() 
     assert!(!alive(short));
     assert!(alive(long), "the long one is still running at the restart");
 
-    sweep.manager = Some(run_manager(&dir, &root, port));
+    let (manager, port) = run_manager(&dir, &root);
+    sweep.manager = Some(manager);
     let (mut back, _) = reach(port, &dir);
     back.subscribe(Some(last));
     back.hear_until(WAIT, |b| b.ended("build@short") >= 1 && b.ended("build@long") >= 1);

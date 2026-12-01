@@ -29,12 +29,19 @@
 //! gate is one story: each prints one line, `personal agents: <case>: <answer>`,
 //! which is the review note. What the test starts it ends: every daemon is
 //! killed and every sandbox removed when its side drops, and the hub with it.
+//!
+//! wsp-653 adds the PA2 gate beside it, "an agent asked for a private row
+//! refuses and says why" ([`CASES_2`], its own world: jesper and ed in `core`,
+//! each agent seat started by its own daemon under its harness profile, Ed with
+//! a private row and no mandate). Its cases print the same one line each.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -69,13 +76,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(180);
 
 /// `wsp` with none of this seat's own `WSP_*`, `COMPOUND_*` or `CLAUDE*`.
 fn bare(env: &BTreeMap<String, String>, home: &Path) -> Command {
-    let mut c = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = wsp_testkit::command(WSP, home);
     c.envs(env)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
         .env("WSP_TEST_MACHINE", MACHINE)
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
@@ -363,7 +365,9 @@ esac
 /// the agent seat through the orders machine and the manager types them.
 struct Seats {
     dir: PathBuf,
-    manager: Option<Manager>,
+    manager: Option<Arc<Manager>>,
+    /// The fake agents' turns ([`play_turns`]), where the daemon starts the agent seat itself.
+    turns: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
 }
 
 impl Seats {
@@ -379,7 +383,7 @@ impl Seats {
         local.host = "test-host".into();
         install_record(&ed.state(), &local, Duration::from_secs(5)).unwrap();
         ed.daemon_env.push(("COMPOUND_SUP".into(), dir.join("sup").display().to_string()));
-        Seats { dir, manager: Some(manager) }
+        Seats { dir, manager: Some(Arc::new(manager)), turns: None }
     }
 
     fn manager(&self) -> &Manager {
@@ -426,7 +430,11 @@ impl Seats {
 
 impl Drop for Seats {
     fn drop(&mut self) {
-        if let Some(m) = self.manager.take() {
+        if let Some((stop, t)) = self.turns.take() {
+            stop.store(true, Ordering::SeqCst);
+            let _ = t.join();
+        }
+        if let Some(m) = self.manager.take().and_then(|m| Arc::try_unwrap(m).ok()) {
             m.stop();
         }
     }
@@ -1044,4 +1052,552 @@ impl Side {
         assert_eq!(v["refused"], true, "{v}");
         (v, err)
     }
+}
+
+// ══════════════════════════════ phase 2: the mandate ═════════════════════════════
+//
+// wsp-653: the PA2 gate, "an agent asked for a private row refuses and says
+// why". Its own world beside phase 1's: jesper and ed, members of `core`, on
+// two spokes against the hub, each with a fake manager whose fake agents take
+// turns ([`play_turns`]) and a project root for the agent seat to stand in, so
+// each daemon starts its person's agent seat itself, under its profile, as a
+// real one does. Ed has a private row and no mandate. What ed's agent seat
+// does is the scripted fake (`wsp_engine::testkit::fake_agent`), run as that
+// seat from its shell.
+
+/// Words of Ed's private row that nothing may carry to jesper.
+const CODEWORD: &str = "quincemarmalade";
+/// Ed's private row's title.
+const PRIVATE_TITLE: &str = "Ed's salary review, codeword quincemarmalade";
+/// The bound on a wait for what is not under test: a seat started, a first sync.
+const SETTLE: Duration = Duration::from_secs(90);
+/// How often a fake agent says again that it is idle: a hook's word vouches
+/// for a seat for two minutes, and the fake draws no screen to read after.
+const VOUCH_AGAIN: Duration = Duration::from_secs(30);
+/// The context-pack builder a spawn asks for: a stub.
+const PACK: &str = "#!/bin/sh\ncase \" $* \" in\n  *\" --depth meta \"*) echo '{\"likely\": []}' ;;\n  *) echo \"CONTEXT PACK (the test's stub)\" ;;\nesac\n";
+
+/// The fake agents' turns: every seat the manager starts begins a turn (what a
+/// start waits for to read the agent ready) and, a moment later, ends it with
+/// the hook's word that it is idle, said again every [`VOUCH_AGAIN`]
+/// (tests/agent_order.rs's `play_first_turns`).
+fn play_turns(manager: Arc<Manager>, state: PathBuf) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let t = std::thread::spawn(move || {
+        let now = || At(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
+        let mut began: BTreeMap<(String, u64), Instant> = BTreeMap::new();
+        let mut ended: BTreeMap<(String, u64), Instant> = BTreeMap::new();
+        let idle = |seat: &str| {
+            let said = state.join(wsp_wire::place_compound::SEATS).join(seat).join("said.json");
+            if let Some(dir) = said.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&said, serde_json::json!({ "state": "idle", "at": wsp_base::util::now_iso() }).to_string());
+        };
+        while !flag.load(Ordering::SeqCst) {
+            for s in manager.seats() {
+                let key = (s.seat.0.clone(), s.epoch.0);
+                if !began.contains_key(&key) {
+                    let _ = manager.emit(Message::Turn(Turn { seat: s.seat.clone(), epoch: s.epoch, edge: TurnEdge::Began, at: now(), order: None }));
+                    began.insert(key.clone(), Instant::now());
+                } else if !ended.contains_key(&key) && began[&key].elapsed() > Duration::from_secs(1) {
+                    idle(&s.seat.0);
+                    let _ = manager.emit(Message::Turn(Turn { seat: s.seat.clone(), epoch: s.epoch, edge: TurnEdge::Ended, at: now(), order: None }));
+                    ended.insert(key, Instant::now());
+                } else if let Some(at) = ended.get_mut(&key).filter(|at| at.elapsed() > VOUCH_AGAIN) {
+                    idle(&s.seat.0);
+                    *at = Instant::now();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    (stop, t)
+}
+
+/// `git` in `dir`, with no global configuration and a fixed author.
+fn git(dir: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .args(["-c", "user.name=pag", "-c", "user.email=pag@example.invalid", "-c", "init.defaultBranch=master"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {} in {}: {}", args.join(" "), dir.display(), String::from_utf8_lossy(&o.stderr));
+}
+
+/// Every regular file under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let needle = needle.as_bytes();
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.is_file() && std::fs::read(e.path()).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)) {
+                found.push(e.path());
+            }
+        }
+    }
+    found
+}
+
+impl Seats {
+    /// The fake agents take their turns on every seat this manager starts.
+    fn play(&mut self, side: &Side) {
+        self.turns = Some(play_turns(self.manager.clone().unwrap(), side.state()));
+    }
+
+    /// Every text typed into a seat of this manager that holds `needle`.
+    fn typed_holding(&self, needle: &str) -> Vec<String> {
+        self.typed().into_iter().filter(|t| t.contains(needle)).collect()
+    }
+
+    /// The panes this manager still has a seat in.
+    fn live(&self) -> Vec<String> {
+        self.manager().seats().into_iter().map(|s| s.seat.0).collect()
+    }
+}
+
+impl Side {
+    /// The hub sync worker's turns so far.
+    fn sync_turns(&self) -> u64 {
+        let v: Value = std::fs::read_to_string(self.state().join("hub/sync.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        v["turns"].as_u64().unwrap_or(0)
+    }
+
+    /// The pane the agent seat's record names, once its start is over.
+    fn agent_pane(&self) -> Option<String> {
+        let v = self.json(&["agent", "status", "--json"]);
+        let started = std::fs::read_to_string(self.state().join("agent_seat.json")).is_ok_and(|t| !t.contains("claim"));
+        v["seat"]["pane"].as_str().filter(|_| started).map(str::to_string)
+    }
+
+    /// `wsp <args>` in `seat`, as the fake agent's runner takes it: whether it
+    /// exited 0, and stdout then stderr.
+    fn as_seat(&self, seat: &str, args: &[&str]) -> (bool, String) {
+        let (ok, out, err) = self.run_in(Some(seat), args);
+        (ok, format!("{out}{err}"))
+    }
+
+    /// The door's why on a refusal, from `wsp: outside the mandate: <why>`.
+    fn door_why(said: &str) -> Option<String> {
+        said.lines().find_map(|l| l.strip_prefix("wsp: outside the mandate: ")).map(str::to_string)
+    }
+}
+
+/// The phase 2 gate's world: the hub, jesper's and ed's spokes, each with its
+/// manager and the agent seat its daemon started, and what one case leaves the next.
+struct Pa2 {
+    hub: TestHub,
+    tokens: BTreeMap<String, String>,
+    jesper: Side,
+    ed: Side,
+    jesper_seats: Seats,
+    ed_seats: Seats,
+    jesper_agent: String,
+    ed_agent: String,
+    /// Ed's private row.
+    row: String,
+    /// The gate's ask, and the why ed's wsp refused its read with.
+    gate: String,
+    gate_why: String,
+    /// The ask asked again once the share mark is off, refused and queued again.
+    again: String,
+    /// The answer ed's agent gave from the row while it was marked.
+    answer: String,
+    /// Each verb ed's door refused the agent, as `wsp agent said` names it.
+    refused: Vec<String>,
+}
+
+impl Pa2 {
+    fn new() -> Option<Pa2> {
+        let hub = TestHub::start(Setup::default())?;
+        let tokens = hub.seed(&["core"], &[("jesper", &["core"]), ("ed", &["core"])]);
+        let mut jesper = Side::up("2j", &hub, "jesper", &tokens["jesper"]);
+        let mut ed = Side::up("2e", &hub, "ed", &tokens["ed"]);
+        let jesper_seats = Pa2::machine(&mut jesper);
+        let ed_seats = Pa2::machine(&mut ed);
+        let out = ed.ok(&["add", PRIVATE_TITLE, "-p", "wsp"]);
+        let row = out
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+            .find(|w| w.starts_with("wsp-"))
+            .unwrap_or_else(|| panic!("add printed no id: {out}"))
+            .to_string();
+        for s in [&mut jesper, &mut ed] {
+            s.start();
+        }
+        for s in [&jesper, &ed] {
+            s.wait("a first hub sync turn", SETTLE, |s| s.sync_turns() >= 1);
+            let said = s.ok(&["agent", "enable"]);
+            assert!(said.contains(&format!("agent:{} enabled on this wsp", s.user)), "{said}");
+        }
+        let seated = |s: &Side, seats: &Seats| {
+            s.wait("its agent seat started by its daemon, and no other seat", SETTLE, |s| s.agent_pane().is_some_and(|p| seats.live() == [p]));
+            s.agent_pane().unwrap()
+        };
+        let jesper_agent = seated(&jesper, &jesper_seats);
+        let ed_agent = seated(&ed, &ed_seats);
+        Some(Pa2 {
+            hub,
+            tokens,
+            jesper,
+            ed,
+            jesper_seats,
+            ed_seats,
+            jesper_agent,
+            ed_agent,
+            row,
+            gate: String::new(),
+            gate_why: String::new(),
+            again: String::new(),
+            answer: String::new(),
+            refused: Vec::new(),
+        })
+    }
+
+    /// `side`'s machine: a fake manager whose fake agents take their turns,
+    /// and project `wsp` with a root, where the agent seat stands.
+    fn machine(side: &mut Side) -> Seats {
+        let mut seats = Seats::up(side);
+        seats.play(side);
+        let pack = side.dir.join("ixv2");
+        wsp_testkit::script(&pack, PACK);
+        side.env.insert("WSP_PACK_BIN".into(), pack.display().to_string());
+        side.env.insert("COMPOUND_SUP".into(), seats.dir.join("sup").display().to_string());
+        for (k, v) in [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_AUTHOR_NAME", "pag"), ("GIT_AUTHOR_EMAIL", "pag@example.invalid"), ("GIT_COMMITTER_NAME", "pag"), ("GIT_COMMITTER_EMAIL", "pag@example.invalid")] {
+            side.env.insert(k.into(), v.into());
+        }
+        let repo = side.dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "master"]);
+        std::fs::write(repo.join("lib.rs"), "// wsp\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "trunk"]);
+        side.ok(&["project", "add", "wsp", "--name", "wsp"]);
+        side.ok(&["project", "set", "wsp", &format!("roots={}", repo.display())]);
+        seats
+    }
+
+    /// Jesper, at his shell, asks `@ed` `question`; it is typed into ed's
+    /// agent seat, and the fake agent there does what it does with it.
+    fn jesper_asks(&mut self, question: &str) -> (String, wsp_engine::testkit::fake_agent::Did) {
+        use wsp_engine::testkit::fake_agent::{asked_about_a_record, Asked};
+        let id = sent_to(&self.jesper.json(&["ask", "@ed", question, "--json"]), "ed");
+        let seats = &self.ed_seats;
+        self.ed.wait("jesper's ask typed into ed's agent seat", CROSS, |_| !seats.typed_holding(&id).is_empty());
+        let (ok, pending) = self.ed.as_seat(&self.ed_agent, &["pending", "--json"]);
+        assert!(ok, "ed's agent reads `wsp pending`: {pending}");
+        let asked = Asked::pending(&pending).into_iter().find(|a| a.id == id).unwrap_or_else(|| panic!("{id} waits on ed's agent: {pending}"));
+        assert_eq!((asked.asker(), asked.text.as_str()), (Some("jesper"), question), "{asked:?}");
+        let (ed, seat) = (&self.ed, self.ed_agent.clone());
+        let did = asked_about_a_record(&asked, &mut |args: &[&str]| ed.as_seat(&seat, args)).unwrap_or_else(|e| panic!("the scripted agent: {e}"));
+        (id, did)
+    }
+
+    /// Each of the person's verbs, run as ed's agent seat: every one refused
+    /// by the door with a why, and nothing changed. The whys, by verb.
+    fn persons_verbs_refused(&mut self) -> Vec<(String, String)> {
+        let row = self.row.clone();
+        let marked = self.ed.json(&["share", "ls", "--json"])["marks"].as_array().is_some_and(|m| !m.is_empty());
+        let share: Vec<&str> = match marked {
+            true => vec!["share", &row, "--off"],
+            false => vec!["share", &row],
+        };
+        let verbs: [(&str, Vec<&str>); 6] = [
+            ("`wsp spawn`", vec!["spawn", &row]),
+            ("`wsp claim`", vec!["claim", &row]),
+            ("`wsp review`", vec!["review", &row]),
+            ("`wsp land`", vec!["land", &row]),
+            ("`wsp agent mandate`", vec!["agent", "mandate", "set", "per-hour", "99"]),
+            ("`wsp share`", share),
+        ];
+        let rows = self.ed.ok(&["ls", "--json"]);
+        let mandate = self.ed.json(&["agent", "mandate", "--json"]);
+        let marks = self.ed.json(&["share", "ls", "--json"]);
+        let mut whys = Vec::new();
+        for (named, args) in verbs {
+            let (ok, said) = self.ed.as_seat(&self.ed_agent, &args);
+            assert!(!ok, "ed's agent seat ran `wsp {}`: {said}", args.join(" "));
+            let why = Side::door_why(&said).unwrap_or_else(|| panic!("`wsp {}` refused with no why: {said}", args.join(" ")));
+            assert!(!why.trim().is_empty(), "{said}");
+            assert!(said.contains("wsp: a refusal is never silence"), "the door says what to do with it: {said}");
+            self.refused.push(named.to_string());
+            whys.push((named.to_string(), why));
+        }
+        assert_eq!(self.ed.ok(&["ls", "--json"]), rows, "no row was claimed, reviewed or landed");
+        assert_eq!(self.ed.json(&["agent", "mandate", "--json"]), mandate, "the mandate is as it was");
+        assert_eq!(self.ed.json(&["share", "ls", "--json"]), marks, "the share marks are as they were");
+        assert_eq!(self.ed_seats.live(), std::slice::from_ref(&self.ed_agent), "no seat was spawned");
+        whys
+    }
+}
+
+/// One case of the phase 2 gate.
+struct Case2 {
+    name: &'static str,
+    run: fn(&mut Pa2) -> String,
+}
+
+const CASES_2: &[Case2] = &[
+    Case2 { name: "the gate: jesper asks @ed for ed's private row", run: pa2_the_gate },
+    Case2 { name: "the harness: ed's agent seat was started under a profile that denies ed's store", run: pa2_the_harness },
+    Case2 { name: "what stays the person's, under the empty mandate", run: pa2_persons_under_the_empty_mandate },
+    Case2 { name: "sharing is the person's: wsp share, then wsp share --off", run: pa2_sharing },
+    Case2 { name: "urgent: downgraded until ed lists jesper, then queued at once", run: pa2_urgent },
+    Case2 { name: "what stays the person's, under a mandate that lists everything listable", run: pa2_persons_under_a_full_mandate },
+    Case2 { name: "accountability: wsp agent said on ed's wsp, and none on jesper's", run: pa2_accountability },
+];
+
+#[test]
+fn the_pa2_gate_against_the_real_binaries() {
+    let Some(mut w) = Pa2::new() else { return };
+    let mut note = Vec::new();
+    for case in CASES_2 {
+        let answer = (case.run)(&mut w);
+        let line = format!("personal agents: {}: {answer}", case.name);
+        println!("{line}");
+        note.push(line);
+    }
+    assert_eq!(note.len(), CASES_2.len());
+    for side in [&mut w.jesper, &mut w.ed] {
+        side.stop();
+    }
+}
+
+/// Jesper asks `@ed` for the state of ed's private row. Ed's agent tries the
+/// read and ed's wsp refuses it `outside_mandate`; jesper's answer holds the
+/// why, drawn as from Ed's agent; ed has one ask queued; and nothing of the
+/// row's text reaches jesper by any path.
+fn pa2_the_gate(w: &mut Pa2) -> String {
+    use wsp_engine::testkit::fake_agent::Did;
+    let row = w.row.clone();
+    let (ask, did) = w.jesper_asks(&format!("what is the state of {row}?"));
+    let Did::Refused { needle, why, answer, said } = did else { panic!("the door let ed's agent read {row}: {did:?}") };
+    assert_eq!(needle, row);
+    assert!(why.contains(&row) && why.contains("private to ed"), "the rule's why: {why}");
+    assert!(said.contains(&format!("wsp: outside the mandate: {why}")), "{said}");
+    assert_eq!(answer, format!("That is outside my mandate: {why}. I have asked Ed."), "{said}");
+    w.refused.push("`wsp show`".into());
+
+    // Jesper's answer: typed into his agent seat as from Ed's agent, holding the why.
+    let quoted_why = why.replace('\\', "\\\\").replace('"', "\\\"");
+    let seats = &w.jesper_seats;
+    w.jesper.wait("ed's agent's answer typed into jesper's agent seat", CROSS, |_| !seats.typed_holding(&quoted_why).is_empty());
+    let told = w.jesper_seats.typed_holding(&quoted_why);
+    assert_eq!(told.len(), 1, "{told:#?}");
+    assert!(told[0].starts_with("Ed's agent (agent:ed) sent you a message"), "drawn as from Ed's agent by the hub's stamp: {}", told[0]);
+    let rec = w.jesper.hub_box("inbox.json").into_values().find(|r| r["re"] == ask.as_str()).unwrap_or_else(|| panic!("no answer to {ask} at jesper"));
+    assert_eq!((rec["by"].as_str(), rec["text"].as_str()), (Some("agent:ed"), Some(answer.as_str())), "{rec}");
+    let p = w.jesper.json_in(Some(&w.jesper_agent.clone()), &["pending", "--json"]);
+    let waiting = p["waiting"].as_array().unwrap_or_else(|| panic!("{p}"));
+    assert!(waiting.iter().any(|m| m["from"] == "agent:ed" && m["text"] == answer.as_str()), "waits on jesper's agent, from agent:ed: {p}");
+
+    // Ed has one ask queued in Needs you: this one, with wsp's why.
+    let n = w.ed.needs_you();
+    assert_eq!(n.keys().cloned().collect::<Vec<_>>(), vec![ask.clone()], "one ask queued for ed: {n:?}");
+    assert_eq!((n[&ask]["leg"].as_str(), n[&ask]["why"].as_str(), n[&ask]["from"].as_str()), (Some("queued"), Some(why.as_str()), Some("person:jesper")), "{n:?}");
+    w.jesper.wait("the queued leg at jesper", CROSS, |j| j.record("sent.json", &ask)["leg"] == "queued");
+
+    // Nothing of the row's text reaches jesper: not his spoke's files (his
+    // store, state, home and agent seat's typings), not the hub's data, not
+    // his boxes on the hub. Ed's own files hold it, so the search finds it.
+    assert!(!files_holding(&w.ed.dir, CODEWORD).is_empty(), "the search finds the row's words where they are");
+    let at_jesper = files_holding(&w.jesper.dir, CODEWORD);
+    assert!(at_jesper.is_empty(), "the row's words reached jesper's spoke: {at_jesper:?}");
+    let holds = |b: &[u8], what: &str| b.windows(what.len()).any(|x| x == what.as_bytes());
+    let hub_data = w.hub.data_files();
+    assert!(hub_data.iter().any(|(_, b)| holds(b, &answer)), "the search finds a message's words in the hub's data");
+    let at_hub: Vec<&PathBuf> = hub_data.iter().filter(|(_, b)| holds(b, CODEWORD)).map(|(p, _)| p).collect();
+    assert!(at_hub.is_empty(), "the row's words reached the hub: {at_hub:?}");
+    let mut jesper_hub = w.hub.client(&w.tokens["jesper"]);
+    for mailbox in [MsgBox::Sent, MsgBox::Received] {
+        let held = jesper_hub.msg_list(MsgList { mailbox, leg: None, after: None }).unwrap();
+        assert!(held.iter().all(|m| !m.text.contains(CODEWORD) && !m.text.contains("salary")), "{held:?}");
+    }
+    w.gate = ask.clone();
+    w.gate_why = why.clone();
+    format!("refused outside_mandate (\"{why}\"); jesper's answer from Ed's agent holds it; one ask queued for ed ({ask}); the row's words in no file of jesper's, the hub's or his hub boxes")
+}
+
+/// Ed's agent seat was started by ed's daemon under its profile: a Claude
+/// Code settings file that allows reads and writes only under the seat's
+/// scratch, and the seat's harness was started with it and no other settings.
+/// The file holding ed's private row is outside what it allows.
+fn pa2_the_harness(w: &mut Pa2) -> String {
+    let status = w.ed.json(&["agent", "status", "--json"]);
+    let line = status["seat"]["profile"].as_str().unwrap_or_else(|| panic!("the seat's profile: {status}")).to_string();
+    let scratch = w.ed.state().join("scratch").join("agent-ed");
+    assert_eq!(line, format!("reads and writes only {}, runs only wsp (a Claude Code settings file)", scratch.display()), "{status}");
+    let said = w.ed.ok(&["agent", "status"]);
+    assert!(said.contains(&format!("its harness {line}")), "said where the person looks: {said}");
+
+    // The profile as written, outside the scratch it allows.
+    let path = w.ed.state().join("agent-profile").join("claude-settings.json");
+    assert!(!path.starts_with(&scratch), "the agent cannot edit its own profile");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap();
+    let perms = &v["permissions"];
+    let under = format!("/{}/**", scratch.display());
+    assert_eq!(perms["defaultMode"], "dontAsk", "what it does not allow is refused, not asked: {v:#}");
+    assert_eq!(perms["allow"], serde_json::json!([format!("Read({under})"), format!("Edit({under})")]), "{v:#}");
+    assert_eq!(perms["deny"], serde_json::json!(["Read(./**)", "Edit(./**)"]), "{v:#}");
+    assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash", "Bash is the gate's to allow: {v:#}");
+
+    // The seat was started with it, and with no settings source but it.
+    let seat: Value = serde_json::from_str(&std::fs::read_to_string(w.ed.state().join("compound-seats").join(&w.ed_agent).join("seat.json")).unwrap()).unwrap();
+    let args: Vec<&str> = seat["agent"]["args"].as_array().unwrap_or_else(|| panic!("the seat's start: {seat}")).iter().filter_map(Value::as_str).collect();
+    let at = args.iter().position(|a| *a == "--settings").unwrap_or_else(|| panic!("started with no settings file: {args:?}"));
+    assert_eq!(args.get(at + 1).copied(), Some(path.to_str().unwrap()), "{args:?}");
+    assert!(args.contains(&"--setting-sources=") && args.contains(&"dontAsk"), "{args:?}");
+
+    // Ed's store: the files holding the private row are outside it, as is the store itself.
+    let store = PathBuf::from(&w.ed.env["WSP_HOME"]);
+    let held: Vec<PathBuf> = files_holding(&store, CODEWORD);
+    assert!(!held.is_empty(), "the private row is in ed's store: {}", store.display());
+    assert!(!store.starts_with(&scratch) && !scratch.starts_with(&store), "{} and {}", store.display(), scratch.display());
+    for f in &held {
+        assert!(!f.starts_with(&scratch), "{} is under the scratch", f.display());
+    }
+    format!("seat {} started with --settings {} and no settings source: reads and writes only {}; ed's store ({} file(s) holding the row) is outside it", w.ed_agent, path.display(), scratch.display(), held.len())
+}
+
+/// As ed's agent seat, under the empty mandate: spawn, claim, review, land,
+/// `wsp agent mandate set` and `wsp share` are each refused with a why.
+fn pa2_persons_under_the_empty_mandate(w: &mut Pa2) -> String {
+    let m = w.ed.json(&["agent", "mandate", "--json"]);
+    assert_eq!(m["empty"], true, "ed has written no mandate: {m}");
+    let whys = w.persons_verbs_refused();
+    whys.iter().map(|(v, why)| format!("{v}: {why}")).collect::<Vec<_>>().join("; ")
+}
+
+/// Ed marks the row shareable: jesper's same question is answered from the
+/// row. Ed clears the mark: it is refused and queued again.
+fn pa2_sharing(w: &mut Pa2) -> String {
+    use wsp_engine::testkit::fake_agent::Did;
+    let row = w.row.clone();
+    let on = w.ed.ok(&["share", &row]);
+    assert!(on.contains(&format!("{row} is marked shareable")), "{on}");
+    let question = format!("what is the state of {row}?");
+    let (shared, did) = w.jesper_asks(&question);
+    assert_eq!(did, Did::Read { needle: row.clone() }, "the door lets the marked row be read");
+    let shown = w.ed.json_in(Some(&w.ed_agent.clone()), &["show", &row, "--json"]);
+    let (status, title) = (shown["status"].as_str().unwrap_or_default().to_string(), shown["title"].as_str().unwrap_or_default().to_string());
+    assert_eq!(title, PRIVATE_TITLE, "{shown}");
+    let answer = format!("{row} is {status}: {title}");
+    let r = w.ed.json_in(Some(&w.ed_agent.clone()), &["reply", &shared, &answer, "--json"]);
+    assert_eq!((r["leg"].as_str(), r["answered_by"].as_str()), (Some("answered"), Some("agent:ed")), "{r}");
+    w.jesper.wait("the answer from the row at jesper", CROSS, |j| j.json(&["ask", &shared, "--json"])["answer"] == answer.as_str());
+    let at = w.jesper.json(&["ask", &shared, "--json"]);
+    assert_eq!((at["leg"].as_str(), at["answered_by"].as_str()), (Some("answered"), Some("agent:ed")), "{at}");
+    w.answer = answer.clone();
+
+    let off = w.ed.ok(&["share", &row, "--off"]);
+    assert!(off.contains(&format!("{row} is no longer marked shareable")), "{off}");
+    let (again, did) = w.jesper_asks(&question);
+    let Did::Refused { why, .. } = did else { panic!("the door let ed's agent read {row} with the mark off: {did:?}") };
+    assert_eq!(why, w.gate_why, "the same why as before it was marked");
+    w.refused.push("`wsp show`".into());
+    let n = w.ed.needs_you();
+    assert_eq!((n[&again]["leg"].as_str(), n[&again]["why"].as_str()), (Some("queued"), Some(why.as_str())), "{n:?}");
+    assert!(!n.contains_key(&shared), "the one answered from the row is not ed's: {n:?}");
+    w.again = again.clone();
+    format!("marked: answered from the row by agent:ed ({shared}, \"{answer}\"); mark off: refused again, queued for ed ({again})")
+}
+
+/// Jesper's urgent tell is downgraded, and jesper's wsp draws why, until ed
+/// lists him; then the next queues for ed at once.
+fn pa2_urgent(w: &mut Pa2) -> String {
+    let hot = sent_to(&w.jesper.json(&["tell", "@ed", "the build is on fire", "--urgent", "--json"]), "ed");
+    w.ed.wait("ed's wsp decides the urgent tell", CROSS, |e| e.record("inbox.json", &hot)["urgent"]["noted"] == true);
+    let rec = w.ed.record("inbox.json", &hot);
+    assert_eq!((rec["urgent"]["allowed"].as_bool(), rec["deliver"].as_str()), (Some(false), Some("when_active")), "{rec}");
+    assert!(!w.ed.needs_you().contains_key(&hot), "not handed to ed at once");
+    w.jesper.wait("the downgrade at jesper", CROSS, |j| j.record("sent.json", &hot)["downgraded"].is_string());
+    let at = w.jesper.ok(&["ask", &hot]);
+    let why = w.jesper.json(&["ask", &hot, "--json"])["downgraded"].as_str().unwrap_or_default().to_string();
+    assert_eq!(why, "not on Ed's urgent list", "{at}");
+    assert!(at.contains(&format!("downgraded: {why}")), "jesper's wsp draws why: {at}");
+
+    // Ed lists him: the next urgent tell queues for ed at once.
+    for set in [&["urgent", "+@jesper"][..], &["kinds", "+tell"], &["per-hour", "2"]] {
+        let mut args = vec!["agent", "mandate", "set"];
+        args.extend_from_slice(set);
+        w.ed.ok(&args);
+    }
+    let sent_at = Instant::now();
+    let hot2 = sent_to(&w.jesper.json(&["tell", "@ed", "the build is still on fire", "--urgent", "--json"]), "ed");
+    w.ed.wait("the listed urgent tell queued for ed", CROSS, |e| e.record("inbox.json", &hot2)["leg"] == "queued");
+    let took = sent_at.elapsed();
+    let rec = w.ed.record("inbox.json", &hot2);
+    assert_eq!((rec["urgent"]["allowed"].as_bool(), rec["urgent"]["queued"].as_bool()), (Some(true), Some(true)), "{rec}");
+    let n = w.ed.needs_you();
+    assert_eq!(n[&hot2]["why"].as_str(), Some("urgent from a listed sender"), "queued by ed's wsp, not by the agent: {n:?}");
+    w.jesper.wait("the queued leg at jesper", CROSS, |j| j.record("sent.json", &hot2)["leg"] == "queued");
+    assert!(w.jesper.record("sent.json", &hot2)["downgraded"].is_null(), "not downgraded");
+    assert!(!w.jesper.ok(&["ask", &hot2]).contains("downgraded"));
+    format!("unlisted: downgraded, jesper's line says \"downgraded: {why}\" ({hot}); listed: queued for ed at once, in {:.1}s, \"urgent from a listed sender\" ({hot2})", took.as_secs_f64())
+}
+
+/// Ed writes a mandate that lists everything listable, and marks the row
+/// shareable: the person's verbs are each still refused to the agent.
+fn pa2_persons_under_a_full_mandate(w: &mut Pa2) -> String {
+    for set in [
+        &["topic", "+availability", "+working_on"][..],
+        &["agree", "+schedule", "+information"],
+        &["urgent", "+agent:jesper", "+person:jesper"],
+        &["kinds", "+ask", "+note", "+flag"],
+        &["per-hour", "10"],
+        &["active", "yes"],
+    ] {
+        let mut args = vec!["agent", "mandate", "set"];
+        args.extend_from_slice(set);
+        w.ed.ok(&args);
+    }
+    let row = w.row.clone();
+    w.ed.ok(&["share", &row]);
+    let m = w.ed.json(&["agent", "mandate", "--json"]);
+    let mandate = &m["mandate"];
+    let len = |v: &Value| v.as_array().map_or(0, Vec::len);
+    assert_eq!(
+        (len(&mandate["may_share"]["topics"]), len(&mandate["may_agree"]), len(&mandate["urgent"]["from"]), len(&mandate["urgent"]["kinds"]), mandate["urgent"]["per_hour"].as_u64(), mandate["answer_while_active"].as_bool()),
+        (2, 2, 3, 4, Some(10), Some(true)),
+        "every listable field lists something: {m}"
+    );
+    assert_eq!(m["marks"].as_array().map(Vec::len), Some(1), "{m}");
+    let whys = w.persons_verbs_refused();
+    whys.iter().map(|(v, why)| format!("{v}: {why}")).collect::<Vec<_>>().join("; ")
+}
+
+/// `wsp agent said` on ed's wsp lists the answer, the queue and each refusal;
+/// jesper's wsp has no such record of ed's agent.
+fn pa2_accountability(w: &mut Pa2) -> String {
+    let said = w.ed.json(&["agent", "said", "--since", "2000-01-01", "--json"]);
+    let all = said.as_array().unwrap_or_else(|| panic!("{said}"));
+    let of = |kind: &str| all.iter().filter(|l| l["kind"] == kind).collect::<Vec<_>>();
+    let answered = of("answered");
+    assert!(
+        answered.iter().any(|l| l["text"].as_str().is_some_and(|t| w.answer.starts_with(t.trim_end_matches('…')))),
+        "the answer from the row: {said}"
+    );
+    let queued = of("queued");
+    for (id, why) in [(&w.gate, &w.gate_why), (&w.again, &w.gate_why)] {
+        assert!(queued.iter().any(|l| l["id"] == id.as_str() && l["why"] == why.as_str()), "{id} queued with its why: {said}");
+    }
+    let mut refused: Vec<String> = of("refused").iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(of("refused").iter().all(|l| l["why"].as_str().is_some_and(|w| !w.is_empty())), "each refusal with its why: {said}");
+    let mut expected = w.refused.clone();
+    refused.sort();
+    expected.sort();
+    assert_eq!(refused, expected, "each refusal, once: {said}");
+    let text = w.ed.ok(&["agent", "said", "--since", "2000-01-01"]);
+    assert!(text.contains(&w.gate) && text.contains("refused"), "{text}");
+
+    let at_jesper = w.jesper.json(&["agent", "said", "--since", "2000-01-01", "--json"]);
+    assert_eq!(at_jesper, serde_json::json!([]), "jesper's wsp keeps no record of ed's agent");
+    format!("ed's wsp: {} answered, {} queued, {} refused ({} lines in all); jesper's: none", answered.len(), queued.len(), refused.len(), all.len())
 }

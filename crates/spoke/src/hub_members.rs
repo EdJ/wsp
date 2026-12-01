@@ -29,6 +29,13 @@
 //! every member, so the file keeps the other users of each workspace too
 //! ([`Members::with`]), and `wsp who` ([`who`]) reads them from there, each as
 //! that person's agent, the address `@<name>` reaches.
+//!
+//! **Whether the user is a hub admin** (wsp-1097): the opening state names no
+//! user, so the same turn asks `whoami` (else reads the welcome), and the file
+//! keeps whether the hub holds the user an active admin ([`Members::admin`];
+//! false in a file written before, and where the hub says neither). `wsp knowledge init org` and `init <group>`
+//! hand it to the knowledge machine's owner rule ([`Members::admins`]): the
+//! spoke's store folds no hub user, and the hub stays the authority.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,12 +49,15 @@ use crate::hub_client::{Client, Item};
 
 /// `$WSP_STATE/hub/members.json`: the shared workspaces the hub last said
 /// `user` is a member of, the other members of each (`with`, by workspace;
-/// empty in a file written before wsp-877), and when (epoch seconds).
+/// empty in a file written before wsp-877), whether the hub holds `user` an
+/// active admin (`admin`; false in a file written before wsp-1097), and when
+/// (epoch seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Members {
     pub user: String,
     pub workspaces: BTreeSet<String>,
     pub with: BTreeMap<String, BTreeSet<String>>,
+    pub admin: bool,
     pub at: i64,
 }
 
@@ -72,8 +82,20 @@ impl Members {
                         .collect()
                 })
                 .unwrap_or_default(),
+            admin: v["admin"].as_bool().unwrap_or(false),
             at: v["at"].as_i64().unwrap_or(0),
         })
+    }
+
+    /// The active hub admins this file names, for the knowledge owner rule
+    /// (`wsp_machines::knowledge::Knowledge::owner_with`): its user where the
+    /// hub last said they are one and `login` is that user, else none. A file
+    /// kept for another login says nothing of this one.
+    pub fn admins(&self, login: &str) -> BTreeSet<UserName> {
+        match self.admin && self.user == login {
+            true => [UserName(self.user.clone())].into(),
+            false => BTreeSet::new(),
+        }
     }
 
     pub fn write(&self, store: &Store) -> std::io::Result<()> {
@@ -81,7 +103,7 @@ impl Members {
         let dir = path.parent().expect("under hub/");
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".members.json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, json!({ "user": self.user, "workspaces": self.workspaces, "with": self.with, "at": self.at }).to_string())?;
+        std::fs::write(&tmp, json!({ "user": self.user, "workspaces": self.workspaces, "with": self.with, "admin": self.admin, "at": self.at }).to_string())?;
         std::fs::rename(&tmp, &path)
     }
 }
@@ -92,6 +114,7 @@ impl Members {
 /// say within the dial's wait.
 pub fn of_hub(client: &mut Client) -> Result<Members, String> {
     let user = wsp_engine::door::user_of(client.by());
+    let admin = admin_now(client);
     let mut feed = client.subscribe(None);
     let state = match feed.next_within(WAIT) {
         Some(Item::State { state, .. }) => state,
@@ -104,7 +127,16 @@ pub fn of_hub(client: &mut Client) -> Result<Members, String> {
         .iter()
         .map(|(w, users)| (format!("shared:{}", w.0), users.iter().filter(|u| **u != me).map(|u| u.0.clone()).collect()))
         .collect();
-    Ok(Members { user, workspaces, with, at: wsp_engine::util::epoch_secs() })
+    Ok(Members { user, workspaces, with, admin, at: wsp_engine::util::epoch_secs() })
+}
+
+/// Whether the hub holds the connection's user an active admin now: `whoami`'s
+/// `admin`, read at the request, else what its welcome said at the hello. The
+/// opening state names no user (scoped, it carries no identity), so it is not
+/// read for this. A hub that says neither is taken to say no: the owner rule
+/// fails closed.
+fn admin_now(client: &mut Client) -> bool {
+    client.whoami().ok().and_then(|(_, _, admin)| admin).or(client.admin()).unwrap_or(false)
 }
 
 /// How long the stream's opening state is waited for (the worker's dial wait).
@@ -234,6 +266,7 @@ mod tests {
                 ("shared:gone".to_string(), ["zed".to_string()].into()),
             ]
             .into(),
+            admin: false,
             at: 1,
         };
         let o = others(&m);
@@ -243,6 +276,28 @@ mod tests {
 
     fn kept(store: &Store, user: &str, ws: &[&str]) {
         Members { user: user.into(), workspaces: ws.iter().map(|w| w.to_string()).collect(), at: 1_800_000_000, ..Members::default() }.write(store).unwrap();
+    }
+
+    /// wsp-1097: what a real hub's opening state says of the user's own
+    /// record is kept as `admin`, and only for the user it was read for.
+    #[test]
+    fn members_keeps_whether_the_hub_holds_the_user_an_admin() {
+        use crate::testhub::{Setup, TestHub};
+        use wsp_hub_protocol::IdentityCommand;
+        let Some(hub) = TestHub::start(Setup::default()) else { return };
+        let tokens = hub.seed_members(&["team"], &["ann", "bo"]);
+        hub.apply(IdentityCommand::HubUserAdmin { name: UserName("ann".into()), admin: true });
+        let ann = of_hub(&mut hub.client(&tokens["ann"])).unwrap();
+        assert!(ann.admin, "{ann:?}");
+        assert_eq!(ann.admins("ann"), [UserName("ann".into())].into());
+        assert!(ann.admins("bo").is_empty(), "another login's file names no admin");
+        let bo = of_hub(&mut hub.client(&tokens["bo"])).unwrap();
+        assert!(!bo.admin, "{bo:?}");
+        assert!(bo.admins("bo").is_empty());
+        // Kept as written, and read back.
+        let (_env, store) = crate::testkit::isolated_store("members-admin");
+        ann.write(&store).unwrap();
+        assert_eq!(Members::read(&store).map(|m| m.admin), Some(true));
     }
 
     #[test]

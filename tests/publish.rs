@@ -6,7 +6,7 @@
 //! of `shared:core`.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use wsp_spoke::testhub::{Setup, TestHub};
 
@@ -28,16 +28,10 @@ impl Rig {
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut c = Command::new(WSP);
+        let mut c = wsp_testkit::command(WSP, &self.dir.join("home"));
         c.args(args)
-            .env("HOME", self.dir.join("home"))
             .env("WSP_HOME", self.dir.join("store"))
-            .env("WSP_STATE", self.dir.join("state"))
-            .env_remove("WSP_HUB_TOKEN")
-            .env_remove("WSP_HUB_URL")
-            .env_remove("WSP_HUB_CA")
-            .env_remove("WSP_WORKSPACE")
-            .env_remove("XDG_CONFIG_HOME");
+            .env("WSP_STATE", self.dir.join("state"));
         for (k, v) in env {
             c.env(k, v);
         }

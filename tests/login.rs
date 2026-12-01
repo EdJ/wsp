@@ -50,15 +50,10 @@ impl Rig {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(WSP);
+        let mut c = wsp_testkit::command(WSP, &self.home());
         c.args(args)
-            .env("HOME", self.home())
             .env("WSP_STATE", self.dir.join("state"))
-            .env("WSP_HOME", self.dir.join("store"))
-            .env_remove("WSP_HUB_TOKEN")
-            .env_remove("WSP_HUB_URL")
-            .env_remove("WSP_HUB_CA")
-            .env_remove("XDG_CONFIG_HOME");
+            .env("WSP_HOME", self.dir.join("store"));
         c
     }
 
@@ -455,12 +450,17 @@ fn hub_admin_verbs_print_fields_refuse_in_words_and_keep_no_token() {
     // As bo, no admin.
     let bo_home = rig.dir.join("bo-home");
     std::fs::create_dir_all(&bo_home).unwrap();
-    let out = rig.command(&["login", &rig.url, "--ca", &ca]).env("HOME", &bo_home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut c| {
+    let as_bo = |args: &[&str]| {
+        let mut c = rig.command(args);
+        wsp_testkit::own_home(&mut c, &bo_home);
+        c
+    };
+    let out = as_bo(&["login", &rig.url, "--ca", &ca]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut c| {
         c.stdin.take().unwrap().write_all(format!("{bo}\n").as_bytes())?;
         c.wait_with_output()
     }).unwrap();
     assert!(out.status.success(), "{}", said(&out));
-    let out = rig.command(&["hub", "state", "--json"]).env("HOME", &bo_home).output().unwrap();
+    let out = as_bo(&["hub", "state", "--json"]).output().unwrap();
     eprintln!("$ wsp hub state --json   (as bo)\n[exit {}]\n{}{}", out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(json(&out)["error"], serde_json::json!({ "code": "forbidden", "message": "forbidden: person:bo is not an admin of this hub", "by": "person:bo" }));

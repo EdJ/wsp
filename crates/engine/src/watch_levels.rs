@@ -389,8 +389,10 @@ pub struct Signal {
     /// against a fake backend: one flag, one seat swap in between, and the log
     /// reads
     ///
-    ///     attention-raised   to=phase-four  flag demo-001  held=0
-    ///     attention-cleared  to=demo        flag demo-001  held=181
+    /// ```text
+    /// attention-raised   to=phase-four  flag demo-001  held=0
+    /// attention-cleared  to=demo        flag demo-001  held=181
+    /// ```
     ///
     /// A hook can filter on nothing but `to`, so the seat that was told the
     /// hand went up was never told it came down, and the seat that was told it

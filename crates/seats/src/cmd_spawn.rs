@@ -5085,9 +5085,11 @@ fn end_owed(
 ///
 /// Ending an agent took three commands and nothing did all three:
 ///
-///     wsp despawn <id>            ended the agent, released the claim
-///     wsp checkout <id> --rm      removed the worktree
-///     backend workspace close <ws>  closed the workspace the pane left behind
+/// ```text
+/// wsp despawn <id>            ended the agent, released the claim
+/// wsp checkout <id> --rm      removed the worktree
+/// backend workspace close <ws>  closed the workspace the pane left behind
+/// ```
 ///
 /// Only the first is a wsp verb anybody reaches for, so the other two were done
 /// by whoever noticed — which is why they were not done. What that cost is on

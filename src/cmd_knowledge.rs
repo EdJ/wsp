@@ -441,15 +441,27 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 /// the API runs only the orders machine's commands, and the daemon, which
 /// follows the event log, reads the record from the same file (a store's
 /// cached state is keyed to the file's own fold point).
+///
+/// An org or group scope is an active hub admin's. The spoke's store folds no
+/// hub user, so the owner rule also reads what the hub last said of this
+/// login in `$WSP_STATE/hub/members.json` (wsp-1097; the sync worker keeps it
+/// on every turn that reaches the hub): the hub stays the authority.
 fn record(store: &Store, scope: &KnowledgeScope, root: &str) -> Result<(), String> {
     // The owner rule reads a person; with no login, the user here.
     let who = login().or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty())).unwrap_or_else(|| "me".into());
-    let by = Principal::Person(who);
+    let admins = crate::hub_members::Members::read(store).map(|m| m.admins(&who)).unwrap_or_default();
+    let by = Principal::Person(who.clone());
     let key = IdempotencyKey(format!("knowledge.repo.set:{scope}:{root}:{}", crate::util::now_iso()));
-    let domain = Arc::new(wsp_server::Composed::new(crate::orders::server_mode(crate::orders::mode())));
+    let domain = Arc::new(wsp_server::Composed::new(crate::orders::server_mode(crate::orders::mode())).with_admins(admins));
     let db = wsp_store_sqlite::SqliteStore::open(store.state.join("state.db"), domain).map_err(|e| format!("state.db: {e:?}"))?;
     let cmd = Command::KnowledgeRepoSet { scope: scope.clone(), root: root.to_string() };
-    db.apply(cmd, key, by).map(|_| ()).map_err(|e| format!("refused: {e:?}"))
+    db.apply(cmd, key, by).map(|_| ()).map_err(|e| match &e {
+        // The knowledge machine's NOT_OWNER (wsp_machines, which this crate does not link).
+        wsp_store_contract::Error::Refused(Refusal::Illegal { state, .. }) if state == "not_owner" => format!(
+            "refused: the {scope} scope is a hub admin's, and the hub has not said {who} is one (a sync that reaches the hub keeps what it says; an admin makes one with `wsp hub user admin {who}`)"
+        ),
+        _ => format!("refused: {e:?}"),
+    })
 }
 
 fn init(store: &Store, args: &Args, rest: &[&str]) -> i32 {

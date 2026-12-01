@@ -42,6 +42,7 @@ use serde_json::{json, Value};
 use wsp_store_contract::{KnowledgeScope, WorkspaceId};
 
 use crate::base::args::Args;
+use crate::host::Host as _;
 use crate::store::Store;
 
 /// The verdicts a person may give an answer (the method's failure kinds).
@@ -200,9 +201,8 @@ struct Asked {
 }
 
 /// End a seat's whole process group: what its agent started goes with it.
-fn end_group(pgid: u32, signal: &str) {
-    use crate::host::Host as _;
-    crate::host::LOCAL.signal_group(pgid, signal.trim_start_matches('-'));
+fn end_group(pgid: u32) {
+    crate::host::LOCAL.signal_group(pgid, "KILL");
 }
 
 /// One fresh seat for one question, run to its end (or to `timeout`) and
@@ -250,19 +250,19 @@ fn ask_one(agent: &str, n: usize, scope: &str, question: &str, prompt_at: &Path,
             Ok(Some(status)) => break format!("exited {}", status.code().map(|c| c.to_string()).unwrap_or_else(|| "on a signal".into())),
             Ok(None) if began.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                end_group(pgid, "-KILL");
+                end_group(pgid);
                 let _ = child.wait();
                 break format!("timed out after {}s", timeout.as_secs());
             }
             Err(e) => {
-                end_group(pgid, "-KILL");
+                end_group(pgid);
                 let _ = child.wait();
                 break format!("lost: {e}");
             }
         }
     };
     // Whatever the agent left running ends with its seat.
-    end_group(pgid, "-KILL");
+    end_group(pgid);
     let answer = reader.join().unwrap_or_default().trim().to_string();
     let seconds = (began.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let calls = std::fs::read_to_string(&calls_at)

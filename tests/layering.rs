@@ -1,9 +1,10 @@
 //! The layering ratchet (`wsp-400`, `docs/components.md` §5 `p0`).
 //!
 //! Parses `src/` the way `docs/spikes/components/graph.py` does: each
-//! `src/*.rs` and `src/<dir>/` is one module, comments and strings are
-//! stripped, everything from the first `#[cfg(test)] mod` on is test code and
-//! not counted, and an edge is a `crate::m` path or a `use crate::{…}` list,
+//! `src/*.rs` and `src/<dir>/` is one module, comments, strings and test code
+//! are left out (test code is every item under `#[cfg(test)]` or the
+//! `test-support` feature, and every file declared as such a module:
+//! `tests/rust_src`), and an edge is a `crate::m` path or a `use crate::{…}` list,
 //! with the symbol named. Each module's component comes from the table under
 //! "The map the layering test reads" in `docs/components.md`; the table's row
 //! order is the stack, lowest first.
@@ -17,6 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+mod rust_src;
+use rust_src::{test_files, Src};
 
 type Edges = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 
@@ -49,32 +53,6 @@ fn modules(src: &Path) -> BTreeMap<String, Vec<PathBuf>> {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-/// Product code and test code: split at the first line that starts a
-/// `#[cfg(test)]` module.
-fn split_test(s: &str) -> (&str, &str) {
-    let mut at = 0;
-    for line in s.split_inclusive('\n') {
-        if let Some(rest) = s[at..].strip_prefix("#[cfg(test)]") {
-            let trimmed = rest.trim_start();
-            let gap = &rest[..rest.len() - trimmed.len()];
-            if gap.contains('\n') {
-                let t = trimmed
-                    .strip_prefix("pub(crate) ")
-                    .or_else(|| trimmed.strip_prefix("pub "))
-                    .unwrap_or(trimmed);
-                if let Some(t) = t.strip_prefix("mod ") {
-                    let n = t.chars().take_while(|&c| is_word(c)).map(char::len_utf8).sum::<usize>();
-                    if n > 0 && t[n..].starts_with(" {") {
-                        return (&s[..at], &s[at..]);
-                    }
-                }
-            }
-        }
-        at += line.len();
-    }
-    (s, "")
 }
 
 /// Block comments, then line comments and string literals (roughly, as the
@@ -287,11 +265,19 @@ fn product_edges(srcs: &[PathBuf]) -> (BTreeSet<String>, Edges) {
     }
     let top: BTreeSet<String> = mods.keys().cloned().collect();
     let mut edges = Edges::new();
+    // Every file is read first, `lib.rs` too: it declares test modules.
+    let srcs: BTreeMap<PathBuf, Src> = srcs
+        .iter()
+        .flat_map(|src| modules(src).into_values().flatten())
+        .map(|f| {
+            let src = Src::new(fs::read_to_string(&f).unwrap());
+            (f, src)
+        })
+        .collect();
+    let tests = test_files(&srcs);
     for (m, files) in &mods {
-        for f in files {
-            let raw = fs::read_to_string(f).unwrap();
-            let (prod, _test) = split_test(&raw);
-            for (b, syms) in refs(&strip(prod), &top) {
+        for f in files.iter().filter(|f| !tests.iter().any(|t| f.starts_with(t))) {
+            for (b, syms) in refs(&srcs[f].product_code(), &top) {
                 if &b != m {
                     edges.entry(m.clone()).or_default().entry(b).or_default().extend(syms);
                 }
@@ -740,21 +726,58 @@ fn the_manifest_reader_finds_path_dependencies_in_each_form() {
 }
 
 #[test]
-fn the_parser_reads_use_lists_paths_and_skips_comments_strings_and_tests() {
+fn the_parser_reads_use_lists_paths_and_skips_comments_and_strings() {
     let top: BTreeSet<String> = ["store", "model", "util"].iter().map(|s| s.to_string()).collect();
     let src = "use crate::store::{Store, lock as l};\nuse crate::{model::Task, util::{a, b}};\n\
                use crate::util::*;\n// crate::model::Hidden\nlet s = \"crate::model::InString\";\n\
-               /* crate::model::Block */ let x = crate::model::Status::Open; crate::Args::new();\n\
-               #[cfg(test)]\nmod tests {\n    use crate::model::TestOnly;\n}\n";
-    let (prod, test) = split_test(src);
-    assert!(test.contains("TestOnly") && !prod.contains("TestOnly"));
-    let r = refs(&strip(prod), &top);
+               /* crate::model::Block */ let x = crate::model::Status::Open; crate::Args::new();\n";
+    let r = refs(&Src::new(src.to_string()).product_code(), &top);
     let s = |m: &str| r[m].iter().cloned().collect::<Vec<_>>();
     // `crate::store::{` is also an inline path with no symbol, as in the spike
     assert_eq!(s("store"), ["*", "Store", "lock"]);
     assert_eq!(s("model"), ["Status", "Task"]);
     assert_eq!(s("util"), ["*", "a", "b"]);
     assert_eq!(s("main"), ["Args"]);
+}
+
+#[test]
+fn test_code_is_not_counted_and_the_product_code_after_it_is() {
+    let top: BTreeSet<String> = ["model"].iter().map(|s| s.to_string()).collect();
+    let src = r##"
+#[cfg(test)]
+mod tests { use crate::model::InTest; const S: &str = r#"}"#; }
+use crate::model::Between;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod support {
+    fn f() { let c = '}'; crate::model::InSupport(c); }
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture<A, B>(a: A, b: B) { crate::model::InFixture(a, b) }
+struct S {
+    #[cfg(test)]
+    seam: Option<crate::model::InField>,
+    kept: crate::model::NextField,
+    #[cfg(test)]
+    last: crate::model::InLastField
+}
+fn g() -> S {
+    S {
+        #[cfg(test)]
+        seam: None,
+        kept: crate::model::AfterSeam,
+    }
+}
+#[cfg(not(any(test, feature = "test-support")))]
+fn live() { crate::model::NotTest() }
+#[cfg(test)]
+mod out_of_line;
+use crate::model::Last;
+"##;
+    let src = Src::new(src.to_string());
+    let r = refs(&src.product_code(), &top);
+    assert_eq!(r["model"].iter().collect::<Vec<_>>(), ["AfterSeam", "Between", "Last", "NextField", "NotTest"]);
+    assert_eq!(src.test_mods, ["out_of_line"]);
 }
 
 /// Every `Cargo.toml` of the workspace: the root's and each member's.

@@ -24,14 +24,9 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn bare(dir: &Path) -> Command {
-    let mut c = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
-    c.env("HOME", dir.join("home"))
-        .env("WSP_HOME", dir.join("store"))
+    let mut c = wsp_testkit::command(WSP, &dir.join("home"));
+    c.env("WSP_HOME", dir.join("store"))
         .env("WSP_STATE", dir.join("state"))
-        .env_remove("XDG_CONFIG_HOME")
         .env("TZ", "UTC");
     c
 }

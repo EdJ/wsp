@@ -24,7 +24,13 @@
 //! `lease.taken` and `lease.released`, which both fold the same way, and the
 //! knowledge machine folds only its own two kinds, so the fold does not depend
 //! on the mode and a log written under one mode folds the same under the other.
+//!
+//! **Kept admins** (wsp-1097): [`Composed::with_admins`] hands the knowledge
+//! machine active hub admins the store does not fold (a spoke's
+//! `members.json`, as the hub last said), read beside `State::users` by its
+//! owner rule ([`Knowledge::owner_with`]). None by default.
 
+use wsp_machines::knowledge::Admins;
 use wsp_machines::{Knowledge, Orders};
 use wsp_store_contract::{Command, Domain, Draft, Entity, Event, Principal, Refusal, State, Subject};
 
@@ -49,15 +55,24 @@ pub enum Mode {
 }
 
 /// The mirror, the orders machine and the knowledge machine, as one domain,
-/// under a [`Mode`] (which says who decides orders alone).
-#[derive(Clone, Copy, Debug, Default)]
+/// under a [`Mode`] (which says who decides orders alone), with the hub
+/// admins kept outside the store that the knowledge machine reads.
+#[derive(Clone, Debug, Default)]
 pub struct Composed {
     pub mode: Mode,
+    pub admins: Admins,
 }
 
 impl Composed {
     pub fn new(mode: Mode) -> Composed {
-        Composed { mode }
+        Composed { mode, admins: Admins::new() }
+    }
+
+    /// This domain, with `admins` active hub admins kept outside the store
+    /// (wsp-1097), read beside `State::users` by the knowledge owner rule.
+    pub fn with_admins(mut self, admins: Admins) -> Composed {
+        self.admins = admins;
+        self
     }
 }
 
@@ -74,7 +89,7 @@ fn order_named(put: &[Entity], gone: &[Subject]) -> Option<Subject> {
 impl Domain for Composed {
     fn decide(&self, state: &State, cmd: &Command, by: &Principal) -> Result<Vec<Draft>, Refusal> {
         match (self.mode, cmd) {
-            (_, c) if Knowledge::owns(c) => Knowledge.decide(state, cmd, by),
+            (_, c) if Knowledge::owns(c) => Knowledge.kept(state, &self.admins, cmd, by),
             (Mode::Owned, c) if Orders::owns(c) => Orders.decide(state, cmd, by),
             (Mode::Owned, Command::Mirror { put, gone }) => match order_named(put, gone) {
                 Some(subject) => Err(Refusal::Illegal { subject, state: OWNED.into(), verb: "mirror".into() }),

@@ -99,9 +99,11 @@
 //! `governors.json` is keyed on a project id *or* a worklist slug, and
 //! [`seat_for`] tries the worklist before the project chain:
 //!
-//!     a task in a *running* worklist  ->  that worklist's seat
-//!     otherwise, its project          ->  that project's seat, then its parents
-//!     otherwise                       ->  every panel
+//! ```text
+//! a task in a *running* worklist  ->  that worklist's seat
+//! otherwise, its project          ->  that project's seat, then its parents
+//! otherwise                       ->  every panel
+//! ```
 //!
 //! **The routing had to move with the work, because moving it is what the work
 //! was being moved for.** The `batch` was made a project *because* a governor

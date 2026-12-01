@@ -113,12 +113,10 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// `wsp` on this rig's store, as no seat, with nothing of the caller's `WSP_*`.
+/// `wsp` on this rig's store, as no seat, with nothing of the caller's `WSP_*`
+/// and a home of its own.
 fn wsp(state: &Path) -> Command {
-    let mut cmd = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        cmd.env_remove(k);
-    }
+    let mut cmd = wsp_testkit::command(WSP, &state.parent().unwrap().join("user"));
     cmd.env("WSP_STATE", state).env("WSP_HOME", state.parent().unwrap().join("home"));
     cmd
 }

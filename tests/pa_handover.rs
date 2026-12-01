@@ -33,13 +33,8 @@ const AGENT_PANE: &str = "cpd-901";
 
 /// `wsp` with none of this seat's own `WSP_*`, `COMPOUND_*` or `CLAUDE*`.
 fn bare(env: &BTreeMap<String, String>, home: &Path) -> Command {
-    let mut c = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = wsp_testkit::command(WSP, home);
     c.envs(env)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
         .env("WSP_TEST_MACHINE", MACHINE)
         .env("TZ", "UTC")
         .env("NO_COLOR", "1")
@@ -287,11 +282,16 @@ fn a_message_queued_for_the_person_is_handed_over_shown_once_read_and_answered_a
     assert!(ed.json_in(Some(AGENT_PANE), &["pending", "--json"])["waiting"].as_array().unwrap().is_empty(), "the agent's inbox is what is delivered to it");
 
     // ── A seat's read never makes it shown; Needs you itself is not a read ──
-    for seat in [AGENT_PANE, OTHER_PANE] {
+    // The agent seat's `ask shown` stops at its door (wsp-649), before the
+    // verb; any other seat's stops in the verb.
+    for (seat, refused) in [
+        (AGENT_PANE, "outside the mandate: an agent may raise, answer, queue and withdraw its asks, and ask.shown has no line"),
+        (OTHER_PANE, "a seat's read never makes it shown"),
+    ] {
         ed.ok_in(Some(seat), &["pending"]);
         ed.ok_in(Some(seat), &["ask", &release]);
         let (ok, _, why) = ed.run_in(Some(seat), &["ask", "shown", &release]);
-        assert!(!ok && why.contains("a seat's read never makes it shown"), "{seat}: {why}");
+        assert!(!ok && why.contains(refused), "{seat}: {why}");
     }
     for id in [&release, &lunch, &port] {
         assert_eq!(ed.record("inbox.json", id)["leg"], "queued", "{id}: read by a seat, or listed in Needs you");
