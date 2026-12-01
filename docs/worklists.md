@@ -76,8 +76,9 @@ with no legs, printing the two `wsp leg add` commands, and on a list with no
 **Landing.** Merge, never rebase. A branch that holds the merge and contains
 `master` lands by fast-forward, so nobody is asked for a `git merge --ff-only`.
 
-**Who pushes.** Not the member: its seat ends at submit, and the verifier lands
-the row after it. The land does not read the `Push:` line.
+**Who pushes.** For a row that does not land by merge, not the member: its seat
+ends at submit, and the verifier lands the row after it. The land does not read
+the `Push:` line.
 
 - A shared row: wsp pushes, as part of the land. The branch goes to the trunk of
   the project's `remote:` (`origin` where it names none), fast-forward only,
@@ -85,6 +86,12 @@ the row after it. The land does not read the `Push:` line.
 - A private row: the land fast-forwards the local trunk, and no step of the run
   pushes it. A `Push: go` on the list is not acted on by wsp: the trunk stays
   local until someone pushes it by hand.
+
+A by-merge row (`lands: by-merge`, [README](../README.md), "Lands by merge"),
+shared or private, is neither. Its member pushes its own branch and opens the PR
+before it submits, and pushes again after a send-back. A `holds` verdict lands
+nothing and wsp pushes nothing. The row lands when a reviewer merges the PR: the
+daemon fetches the remote's trunk and records the landing.
 
 ## A red the trunk has
 
