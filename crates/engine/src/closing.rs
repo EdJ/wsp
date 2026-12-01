@@ -302,8 +302,21 @@ pub struct Verdict {
     pub body: String,
 }
 
+/// The word of a first line written as a sentence, `verdict on <row> at <sha>:
+/// <word>` (`wsp-1151`): what follows the commit, whole, so two words or a
+/// qualified one are none of a kind's. `line` is lowercased.
+fn after_row_and_commit(line: &str) -> Option<&str> {
+    let (row, rest) = line.strip_prefix("verdict on ")?.split_once(" at ")?;
+    let (sha, word) = rest.split_once(": ")?;
+    let commit = sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    (commit && !row.is_empty() && !row.contains(char::is_whitespace)).then_some(word.trim())
+}
+
 /// What a verdict file parses to, or `None`: empty, or (for a verifier and a
-/// check) not opening with one of the kind's words. Nothing is guessed.
+/// check) a first line that is not one of the kind's words, bare, after
+/// `verdict:` or after the row and commit ([`after_row_and_commit`]). A
+/// template that shows the form does not stop a seat writing the sentence, so
+/// the sentence is read. Nothing is guessed.
 pub fn parse_verdict(kind: Kind, text: &str) -> Option<Verdict> {
     if kind.words().is_empty() {
         let body = text.trim().to_string();
@@ -314,6 +327,7 @@ pub fn parse_verdict(kind: Kind, text: &str) -> Option<Verdict> {
     let word = first.trim().trim_start_matches(['#', '*', '-', ' ']);
     let word = word.strip_prefix("verdict:").or_else(|| word.strip_prefix("Verdict:")).unwrap_or(word);
     let word = word.trim().trim_end_matches(['.', ':', '*']).to_lowercase();
+    let word = after_row_and_commit(&word).unwrap_or(&word).to_string();
     let body = rest.trim().to_string();
     // Written as an exit (`wsp-614`), its summary is the line a glance reads.
     let caption = match body.lines().find_map(|l| l.strip_prefix("summary:")).map(str::trim).filter(|s| !s.is_empty()) {
@@ -2427,5 +2441,33 @@ mod tests {
         assert!(parse_verdict(Kind::Check, "followup\nx").is_some());
         assert!(parse_verdict(Kind::Member, "  \n").is_none());
         assert_eq!(parse_verdict(Kind::Member, "# Did it\nmore").unwrap().caption, "Did it");
+    }
+
+    #[test]
+    fn a_first_line_naming_the_row_and_commit_before_its_one_word_parses() {
+        let word = |first: &str| parse_verdict(Kind::Verifier, &format!("{first}\nbody")).and_then(|v| v.word);
+        assert_eq!(word("Verdict on wsp-1147 at ee27ccd7b944: holds.").as_deref(), Some("holds"));
+        assert_eq!(word("**Verdict on wsp-1147 at ee27ccd7b944: Blocks.**").as_deref(), Some("blocks"));
+        for first in [
+            "Verdict on wsp-1147 at ee27ccd7b944.",
+            "Verdict on wsp-1147 at ee27ccd7b944: unclear.",
+            "Verdict on wsp-1147 at ee27ccd7b944: holds or blocks.",
+            "Verdict on wsp-1147 at ee27ccd7b944: blocks, holds.",
+            "Verdict on wsp-1147 at ee27ccd7b944: does not hold, so not holds.",
+            "Verdict on wsp-1147 blocks at ee27ccd7b944: holds.",
+            "Verdict on wsp-1147 at noon: holds.",
+            "wsp-961 holds at 0ed39a7abf10.",
+        ] {
+            assert_eq!(word(first), None, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_verifier_verdict_written_as_a_sentence_is_recorded() {
+        let env = util::isolated("closing-v-sentence");
+        let store = staged_verifier(&env, 3600);
+        put(&store, "v-1", Kind::Verifier, "Verdict on v-1 at ee27ccd7b944: holds.\nIt holds.\n");
+        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs());
+        assert_eq!(pass_state(&store), PassState::Holds);
     }
 }
