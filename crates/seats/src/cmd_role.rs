@@ -183,40 +183,58 @@ fn list_of_seat(store: &Store, seat: &str) -> Option<String> {
     crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list)
 }
 
-/// The gate `despawn` runs once it knows which seat it is about. `Err` carries
-/// the exit code, after the refusal has been said and logged. Every call it
-/// lets through writes `despawn <seat> [(<row>)] by <who>` to `cycle.log`,
-/// which is where `wsp timeline` ends a verifier's run (`wsp-1138`).
+/// The `despawn <seat> [(<row>)] by <who>` line an ending leaves in
+/// `cycle.log`, which is where `wsp timeline` ends a verifier's run
+/// (`wsp-1138`). Made here and written by the caller once the despawn has
+/// happened, so one that is refused or fails leaves none (`wsp-1144`).
+pub fn despawn_line(
+    store: &Store,
+    args: &Args,
+    caller: (Option<&str>, Option<&str>, bool),
+    seat: &str,
+    task: Option<&str>,
+) -> String {
+    let role = role_of_caller(caller.0, caller.1, caller.2);
+    // A person, the daemon or wsp's own deferred ending: nothing here tells
+    // them apart, so the line names none of them.
+    let who = if role == Role::Outside {
+        "a caller outside any seat".to_string()
+    } else if succeeds(store, caller.0, seat) {
+        "its successor".to_string()
+    } else {
+        role.name().to_string()
+    };
+    format!(
+        "despawn {seat}{} by {who}{}",
+        task.map(|t| format!(" ({t})")).unwrap_or_default(),
+        args.get("why").map(|w| format!(" — {w}")).unwrap_or_default()
+    )
+}
+
+/// Whether `caller` is the successor of `seat`, by the handover record.
+fn succeeds(store: &Store, caller: Option<&str>, seat: &str) -> bool {
+    crate::cmd_govern::incoming(&store.handovers(), caller).is_some_and(|(_, from)| from == seat)
+}
+
+/// The gate `despawn` runs once it knows which seat it is about. `Ok` carries
+/// the line to write once the seat has ended ([`despawn_line`]); `Err` carries
+/// the exit code, after the refusal has been said and logged.
 pub fn gate_despawn(
     store: &Store,
     args: &Args,
     caller: (Option<&str>, Option<&str>, bool),
     seat: &str,
     task: Option<&str>,
-) -> Result<(), i32> {
+) -> Result<String, i32> {
     let role = role_of_caller(caller.0, caller.1, caller.2);
-    let why = args.get("why");
-    let said = |who: &str| {
-        crate::store::log_line(
-            store,
-            &format!(
-                "despawn {seat}{} by {who}{}",
-                task.map(|t| format!(" ({t})")).unwrap_or_default(),
-                why.as_deref().map(|w| format!(" — {w}")).unwrap_or_default()
-            ),
-        );
-    };
-    // A person, the daemon or wsp's own deferred ending: nothing here tells
-    // them apart, so the line names none of them.
+    let line = || despawn_line(store, args, caller, seat, task);
     if role == Role::Outside {
-        said("a caller outside any seat");
-        return Ok(());
+        return Ok(line());
     }
     // A successor ending the seat it is replacing is the rotation finishing, not
     // a reach into somebody's list: the handover record names both seats.
-    if crate::cmd_govern::incoming(&store.handovers(), caller.0).is_some_and(|(_, from)| from == seat) {
-        said("its successor");
-        return Ok(());
+    if succeeds(store, caller.0, seat) {
+        return Ok(line());
     }
     let mut list = task.and_then(|t| list_of_row(store, t)).or_else(|| list_of_seat(store, seat));
     // A governor ends the seats of the lists it answers for, by the record as
@@ -228,11 +246,8 @@ pub fn gate_despawn(
         }
     }
     let mid_turn = role == Role::Primary && seat_mid_turn(seat);
-    match despawn_allowed(&role, why.as_deref(), list.as_deref(), mid_turn, args.has("now")) {
-        Ok(()) => {
-            said(&role.name());
-            Ok(())
-        }
+    match despawn_allowed(&role, args.get("why").as_deref(), list.as_deref(), mid_turn, args.has("now")) {
+        Ok(()) => Ok(line()),
         Err(why) => Err(refuse(store, "despawn", &role, &why)),
     }
 }

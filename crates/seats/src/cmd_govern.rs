@@ -2910,7 +2910,7 @@ mod from_handover {
         let despawn = |seat: &str, row: &str| {
             crate::cmd_role::gate_despawn(&store, &Args::synth("despawn", &[row], &[]), (Some(new), governs.as_deref(), true), seat, Some(row))
         };
-        assert_eq!(despawn("cpd-961", "m-1"), Ok(()), "the seat of a row on its own list");
+        assert!(despawn("cpd-961", "m-1").is_ok(), "the seat of a row on its own list");
         assert_eq!(despawn("cpd-962", "m-2"), Err(2), "not the seat of another list's row");
     }
 

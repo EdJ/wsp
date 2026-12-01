@@ -5237,7 +5237,10 @@ fn end_owed(
 /// layer (the binds note on robustness-061), and is not decided here.
 pub fn despawn(store: &Store, args: &Args) -> i32 {
     if args.has("lost") {
-        return despawn_lost(store, args);
+        let pane = cmd_agent::my_pane();
+        let (governs, bound) = standing_of(store, pane.as_deref());
+        let me = Caller { pane: pane.as_deref(), governs: governs.as_deref(), bound, ..Caller::default() };
+        return despawn_lost(store, args, me);
     }
     let keep = args.has("keep-tree");
     // [`end_seat_when_idle`]'s wait. Empty is unset, as in [`carry_out_ending`].
@@ -5248,14 +5251,7 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
     }
     let tidy = |seat: &Seat, task: Option<&str>, ws: Option<&str>| swept_up(store, seat, task, ws, keep);
     let pane = cmd_agent::my_pane();
-    // What this pane holds the slot of *now*, read here for the same reason the
-    // pane is: it is the one thing about the caller that comes out of the
-    // environment, and `end_work` is tested without one.
-    // Off `pane` and not `WSP_BACKEND_WORKSPACE_ID` (`compound-105`): a
-    // compound-hosted seat has no workspace to read, only the pane already
-    // read above, and `governs` matches an exact pane on its own.
-    let governs = pane.as_deref().and_then(|p| crate::room::governs_now(store, p));
-    let bound = crate::cmd_role::bound_here(store, pane.as_deref());
+    let (governs, bound) = standing_of(store, pane.as_deref());
     let me = Caller { pane: pane.as_deref(), governs: governs.as_deref(), bound, live: Some(seat_is_live) };
     // Under `WSP_HOST=manager` the stop goes to the manager, which names what
     // it ended; one that does not answer is the despawn's error, "host silent".
@@ -5267,6 +5263,16 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
         }
     };
     end_work(place.as_ref(), store, args, me, &tidy)
+}
+
+/// What `pane` holds the slot of *now*, and whether it is a bound seat. Read by
+/// [`despawn`] for the same reason the pane is: it is the one thing about the
+/// caller that comes out of the environment, and [`end_work`] is tested without
+/// one. Off the pane and not `WSP_BACKEND_WORKSPACE_ID` (`compound-105`): a
+/// compound-hosted seat has no workspace to read, and `governs` matches an exact
+/// pane on its own.
+fn standing_of(store: &Store, pane: Option<&str>) -> (Option<String>, bool) {
+    (pane.and_then(|p| crate::room::governs_now(store, p)), crate::cmd_role::bound_here(store, pane))
 }
 
 /// `wsp despawn <row> --lost`: let go of a row held on a machine that is not
@@ -5281,7 +5287,7 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
 /// Refused for a local seat, which has a stop that can be asked and a plain
 /// `wsp despawn` that does it; "lost" is a claim about a machine, and a verb
 /// that let it be made of one that is answering would release live work.
-fn despawn_lost(store: &Store, args: &Args) -> i32 {
+fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     let p = Paint::new();
     let index = Index::new(store.projects());
     let (seat, task) = match seat_of(store, args, &index, None) {
@@ -5314,6 +5320,10 @@ fn despawn_lost(store: &Store, args: &Args) -> i32 {
             None
         }
     };
+    // The claim is let go of, so the despawn has happened: its line, as
+    // [`end_work`] writes one.
+    let line = crate::cmd_role::despawn_line(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref());
+    crate::store::log_line(store, &format!("{line} [--lost, with {machine}]"));
     let far = lost.as_ref().and_then(|l| l.far.clone());
     if args.json() {
         println!("{}", json!({ "seat": seat.as_str(), "machine": machine, "task": task, "far_copy": far, "tree": "kept" }));
@@ -5776,9 +5786,10 @@ fn end_work(
     // Who is asking decides how far this reaches (`wsp-473`): the primary seat
     // any seat, with a why and not mid-turn; a governor the seats of rows on
     // its own list. A caller in no seat is as free as ever.
-    if let Err(code) = crate::cmd_role::gate_despawn(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref()) {
-        return code;
-    }
+    let line = match crate::cmd_role::gate_despawn(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref()) {
+        Ok(line) => line,
+        Err(code) => return code,
+    };
 
     // Ending the seat you are standing in kills this process partway through,
     // which is the one case where stopping first cannot work: there would be
@@ -5894,6 +5905,9 @@ fn end_work(
             return 1;
         }
     };
+    // The seat has ended, and only now is it said to have: every refusal and a
+    // failed stop have returned above (`wsp-1144`).
+    crate::store::log_line(store, &line);
 
     // The claim, through the one implementation of ending one. `release` writes
     // the `worked` record, the line in the task's log and the commit; a second
@@ -10444,6 +10458,12 @@ mod tests {
         }
     }
 
+    /// The `despawn … by` lines in `cycle.log`, without their stamps.
+    fn despawn_lines(store: &Store) -> Vec<String> {
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        log.lines().map(|l| l[21..].to_string()).filter(|l| l.starts_with("despawn ") && l.contains(" by ")).collect()
+    }
+
     /// **The decision this task was opened for.** A seat that will not close
     /// keeps its claim.
     ///
@@ -10468,6 +10488,7 @@ mod tests {
         assert!(store.claims().contains_key("t-260816-095"), "the claim went with the agent still there");
         assert!(store.bindings().contains_key("w1:p1"), "and so did the binding");
         assert!(tidied.0.borrow().is_empty(), "a seat still standing keeps its tree too");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new(), "a failed stop is no ending");
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -10772,6 +10793,28 @@ mod tests {
         assert_eq!(code, 2);
         assert!(place.asked.borrow().is_empty(), "it asked the backend to end this pane");
         assert!(store.claims().contains_key("t-260816-095"), "and it dropped its own claim");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new(), "a refusal is no ending");
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1144`: a governing seat is refused without `--force` and leaves no
+    /// line; the ending that goes through leaves one.
+    #[test]
+    fn only_a_despawn_that_happened_writes_its_line() {
+        let _env = no_backend();
+        let store = seat("despawn-line");
+        working(&store, "t-260816-095", "w1:p1");
+        cmd_govern::take(&store, "core", "w1", "w1:p1").unwrap();
+        let place = Ends::ok();
+        let tidied = Tidied::default();
+        let ending = Args::synth("despawn", &[], &[("pane", "w1:p1")]);
+        assert_eq!(end_work(&place, &store, &ending, Caller::default(), &tidied.f()), 1);
+        assert_eq!(despawn_lines(&store), Vec::<String>::new());
+
+        let forced = Args::synth("despawn", &[], &[("pane", "w1:p1"), ("force", "true")]);
+        assert_eq!(end_work(&place, &store, &forced, Caller::default(), &tidied.f()), 0);
+        assert_eq!(despawn_lines(&store), ["despawn w1:p1 (t-260816-095) by a caller outside any seat"]);
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -10783,10 +10826,11 @@ mod tests {
         let store = seat("despawn-lost");
         working(&store, "t-260816-096", "w1:p2");
 
-        let local = despawn_lost(&store, &Args::synth("despawn", &["096"], &[("lost", "true")]));
+        let local = despawn_lost(&store, &Args::synth("despawn", &["096"], &[("lost", "true")]), Caller::default());
         assert_eq!(local, 2, "a local seat is refused");
         assert!(store.claims().contains_key("t-260816-096"), "and its claim stays");
         assert!(store.bindings().contains_key("w1:p2"));
+        assert_eq!(despawn_lines(&store), Vec::<String>::new());
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -10810,8 +10854,9 @@ mod tests {
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::write(tree.join("checkpoint"), "x").unwrap();
 
-        let far = despawn_lost(&store, &Args::synth("despawn", &["095"], &[("lost", "true")]));
+        let far = despawn_lost(&store, &Args::synth("despawn", &["095"], &[("lost", "true")]), Caller::default());
         assert_eq!(far, 0);
+        assert_eq!(despawn_lines(&store), ["despawn cpd-far (t-260816-095) by a caller outside any seat [--lost, with mb2]"]);
         assert!(!store.claims().contains_key("t-260816-095"), "the claim is released");
         assert!(store.panes_for_task("t-260816-095").is_empty());
         let row = store.task("t-260816-095").unwrap();
@@ -11820,6 +11865,7 @@ mod tests {
         let forced = Args::synth("despawn", &[], &[("pane", "w1:p1"), ("force", "true")]);
         assert_eq!(end_work(&place, &store, &forced, early, &tidied.f()), 1);
         assert!(place.asked.borrow().is_empty(), "--force is not the way out of this one");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new(), "neither refusal is an ending");
 
         // Once the slot has moved the guard stands aside. That is the state
         // `--ending` runs in, and a person's despawn after it goes through too.
@@ -11828,6 +11874,7 @@ mod tests {
         assert_eq!(end_work(&place, &store, &ending, now, &tidied.f()), 0);
         assert_eq!(place.asked.borrow().len(), 1, "the predecessor was ended");
         assert!(!store.handovers().contains_key("core"), "and the record is consumed");
+        assert_eq!(despawn_lines(&store).len(), 1, "{:?}", despawn_lines(&store));
 
         let _ = std::fs::remove_dir_all(&store.root);
     }

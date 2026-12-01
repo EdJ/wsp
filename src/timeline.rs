@@ -4022,9 +4022,11 @@ mod tests {
         store.set_handover("run", json!({ "from": "cpd-3", "to": "cpd-4" }));
         let args = |line: &[&str]| crate::base::args::Args::parse(line.iter().map(|s| s.to_string()).collect());
         let person = args(&["despawn", "--pane", "cpd-2"]);
-        crate::cmd_role::gate_despawn(&store, &person, (None, None, false), "cpd-2", None).unwrap();
+        let line = crate::cmd_role::gate_despawn(&store, &person, (None, None, false), "cpd-2", None).unwrap();
+        crate::store::log_line(&store, &line);
         let successor = args(&["despawn", "--pane", "cpd-3", "--why", "replaced"]);
-        crate::cmd_role::gate_despawn(&store, &successor, (Some("cpd-4"), None, true), "cpd-3", Some("r-1")).unwrap();
+        let line = crate::cmd_role::gate_despawn(&store, &successor, (Some("cpd-4"), None, true), "cpd-3", Some("r-1")).unwrap();
+        crate::store::log_line(&store, &line);
 
         let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
         let said: Vec<&str> = log.lines().map(|l| &l[21..]).collect();
