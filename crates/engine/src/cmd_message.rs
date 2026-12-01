@@ -3975,6 +3975,8 @@ const LIST_MS: u64 = 2000;
 
 /// The answer to a hub message `id` this wsp sent: who answered, and the words
 /// where the reply carrying them is here (a received message naming it `re`).
+/// wsp's own notes name it too ([`URGENT_NOTE_SEAT`],
+/// [`UNDELIVERED_NOTE_SEAT`]), and neither is an answer.
 fn hub_answer(store: &Store, id: &str) -> Option<(Option<wsp_store_contract::Principal>, Option<String>)> {
     let f = HubFacts::of(&sent(store, id)?);
     if f.leg != wsp_store_contract::Leg::Answered {
@@ -3982,7 +3984,7 @@ fn hub_answer(store: &Store, id: &str) -> Option<(Option<wsp_store_contract::Pri
     }
     let words = hub_box(store, HubBox::Received)
         .values()
-        .find(|r| r.get("re").and_then(|v| v.as_str()) == Some(id) && r.get("seat").and_then(|v| v.as_str()) != Some(URGENT_NOTE_SEAT))
+        .find(|r| record_str(r, "re") == id && ![URGENT_NOTE_SEAT, UNDELIVERED_NOTE_SEAT].contains(&record_str(r, "seat")))
         .and_then(|r| r.get("text").and_then(|t| t.as_str()).map(str::to_string));
     Some((f.answered_by, words))
 }
@@ -6980,6 +6982,20 @@ mod hub_record_tests {
         note_listed(&store, HubBox::Received, &note("n-4", agent("ed"), URGENT_NOTE_SEAT)).unwrap();
         let r = sent(&store, "h-1").unwrap();
         assert!(sent_where(&r).ends_with(" · downgraded: not on Ed's urgent list"), "{}", sent_where(&r));
+    }
+
+    /// `wsp-1139`: the note that a message was not delivered names it `re` and
+    /// is not its answer: no words while only the note is here, then the reply's.
+    #[test]
+    fn the_note_that_a_message_was_not_delivered_is_not_its_answer() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-undelivered-note");
+        note_listed(&store, HubBox::Sent, &to_ed("h-1", Leg::Answered, None)).unwrap();
+        let re_it = |id: &str, seat: &str, text: &str| Incoming { id: id.into(), re: Some("h-1".into()), seat: Some(seat.into()), text: text.into(), ..asked() };
+        let words = || hub_answer(&store, "h-1").expect("answered").1;
+        note_listed(&store, HubBox::Received, &re_it("h-2", UNDELIVERED_NOTE_SEAT, "your message h-1 was not delivered")).unwrap();
+        assert_eq!(words(), None);
+        note_listed(&store, HubBox::Received, &re_it("h-3", "cpd-e1", "yes, I will take it")).unwrap();
+        assert_eq!(words().as_deref(), Some("yes, I will take it"));
     }
 
     /// wsp-651: a withdrawn message stays with its words where it was waiting.
