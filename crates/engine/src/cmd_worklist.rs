@@ -3095,7 +3095,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     governor its seat answers to — unsaid,
                                     the project its members share;
                                     --initiative init-N links it as it's made;
-                                    --workspace shared:<name> files it shared, as `wsp add`"##,
+                                    --workspace shared:<name> files it shared, as `wsp add`;
+                                    `wsp rename <slug> "title"` retitles it"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Worklists,

@@ -1915,7 +1915,8 @@ joins them to the outcome the store already records — reached review, finished
 came back, blocked, and how long from claim to review.
 
 A title is not prose and is not edited here: `wsp rename <id> "new title"` is
-the verb, and it writes `renamed from "…"` into the log on its way past. That
+the verb, and it writes `renamed from "…"` into the log on its way past. It
+takes a worklist's exact slug too, and retitles the list; the slug stays. That
 record is the point. A task that quietly became about something else, with no
 sign in the file that it ever meant anything different, is how a backlog drifts
 away from the plan it is supposed to be — and the id is what commits and other

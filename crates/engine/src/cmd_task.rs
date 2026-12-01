@@ -3638,13 +3638,16 @@ pub fn next(store: &Store, args: &Args) -> i32 {
     0
 }
 
-/// Change a task's title without opening an editor. `edit` shells out to
-/// `$EDITOR`, which is fine from a terminal and useless from anything that is
-/// already drawing on the screen.
+/// Change a task's or a worklist's title without opening an editor. `edit`
+/// shells out to `$EDITOR`, which is fine from a terminal and useless from
+/// anything that is already drawing on the screen.
+///
+/// One verb for both, as [`caption`] is, and the worklist's exact slug is asked
+/// first for the same reason (`wsp-1077`).
 pub fn rename(store: &Store, args: &Args) -> i32 {
     let title = args.rest.get(1..).map(|r| r.join(" ")).unwrap_or_default();
     if title.trim().is_empty() {
-        eprintln!("usage: wsp rename <id> \"new title\"");
+        eprintln!("usage: wsp rename <id|slug> \"new title\"");
         return 2;
     }
     // Same reading as `add`: one line, no stream form, and the one check that
@@ -3653,10 +3656,47 @@ pub fn rename(store: &Store, args: &Args) -> i32 {
         eprintln!("wsp: {why}");
         return 2;
     }
+    if let Some(w) = args.rest.first().and_then(|needle| store.worklist(needle)) {
+        return rename_worklist(store, args, &w.id, title.trim());
+    }
     mutate(store, args, "rename", |t| {
         t.log(&format!("renamed from \"{}\"", t.title));
         t.title = title.trim().to_string();
     })
+}
+
+/// [`rename`] on a worklist. The slug stays: it is the key its seat and its
+/// rows know it by.
+fn rename_worklist(store: &Store, args: &Args, id: &str, title: &str) -> i32 {
+    // The title is one frontmatter line of the file that holds the whole queue.
+    if title.contains('\n') {
+        eprintln!("wsp: a list's title is one line");
+        return 2;
+    }
+    // Read again under the lock: a run writes this file while it advances.
+    let saved = store.locked(|| -> Result<crate::model::Worklist, String> {
+        let mut w = store.worklist(id).ok_or_else(|| format!("wsp: `{id}` is gone"))?;
+        w.log(&format!("renamed from \"{}\"", w.title));
+        w.title = title.to_string();
+        store.save_worklist(&w).map_err(|e| format!("wsp: write failed: {e}"))?;
+        Ok(w)
+    });
+    let w = match saved {
+        Ok(w) => w,
+        Err(why) => {
+            eprintln!("{why}");
+            return 1;
+        }
+    };
+    store.log_event("worklist-edited", json!({ "id": w.id, "what": "title", "title": w.title }));
+    store.git_commit(&format!("wsp: rename {} — {}", w.id, w.title));
+    if args.json() {
+        println!("{}", json!({ "id": w.id, "title": w.title, "caption": crate::caption::of_worklist(&w).json() }));
+    } else {
+        let p = Paint::new();
+        println!("{} {}  {}", p.dim("·"), p.bold(&w.id), w.title);
+    }
+    0
 }
 
 /// `wsp caption <id|slug> "…"`: the line a glance reads, on a task or a
@@ -4773,7 +4813,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
             crate::verbs::Help {
                 section: crate::verbs::Section::Tasks,
                 order: 290,
-                text: r##"  wsp rename <id> "title"           retitle it; the old title goes in the log"##,
+                text: r##"  wsp rename <id|slug> "title"      retitle a task or a worklist; the old title
+                                    goes in the log"##,
             },
         ],
     },
@@ -5505,6 +5546,26 @@ pub mod tests {
         assert_eq!(caption(&store, &parse(&["caption", "gpui-migration", "Move the chrome to gpui"])), 0);
         assert_eq!(store.worklist("gpui-migration").unwrap().caption.as_deref(), Some("Move the chrome to gpui"));
         assert_eq!(store.task("c-1").unwrap().caption, None, "the task that mentions it is untouched");
+    }
+
+    /// `wsp rename` retitles a worklist by its exact slug and logs the old
+    /// title; the task that mentions the slug is untouched.
+    #[test]
+    fn rename_takes_a_worklist_by_its_exact_slug() {
+        let _iso = crate::util::isolated("rename-worklist");
+        let store = scratch("rename-worklist");
+        store.save_task(&Task::new("gpui-migration leftovers", "c-1")).unwrap();
+        store.save_worklist(&crate::model::Worklist::new("gpui-migration", "the old title")).unwrap();
+
+        assert_eq!(rename(&store, &parse(&["rename", "gpui-migration", "Move the chrome to gpui"])), 0);
+        let w = store.worklist("gpui-migration").unwrap();
+        assert_eq!(w.title, "Move the chrome to gpui");
+        let log = w.section("Log").unwrap();
+        assert!(log.contains("renamed from \"the old title\""), "{log}");
+        assert_eq!(store.task("c-1").unwrap().title, "gpui-migration leftovers");
+
+        assert_eq!(rename(&store, &parse(&["rename", "gpui-migration", "two\nlines"])), 2);
+        assert_eq!(store.worklist("gpui-migration").unwrap().title, "Move the chrome to gpui", "nothing written");
     }
 
     /// `add --caption` stores it, and a title ending in one of add's own

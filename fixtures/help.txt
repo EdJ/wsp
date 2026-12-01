@@ -160,7 +160,8 @@ TASKS
                                     line, so what arrives on several is folded
   wsp edit <id> [--overview|--details|--decisions]  prose, in $EDITOR
   wsp edit <id> --overview --from F|-    …or from a file, or stdin
-  wsp rename <id> "title"           retitle it; the old title goes in the log
+  wsp rename <id|slug> "title"      retitle a task or a worklist; the old title
+                                    goes in the log
   wsp caption <id|slug> "…"|-|--clear   the line a glance reads, refused past
                                     60; with none, the title's first clause.
                                     `wsp review` asks for one
@@ -691,7 +692,8 @@ WORKLISTS
                                     governor its seat answers to — unsaid,
                                     the project its members share;
                                     --initiative init-N links it as it's made;
-                                    --workspace shared:<name> files it shared, as `wsp add`
+                                    --workspace shared:<name> files it shared, as `wsp add`;
+                                    `wsp rename <slug> "title"` retitles it
   wsp worklist add <slug> <task>…   one call, one group; its members run at
                                     the same time. --group N joins a group
                                     that exists instead of making one; the
