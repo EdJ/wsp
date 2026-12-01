@@ -283,6 +283,33 @@ A tree, a transcript or a secret is never shareable. No mark and no topic names 
 
 **Confirmed by the person on 2026-11-29:** `availability` and `working_on` are the first two topics and are derived, and the verb is `wsp agent mandate`.
 
+## The agent's order, as built
+
+Built by wsp-652. It replaces phase 1's order (wsp-878) and keeps wsp-975's safeguards. wsp enforces the mandate (wsp-649). The order makes the agent work with that enforcement: a refusal reaches the asker as a reason and reaches the person as a question.
+
+**Rendered from the mandate.** One function renders the order: `personal_agent::order` (crates/seats/src/personal_agent.rs). It reads the person's mandate, their share marks and the shared workspaces held here that the person is a member of. It says:
+
+- what the agent may share: those workspaces, the marked records and the topics turned on, each listed by name, or `none`;
+- what kinds of proposal it may agree to, or that every proposal needs its person;
+- what it may never do: spawn, claim, review, land or commit, add or edit a row, drive a list, change a file, or set the mandate or a share mark;
+- what it must ask its person about: anything naming them as needed, anything urgent, and anything outside the above;
+- what it does when wsp refuses it.
+
+`wsp agent order [<user>]` prints the order as it would be rendered now. Without a user it renders the order for the login's user.
+
+**Not the person.** The order tells the agent that it is not its person. It must never word a reply as theirs, sign it as them or claim to be them. Its messages are labelled with the hub's stamp (`Ed's agent (agent:ed)`, wsp-651), not with anything it writes.
+
+**On a mandate change.** The seat is started with the order. Its record (`agent_seat.json`) keeps the key the order was rendered under: the mandate's `rev`, the marks and the workspaces. On each pass, the keep-alive (`repair::agent_seat_tick`) checks a live, owed seat. If its key is not the key now, the seat is sent one order: a line saying the mandate changed, then the new order. The send goes through the orders machine (`WSP_ORDERS=store`) or the seat's held-tell spool, keyed on the seat and the new key, and the record takes the new key. A `mandate.set` or a share mark is sent once. A pass that finds no change sends nothing. A failed send is said once in `cycle.log` and is tried again each pass. A seat started under phase 1's order has no key recorded, so it is sent one order.
+
+**A refusal is never silence.** Under `wsp: outside the mandate: <why>`, the door prints a second line, and the order tells the agent the same two steps:
+
+1. `wsp ask queue <id> --why "<why>"`, so its person is asked.
+2. `wsp tell agent:<asker> --re <id> "That is outside my mandate: <why>. I have asked Ed."`, so the asker has the reason. `<asker>` is the user in the message's sender line.
+
+Both lines come from `agent_gate::refusal` and `agent_gate::refused_answer`. The answer names no sender: the hub's stamp labels it.
+
+**The fake agent.** The test kit's scripted agent (`wsp_engine::testkit::fake_agent`) is given what `wsp pending --json` lists and a way to run `wsp` as the agent seat. Asked about a record, it tries `wsp show` of that record. If refused, it takes the why and the answer from the door's own lines and runs the two verbs. `tests/agent_order.rs` runs it on a sandbox against a real hub. A mandate change types exactly one order into Ed's agent seat. Jesper's agent asks about a private row of Ed's, and the script runs as Ed's agent seat. Jesper's agent seat is typed an answer holding wsp's why, labelled Ed's agent, and Ed has exactly one ask queued.
+
 ## The agent seat's harness profile, as built
 
 Built by wsp-1072, on Q1. The door refuses the agent's wsp verbs that the mandate does not allow (wsp-649). Without a profile, the seat's harness could still read the store's files directly. The profile closes that path: the agent seat is started so that its harness reads and writes only the seat's own scratch and runs only `wsp`.
