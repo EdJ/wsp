@@ -7581,6 +7581,47 @@ mod tests {
         assert_eq!(place.1.borrow().len(), 1, "only the row in its own project was seated");
     }
 
+    /// wsp-999 (`compound-react-127`): a row moved with `wsp mv -p` kept the
+    /// packet generated in its old project, whose `file:` lines are the old
+    /// project's files, and every spawn in the new project refused it as filed
+    /// in the wrong one. The move drops a generated packet, so the moved row is
+    /// seated; a twin whose project changed without `mv` is still refused.
+    #[test]
+    fn a_row_moved_to_another_project_is_seated_there() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("moved-row");
+        let (old, new) = (rooted(&store, "old"), rooted(&store, "new"));
+        std::fs::create_dir_all(format!("{old}/spikes/web-chrome")).unwrap();
+        std::fs::write(format!("{old}/spikes/web-chrome/app.ts"), "").unwrap();
+        std::fs::create_dir_all(format!("{new}/src")).unwrap();
+        let packet = format!("## Packet\n{}\nChange the chrome.\nfile: spikes/web-chrome/app.ts\n", crate::packet::GENERATED);
+        for id in ["t-1", "t-2"] {
+            let mut m = crate::model::Task::new("a row", id);
+            m.project = Some("old".into());
+            m.status_raw = crate::model::Status::Todo.as_str().into();
+            m.body = format!("## Overview\nThe chrome is stale.\n\n{packet}");
+            store.save_task(&m).unwrap();
+        }
+        assert_eq!(crate::cmd_task::mv(&store, &Args::synth("mv", &["t-1"], &[("project", "new")])), 0);
+        let mut twin = store.find_task("t-2").unwrap();
+        twin.project = Some("new".into());
+        store.save_task(&twin).unwrap();
+
+        let moved = store.find_task("t-1").unwrap();
+        assert_eq!(moved.project.as_deref(), Some("new"));
+        assert!(moved.section(crate::packet::SECTION).is_none(), "{}", moved.body);
+        assert!(moved.body.contains("its generated packet named old's files"), "{}", moved.body);
+
+        let place = Told(std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let flags = [("agent", "true"), ("kind", "opencode"), ("no-tree", "true")];
+        assert_eq!(place_work(&place, &store, &Args::synth("spawn", &["t-2"], &flags)), 1, "the old packet is refused");
+        assert_eq!(place_work(&place, &store, &Args::synth("spawn", &["t-1"], &flags)), 0, "the moved row is seated");
+        assert_eq!(place.1.borrow().len(), 1, "the moved row, and only it, was seated");
+    }
+
     /// wsp-112: `roots_of` is `root_of`'s walk with nothing dropped — every
     /// root a project (or its nearest root-bearing ancestor) declared, not
     /// just the first.

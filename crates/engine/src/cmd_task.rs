@@ -3191,6 +3191,7 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
             if kid.project == target {
                 continue;
             }
+            let kid_was = kid.project.clone();
             kid.project = target.clone();
             if kid.project.is_some() && kid.status() == Status::Inbox {
                 kid.set_status(Status::Todo);
@@ -3200,6 +3201,9 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
                 target.clone().unwrap_or_else(|| "the inbox".into()),
                 subject.id
             ));
+            if crate::packet::drop_generated(&mut kid) {
+                kid.log(&packet_dropped(&kid_was));
+            }
             if let Some(new) = renumber.get(&kid.id) {
                 kid.log(&format!("filed out of the inbox: {} is now {new}", kid.id));
             }
@@ -3241,6 +3245,9 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
         }
         if let Some(new) = &subject_new {
             t.log(&format!("filed out of the inbox: {} is now {new}", t.id));
+        }
+        if t.project != was_project && crate::packet::drop_generated(t) {
+            t.log(&packet_dropped(&was_project));
         }
         if carried > 0 {
             t.log(&format!(
@@ -3303,6 +3310,11 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
 fn is_inbox_id(id: &str) -> bool {
     id.strip_prefix(&format!("{}-", crate::store::INBOX_CODE))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The log line for a generated packet a move dropped ([`crate::packet::drop_generated`]).
+fn packet_dropped(was: &Option<String>) -> String {
+    format!("its generated packet named {}'s files: dropped, and its next spawn builds one from this project's tree", label(was))
 }
 
 /// A project id, or the name we give the absence of one in prose.
