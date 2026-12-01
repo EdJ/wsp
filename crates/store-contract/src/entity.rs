@@ -120,7 +120,8 @@ pub enum Leg {
     Shown,
     /// Answered, by the person or the agent ([`Ask::answered_by`]).
     Answered,
-    /// Taken back by its sender while it was still queued.
+    /// Taken back by its sender while it was delivered or queued, never once
+    /// shown.
     Withdrawn,
     /// Past its [`Deliver::By`] with nobody to answer.
     Expired,

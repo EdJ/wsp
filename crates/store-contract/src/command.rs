@@ -235,7 +235,8 @@ pub enum Command {
     /// The ask was shown to its person.
     #[serde(rename = "ask.shown")]
     AskShown { ask: AskId },
-    /// Its sender takes an ask back while it is still queued.
+    /// Its sender takes an ask back while it is delivered or queued
+    /// (`delivered` | `queued` → `withdrawn`).
     #[serde(rename = "ask.withdraw")]
     AskWithdraw { ask: AskId },
     /// An ask's `deliver: by` passed with nobody to answer it.
