@@ -81,6 +81,10 @@ pub(crate) struct Inputs {
     pub seat_first: Option<i64>,
     /// The verifier seats the row's sessions name, read off their transcripts.
     pub verifiers: Vec<VerifierSeat>,
+    /// `(opened, seat)` of the row's verification passes that name a seat.
+    pub verifier_panes: Vec<(i64, String)>,
+    /// `(epoch, seat)` of the `despawn <seat> … by <who>` lines of those seats.
+    pub verifier_despawns: Vec<(i64, String)>,
     /// The stretches a person parked the row's whole list (`worklist-parked` to
     /// `worklist-resumed`), which no row's own log says.
     pub parks: Vec<Park>,
@@ -976,6 +980,9 @@ impl Pass {
 /// (`wsp-991`), and the last of them is still reading. A verdict no spawned
 /// verifier gave has none.
 ///
+/// One a person or a governor despawned ends at that line, where it is the
+/// first of those ends: it may have no `ended` line at all.
+///
 /// It starts at the latest review that asked for it: one typed after the verdict
 /// before, or after the start of a run that recorded none, since the review that
 /// supersedes a run is typed before that run ends. A review typed again while
@@ -1028,7 +1035,16 @@ fn verifier_passes(i: &Inputs, reviews: &[i64]) -> Vec<Pass> {
     let mut after = 0;
     for (n, &spawn) in spawns.iter().enumerate() {
         let next = spawns.get(n + 1).copied();
-        let end = ends.iter().copied().find(|(t, _)| *t > spawn && next.is_none_or(|x| *t <= x));
+        let within = |t: i64| t > spawn && next.is_none_or(|x| t <= x);
+        let end = ends.iter().copied().find(|(t, _)| within(*t));
+        // Its seat is the one on the last pass opened by the time it was spawned.
+        let seat = i.verifier_panes.iter().filter(|(opened, _)| *opened <= spawn + 1).max_by_key(|(opened, _)| *opened);
+        let despawned = seat.and_then(|(_, seat)| i.verifier_despawns.iter().filter(|(t, s)| s == seat && within(*t)).map(|(t, _)| *t).min());
+        // A verdict or an `ended` line of the same second says more than the despawn.
+        let end = match despawned {
+            Some(d) if end.is_none_or(|(t, _)| d < t) => Some((d, Outcome::Unjudged)),
+            _ => end,
+        };
         let (to, outcome) = match (end, next) {
             (Some((t, outcome)), _) => (Some(t), outcome),
             (None, Some(x)) => (Some(x), Outcome::Unjudged),
@@ -1731,6 +1747,13 @@ fn fixed_json(i: &Inputs, phases: &[Phase]) -> Value {
     })
 }
 
+/// The seat a `despawn <seat> by <who>` or `despawn <seat> (<row>) by <who>`
+/// line ended. The other lines that begin `despawn` say what became of a tree.
+fn despawned_seat(line: &str) -> Option<&str> {
+    let (seat, after) = line.strip_prefix("despawn ")?.split_once(' ')?;
+    (after.starts_with("by ") || (after.starts_with('(') && after.contains(") by "))).then_some(seat)
+}
+
 /// Whether `line` names `id` as a whole token (`wsp-36` is not `wsp-366`).
 fn names(line: &str, id: &str) -> bool {
     let mut from = 0;
@@ -1899,6 +1922,10 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         }
     }
     let list = group.as_ref().map(|(l, _, _)| l.clone());
+    let row = read_row(store, id).ok();
+    if let Some(t) = &row {
+        i.verifier_panes = crate::verification::passes(t).into_iter().filter_map(|p| Some((util::epoch_of(&p.at), p.pane?))).collect();
+    }
     // For this row and for the rows a cap line names.
     let retired = retired_ids(store);
     if let Ok(text) = std::fs::read_to_string(store.state_file("cycle.log")) {
@@ -1909,13 +1936,16 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
             let (ts, rest) = line.split_at(20);
             let rest = crate::store::substitute_tokens(rest.trim_start(), &retired).0;
             let rest = rest.as_str();
+            // A verifier holds no claim, so the line that despawns it names no row.
+            if let Some(seat) = despawned_seat(rest).filter(|s| i.verifier_panes.iter().any(|(_, p)| p == s)) {
+                i.verifier_despawns.push((util::epoch_of(ts), seat.to_string()));
+            }
             let stopped = |l: &str| rest.starts_with(STOPPED_CHECK) && rest.contains(&format!("{l}-check-"));
             if names(rest, id) || list.as_deref().is_some_and(|l| stopped(l) || (names(rest, l) && (rest.contains("barrier") || rest.contains("Barrier") || rest.contains("--check")))) {
                 i.cycle.push((util::epoch_of(ts), rest.to_string()));
             }
         }
     }
-    let row = read_row(store, id).ok();
     if let Some(t) = &row {
         let all = crate::model::decisions_of(&t.body);
         let gone = crate::model::supersessions(&all);
@@ -3943,6 +3973,40 @@ mod tests {
         no_wait_over_a_verifier(&ph);
         let reads: Vec<(i64, i64)> = ph.iter().filter(|p| p.label.starts_with("verifier reads")).map(|p| (p.start, p.end)).collect();
         assert_eq!(reads, vec![(411, 520), (521, 620)], "{ph:#?}");
+    }
+
+    /// `wsp-1135`: a governor despawns the verifier, which writes no `ended`
+    /// line and names no row. Its run ends there, not where the next is spawned.
+    #[test]
+    fn a_despawned_verifiers_run_ends_at_its_despawn_line() {
+        let env = util::isolated("timeline-despawned-verifier");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let ts = |m: u32| format!("2026-11-17T10:{m:02}:00Z");
+        let at = |m: u32| util::epoch_of(&ts(m));
+        let mut t = crate::model::Task::new("r-1", "r-1");
+        t.body = format!("## Verification\n- {} superseded · pane cpd-2\n- {} blocks · pane cpd-3\n", ts(0), ts(30));
+        store.save_task(&t).unwrap();
+        let event = |kind: &str, m: u32, d: Value| json!({ "kind": kind, "ts": ts(m), "data": d }).to_string() + "\n";
+        let events = event("task-review", 0, json!({"id": "r-1"})) + &event("task-verified", 40, json!({"id": "r-1", "pane": "cpd-3", "verdict": "blocks"}));
+        std::fs::write(env.state().join("events.jsonl"), events).unwrap();
+        for despawn in ["despawn cpd-2 by the governor of run", "despawn cpd-2 (r-1) by the primary seat — wedged"] {
+            let log: String = [
+                (0, "spawn r-1 --agent --verify --kind claude"),
+                // Another seat of the row, and what became of a tree: neither ends it.
+                (1, "despawn cpd-1 (r-1) by the governor of run"),
+                (1, "despawn cpd-2 (r-1): its tree was kept"),
+                (2, despawn),
+                (30, "spawn r-1 --agent --verify --kind claude"),
+            ]
+            .map(|(m, l)| format!("{} {l}\n", ts(m)))
+            .concat();
+            std::fs::write(env.state().join("cycle.log"), log).unwrap();
+            let ph = build(&gather(&store, "r-1"));
+            let run: Vec<(i64, i64)> = ph.iter().filter(|p| !p.gap && p.label.starts_with("verifier")).map(|p| (p.start, p.end)).collect();
+            assert_eq!(run, vec![(at(0), at(2)), (at(30), at(40))], "{despawn}: {ph:#?}");
+            no_wait_over_a_verifier(&ph);
+        }
     }
 
     /// `compound-react-123`: reviewed again while the verifier read, which
