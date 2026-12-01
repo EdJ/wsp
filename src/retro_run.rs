@@ -292,16 +292,54 @@ fn fail(msg: &str) -> i32 {
     1
 }
 
+/// The retro row of record: `s["row"]` as it is called now, else the list's
+/// `retro:` line (`wsp-897`).
+///
+/// The seam is here, in the verbs, not on the renumber paths. Every renumber
+/// goes through [`Store::rename_tasks`] and lands in `ids.json`, but only
+/// `wsp mv` also rewrites `retro.json` (`retro_yours::follow_renames`,
+/// `wsp-351`): the hub door's `make_way` (a private row giving its id up to a
+/// shared one, which is how wsp-528 became wsp-558 and wsp-556 wsp-559), the
+/// hub retiring a row, `wsp migrate` and `wsp publish` do not, and the record
+/// kept the old id while the list's `retro:` line said the new one. Reading the
+/// stored id through `ids.json` holds whichever path renamed it.
+///
+/// One hop, as [`Store::task_now`]. A retired id a task is filed under again
+/// (`make_way` gives the old id to the arriving row) stays itself unless the
+/// list's `retro:` line names the id it became.
+fn row_of_record(store: &Store, w: &Worklist, s: &Value) -> Option<String> {
+    let line = w.retro.as_ref().map(|(_, r)| r.clone());
+    let Some(r) = s["row"].as_str().filter(|r| !r.is_empty()) else { return line };
+    match store.renamed_ids().get(r) {
+        Some(now) if line.as_deref() == Some(now.as_str()) || store.task(r).is_none() => Some(now.clone()),
+        _ => Some(r.to_string()),
+    }
+}
+
+/// Whether `id`, as written in the record, names `row` now: itself, or an id
+/// `ids.json` says became it. The 5-row cap counts a run's rows by this, so a
+/// row filed before a renumber still counts against the run after it.
+fn names(renamed: &std::collections::BTreeMap<String, String>, id: &str, row: &str) -> bool {
+    !row.is_empty() && (id == row || renamed.get(id).is_some_and(|now| now == row))
+}
+
+/// How many rows the run on `row` has filed, counting those filed under an id
+/// the row had before a renumber.
+fn filed_by(store: &Store, s: &Value, row: &str) -> usize {
+    let renamed = store.renamed_ids();
+    arr(s, "filed").iter().filter(|f| names(&renamed, f["run"].as_str().unwrap_or(""), row)).count()
+}
+
 /// Why the caller may not write `w`'s retro, if it may not: its seat is bound
-/// to a row that is not the retro row of record (`s["row"]`). A hand outside
+/// to a row that is not the retro row of record ([`row_of_record`]). A hand outside
 /// any seat, or in a pane bound to no row, is let through (`wsp-626`). Pure
 /// over the bindings and the pane, so each caller is proved without an
 /// environment.
 pub fn wrong_seat(store: &Store, w: &Worklist, s: &Value, pane: Option<&str>) -> Option<String> {
     let pane = pane.filter(|p| !p.is_empty())?;
     let mine = store.bindings().get(pane).and_then(|b| b["task_id"].as_str()).filter(|t| !t.is_empty()).map(str::to_string)?;
-    let record = s["row"].as_str().or_else(|| w.retro.as_ref().map(|(_, r)| r.as_str()));
-    if record == Some(mine.as_str()) {
+    let record = row_of_record(store, w, s);
+    if record.as_deref() == Some(mine.as_str()) {
         return None;
     }
     let of = store.worklists().into_iter().find(|l| l.retro.as_ref().is_some_and(|(_, r)| *r == mine));
@@ -309,7 +347,7 @@ pub fn wrong_seat(store: &Store, w: &Worklist, s: &Value, pane: Option<&str>) ->
         Some(l) => format!("you are the retro of {} ({mine})", l.id),
         None => format!("you are on {mine}, which is not a retro row"),
     };
-    Some(format!("{who}; this is {}'s, whose retro is {} — a retro seat writes only its own list's retro", w.id, record.unwrap_or("not on a row")))
+    Some(format!("{who}; this is {}'s, whose retro is {} — a retro seat writes only its own list's retro", w.id, record.as_deref().unwrap_or("not on a row")))
 }
 
 /// Who is running the verb: its pane, when it is in one.
@@ -335,12 +373,16 @@ fn list_of(store: &Store, args: &Args) -> Result<(Worklist, Value), i32> {
         return Err(2);
     };
     let Some(w) = store.worklist(slug) else { return Err(fail(&format!("no list `{slug}`"))) };
-    let s = state(&w.id);
-    if s.is_null() || (s["done"] == true && !sent_back(store, &s)) {
+    let mut s = state(&w.id);
+    if s.is_null() || (s["done"] == true && !sent_back(store, &w, &s)) {
         return Err(fail(&crate::stale::refusal(store, &format!("{} has no retro running — `wsp retro show {}` reads the one that ran, `wsp retro start {}` starts one", w.id, w.id, w.id), RETRO_SRC)));
     }
     if let Some(why) = wrong_seat(store, &w, &s, caller_pane().as_deref()) {
         return Err(fail(&crate::stale::refusal(store, &why, RETRO_SRC)));
+    }
+    // The record heals at its next write: `row` names the row as it is now.
+    if let Some(now) = row_of_record(store, &w, &s) {
+        s["row"] = json!(now);
     }
     Ok((w, s))
 }
@@ -356,7 +398,7 @@ pub fn file(store: &Store, args: &Args) -> i32 {
     }
     let Some(title) = args.get("title") else { return fail("--title is needed") };
     let run = s["row"].as_str().unwrap_or("").to_string();
-    let this_run = arr(&s, "filed").iter().filter(|f| f["run"] == run.as_str()).count();
+    let this_run = filed_by(store, &s, &run);
     if this_run >= MAX_NEW {
         return fail(&format!("{MAX_NEW} rows filed already — a retro files at most {MAX_NEW}. List the rest in your summary (`wsp retro done`)"));
     }
@@ -439,8 +481,8 @@ pub fn note(store: &Store, args: &Args) -> i32 {
 /// Whether a retro record has `done` recorded but its row is open again: the
 /// verifier sent it back. `file`, `note` and `done` all take this path, so a
 /// row sent back may add to its record and record `done` again.
-fn sent_back(store: &Store, s: &Value) -> bool {
-    s["done"] == true && s["row"].as_str().and_then(|r| store.task(r)).is_some_and(|t| !matches!(t.status(), Status::Review | Status::Done))
+fn sent_back(store: &Store, w: &Worklist, s: &Value) -> bool {
+    s["done"] == true && row_of_record(store, w, s).and_then(|r| store.task(&r)).is_some_and(|t| !matches!(t.status(), Status::Review | Status::Done))
 }
 
 /// Why a withdraw is refused: the caller's pane is bound to the retro row
@@ -466,7 +508,7 @@ pub fn withdraw(store: &Store, args: &Args) -> i32 {
     if s.is_null() || s["done"] != true {
         return fail(&format!("{} has no recorded `done` to withdraw — `wsp retro show {}` reads the record", w.id, w.id));
     }
-    let row = s["row"].as_str().unwrap_or("").to_string();
+    let row = row_of_record(store, &w, &s).unwrap_or_default();
     if let Some(why) = own_withdraw(store, &row, caller_pane().as_deref()) {
         return fail(&why);
     }
@@ -520,7 +562,7 @@ pub fn done(store: &Store, args: &Args) -> i32 {
     if let Err(e) = save(store, &w, &s, "timing retro finished") {
         return fail(&e);
     }
-    if let Some(mut t) = s["row"].as_str().and_then(|r| store.task(r)) {
+    if let Some(mut t) = row_of_record(store, &w, &s).and_then(|r| store.task(&r)) {
         t.status_raw = "review".into();
         t.log("retro done");
         let _ = store.save_task(&t);
@@ -995,5 +1037,51 @@ mod renumbered {
         std::env::remove_var(crate::base::seat::SEAT_ENV);
         assert_eq!((noted, done_), (0, 0), "the retro verbs accept the seat under its new id");
         assert!(show_text(&store, &store.worklist("l").unwrap()).contains(&new));
+    }
+
+    /// wsp-897: a renumber outside `wsp mv` — `Store::rename_tasks`, the path
+    /// the hub door's `make_way` took for wsp-528 → wsp-558 — leaves
+    /// `retro.json` on the old id. The verbs read it through `ids.json`: note
+    /// and done accept the seat under the new id, and the rows the run filed
+    /// under the old id still count against its cap.
+    #[test]
+    fn a_retro_row_renumbered_outside_mv_is_read_through_ids_json() {
+        let (env, store) = crate::testkit::isolated_store("retro-renumber");
+        let mut w = Worklist::new("l", "A list");
+        w.body = "## Groups\n\n1. x-1\n".into();
+        store.save_worklist(&w).unwrap();
+        let old = start(&store, &w, true).unwrap();
+        let mut s = state("l");
+        s["filed"] = json!((0..MAX_NEW).map(|i| json!({ "kind": "defect", "row": format!("d-{i}"), "list": "defects", "cause": format!("cause {i}"), "run": old })).collect::<Vec<_>>());
+        save(&store, &store.worklist("l").unwrap(), &s, "filed under the old id").unwrap();
+
+        let new = "wsp-558".to_string();
+        store.rename_tasks(&std::collections::BTreeMap::from([(old.clone(), new.clone())])).unwrap();
+        assert_eq!(store.worklist("l").unwrap().retro.map(|(_, r)| r), Some(new.clone()), "the list's retro line follows");
+        let s = state("l");
+        assert_eq!(s["row"].as_str(), Some(old.as_str()), "the record is left on the old id: this path does not rewrite it");
+
+        store.set_binding("pane-r", json!({ "task_id": new }));
+        let w = store.worklist("l").unwrap();
+        assert_eq!(wrong_seat(&store, &w, &s, Some("pane-r")), None, "the seat under the new id is the retro of record");
+        assert_eq!(row_of_record(&store, &w, &s), Some(new.clone()));
+        assert_eq!(filed_by(&store, &s, &new), MAX_NEW, "rows filed under the old id count against the cap");
+
+        let tmp = env.home().join("scratch");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ok = tmp.join("ok");
+        std::fs::write(&ok, "nothing more to file").unwrap();
+        let ok = ok.to_string_lossy().into_owned();
+        std::env::set_var(crate::base::seat::SEAT_ENV, "pane-r");
+        let filed = file(&store, &Args::synth("retro", &["file", "l"], &[("defect", ""), ("title", "a sixth cause")]));
+        let noted = note(&store, &Args::synth("retro", &["note", "l", &new, &ok], &[]));
+        let done_ = done(&store, &Args::synth("retro", &["done", "l", &ok], &[]));
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(filed, 1, "the cap still holds across the renumber");
+        assert_eq!((noted, done_), (0, 0), "note and done accept the seat under its new id");
+        let s = state("l");
+        assert_eq!(s["row"].as_str(), Some(new.as_str()), "the record heals at its next write");
+        assert_eq!(arr(&s, "filed").len(), MAX_NEW, "nothing past the cap was filed");
+        assert_eq!(store.task(&new).unwrap().status_raw, "review", "done moves the row under its new id");
     }
 }
