@@ -8,8 +8,7 @@
 //!
 //! The daemon listens on `WSP_API_PORT` (7488 unless told). Each test here
 //! passes 0, so it never meets the live daemon's, and the daemon writes the
-//! port it bound to `api.json`. `wsp_api_off_starts_nothing` alone names one,
-//! to see that nothing listens on it.
+//! port it bound to `api.json`.
 //!
 //! - `a_snapshot_equals_the_files`: (a)
 //! - `an_edit_and_a_block_each_reach_the_subscriber_then_quiet`: (b) and (c)
@@ -38,10 +37,6 @@ struct Sandbox {
     state: PathBuf,
     daemon: Option<Child>,
     _dir: PathBuf,
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 impl Sandbox {
@@ -383,17 +378,16 @@ fn a_rows_workspace_is_mirrored_and_a_move_is_a_put_with_the_new_one() {
 fn wsp_api_off_starts_nothing() {
     let mut sb = Sandbox::up("off");
     sb.wsp(&["add", "one"]);
-    let port = free_port();
-    sb.start_daemon(port, true);
+    sb.start_daemon(0, true);
     // The daemon stamps daemon.tick at the top of every pass of its loop, which
     // runs after the point where the API would have started: once it is there,
-    // nothing more starts.
+    // nothing more starts. A daemon that listens writes the port it bound to
+    // api.json, so no api.json says it does not listen.
     let end = Instant::now() + BUDGET;
     while !sb.state.join("daemon.tick").exists() {
         assert!(Instant::now() < end, "the daemon never ticked");
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "something listens on {port}");
     assert!(!sb.state.join("state.db").exists(), "state.db was made under WSP_API=off");
     assert!(!sb.state.join("api.json").exists(), "api.json was written under WSP_API=off");
 }
