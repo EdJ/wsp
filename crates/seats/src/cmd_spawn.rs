@@ -11151,6 +11151,7 @@ mod tests {
         let agent = place.agents.borrow()[0].clone();
         assert!(agent.contains(&format!("--settings {}", file.display())), "the profile is in its arguments: {agent}");
         assert!(agent.contains("--permission-mode dontAsk") && agent.contains("--tools Read,Edit,Write,Bash"), "{agent}");
+        assert!(agent.contains("--setting-sources= ") && !agent.contains("--setting-sources user"), "no settings source, the person's included (wsp-1091): {agent}");
         let text = std::fs::read_to_string(&file).expect("the profile is written before the start");
         assert!(text.contains(&format!("Read(/{}/**)", scratch.display())), "{text}");
         assert!(!file.starts_with(&scratch), "and not where the agent may edit it");

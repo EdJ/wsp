@@ -448,6 +448,9 @@ AGENTS
   wsp agent seat-hook               the seat hook (claude-code/wsp-session.sh) this
                                     binary carries, which `wsp install` writes to
                                     ~/.claude/hooks for every seat's kill guard
+  wsp agent bash-gate               the agent seat's Bash gate, run by its Claude
+                                    Code as a hook: allows a call that is only wsp,
+                                    refuses the rest (a glob, a pipe, `$`)
   wsp agent enable [--kind K] [--model M] [--effort E]
                                     your own agent on this wsp, which speaks as
                                     agent:<you>; needs `wsp login`. The flags set

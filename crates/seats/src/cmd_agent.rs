@@ -3400,7 +3400,7 @@ pub fn agent(store: &Store, args: &Args) -> i32 {
         other => {
             match other {
                 Some(w) => eprintln!("wsp agent: unknown subcommand `{w}`"),
-                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent order [<user>] | wsp agent said [--since T] | wsp agent mandate [edit|set …] | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook"),
+                None => eprintln!("wsp agent: usage: wsp agent enable|disable|status | wsp agent order [<user>] | wsp agent said [--since T] | wsp agent mandate [edit|set …] | wsp agent kinds [--json] | wsp agent pi-extension | wsp agent seat-hook | wsp agent bash-gate"),
             }
             2
         }
@@ -6963,6 +6963,13 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 text: r##"  wsp agent seat-hook               the seat hook (claude-code/wsp-session.sh) this
                                     binary carries, which `wsp install` writes to
                                     ~/.claude/hooks for every seat's kill guard"##,
+            },
+            crate::verbs::Help {
+                section: crate::verbs::Section::Agents,
+                order: 501,
+                text: r##"  wsp agent bash-gate               the agent seat's Bash gate, run by its Claude
+                                    Code as a hook: allows a call that is only wsp,
+                                    refuses the rest (a glob, a pipe, `$`)"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Agents,

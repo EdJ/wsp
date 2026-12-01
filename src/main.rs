@@ -529,6 +529,16 @@ fn main() {
         wsp_base::calls::set_code(0);
         return;
     }
+    // The agent seat's Bash gate (wsp-1091), its harness's `PreToolUse` hook:
+    // a function of the payload on stdin, so before the store and before the
+    // agent seat's door, which would judge it as the agent's own call.
+    if args.cmd == "agent" && args.rest.first().map(String::as_str) == Some("bash-gate") {
+        let mut payload = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut payload);
+        println!("{}", wsp_seats::personal_agent::bash_gate(&payload));
+        wsp_base::calls::set_code(0);
+        return;
+    }
 
     // Before the store is even opened, which is what "before the act" has to
     // mean for a word whose whole content is "do not act". See [`dry_run`].

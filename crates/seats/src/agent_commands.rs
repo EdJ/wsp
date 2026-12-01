@@ -810,12 +810,17 @@ pub enum ProfileForm {
 
 /// Claude Code's flags for a seat started under a profile, around the
 /// settings file: only the four tools the profile speaks of, no MCP server,
-/// the person's own settings and not the project's, and `dontAsk`, so what
-/// the rules do not allow is refused rather than asked about at a pane nobody
-/// watches. `--setting-sources user` keeps the person's hooks, which are how
-/// the seat says it is working; a project's settings could widen the rules.
+/// no settings source (`--setting-sources=`: neither the person's, the
+/// project's nor the local file), and `dontAsk`, so what the rules do not
+/// allow is refused rather than asked about at a pane nobody watches.
+///
+/// No source, because a person's own allow rule widened the profile (wsp-1091,
+/// measured on Claude Code 2.1.333): the settings file alone says what the
+/// seat may do, and carries the hooks the seat reports through itself
+/// ([`crate::personal_agent::profile`]). With no source no `CLAUDE.md` is
+/// read either. One word with its `=`, so no empty word is passed on.
 pub const CLAUDE_PROFILE: &[&str] =
-    &["--strict-mcp-config", "--tools", "Read,Edit,Write,Bash", "--setting-sources", "user", "--permission-mode", "dontAsk"];
+    &["--strict-mcp-config", "--tools", "Read,Edit,Write,Bash", "--setting-sources=", "--permission-mode", "dontAsk"];
 
 /// pi's flags for a seat started under a profile, before its `-e`: only the
 /// four built-in tools, no MCP, and no `AGENTS.md`/`CLAUDE.md` read from the
@@ -3238,6 +3243,10 @@ mod tests {
         want.extend(["--settings", "/st/agent-profile/claude-settings.json", "-n", "agent-p-w1:p1", "--", "go"].map(String::from));
         assert_eq!(argv, want);
         assert!(!argv.iter().any(|a| a == "--disallowedTools"), "the trim is replaced, not added to");
+        // wsp-1091: no settings source, the person's included, said as one word.
+        let sources: Vec<&String> = argv.iter().filter(|a| a.starts_with("--setting-sources")).collect();
+        assert_eq!(sources, ["--setting-sources="], "the settings file alone says what the seat may do: {argv:?}");
+        assert!(!argv.iter().any(|a| a.is_empty() || a == "user"), "no empty word and no user source: {argv:?}");
 
         let ext = Path::new("/st/agent-profile/pi-extension.ts");
         let argv = of("pi").args(&Spawn { profile: Some(ext), order: Some("go"), ..spawn(false, "agent-p", &seat) });

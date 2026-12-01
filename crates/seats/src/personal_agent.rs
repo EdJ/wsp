@@ -423,18 +423,117 @@ pub fn profile(kind: &str, scratch: &Path) -> Result<Profile, String> {
 /// - **`Write(path)` is never matched**: Claude Code says so at the start and
 ///   names `Edit(path)`, which covers every tool that writes a file. So the
 ///   `Edit` rule is what lets `Write` write in the scratch.
+///
+/// Measured again against Claude Code 2.1.333 on 2026-12-01 (wsp-1091), with
+/// a person's own settings holding `Read(//<outside>/**)` and `Bash(cat *)`:
+///
+/// - **The person's settings widened it.** Under `--setting-sources user`
+///   both went through. Under `--setting-sources=` (no source) neither did,
+///   the seat still signed in, and this file's hooks still ran. So the seat
+///   loads no settings but this file, and the file carries the hooks the
+///   seat reports through ([`SEAT_SNIPPET`]'s), which the person's settings
+///   used to bring.
+/// - **`Bash(wsp *)` admitted an unquoted glob**: `wsp ls <outside>/*` and
+///   `…/secret.tx?` ran with the shell's expansion, naming files outside the
+///   scratch (`$(…)` and `{a,b}` were refused). So no rule allows `Bash`:
+///   [`BASH_GATE`], a `PreToolUse` hook, allows a call that is only `wsp`
+///   ([`only_wsp`]) and refuses the rest. A hook's allow lets a call through
+///   under `dontAsk` with no rule (measured), and a gate that fails or is
+///   missing allows nothing, so `Bash` is then refused, not let through.
+/// - **No `CLAUDE.md` is read, and no memory.** Under no source neither the
+///   project's `CLAUDE.md`, one in a directory above it, nor the person's own
+///   was in context, and `Read(./**)` alone kept the project's out. The
+///   person's auto-memory for the directory was loaded under every source
+///   set until `autoMemoryEnabled` was false. `claudeMdExcludes` says the
+///   same of `CLAUDE.md` once more, so a source added later does not bring
+///   a project's instructions back: the agent's instructions are its order.
 fn claude_settings(scratch: &Path) -> String {
     // An absolute path is `//path` in a rule; `/path` is the settings file's.
     let under = format!("/{}/**", scratch.display());
+    let mut hooks = serde_json::from_str::<Value>(SEAT_SNIPPET)
+        .ok()
+        .and_then(|v| v.get("hooks").cloned())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    // The gate first, before the kill guard: both run, and a refusal wins.
+    let gate = json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": BASH_GATE, "timeout": 10 }] });
+    match hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) {
+        Some(entries) => entries.insert(0, gate),
+        None => hooks["PreToolUse"] = json!([gate]),
+    }
     let rules = json!({
         "permissions": {
             "defaultMode": "dontAsk",
             "disableBypassPermissionsMode": "disable",
-            "allow": [format!("Read({under})"), format!("Edit({under})"), "Bash(wsp)", "Bash(wsp *)"],
+            "allow": [format!("Read({under})"), format!("Edit({under})")],
             "deny": ["Read(./**)", "Edit(./**)"],
-        }
+        },
+        "autoMemoryEnabled": false,
+        "claudeMdExcludes": ["**/CLAUDE.md", "**/CLAUDE.local.md"],
+        "hooks": hooks,
     });
     format!("{rules:#}\n")
+}
+
+/// The settings snippet every seat's hooks come from (claude-code/, which
+/// `wsp install` points the person at). The agent seat loads no settings of
+/// the person's, so its profile carries these itself.
+const SEAT_SNIPPET: &str = include_str!("../../../claude-code/settings.snippet.json");
+
+/// The agent seat's `PreToolUse` hook on `Bash` (wsp-1091): the only thing
+/// that lets a `Bash` call through ([`bash_gate`]). `wsp` from the same
+/// `PATH` the agent's own `wsp` is found on.
+pub const BASH_GATE: &str = "wsp agent bash-gate";
+
+/// `wsp agent bash-gate`: Claude Code's `PreToolUse` payload in, its decision
+/// out. A `Bash` call that is only `wsp` ([`only_wsp`]) is allowed, every
+/// other `Bash` call is refused with why, and a payload it cannot read is
+/// refused. Another tool is left to the rules (the hook is on `Bash` only).
+/// Read before the store is opened: it is a function of its input.
+pub fn bash_gate(payload: &str) -> String {
+    let v: Option<Value> = serde_json::from_str(payload).ok();
+    let tool = v.as_ref().and_then(|v| v.get("tool_name")).and_then(Value::as_str);
+    let command = v.as_ref().and_then(|v| v.pointer("/tool_input/command")).and_then(Value::as_str);
+    let (decision, why) = match (tool, command) {
+        (Some(t), _) if t != "Bash" => return String::new(),
+        (Some(_), Some(c)) if only_wsp(c) => ("allow", "the agent seat runs `wsp`".to_string()),
+        (Some(_), Some(_)) => (
+            "deny",
+            "the agent seat runs only `wsp`, and nothing the shell would chain, redirect, substitute, expand or glob: \
+             quote such a word, in single quotes if it holds `$`, a backtick or a backslash"
+                .to_string(),
+        ),
+        _ => ("deny", "the agent seat's gate could not read this call, so it is refused".to_string()),
+    };
+    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": why } })
+        .to_string()
+}
+
+/// Whether `command` is `wsp` and its words, and nothing the shell would
+/// chain, redirect, substitute, expand or glob: outside quotes none of
+/// `;&|<>()$*?[]{}`, a backtick or a backslash; inside double quotes no `$`,
+/// backtick or backslash; every quote closed; one line. pi's gate holds the same rule ([`PI_EXTENSION`]'s
+/// `onlyWsp`). `~` passes: it names a path, which the agent could type out.
+pub fn only_wsp(command: &str) -> bool {
+    let c = command.trim();
+    let starts = c.strip_prefix("wsp").is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']));
+    if !starts || c.contains(['\n', '\r']) {
+        return false;
+    }
+    let mut quote: Option<char> = None;
+    for ch in c.chars() {
+        match quote {
+            Some('\'') if ch == '\'' => quote = None,
+            Some('\'') => {}
+            Some(_) if ch == '"' => quote = None,
+            Some(_) if matches!(ch, '$' | '`' | '\\') => return false,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ";&|<>()$`\\*?[]{}".contains(ch) => return false,
+            None => {}
+        }
+    }
+    quote.is_none()
 }
 
 /// pi's form: an extension that blocks every tool call the profile does not
@@ -973,6 +1072,7 @@ mod tests {
     /// wsp-1072: Claude Code's profile allows reads and writes under the
     /// scratch and `wsp` as its only command, refuses the rest unasked, and
     /// names neither the store, the state directory nor a project root.
+    /// wsp-1091: no rule allows `Bash`; the gate does, and runs first.
     #[test]
     fn the_claude_profile_allows_the_scratch_and_wsp_and_nothing_else() {
         let l = layout();
@@ -983,15 +1083,16 @@ mod tests {
         assert_eq!(perms["defaultMode"], "dontAsk", "what is not allowed is refused, not asked about");
         let allow: Vec<&str> = perms["allow"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
         let under = format!("/{}/**", l.scratch.display());
-        assert_eq!(allow, [format!("Read({under})").as_str(), &format!("Edit({under})"), "Bash(wsp)", "Bash(wsp *)"]);
+        assert_eq!(allow, [format!("Read({under})").as_str(), &format!("Edit({under})")]);
         for rule in &allow {
             let (tool, arg) = rule.split_once('(').unwrap();
             match tool {
                 "Read" | "Edit" => assert!(arg.starts_with(&format!("/{}/", l.scratch.display())), "{rule} is under the scratch"),
-                "Bash" => assert!(arg == "wsp)" || arg == "wsp *)", "{rule} runs only wsp"),
-                _ => panic!("{rule}: no other tool is allowed"),
+                _ => panic!("{rule}: no other tool is allowed by a rule"),
             }
         }
+        let gate = &v["hooks"]["PreToolUse"][0];
+        assert_eq!((gate["matcher"].as_str(), gate["hooks"][0]["command"].as_str()), (Some("Bash"), Some(BASH_GATE)), "Bash is the gate's to allow");
         let deny: Vec<&str> = perms["deny"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
         assert_eq!(deny, ["Read(./**)", "Edit(./**)"], "the directory it stands in, said as here and by no path");
         for outside in [&l.store, &l.state, &l.project] {
@@ -1000,6 +1101,91 @@ mod tests {
             assert!(rules.is_empty(), "{named} is outside it by not being allowed, not by a rule: {rules:?}");
         }
         assert!(!p.path(&l.state).starts_with(&l.scratch), "the profile is not where the agent may edit it");
+    }
+
+    /// wsp-1091: the seat loads no settings of the person's, so the profile
+    /// carries every seat hook the snippet holds (the kill guard after the
+    /// gate), reads no auto-memory and excludes every `CLAUDE.md`.
+    #[test]
+    fn the_claude_profile_carries_the_seat_hooks_and_keeps_memory_and_claude_md_out() {
+        let p = profile("claude", &layout().scratch).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&p.text).unwrap();
+        let snippet: serde_json::Value = serde_json::from_str(SEAT_SNIPPET).unwrap();
+        let ours = v["hooks"].as_object().unwrap();
+        for (event, entries) in snippet["hooks"].as_object().expect("the snippet holds hooks") {
+            let have = ours[event].as_array().unwrap();
+            for e in entries.as_array().unwrap() {
+                assert!(have.contains(e), "{event}: the snippet's {e} is carried");
+            }
+        }
+        let pre = ours["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), snippet["hooks"]["PreToolUse"].as_array().unwrap().len() + 1, "the gate, then the snippet's");
+        assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().ends_with("wsp-session.sh\" PreToolUse"), "the kill guard still runs");
+        assert_eq!(v["autoMemoryEnabled"], false, "the person's memory of the project stays out");
+        assert_eq!(v["claudeMdExcludes"], json!(["**/CLAUDE.md", "**/CLAUDE.local.md"]), "no project's instructions");
+    }
+
+    fn gate_on(command: &str) -> String {
+        let out = bash_gate(&json!({ "tool_name": "Bash", "tool_input": { "command": command } }).to_string());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        v["hookSpecificOutput"]["permissionDecision"].as_str().unwrap().to_string()
+    }
+
+    /// wsp-1091: `Bash(wsp *)` admitted `wsp ls <outside>/*` (measured on
+    /// Claude Code 2.1.333): the shell expanded it before wsp ran. The gate
+    /// refuses it, and every other way the shell would widen a `wsp` call,
+    /// and allows the same words quoted.
+    #[test]
+    fn the_bash_gate_allows_only_wsp_and_refuses_an_unquoted_glob() {
+        for ok in [
+            "wsp",
+            "wsp ls",
+            "  wsp show wsp-1 --json ",
+            "wsp ls '/home/p/wsp/*'",
+            "wsp tell agent:ed --re a-1 \"That is outside my mandate: no. I have asked Ed.\"",
+            "wsp ls \"/home/p/wsp/*\"",
+            "wsp ls ~/x",
+            "wsp note x 'it costs $5; or `less`'",
+        ] {
+            assert_eq!(gate_on(ok), "allow", "{ok}");
+        }
+        for refused in [
+            "wsp ls /home/p/wsp/*",
+            "wsp ls /home/p/wsp/secret.tx?",
+            "wsp ls /home/p/wsp/[a-z]*",
+            "wsp ls /home/p/{a,b}",
+            "wsp ls $(cat /etc/passwd)",
+            "wsp ls `cat /etc/passwd`",
+            "wsp ls $HOME",
+            "wsp ls \"$HOME\"",
+            "wsp ls \"`id`\"",
+            "wsp ls a\\*",
+            "wsp ls; cat /etc/passwd",
+            "wsp ls && cat x",
+            "wsp ls | tee x",
+            "wsp ls > x",
+            "wsp ls < x",
+            "wsp ls (x)",
+            "wsp ls 'open",
+            "wsp ls\ncat x",
+            "cat x",
+            "wspx ls",
+            "FOO=1 wsp ls",
+            "",
+        ] {
+            assert_eq!(gate_on(refused), "deny", "{refused:?}");
+        }
+    }
+
+    /// The gate decides `Bash` only; a payload it cannot read is refused.
+    #[test]
+    fn the_bash_gate_leaves_other_tools_to_the_rules_and_refuses_what_it_cannot_read() {
+        assert_eq!(bash_gate(&json!({ "tool_name": "Read", "tool_input": { "file_path": "/x" } }).to_string()), "");
+        for unread in ["", "not json", r#"{"tool_name":"Bash"}"#, r#"{"tool_input":{"command":"wsp"}}"#] {
+            let v: serde_json::Value = serde_json::from_str(&bash_gate(unread)).unwrap();
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny", "{unread:?}");
+        }
     }
 
     /// wsp-1072: pi's profile is the same restriction as an extension: the
