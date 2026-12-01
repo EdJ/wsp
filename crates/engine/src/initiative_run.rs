@@ -531,8 +531,8 @@ mod tests {
         assert_eq!(go(&["run", "init-1"], &[("json", "true")]), 0);
         assert_eq!(go(&["run"], &[]), 2);
         assert_eq!(go(&["run", "init-9"], &[]), 1);
-        assert_eq!(go(&["set", "init-1", "state=planned"], &[]), 0);
-        assert_eq!(go(&["run", "init-1"], &[]), 1, "a planned initiative has no run");
+        assert_eq!(go(&["set", "init-1", "state=requirements"], &[]), 0);
+        assert_eq!(go(&["run", "init-1"], &[]), 1, "a requirements-stage initiative has no run");
     }
 
     #[test]
