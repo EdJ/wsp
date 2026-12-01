@@ -4658,8 +4658,13 @@ fn rotate_as(
     let mut spawn_args = how.args(&spawn);
     add_before_order(&mut spawn_args, crate::cmd_role::settings_args(&kind, Some(&scope), work.primary));
     // A governor has no row: its key is its seat's own (see `seat_key`).
-    let key = spawn_key(store, Some(&scope)).unwrap_or_else(|| seat_key(&seat));
-    let agent = Agent { kind: kind.clone(), name: subject.clone(), args: spawn_args, key: Some(key) };
+    // **Never `spawn_key` on the scope** (`wsp-1036`): a scope is a project or
+    // a list, never a row, so a row lookup on it only ever answered by the
+    // title search, and `retro-11d` named the one open row whose title
+    // mentioned the run. The successor went out keyed `wsp-1032/<n>`, the
+    // fold bound the governor's pane to that member, and the run read the
+    // member as seated and could not start it.
+    let agent = Agent { kind: kind.clone(), name: subject.clone(), args: spawn_args, key: Some(seat_key(&seat)) };
 
     // Step 2. Started, then heard from: a turn running is the only evidence
     // that the handover was taken, and everything after this point depends on
@@ -10661,6 +10666,9 @@ mod tests {
         /// The argv each agent was started on. `wsp-117` is a claim about this
         /// and not about a struct field, so the test that pins it reads here.
         agents: std::cell::RefCell<Vec<String>>,
+        /// The key each agent was started under: what the manager's fold binds
+        /// the seat to (`wsp-1036`).
+        keys: std::cell::RefCell<Vec<Option<crate::place::Key>>>,
         told: std::cell::RefCell<Vec<String>>,
         states: std::cell::RefCell<std::collections::VecDeque<crate::place::Result<State>>>,
         last: crate::place::Result<State>,
@@ -10680,6 +10688,7 @@ mod tests {
                 stopped: std::cell::Cell::new(0),
                 at_start: None,
                 agents: std::cell::RefCell::new(Vec::new()),
+                keys: std::cell::RefCell::new(Vec::new()),
                 told: std::cell::RefCell::new(Vec::new()),
                 last: script.last().cloned().unwrap_or(Ok(State::Unknown)),
                 states: std::cell::RefCell::new(script.into()),
@@ -10704,6 +10713,7 @@ mod tests {
         }
         fn start(&self, _: &Seat, agent: &Agent) -> crate::place::Result<()> {
             self.agents.borrow_mut().push(agent.args.join(" "));
+            self.keys.borrow_mut().push(agent.key.clone());
             if let Some(f) = &self.at_start {
                 f();
             }
@@ -11026,6 +11036,43 @@ mod tests {
         let rec = &store.governors()["core"];
         assert_eq!(rec["model"], "opus", "and it is recorded again for the next one");
         assert_eq!(rec["effort"], "high");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// **`wsp-1036`.** A governor's successor is keyed by its own seat, never
+    /// by a row the scope's name happens to find. retro-11d's rotation went
+    /// out keyed `wsp-1032/0`, because the one open row whose title mentioned
+    /// `retro-11d` was wsp-1032 and a row lookup falls back to the title; the
+    /// manager's fold then bound the governor's pane to that member, and the
+    /// run read the member as held by `claude in cpd-1447` and could not start
+    /// it. Here an open row's title names the scope `core`; the successor's
+    /// key is still the seat's own.
+    #[test]
+    fn a_governor_successor_is_keyed_by_its_seat_even_when_a_row_title_names_the_scope() {
+        let (env, store) = vacated_seat("reseat-title", "", "");
+        let mut t = Task::new("A member seen in the core run group 1 says the wrong verb", "t-1032");
+        t.project = Some("core".into());
+        store.save_task(&t).unwrap();
+        assert_eq!(
+            store.find_task("core").map(|t| t.id),
+            Some("t-1032".to_string()),
+            "the control: the scope's name does find the row by its title"
+        );
+        let sock = env.path("backend.sock");
+        backend_stand_in(&sock, 24, successor_pane());
+        std::env::set_var("WSP_BACKEND_SOCKET_PATH", &sock);
+
+        let dial = util::Dial::new();
+        let place = Seats::of(vec![Ok(State::Idle), Ok(State::Working)]);
+        let args = reseat_args(&store.governors(), "core");
+        let code = reseat_on(&place, &store, &args, &handover_wait(&dial));
+        stop_being_a_seat();
+
+        assert_eq!(code, 0);
+        let keys = place.keys.borrow().clone();
+        assert_eq!(keys, vec![Some(seat_key(&Seat::new("w9:p2")))], "keyed by the seat it opened, not by t-1032");
+        let row = store.find_task("t-1032").unwrap();
+        assert!(!row.render().contains("claimed by pane"), "and the row has no seat:\n{}", row.render());
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
