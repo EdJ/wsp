@@ -1058,8 +1058,16 @@ pub fn rework_by(old: &[Leg], verdict: &str, head: &str) -> Result<Option<Vec<Le
 /// What a done leg cost, from its end line: null for a leg that has not ended
 /// (compound-561 A5). `usd` is null where the record kept nothing to price,
 /// which is not the same as free.
+///
+/// **The leg's last try, and only once it is done.** A leg whose exit blocked
+/// the row is seated again with no end line for the try before, which is closed
+/// where the next began: that span is the row's wait for its answer, and read as
+/// the leg's it was 91 hours on a leg of 15 minutes (`wsp-910`).
 fn spent(ran: &[crate::attempt::Attempt], l: &Leg) -> Option<wsp_view::task::Spent> {
-    let a = ran.iter().find(|a| a.leg.as_deref() == Some(l.name.as_str()) && !a.until.is_empty())?;
+    if l.state != State::Done {
+        return None;
+    }
+    let a = ran.iter().rfind(|a| a.leg.as_deref() == Some(l.name.as_str())).filter(|a| !a.until.is_empty())?;
     Some(wsp_view::task::Spent {
         usd: crate::attempt::priced(&a.ran, &a.spend).map(|m| m as f64 / 1e6),
         turns: a.turns,
@@ -2132,7 +2140,9 @@ pub mod tests {
 - 2026-10-18T09:00:00Z leg a started by pane cpd-1\n\
 - 2026-10-18T09:10:00Z leg a ended after 10m · ran sonnet-5-5/high · 12 turns · peak 80k · 20M cache 1M in 50k out\n\
 - 2026-10-18T09:11:00Z leg b started by pane cpd-2\n".into();
-        write(&mut t, &[Leg::pending("a", ""), Leg::pending("b", "")]);
+        let a = Leg { state: State::Done, ..Leg::pending("a", "") };
+        let b = Leg { state: State::Running, ..Leg::pending("b", "") };
+        write(&mut t, &[a, b]);
         let j = json(&t);
         assert_eq!(j[0]["spent"]["turns"], 12);
         assert_eq!(j[0]["spent"]["peak"], 80_000);
@@ -2140,5 +2150,25 @@ pub mod tests {
         // 20M at $0.10, 1M at $2, 50k at $10
         assert_eq!(j[0]["spent"]["usd"], 4.5);
         assert!(j[1]["spent"].is_null(), "b is still running");
+    }
+
+    /// `wsp-910`: a try whose exit blocked the row has no end line and is closed
+    /// where the next began. Neither the running leg nor the done one carries it.
+    #[test]
+    fn a_leg_seated_again_carries_nothing_of_the_try_before() {
+        let mut t = Task::new("m", "m-1");
+        let log = "## Log\n\
+- 2026-11-23T22:03:38Z leg a started by pane cpd-1\n\
+- 2026-11-23T22:06:47Z submit: leg a is pending again\n\
+- 2026-11-27T17:07:14Z leg a started by pane cpd-2\n";
+        t.body = log.into();
+        write(&mut t, &[Leg { state: State::Running, ..Leg::pending("a", "") }]);
+        assert!(json(&t)[0]["spent"].is_null(), "the second try is still running");
+
+        t.body = format!("{log}- 2026-11-27T17:22:28Z leg a ended after 15m · 9 turns\n");
+        write(&mut t, &[Leg { state: State::Done, ..Leg::pending("a", "") }]);
+        let j = json(&t);
+        assert_eq!(j[0]["spent"]["seconds"], 914);
+        assert_eq!(j[0]["spent"]["turns"], 9);
     }
 }
