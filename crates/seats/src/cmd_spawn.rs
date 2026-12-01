@@ -5289,7 +5289,8 @@ fn standing_of(store: &Store, pane: Option<&str>) -> (Option<String>, bool) {
 /// that let it be made of one that is answering would release live work.
 ///
 /// Who may run it is who may end that seat with a plain despawn
-/// ([`gate_caller`], `wsp-1147`).
+/// ([`gate_caller`], `wsp-1147`), and a seat holding a governor slot wants
+/// `--force` as it does there ([`gate_slot`], `wsp-1149`).
 fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     let p = Paint::new();
     let index = Index::new(store.projects());
@@ -5309,6 +5310,9 @@ fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     if machine.is_empty() {
         eprintln!("wsp: {seat} is on this seat, not on a machine that is gone — `wsp despawn` ends it; --lost is for a far seat");
         return 2;
+    }
+    if let Err(code) = gate_slot(store, args, &seat, "--lost --force", "release") {
+        return code;
     }
     let why = format!("lost with {machine} (seat {seat}) — the last checkpoint is in the seat's worktree");
     let lost = match &task {
@@ -5817,6 +5821,38 @@ fn gate_caller(store: &Store, args: &Args, me: Caller, seat: &Seat, task: Option
     Ok(line)
 }
 
+/// A governing pane is the one agent that cannot be restarted. Everything else
+/// is replaceable — despawn and respawn is the ordinary way to clear a stuck
+/// agent — but a seat's whole value is the thread it has been holding all
+/// session, and there is no verb that puts that back. So the plain verb and
+/// `--lost` (`wsp-1149`) both want `--force` for it.
+///
+/// A guard on this verb rather than a gate in front of the agents: nothing
+/// under a seat waits on it, and this refusal costs only whoever pointed
+/// despawn at the seat. Fail-open by construction — the record names the pane
+/// the seat started in, so a seat whose agent has already been replaced stops
+/// matching and this says nothing.
+///
+/// `Ok` carries what the seat is the custodian of, if anything; `Err` the exit
+/// code, the refusal already said. `again` and `act` are the caller's own
+/// flags and word for the way past it.
+fn gate_slot(store: &Store, args: &Args, seat: &Seat, again: &str, act: &str) -> Result<Vec<String>, i32> {
+    let p = Paint::new();
+    let held: Vec<String> = store
+        .governors()
+        .iter()
+        .filter(|(_, rec)| rec.get("pane").and_then(|x| x.as_str()) == Some(seat.as_str()))
+        .map(|(proj, _)| proj.clone())
+        .collect();
+    if !args.has("force") && !held.is_empty() {
+        eprintln!("{} {seat} is the seat for {}", p.yellow("✗"), held.join(" "));
+        eprintln!("  {}", p.dim("the thread it is holding does not come back — `wsp govern --clear` there first"));
+        eprintln!("  {}", p.dim(&format!("wsp despawn --pane {seat} {again}   to {act} it anyway")));
+        return Err(1);
+    }
+    Ok(held)
+}
+
 /// `me` is which seat this process is standing in, passed in rather than read
 /// here: the refusal below is the one behaviour of this verb that depends on the
 /// environment, and a test that had to export `WSP_BACKEND_PANE_ID` to reach it would
@@ -5851,33 +5887,10 @@ fn end_work(
         Err(code) => return code,
     };
 
-    // A governing pane is the one agent that cannot be restarted. Everything
-    // else here is replaceable — despawn and respawn is the ordinary way to
-    // clear a stuck agent — but a seat's whole value is the thread it has been
-    // holding all session, and there is no verb that puts that back.
-    //
-    // A guard on this verb rather than a gate in front of the agents: nothing
-    // under a seat waits on it, and this refusal costs only whoever pointed
-    // despawn at the seat. Fail-open by construction — the record names the
-    // pane the seat started in, so a seat whose agent has already been replaced
-    // stops matching and this says nothing.
-    // What this seat is the custodian of, if anything. Read once and used
-    // twice: the refusal below, and the brief this seat was started with, which
-    // for a custodial spawn is named for the scope rather than for a task.
-    let held: Vec<String> = store
-        .governors()
-        .iter()
-        .filter(|(_, rec)| rec.get("pane").and_then(|x| x.as_str()) == Some(seat.as_str()))
-        .map(|(proj, _)| proj.clone())
-        .collect();
-    if !args.has("force") {
-        if !held.is_empty() {
-            eprintln!("{} {seat} is the seat for {}", p.yellow("✗"), held.join(" "));
-            eprintln!("  {}", p.dim("the thread it is holding does not come back — `wsp govern --clear` there first"));
-            eprintln!("  {}", p.dim(&format!("wsp despawn --pane {seat} --force   to end it anyway")));
-            return 1;
-        }
-    }
+    let held = match gate_slot(store, args, &seat, "--force", "end") {
+        Ok(held) => held,
+        Err(code) => return code,
+    };
 
     // Asked before the seat is closed, because after it there is nothing left
     // to ask: the workspace is the id a build tree is keyed on, and a pane that
@@ -10933,6 +10946,30 @@ mod tests {
         assert!(store.panes_for_task("t-260816-095").is_empty());
         let lines = despawn_lines(&store);
         assert!(lines.len() == 1 && lines[0].ends_with("[--lost, with mb2]"), "{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1149`: `--lost` wants `--force` for a far seat holding a governor
+    /// slot, as a plain despawn does, and the claim stays until it is given.
+    #[test]
+    fn despawn_lost_wants_force_for_a_seat_holding_a_governor_slot() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-slot");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.set_governor("core", json!({ "workspace": "cpd-far", "pane": "cpd-far" }));
+
+        let args = Args::synth("despawn", &["095"], &[("lost", "true")]);
+        assert_eq!(despawn_lost(&store, &args, Caller::default()), 1);
+        assert!(store.claims().contains_key("t-260816-095"), "the claim was released");
+        assert!(store.bindings().contains_key("cpd-far"), "the binding was released");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new());
+
+        let forced = Args::synth("despawn", &["095"], &[("lost", "true"), ("force", "true")]);
+        assert_eq!(despawn_lost(&store, &forced, Caller::default()), 0);
+        assert!(!store.claims().contains_key("t-260816-095"), "the claim is released");
+        assert!(store.panes_for_task("t-260816-095").is_empty());
+        assert_eq!(despawn_lines(&store), ["despawn cpd-far (t-260816-095) by a caller outside any seat [--lost, with mb2]"]);
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
