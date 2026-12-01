@@ -130,6 +130,11 @@ struct Use {
     holder: Option<String>,
 }
 
+/// How many seconds a governor's session may have started before its
+/// `governor-set` (`wsp-1087`): the seat is already acting when the event is
+/// written, and both stamps are cut to whole seconds.
+const GOVERNOR_LEAD: i64 = 5;
+
 /// **A seat entry's own session**, for every role and every reader. Pane ids
 /// are handed out again, so a reading by id alone is the newest seat's; this
 /// one is tied to when the entry opened.
@@ -286,13 +291,15 @@ impl Sessions {
     }
 
     /// The session that ran from the entry's opening: the one of that id that
-    /// started at or after then and ended before the id's next reuse, which is
-    /// a use by another holder than the entry's. The first such ledger line;
+    /// started at or after then (a governor's seating: at most [`GOVERNOR_LEAD`]
+    /// before) and ended before the id's next reuse, which is a use by another
+    /// holder than the entry's. The first such ledger line;
     /// else, while the id has not been reused, the live record. `None` is
     /// unmeasured: another session's figures are never read for it.
     fn session(&self, pane: &str, opened: i64) -> Option<Value> {
         let next = self.next_use(pane, opened);
-        let own = |r: &Value| session_start(r).is_none_or(|t| t >= opened);
+        let lead = if self.seated.iter().any(|s| s.1 == pane && s.0 == opened) { GOVERNOR_LEAD } else { 0 };
+        let own = |r: &Value| session_start(r).is_none_or(|t| t >= opened - lead);
         let banked = crate::cmd_burn::ledger_lines(&self.state, pane).into_iter().find(|l| {
             let ended = ended_of(l).unwrap_or(0);
             ended >= opened && next.is_none_or(|n| ended <= n) && own(l)
@@ -1260,6 +1267,27 @@ mod tests {
         assert_eq!(read_as(&es, "governor"), [own("cpd-1", 100)]);
         assert_eq!(read_as(&es, "verifier"), [own("cpd-1", 200)]);
         assert_eq!(read_as(&es, "barrier"), [own("cpd-2", 300), own("cpd-2", 400)]);
+    }
+
+    /// `wsp-1087`: the governor's transcript starts a second before its
+    /// `governor-set`; an earlier session's line on the pane, banked late, does
+    /// not.
+    #[test]
+    fn a_governor_whose_transcript_starts_just_before_its_seating_is_measured() {
+        let (env, store) = fixture("cost-gov-lead");
+        let st = env.state();
+        std::fs::write(st.join("events.jsonl"), json!({ "kind": "governor-set", "ts": "2026-11-29T16:11:29Z", "data": { "project": "run", "workspace": "cpd-1" } }).to_string() + "\n").unwrap();
+        let line = |name: &str, started: &str, ended: &str, cost: u64| {
+            let transcript = st.join(name);
+            std::fs::write(&transcript, json!({ "timestamp": started }).to_string() + "\n").unwrap();
+            json!({ "seat": "cpd-1", "ended": ended, "transcript": transcript, "turns": 12, "input": 1, "output": 2, "cache_read": 3, "cache_write": 4, "cost": cost }).to_string()
+        };
+        let earlier = line("earlier.jsonl", "2026-11-29T15:00:00.000Z", "2026-11-29T16:12:00Z", 100);
+        let own_line = line("own.jsonl", "2026-11-29T16:11:28.619Z", "2026-11-29T16:26:25Z", 900);
+        ledger(&st, &[earlier.clone(), own_line]);
+        assert_eq!(read_as(&entries(&store, "run").unwrap(), "governor"), [own("cpd-1", 900)]);
+        ledger(&st, &[earlier]);
+        assert_eq!(read_as(&entries(&store, "run").unwrap(), "governor"), [unread("cpd-1")]);
     }
 
     /// `wsp-956`: one seat releases a row and claims a second, and banks one
