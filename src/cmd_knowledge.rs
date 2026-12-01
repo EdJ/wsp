@@ -602,7 +602,9 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
             order: 20,
             text: r##"  wsp knowledge ls [scope] [--json]
                                     the documents you may read: scope, layer,
-                                    date, version, path, and draft or superseded"##,
+                                    date, version, path, and draft or superseded
+  wsp knowledge list [scope] [--json]
+                                    the same as ls"##,
         },
         crate::verbs::Help {
             section: crate::verbs::Section::Knowledge,
