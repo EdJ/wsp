@@ -196,8 +196,8 @@ fn prune_objects(target: &Path, older: Duration, spend: Duration) -> usize {
 /// Run `clone` from `from` to the hidden name `tmp`, and move it into place at
 /// `to` only if it finishes inside `limit`. Past the limit the copy is left to the
 /// thread still making it, and is removed once this process is gone
-/// ([`remove_when_gone`]); under `manager`, by this process too if the clone
-/// ends while it lives.
+/// ([`remove_when_gone`]), or by this process if the clone ends while it
+/// lives.
 fn bounded<F>(from: &Path, to: &Path, tmp: &Path, limit: Duration, clone: F) -> Result<(), String>
 where
     F: FnOnce(&Path, &Path) -> Result<(), String> + Send + 'static,
@@ -361,14 +361,15 @@ fn removal_job(
 
 /// The `job.run` of [`removal_job`]: detached, so it outlives the connection
 /// (and the process) that sent it; at the staging directory `at`; waiting on
-/// the FIFO `held` and then removing it and the clone `name`, both named
+/// the FIFO `held` (opened before it says "held", so a caller that has heard
+/// it can go) and then removing it and the clone `name`, both named
 /// relative to `at`, within [`REMOVAL_WAIT`].
 fn removal_run(at: crate::host::HostDir, held: &str, name: &str) -> crate::host::JobRun {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     crate::host::JobRun {
         key: crate::host::job_key("warm", 0, &format!("remove:{name}@{nanos}")),
         class: crate::host::JobClass::Build,
-        argv: ["sh", "-c", "echo held; cat \"$1\" > /dev/null; rm -rf -- \"$2\" \"$1\"", "sh", held, name].map(String::from).to_vec(),
+        argv: ["sh", "-c", "exec 3<\"$1\"; echo held; cat <&3 > /dev/null; rm -rf -- \"$2\" \"$1\"", "sh", held, name].map(String::from).to_vec(),
         at: crate::host::JobAt::Dir(at),
         timeout_secs: REMOVAL_WAIT.as_secs(),
         hung_after_secs: None,
@@ -458,6 +459,8 @@ mod tests {
 
     #[test]
     fn a_clone_that_runs_past_the_limit_is_given_up_and_leaves_nothing_in_place() {
+        // The give-up places a real removal job under `WSP_STATE`.
+        let env = crate::util::isolated("warm-slow");
         let d = scratch("slow");
         let to = d.join("c/target");
         std::fs::create_dir_all(d.join("c")).unwrap();
@@ -468,6 +471,11 @@ mod tests {
         let err = bounded(&d.join("p"), &to, &d.join(".t.cloning"), Duration::from_millis(20), slow).unwrap_err();
         assert!(err.contains("still cloning after"), "{err}");
         assert!(!to.exists(), "a late clone is never moved into place");
+        let jobs = crate::throttle::inproc_anywhere(&env.state());
+        until("the late clone is removed and its job let go", &|| {
+            !d.join(".t.cloning").exists() && !d.join(".t.cloning.held").exists() && jobs.jobs().unwrap().iter().all(|r| r.state == crate::host::JobState::Ended)
+        });
+        assert_eq!(jobs.jobs().unwrap().len(), 1, "the removal job is placed under this test's state");
         let _ = std::fs::remove_dir_all(&d);
     }
 
