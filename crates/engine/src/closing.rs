@@ -2148,6 +2148,13 @@ mod tests {
         store.worklist("run").unwrap().status() == WorklistStatus::Held
     }
 
+    /// Who the last `worklist-held` event names.
+    fn held_by(store: &Store) -> Option<String> {
+        let log = std::fs::read_to_string(store.state_file("events.jsonl")).ok()?;
+        let last = log.lines().rfind(|l| l.contains("\"worklist-held\""))?;
+        serde_json::from_str::<serde_json::Value>(last).ok()?["data"]["by"].as_str().map(str::to_string)
+    }
+
     fn submit_check(env: &util::Isolated, store: &Store, text: &str) -> i32 {
         let file = env.path("exit.md");
         std::fs::write(&file, text).unwrap();
@@ -2191,10 +2198,27 @@ mod tests {
         assert!(!held(&store));
         tick_at(&store, &fake, t0 + TELL_AFTER + SECOND_WINDOW);
         assert!(held(&store), "wsp ran the hold for the seat");
+        assert_eq!(held_by(&store).as_deref(), Some("cpd-4"), "the hold is the check's, not the ticking process's");
         let log = store.worklist("run").unwrap().section("Log").unwrap_or_default();
         assert!(log.contains("The replay covers one of three cases"), "{log}");
         let cycle = std::fs::read_to_string(store.state.join("cycle.log")).unwrap_or_default();
         assert!(cycle.contains("closed by wsp: seat idle") && cycle.contains(&format!("verdict written at {}", clock(wrote))), "{cycle}");
+    }
+
+    /// `wsp-1140`: the exit file is submitted for the seat, not held as prose,
+    /// and its hold names the seat too.
+    #[test]
+    fn a_check_seat_idle_with_an_exit_written_is_held_in_its_own_name() {
+        let env = util::isolated("closing-c-idle-exit");
+        let store = staged_check(&env);
+        let fake = Fake(RefCell::new(Some(State::Idle)), false);
+        let exit = "verdict: hold\nsummary: the barrier's suite is red\n\nTwo tests fail after the group landed.\n\nchecked:\n- suite (20m): cargo nextest run --workspace — fail\n\ncause: check — the suite fails at two tests\n";
+        let t0 = put(&store, &check_key(), Kind::Check, exit) + 10;
+        tick_at(&store, &fake, t0);
+        tick_at(&store, &fake, t0 + TELL_AFTER);
+        tick_at(&store, &fake, t0 + TELL_AFTER + SECOND_WINDOW);
+        assert!(held(&store), "wsp submitted the exit for the seat");
+        assert_eq!(held_by(&store).as_deref(), Some("cpd-4"));
     }
 
     #[test]

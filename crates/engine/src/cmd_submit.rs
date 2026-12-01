@@ -1520,7 +1520,12 @@ fn submit_check(store: &Store, args: &Args, needle: &str, me: Option<&str>) -> i
     let seat = closing(store, &key, "check", me);
     let code = match verdict {
         Verdict::Go => crate::cmd_worklist::go(store, &a),
-        _ => crate::cmd_worklist::hold(store, &a),
+        // wsp runs this for the seat too (`closing::submit_exit`), so the hold
+        // is `me`'s, not this process's.
+        _ => match me {
+            Some(me) => crate::cmd_worklist::hold_for(store, &a, me),
+            None => crate::cmd_worklist::hold(store, &a),
+        },
     };
     if code != 0 {
         refused(store, seat.as_deref());

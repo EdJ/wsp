@@ -6207,10 +6207,14 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
     hold_named(store, args, here, None)
 }
 
-/// A hold wsp takes for `seat` from the verdict file it wrote: the event names
-/// the seat and not whoever's process ran it (`wsp-1140`).
+/// A hold taken for `seat` from the exit or verdict file it wrote: the event
+/// names the seat, by its post where it holds one, as [`Caller::here`] would,
+/// and not whoever's process ran it (`wsp-1140`).
+///
+/// [`Caller::here`]: crate::cmd_message::Caller::here
 pub(crate) fn hold_for(store: &Store, args: &Args, seat: &str) -> i32 {
-    hold_named(store, args, None, Some(seat))
+    let by = crate::place::governs(&store.governors(), &crate::place::Seat::new(seat)).unwrap_or_else(|| seat.to_string());
+    hold_named(store, args, None, Some(&by))
 }
 
 /// [`hold`], `by` naming who the hold is where that is not this process.
