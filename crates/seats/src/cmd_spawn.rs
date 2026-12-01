@@ -1609,8 +1609,17 @@ fn never_ready(kind: &str, ready: Duration, saw: &str) -> String {
 /// `None` for a seat with no row (a bare shell, a rotation without a task): the
 /// host then keys it by its own freshly minted seat id at attempt 0, which no
 /// other spawn can share.
+///
+/// **`row` is a row's id, and it is looked up as one** (`wsp-941`). This used
+/// `find_task`, which falls through to a title search, and `rotate_as` passed
+/// a scope here until `wsp-1036`. retro-11b's governors cpd-1082 and cpd-1097
+/// went out keyed `wsp-928/0` and `wsp-928/1` because that row's title named
+/// the run. The manager's fold bound each pane to wsp-928 and took a claim on
+/// it, so `wsp say` scoped the governor's words to that row. With an exact
+/// lookup, a name that is not a row's id gets no key, and the host keys the
+/// seat by its own id.
 fn spawn_key(store: &Store, row: Option<&str>) -> Option<crate::place::Key> {
-    let t = store.find_task(row?)?;
+    let t = store.task(row?)?;
     let attempt = t.section("Log").map_or(0, |log| log.lines().filter(|l| seat_start(l)).count()) as u32;
     Some(crate::place::Key { row: crate::place::RowId(t.id.clone()), attempt })
 }
@@ -2372,7 +2381,18 @@ fn resolve_needle(
             }));
         }
     }
-    if let Some(t) = store.find_task(needle) {
+    // **Under `--govern` a row is found by its exact id and nothing looser**
+    // (`wsp-941`). The needle there is a scope: a rotation and a reseat hand
+    // over the project id they read off the record. `find_task` would fall
+    // through to a title search, so a project named in one open row's title
+    // resolved to that row. The successor then stood in that row's project,
+    // and a plain `spawn <project> --govern` was refused as "a task". An exact
+    // id is still looked up so that the refusal below can name it.
+    let row = match args.has("govern") {
+        true => store.task(needle),
+        false => store.find_task(needle),
+    };
+    if let Some(t) = row {
         let project = match agrees(args, index, t.project.as_deref(), needle) {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
@@ -9997,6 +10017,54 @@ mod tests {
         store.save_task(&t).unwrap();
         assert_eq!(spawn_key(&store, Some("t-1")).map(|k| k.attempt), Some(3), "legs and pieces are seats too");
         assert_eq!(spawn_key(&store, None), None, "no row, no key");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-941`: a key is for a row named by its id. A run's name that one
+    /// open row's title mentions is not that row. Under `find_task`, retro-11b's
+    /// governors were keyed `wsp-928/0` and `wsp-928/1`, and the manager's fold
+    /// bound both panes to wsp-928.
+    #[test]
+    fn a_name_in_a_rows_title_is_no_key_for_that_row() {
+        let store = seat("key-title");
+        let mut t = crate::model::Task::new("A member's packet says submit (retro-11b: three rows hit it)", "t-928");
+        t.status_raw = "todo".into();
+        store.save_task(&t).unwrap();
+        assert!(store.find_task("retro-11b").is_some(), "the premise: a title search finds the row");
+
+        assert_eq!(spawn_key(&store, Some("retro-11b")), None, "keyed a seat by a row its title search found");
+        assert_eq!(spawn_key(&store, Some("t-928")).map(|k| k.row.0), Some("t-928".into()), "the row's own id still keys");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-941`: under `--govern` the needle is a scope, and a project named in
+    /// one open row's title is still the project. A rotation and a reseat hand
+    /// `resolve` the project id off the record. Through `find_task` that id
+    /// resolved to a row of another project, so the successor stood in that
+    /// project, and a bare `spawn <project> --govern` was refused as a task.
+    #[test]
+    fn a_governed_project_is_not_a_row_whose_title_names_it() {
+        let store = seat("govern-title");
+        store.save_project(&Project::new("robustness")).unwrap();
+        store.save_project(&Project::new("other")).unwrap();
+        let mut t = crate::model::Task::new("Port the robustness checks to the hub", "o-1");
+        t.status_raw = "todo".into();
+        t.project = Some("other".into());
+        store.save_task(&t).unwrap();
+        assert!(store.find_task("robustness").is_some(), "the premise: a title search finds the row");
+        let index = Index::new(store.projects());
+
+        let w = resolve(&store, &Args::synth("spawn", &["robustness"], &[("govern", "true")]), &index)
+            .expect("a project is a scope");
+        assert_eq!(w.task, None, "a governor resolved to a row its scope's name is in the title of");
+        assert_eq!(w.project.as_deref(), Some("robustness"));
+
+        // An exact id is still a row, so `place_work` refuses it as one.
+        let w = resolve(&store, &Args::synth("spawn", &["o-1"], &[("govern", "true")]), &index).unwrap();
+        assert_eq!(w.task.as_deref(), Some("o-1"));
+        // And without `--govern` the title search is the convenience it always was.
+        let w = resolve(&store, &Args::synth("spawn", &["robustness"], &[]), &index).unwrap();
+        assert_eq!(w.task.as_deref(), Some("o-1"));
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
