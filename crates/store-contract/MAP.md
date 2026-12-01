@@ -134,8 +134,9 @@ Multiplayer v1's sync scopes, as types only (R2); wsp-159's domain decides the c
 
 ## Personal agents: the agent and the two-leg message (wsp-872)
 
-docs/personal-agents.md, "Agent to agent" and "Asynchronous by default", as types only (R2); wsp-873 writes the machine
-that decides them. Nothing parallel is invented: the agent is one more principal, and a message is an `Ask`.
+docs/personal-agents.md, "Agent to agent" and "Asynchronous by default", as types only (R2). The hub decides the legs, by
+the table in "Phase 1 on the hub" (wsp-984, d8), and an end's record follows what it reports. Nothing parallel is
+invented: the agent is one more principal, and a message is an `Ask`.
 
 - **`Principal::Agent(UserName)`**: a person's agent, `{"agent": "ed"}` in serde's form, `agent:ed` in the API's text
   form. Not an entity: a seat speaks as it, bound by the server (wsp-874). `UserName` is the hub's user name (wsp-560's

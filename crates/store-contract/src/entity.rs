@@ -103,7 +103,9 @@ impl Deliver {
 
 /// Where an [`Ask`] is on its two legs: the sender's to the agent's inbox, then
 /// the agent's to its person. An ask from before this field reads as
-/// [`Delivered`](Leg::Delivered). Which move is legal is wsp-873's machine.
+/// [`Delivered`](Leg::Delivered). Which move is legal is the hub's leg table
+/// (wsp-984; docs/personal-agents.md, "Phase 1 on the hub"); an end's record
+/// only follows the leg the hub reports.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
