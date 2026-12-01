@@ -268,13 +268,14 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             }
             if let Ok(t) = crate::timeline::read_row(store, m) {
                 // The cost block has a seat for each attempt, in the log's
-                // order, bar a start that never took (`cmd_cost::entries`).
+                // order. A start that never took is no attempt there, and none
+                // here (`cmd_cost::entries`, `wsp-1120`).
                 let mut attempt_seats = row_cost.and_then(|x| x["seats"].as_array()).into_iter().flatten().filter(|s| matches!(s["role"].as_str(), Some("worker" | "rework" | "leg")));
-                for a in crate::cmd_attempts::attempts_of(&t) {
+                for a in crate::cmd_attempts::attempts_of(&t).into_iter().filter(|a| !a.never_took()) {
                     use crate::cmd_attempts::Outcome;
                     // An unmeasured or shared seat has no figures of its own:
                     // the attempt keeps what its log line says.
-                    let seat = (!a.never_took()).then(|| attempt_seats.next()).flatten().filter(|s| s["measured"] == true);
+                    let seat = attempt_seats.next().filter(|s| s["measured"] == true);
                     let counts = match a.outcome {
                         Outcome::Blocked => {
                             blocked += 1;
@@ -1677,7 +1678,8 @@ mod tests {
 
     /// `wsp-1117`: the release lines carry no spend, and the ledger has what
     /// each seat spent. Each rework attempt reads its own seat's turns and
-    /// price, past a leg start that never took and so has no seat.
+    /// price. A leg start that never took has no seat and is no attempt: not
+    /// counted as dropped, and no floor under the sum (`wsp-1120`).
     #[test]
     fn a_rework_attempt_reads_the_turns_and_price_its_seat_has_in_the_cost_block() {
         let (env, store, w) = list("rewseat", &["r-1"]);
@@ -1707,7 +1709,8 @@ mod tests {
 
         save(&format!("- {} leg a started by pane cpd-3 · spawned at sonnet/high\n- {} wsp could not spawn leg a (try 1)\n{log}", at("08:00"), at("08:01")));
         let r = read();
-        assert_eq!(figures(&r), [row("dropped", 0, None), row("reopened", 7, Some(3000)), row("blocked", 11, Some(5000))], "{r}");
+        assert_eq!(figures(&r), [row("reopened", 7, Some(3000)), row("blocked", 11, Some(5000))], "{r}");
+        assert_eq!((r["dropped"].as_u64(), r["usd_micros"].as_u64(), &r["floor"], &r["why"]), (Some(0), Some(8000), &json!(false), &Value::Null), "{r}");
     }
 
     #[test]
