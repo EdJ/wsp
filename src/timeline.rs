@@ -4009,6 +4009,30 @@ mod tests {
         }
     }
 
+    /// `wsp-1138`: the line a despawn from outside any seat writes, and the one
+    /// a successor's does, are lines this reader takes.
+    #[test]
+    fn a_despawn_from_outside_any_seat_writes_the_line_this_reads() {
+        let env = util::isolated("timeline-despawn-outside");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let mut t = crate::model::Task::new("r-1", "r-1");
+        t.body = "## Verification\n- 2026-11-17T10:00:00Z superseded · pane cpd-2\n- 2026-11-17T10:30:00Z blocks · pane cpd-3\n".into();
+        store.save_task(&t).unwrap();
+        store.set_handover("run", json!({ "from": "cpd-3", "to": "cpd-4" }));
+        let args = |line: &[&str]| crate::base::args::Args::parse(line.iter().map(|s| s.to_string()).collect());
+        let person = args(&["despawn", "--pane", "cpd-2"]);
+        crate::cmd_role::gate_despawn(&store, &person, (None, None, false), "cpd-2", None).unwrap();
+        let successor = args(&["despawn", "--pane", "cpd-3", "--why", "replaced"]);
+        crate::cmd_role::gate_despawn(&store, &successor, (Some("cpd-4"), None, true), "cpd-3", Some("r-1")).unwrap();
+
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        let said: Vec<&str> = log.lines().map(|l| &l[21..]).collect();
+        assert_eq!(said, ["despawn cpd-2 by a caller outside any seat", "despawn cpd-3 (r-1) by its successor — replaced"]);
+        let seats: Vec<String> = gather(&store, "r-1").verifier_despawns.into_iter().map(|(_, seat)| seat).collect();
+        assert_eq!(seats, ["cpd-2", "cpd-3"]);
+    }
+
     /// `compound-react-123`: reviewed again while the verifier read, which
     /// superseded it. Its run records no verdict and ends at its `ended` line.
     #[test]

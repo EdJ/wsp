@@ -183,7 +183,9 @@ fn list_of_seat(store: &Store, seat: &str) -> Option<String> {
 }
 
 /// The gate `despawn` runs once it knows which seat it is about. `Err` carries
-/// the exit code, after the refusal has been said and logged.
+/// the exit code, after the refusal has been said and logged. Every call it
+/// lets through writes `despawn <seat> [(<row>)] by <who>` to `cycle.log`,
+/// which is where `wsp timeline` ends a verifier's run (`wsp-1138`).
 pub fn gate_despawn(
     store: &Store,
     args: &Args,
@@ -192,12 +194,27 @@ pub fn gate_despawn(
     task: Option<&str>,
 ) -> Result<(), i32> {
     let role = role_of_caller(caller.0, caller.1, caller.2);
+    let why = args.get("why");
+    let said = |who: &str| {
+        crate::store::log_line(
+            store,
+            &format!(
+                "despawn {seat}{} by {who}{}",
+                task.map(|t| format!(" ({t})")).unwrap_or_default(),
+                why.as_deref().map(|w| format!(" — {w}")).unwrap_or_default()
+            ),
+        );
+    };
+    // A person, the daemon or wsp's own deferred ending: nothing here tells
+    // them apart, so the line names none of them.
     if role == Role::Outside {
+        said("a caller outside any seat");
         return Ok(());
     }
     // A successor ending the seat it is replacing is the rotation finishing, not
     // a reach into somebody's list: the handover record names both seats.
     if crate::cmd_govern::incoming(&store.handovers(), caller.0).is_some_and(|(_, from)| from == seat) {
+        said("its successor");
         return Ok(());
     }
     let mut list = task.and_then(|t| list_of_row(store, t)).or_else(|| list_of_seat(store, seat));
@@ -210,18 +227,9 @@ pub fn gate_despawn(
         }
     }
     let mid_turn = role == Role::Primary && seat_mid_turn(seat);
-    let why = args.get("why");
     match despawn_allowed(&role, why.as_deref(), list.as_deref(), mid_turn, args.has("now")) {
         Ok(()) => {
-            crate::store::log_line(
-                store,
-                &format!(
-                    "despawn {seat}{} by {}{}",
-                    task.map(|t| format!(" ({t})")).unwrap_or_default(),
-                    role.name(),
-                    why.map(|w| format!(" — {w}")).unwrap_or_default()
-                ),
-            );
+            said(&role.name());
             Ok(())
         }
         Err(why) => Err(refuse(store, "despawn", &role, &why)),
