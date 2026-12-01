@@ -164,7 +164,7 @@ const SETTLE_GRACE_SECS: i64 = if cfg!(test) { 0 } else { 300 };
 
 /// The tag of a retro row: its seat's one job is a `wsp retro done`, and the
 /// verifier's hold closes it, so nobody is owed anything at it afterwards.
-const RETRO_TAG: &str = "retro";
+pub(crate) const RETRO_TAG: &str = "retro";
 
 /// How long after its verdict a retro row's seat that a turn began at is kept
 /// for whoever is using it, before it is ended all the same (`wsp-333`).

@@ -90,10 +90,6 @@ vitals)
 esac
 "#;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 struct Sandbox {
     name: String,
     outer: BTreeMap<String, String>,
@@ -523,13 +519,15 @@ fn seeded(tag: &str) -> Seeded {
     let sup = sb.dir.join("sup");
     wsp_testkit::script(&sup, &FAKE_SUP.replace("__OWNER__", &std::process::id().to_string()));
     let exec = sb.dir.join("exec");
-    let mport = free_port();
+    // Port 0, and the port the manager bound: one picked here and let go can
+    // be taken before the manager binds it (wsp-838).
     let mut cfg = Config::new(&exec, HOST);
-    cfg.port = mport;
+    cfg.port = 0;
     cfg.sup = Some(sup);
     // A beat a second: the `seats` reply carries the host's facts as the last beat read them.
     cfg.beat = Duration::from_secs(1);
     let manager = Manager::start(cfg).expect("the manager starts on loopback");
+    let mport = manager.addrs()[0].port();
     let token = wsp_host_api::Token(std::fs::read_to_string(exec.join(TOKEN_FILE)).unwrap().trim().to_string());
     let mut local = Local::new(&exec, mport);
     local.host = HOST.into();

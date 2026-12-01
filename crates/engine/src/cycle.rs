@@ -1171,7 +1171,7 @@ fn told_unlanded(store: &Store, w: &Worklist, t: &Task) {
     if s.owes_a_verifier() || !s.settlement.settled() {
         return;
     }
-    tell(store, w, &format!("In the {} run, {}", w.id, unlanded(&s.id, &s.settlement, &s.note())));
+    tell(store, w, &format!("In the {} run, {}", w.id, unlanded(store, &s.id, &s.settlement, &s.note())));
 }
 
 /// The sentence for a reviewed member that has not landed, in the log and
@@ -1180,11 +1180,15 @@ fn told_unlanded(store: &Store, w: &Worklist, t: &Task) {
 /// **The status it has, not `review` always** (`wsp-338`): compound-react-040
 /// was at `done`, and this said "at review" on the line above the repair's "at
 /// done" every minute — one row, two states.
-fn unlanded(id: &str, at: &Settlement, note: &str) -> String {
+///
+/// **What is owed follows how the row lands**: a by-merge row is landed by its
+/// PR's merge, and no verifier lands it (`wsp-1025`). Both callers are in a run
+/// wsp runs, so that half of the flow is given.
+fn unlanded(store: &Store, id: &str, at: &Settlement, note: &str) -> String {
     format!(
         "{id} is at {} with {note}, so it has no verifier yet. {}",
         at.word(),
-        crate::cmd_checkout::Flow::Verified.owes(id)
+        crate::cmd_checkout::Flow::landing(crate::lands::by_merge(store, id), true).owes(id)
     )
 }
 
@@ -1431,7 +1435,7 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
     // changed reason — fewer commits, a new status, a new wait — is said again.
     if all && !barrier_only {
         for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
-            let line = unlanded(&s.id, &s.settlement, &s.note());
+            let line = unlanded(store, &s.id, &s.settlement, &s.note());
             let kind = format!("{} {} is at ", crate::repair::LOGGED_WHY, s.id);
             if crate::repair::said_once_per_reason(store, &s.id, &kind, &format!("{} {line}", crate::repair::LOGGED_WHY)) {
                 log_line(store, &format!("{} group {at}: {line}", w.id));
@@ -4214,7 +4218,9 @@ pub fn open_verifier(
                 // has not changed (wsp-526). A seat that disagrees says so with
                 // `wsp review --anyway`, and the governor is told the block is
                 // unanswered ([`answered_block`]).
-                let at_blocked = matches!((&now_landing, p.own()), (Some(n), Some(r)) if v::same_commit(n, r));
+                // A member whose work is a record has no commit to change, so
+                // its return to review is the new attempt (`wsp-904`).
+                let at_blocked = !makes_no_commit(&m) && matches!((&now_landing, p.own()), (Some(n), Some(r)) if v::same_commit(n, r));
                 if at_blocked || (!moved_since(&now_landing, &member.updated, p) && !reviewed_since_sent_back(&m)) {
                     return None;
                 }
@@ -4341,6 +4347,18 @@ fn reviewed_since_sent_back(t: &Task) -> bool {
     heads[back + 1..].iter().any(|h| h.starts_with("review:") || *h == "→ review")
 }
 
+/// Whether the member's work is a record and not a commit (`wsp-904`): a retro
+/// row, or one whose newest submission said it lands nothing.
+///
+/// retro-17: wsp-558 was blocked at the trunk's HEAD, answered the verdict with
+/// retro verbs only and went back to review. HEAD read the commit the verifier
+/// had blocked, so [`blocked_at_tip`] refused the return and the barrier waited
+/// on a stale verdict until the custodian reopened the row. Such a member has
+/// no commit to move: a return to review after a block is its new attempt.
+pub(crate) fn makes_no_commit(t: &Task) -> bool {
+    t.tags.iter().any(|g| g == crate::ending::RETRO_TAG) || crate::repair::landed_nothing(t)
+}
+
 /// Whether a member's block has been answered: it has landed something new
 /// since the verifier read, or gone back to review since it was sent back
 /// (`wsp-334`). A verifier is then owed on the new state, and the run must not
@@ -4362,8 +4380,12 @@ pub fn answered_block(t: &Task) -> bool {
 /// block stays unanswered, which is what the governor is told.
 ///
 /// `None` when either side has no commit (design-only work), which falls back
-/// to the older reading of a return to review.
+/// to the older reading of a return to review. `None` too for a member that
+/// [`makes_no_commit`]: the commit it is "at" is the trunk's, not its work.
 pub fn blocked_at_tip(t: &Task) -> Option<crate::verification::Pass> {
+    if makes_no_commit(t) {
+        return None;
+    }
     let now = crate::repair::commit_of(t)?;
     let pass = crate::verification::passes(t).pop()?;
     let read = pass.own()?;
@@ -7455,6 +7477,56 @@ pub mod tests {
         step(&store, &w, &Blind);
         assert_eq!(passes_on(&store, "m-1").len(), 2, "one verifier per return to review, not one per tick");
         let _ = spawned();
+    }
+
+    /// **`wsp-904`: a member whose work is a record is verified again on its
+    /// return.** retro-17: wsp-558 (a retro) was blocked at the trunk's HEAD,
+    /// fixed the verdict with retro verbs and went back to review with no
+    /// commit; the run read HEAD unchanged, opened no verifier, and the barrier
+    /// waited on the stale verdict. A retro row, or one that submitted nothing
+    /// to land, is owed a verifier on each return to review, whatever HEAD reads
+    /// — and one per return, not one per tick.
+    #[test]
+    fn a_no_commit_member_blocked_and_back_at_review_at_the_same_head_gets_a_new_verifier() {
+        for (tag, retro) in [("retro", true), ("nothing-to-land", false)] {
+            let (_env, store) = scratch(&format!("nocommit-{tag}"));
+            task(&store, "m-1", Status::Review);
+            let mut t = store.find_task("m-1").unwrap();
+            if retro {
+                t.tags.push(crate::ending::RETRO_TAG.into());
+            } else {
+                t.log(crate::repair::NOTHING_TO_LAND);
+            }
+            store.save_task(&t).unwrap();
+            // The trunk's own HEAD, which is all a no-commit row is "at".
+            let head = "80d16811a1b2c3d4e5f60718293a4b5c6d7e8f90";
+            let mut t = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut t, &format!("{} {head}", crate::repair::LANDED)).unwrap();
+            let w = list(&store, &[(&["m-1"], "claude")]);
+            step(&store, &w, &Blind);
+            verdict_all(&store, crate::verification::State::Blocks);
+            assert_eq!(passes_on(&store, "m-1").len(), 1, "{tag}");
+            assert_eq!(store.find_task("m-1").unwrap().status(), Status::Doing, "{tag}: sent back");
+            step(&store, &w, &Blind);
+            assert_eq!(passes_on(&store, "m-1").len(), 1, "{tag}: sent back and not returned: no verifier");
+
+            let mut t = store.find_task("m-1").unwrap();
+            t.log("review: answered the verdict with retro verbs; nothing to commit");
+            t.set_status(Status::Review);
+            store.save_task(&t).unwrap();
+            let t = store.find_task("m-1").unwrap();
+            assert_eq!(crate::repair::commit_of(&t).as_deref(), Some(head), "{tag}: HEAD unchanged");
+            assert!(blocked_at_tip(&t).is_none(), "{tag}: no commit of its own to be blocked at");
+            assert!(answered_block(&t), "{tag}: the return answers the block, and the governor is not told otherwise");
+
+            step(&store, &w, &Blind);
+            let ps = passes_on(&store, "m-1");
+            assert_eq!(ps.len(), 2, "{tag}: a new verifier on the return to review, at the same HEAD");
+            assert_eq!(ps[1].state, crate::verification::State::Running, "{tag}");
+            step(&store, &w, &Blind);
+            assert_eq!(passes_on(&store, "m-1").len(), 2, "{tag}: one verifier per return, not one per tick");
+            let _ = spawned();
+        }
     }
 
     /// `wsp-529`: a seat started on a sent-back row finds the reason and the
@@ -11523,6 +11595,23 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("m-1 is at review with 1 commit not on master"), "{}", told[0]);
         assert!(told[0].contains("`wsp submit m-1`") && !told[0].contains("`wsp land m-1`"), "{}", told[0]);
+
+        // `wsp-1025`: by merge, the seat's line and the log's both name the PR's
+        // merge as what lands it, and neither a verifier.
+        p.lands = crate::lands::BY_MERGE.into();
+        store.save_project(&p).unwrap();
+        told_about_task(&store, "m-1", "review");
+        let told = drained(&TOLD);
+        step(&store, &w, &Blind);
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        let logged = log.lines().rfind(|l| l.contains("m-1 is at review")).unwrap();
+        for said in [told[0].as_str(), logged] {
+            assert!(said.contains("It lands when its PR is merged"), "{said}");
+            assert!(!said.contains("verifier lands it"), "{said}");
+        }
+        let _ = drained(&TOLD);
+        p.lands = String::new();
+        store.save_project(&p).unwrap();
 
         git(&["merge", "--ff-only", "--quiet", "m-1"]);
         told_about_task(&store, "m-1", "review");

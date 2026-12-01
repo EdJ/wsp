@@ -25,6 +25,8 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 # its 20 s tick, and the agent seat's keep-alive in the repair pass, due every
 # 60 s (seat, re-seat, a mandate change and two keep-alive passes after it, a
 # hub round trip): three to five minutes of mostly idle waiting. Not a hang.
+# wsp-1098: the phase gates in personal_agents run against a real hub too, and
+# PA1 (two spokes, a hub restart, the safeguards) takes about two minutes.
 [[profile.default.overrides]]
-filter = 'binary(agent_order) | binary(agent_seat)'
+filter = 'binary(agent_order) | binary(agent_seat) | binary(personal_agents)'
 slow-timeout = { period = "60s", terminate-after = 8 }

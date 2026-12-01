@@ -1915,7 +1915,8 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 /// way `reopen` does and says it through the same one path.
 ///
 /// A reason that did not reach the pane earlier is typed ahead of this one, in
-/// the same sentence (`wsp-1040`).
+/// the same sentence (`wsp-1040`) — unless a copy of it is still held in the
+/// seat's spool, which types it first (`wsp-1063`).
 ///
 /// With no pane nothing is typed, so the reason is owed to the next seat's first
 /// order (`wsp-1041`) — unless a rework leg or piece carries it and nothing older
@@ -1928,8 +1929,11 @@ fn deliver_the_reason(store: &Store, args: &Args, reason: &str) {
 pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
     let t = store.find_task(id);
     let through = t.as_ref().map(crate::repair::send_backs).unwrap_or_default();
-    let mut reasons = t.map(|t| crate::repair::undelivered_before_newest(&t)).unwrap_or_default();
-    let carried = !reasons.is_empty();
+    // What a seat's spool still holds is typed from there, ahead of this, and
+    // so is not carried again (`wsp-1063`).
+    let (mut reasons, held) =
+        t.as_ref().map(|t| crate::repair::undelivered_before_newest_unheld(store, t)).unwrap_or_default();
+    let carried = held || !reasons.is_empty();
     let starting = crate::repair::first_order_pending(store, id);
     if starting || store.panes_for_task(id).is_empty() {
         let reworked = store.find_task(id).is_some_and(|t| {
@@ -1940,12 +1944,15 @@ pub fn deliver_reason(store: &Store, id: &str, reason: &str) {
         }
         return;
     }
+    let carried = !reasons.is_empty();
     reasons.push(reason.to_string());
     let line = format!("wsp sent {id} back: {}", crate::repair::in_order(&reasons));
     match deliver_with(store, id, &line, false, Some(through)) {
         Told::Pending | Told::No | Told::NoPane => crate::repair::note_tell_pending(store, id),
         Told::Held => crate::repair::note_tell_held(store, id, through),
-        Told::Yes if carried => crate::repair::note_tell_delivered(store, id, None),
+        // Not where a held copy was left out: it is owed until the spool types
+        // it, and the mark would say it had been.
+        Told::Yes if carried && !held => crate::repair::note_tell_delivered(store, id, None),
         Told::Yes | Told::Unsayable => {}
     }
 }
@@ -2010,6 +2017,11 @@ pub const HELD_IN_SPOOL: &str = "spool";
 /// send-backs its sentence reaches, kept with a copy it holds (`wsp-1056`).
 pub const SEND_BACK_THROUGH: &str = "WSP_SEND_BACK_THROUGH";
 
+/// Set on the `wsp tell` that types a sentence of wsp's own to a member (a
+/// send-back, a notice): it is not signed by whoever's environment ran the verb,
+/// and its reply footer names only an address that answers (`wsp-1107`).
+pub const OWN_SENTENCE: &str = "WSP_TELL_OWN_SENTENCE";
+
 fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool, through: Option<usize>) -> Told {
     // Nothing to tell: a row nobody is holding has no pane, and saying so
     // would be noise on every reopen of finished work.
@@ -2056,6 +2068,7 @@ fn deliver_with(store: &Store, id: &str, line: &str, anyway: bool, through: Opti
         argv.push("--anyway");
     }
     let mut tell = wsp_base::calls::Command::new(exe);
+    tell.env(OWN_SENTENCE, "1");
     match through {
         Some(n) => tell.env(SEND_BACK_THROUGH, n.to_string()),
         None => tell.env_remove(SEND_BACK_THROUGH),
@@ -3185,6 +3198,7 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
             if kid.project == target {
                 continue;
             }
+            let kid_was = kid.project.clone();
             kid.project = target.clone();
             if kid.project.is_some() && kid.status() == Status::Inbox {
                 kid.set_status(Status::Todo);
@@ -3194,6 +3208,9 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
                 target.clone().unwrap_or_else(|| "the inbox".into()),
                 subject.id
             ));
+            if crate::packet::drop_generated(&mut kid) {
+                kid.log(&packet_dropped(&kid_was));
+            }
             if let Some(new) = renumber.get(&kid.id) {
                 kid.log(&format!("filed out of the inbox: {} is now {new}", kid.id));
             }
@@ -3235,6 +3252,9 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
         }
         if let Some(new) = &subject_new {
             t.log(&format!("filed out of the inbox: {} is now {new}", t.id));
+        }
+        if t.project != was_project && crate::packet::drop_generated(t) {
+            t.log(&packet_dropped(&was_project));
         }
         if carried > 0 {
             t.log(&format!(
@@ -3297,6 +3317,11 @@ pub fn mv(store: &Store, args: &Args) -> i32 {
 fn is_inbox_id(id: &str) -> bool {
     id.strip_prefix(&format!("{}-", crate::store::INBOX_CODE))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The log line for a generated packet a move dropped ([`crate::packet::drop_generated`]).
+fn packet_dropped(was: &Option<String>) -> String {
+    format!("its generated packet named {}'s files: dropped, and its next spawn builds one from this project's tree", label(was))
 }
 
 /// A project id, or the name we give the absence of one in prose.

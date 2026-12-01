@@ -204,16 +204,21 @@ fn seat_state(client: &mut Client, seat: &str) -> Option<SeatState> {
 /// A seat the manager runs, spawned and given its first order as `wsp spawn`
 /// makes one, then read idle by the store.
 fn idle_seat(rig: &Rig, client: &mut Client) -> (Tcp, wsp_wire::place::Seat) {
+    idle_seat_for(rig, client, "wsp-124")
+}
+
+/// [`idle_seat`] working `row`: two seats of one rig need a row each.
+fn idle_seat_for(rig: &Rig, client: &mut Client, row: &str) -> (Tcp, wsp_wire::place::Seat) {
     let tcp = Tcp::with_local(rig.manager().addrs()[0], rig.token(), Role::Cli, "test", InProcess::with_sup(&rig.dir.join("sup")));
     let compound = Compound { host: &tcp, ..Compound::at(rig.state.join(wsp_wire::place_compound::SEATS)) };
     let seat = compound
-        .open(&Order { label: "wsp-124".into(), cwd: Some(rig.dir.display().to_string()), ..Order::default() })
+        .open(&Order { label: row.into(), cwd: Some(rig.dir.display().to_string()), ..Order::default() })
         .expect("a seat");
     let agent = Agent {
         kind: "claude".into(),
-        name: "wsp-124".into(),
+        name: row.into(),
         args: vec![],
-        key: Some(wsp_host_api::Key { row: wsp_host_api::RowId("wsp-124".into()), attempt: 0 }),
+        key: Some(wsp_host_api::Key { row: wsp_host_api::RowId(row.into()), attempt: 0 }),
     };
     let first = FirstOrder { order: new_order_id(&seat), text: "your work".into() };
     assert_eq!(compound.start_ordered(&seat, &agent, &first, Duration::from_secs(20)), Some(Ok(Heard::Acked)));
@@ -435,4 +440,68 @@ fn a_send_back_held_in_the_spool_is_not_a_repeat_to_an_anyway_tell() {
 #[test]
 fn a_send_back_held_in_the_spool_and_flushed_is_owed_no_longer() {
     a_held_send_back_is_typed_once("heldflush", "the check is red\nand the whole of its output", true);
+}
+
+/// `wsp-1107`: a send-back run from a shell with no seat (as a check or a
+/// verifier runs it) is signed by wsp, not by the person: with no governor
+/// seated it offers no reply, and with one its footer names that seat, and the
+/// member's reply by the footer's own command reaches it.
+#[test]
+fn a_send_back_offers_only_a_reply_that_answers() {
+    let rig = Rig::up("footer", Some("files"));
+    let mut ed = rig.client(Principal::Person("ed".into()));
+    let (_member_tcp, member) = idle_seat(&rig, &mut ed);
+    let (_gov_tcp, governor) = idle_seat_for(&rig, &mut ed, "wsp-1107");
+    let (state, sup) = (rig.state.clone(), rig.dir.join("sup"));
+    let run = |seat: Option<&str>, args: &[&str], stdin: &str| {
+        let mut cmd = wsp(&state);
+        cmd.args(args)
+            .env("WSP_HOST", "manager")
+            .env("WSP_ORDERS", "files")
+            .env("COMPOUND_SUP", &sup)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(s) = seat {
+            cmd.env("WSP_SEAT_ID", s);
+        }
+        let mut child = cmd.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "wsp {args:?}: {said}{}\n{}", String::from_utf8_lossy(&out.stderr), rig.cycle_log());
+        said
+    };
+    run(None, &["project", "new", "sb"], "");
+    run(None, &["add", "a row sent back", "--project", "sb"], "");
+    let rows: serde_json::Value = serde_json::from_str(&run(None, &["ls", "--json"], "")).unwrap();
+    let row = rows[0]["id"].as_str().unwrap_or_else(|| panic!("{rows}")).to_string();
+    run(None, &["claim", &row, "--pane", member.as_str()], "");
+    run(None, &["caption", &row, "a row sent back"], "");
+
+    // The line the fake supervisor typed that holds `what`.
+    let typed = |what: &str| rig.typed().into_iter().find(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {:?}\n{}", rig.typed(), rig.cycle_log()));
+    let send_back = |reason: &str| {
+        turn_ended(&rig, &member);
+        run(None, &["review", &row, "ready"], "");
+        run(None, &["reopen", &row, "-"], reason);
+        typed(reason)
+    };
+
+    let unseated = send_back("the first check is red");
+    assert!(unseated.contains(&format!("wsp says: wsp sent {row} back: ")), "{unseated}");
+    assert!(!unseated.contains("reply:"), "nobody answers, so no reply is offered: {unseated}");
+
+    run(Some(governor.as_str()), &["govern", "sb", "--take"], "");
+    let seated = send_back("the second check is red");
+    assert!(seated.contains(&format!("wsp says: wsp sent {row} back: ")), "{seated}");
+    let footer = seated.split_once("reply: wsp ").and_then(|(_, f)| f.strip_suffix(" -]")).unwrap_or_else(|| panic!("no footer: {seated}"));
+    assert!(footer.starts_with("tell governor:sb --re "), "{seated}");
+
+    turn_ended(&rig, &member);
+    turn_ended(&rig, &governor);
+    let reply: Vec<&str> = footer.split(' ').chain(["-"]).collect();
+    run(Some(member.as_str()), &reply, "the check was wrong");
+    typed("the check was wrong");
 }

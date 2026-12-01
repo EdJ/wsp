@@ -624,6 +624,38 @@ mod tests {
         assert_eq!(member_order(&f.store, "m-1", order.clone()), order);
     }
 
+    /// `wsp-1024`: for a row that is a member of a list, with the flow read from
+    /// the store as a spawn reads it, the order, the packet and the banner all
+    /// name `wsp submit`, by merge or by verifier.
+    #[test]
+    fn a_list_members_order_and_packet_name_the_same_closing_verb() {
+        use crate::cmd_checkout::Flow;
+        let f = fix("closing-verb", true, &["work"], "m-1");
+        let mut t = f.store.find_task("m-1").unwrap();
+        t.body = format!("## {}\nChange the work.\n", crate::packet::SECTION);
+        f.store.save_task(&t).unwrap();
+        let agrees = |expected: Flow| {
+            // What `main` installs behind `Flow::of_task`: a unit test has none.
+            let run = worklist::Running::read(&f.store).of("m-1").is_some_and(|p| p.run);
+            let flow = Flow::landing(crate::lands::by_merge(&f.store, "m-1"), run);
+            assert_eq!(flow, expected);
+            let order = crate::packet::order_in(&f.store, "m-1", flow);
+            let packet = crate::packet::build(&t, &f.repo, None).unwrap();
+            assert!(order.contains("end with `wsp submit m-1`"), "{order}");
+            assert!(packet.contains("`wsp submit m-1` alone"), "{packet}");
+            assert!(flow.banner().contains("`wsp submit`"), "{}", flow.banner());
+            for said in [order.as_str(), packet.as_str(), flow.banner()] {
+                assert!(!said.contains("wsp review"), "{said}");
+            }
+        };
+        agrees(Flow::ByMerge);
+
+        let mut p = f.store.project("p").unwrap();
+        p.lands.clear();
+        f.store.save_project(&p).unwrap();
+        agrees(Flow::Verified);
+    }
+
     #[test]
     fn a_branch_merged_on_origin_lands_with_the_merge_commit() {
         let f = fix("merge", true, &["work"], "m-1");

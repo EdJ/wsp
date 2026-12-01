@@ -18,7 +18,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -79,10 +78,6 @@ fn place() -> PathBuf {
     dir
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// `wsp` on this test's store and state, as no seat.
 fn wsp(state: &Path) -> Command {
     let mut cmd = wsp_testkit::command(env!("CARGO_BIN_EXE_wsp"), &state.parent().unwrap().join("user"));
@@ -122,11 +117,13 @@ fn wip_under_the_manager_runs_no_probe_and_a_stopped_manager_reads_silent() {
     let dir = place();
     let state = dir.join("state");
     let exec = dir.join("exec");
-    let port = free_port();
+    // Port 0, and the port the manager bound: one picked here and let go can
+    // be taken before the manager binds it (wsp-838).
     let mut cfg = Config::new(&exec, "test-host");
-    cfg.port = port;
+    cfg.port = 0;
     cfg.sup = Some(dir.join("sup"));
     let manager = Manager::start(cfg).expect("the manager starts on loopback");
+    let port = manager.addrs()[0].port();
     let token = wsp_host_api_token(&exec);
     let mut local = Local::new(&exec, port);
     local.host = "test-host".into();

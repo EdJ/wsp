@@ -32,6 +32,12 @@
 //! meanwhile waits in its spool. A seat taken by hand during the same wait
 //! gets [`HELD_SECS`] of its own.
 //!
+//! **Except a member's question** (`wsp-1026`): a member blocked on a `wsp ask`
+//! or `wsp block` through a 24-hour hold would sit 24 hours. An open question
+//! about a member of the list seats a successor at once ([`asked_while_away`]),
+//! and a seat is not ended for the hold while one is open. A tell, a flag and
+//! the run's own notices still wait for the pass or the expiry.
+//!
 //! # A project's seat: after a set idle time
 //!
 //! A project's seat outlives every run, so it is not ended with one. It is
@@ -152,7 +158,10 @@ fn end_held_seats(store: &Store, now: i64) {
             Some(u) if hold["ended_for"].as_str() != Some(wait.as_str()) => u - now > HELD_SECS,
             _ => now - since.max(util::epoch_of(&seat.since)) >= HELD_SECS,
         });
-        let ready = since < now && !rotating(store, &w.id) && Seats::owed_to(crate::cycle::seats(), store, &w.id) == 0;
+        let ready = since < now
+            && !rotating(store, &w.id)
+            && Seats::owed_to(crate::cycle::seats(), store, &w.id) == 0
+            && !member_asks(store, w);
         if let Some(seat) = seat.filter(|_| over && ready) {
             end_for_hold(store, &w.id, &seat);
             hold["ended_for"] = serde_json::json!(wait);
@@ -194,6 +203,30 @@ pub fn expired_holds(store: &Store, now: i64) -> Vec<String> {
         })
     };
     store.governors().iter().filter(|(s, r)| r.get(AWAY).is_some() && expired(s)).map(|(s, _)| s.clone()).collect()
+}
+
+/// The held lists whose seat was ended for the hold and which a member's open
+/// question waits on: each is owed its successor now, hold or no hold.
+pub fn asked_while_away(store: &Store) -> Vec<String> {
+    let governors = store.governors();
+    store
+        .worklists()
+        .iter()
+        .filter(|w| w.status() == WorklistStatus::Held && governors.get(&w.id).is_some_and(|r| r.get(AWAY).is_some()))
+        .filter(|w| member_asks(store, w))
+        .map(|w| w.id.clone())
+        .collect()
+}
+
+/// Whether a member of this list has a question open that its governor owes an
+/// answer: one wanting answering, not a reply, and not the person's own.
+fn member_asks(store: &Store, w: &crate::model::Worklist) -> bool {
+    let members: Vec<String> = w.groups().into_iter().flat_map(|g| g.members).collect();
+    crate::message::raised(store)
+        .iter()
+        .filter(|m| m.wants_answering() && !m.is_reply() && !m.for_person)
+        .filter_map(|m| m.about.task())
+        .any(|id| members.iter().any(|m| m == id))
 }
 
 fn stand_down_idle_projects(store: &Store, seats: &dyn Seats, now: i64, idle_secs: i64) {
@@ -466,6 +499,30 @@ mod tests {
         at(&store, 30 * 60 * MIN);
         assert!(ended().is_empty() && seated(&store, "run"), "the successor of an expired hold stays");
         assert!(expired_holds(&store, T0 + 30 * 60 * MIN).is_empty(), "owed once");
+    }
+
+    /// `wsp-1026`: the seat a member's question reseated is not ended again
+    /// for the hold while the question is open, so it does not churn hourly.
+    #[test]
+    fn a_seat_a_member_waits_on_is_kept_through_a_long_hold_and_ended_once_answered() {
+        let (_env, store) = world("held-asked");
+        held(&store, Some(24 * 60 * MIN));
+        let q = crate::message::Message::question(
+            crate::message::Party::pane("cpd-9", ""),
+            crate::message::Kind::Note,
+            "which of the two?",
+            crate::message::Waiting::new("cpd-9", "m-1"),
+        )
+        .about(crate::message::About::Task("m-1".into()));
+        store.save_message(&q).unwrap();
+        at(&store, 0);
+        at(&store, 2 * 60 * MIN);
+        assert!(ended().is_empty() && seated(&store, "run"), "kept while a member waits on it");
+        let mut answered = q.clone();
+        answered.state_raw = "answered".into();
+        store.save_message(&answered).unwrap();
+        at(&store, 3 * 60 * MIN);
+        assert_eq!(ended(), vec!["cpd-2".to_string()]);
     }
 
     #[test]

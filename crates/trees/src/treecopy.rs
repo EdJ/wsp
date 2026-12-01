@@ -996,7 +996,7 @@ pub const TREE_ENV: &str = "WSP_EXECUTOR_TREE";
 /// before it asks the seat; the seat says the same if one arrives anyway.
 pub fn executor_refusal(verb: &str) -> Option<String> {
     matches!(verb, "checkout" | "land").then(|| {
-        format!("`wsp {verb}` is not run from an executor — the seat made this row's worktree and a verifier lands it; finish with `wsp review`")
+        format!("`wsp {verb}` is not run from an executor — the seat made this row's worktree and a verifier lands it; finish with `wsp submit`")
     })
 }
 
@@ -1019,8 +1019,8 @@ pub fn sync_before(copy: &Copy) -> Result<(), String> {
 /// The verbs that run on the seat's tree, and so need the agent's work copied
 /// back first. The seat knows this list as well as the shim does: a call from an
 /// executor is synced whether or not the shim that forwarded it marked it, so a
-/// shim a release behind cannot leave a `review` unsynced.
-pub const TREE_VERBS: [&str; 3] = ["verify", "review", "commit-help"];
+/// shim a release behind cannot leave a `review` or a `submit` unsynced.
+pub const TREE_VERBS: [&str; 4] = ["verify", "review", "submit", "commit-help"];
 
 /// Does a call from an executor run on the seat's tree, and so need the agent's
 /// work copied back first? The shim says so with [`TREE_ENV`]; the verb's own
@@ -1567,6 +1567,7 @@ mod tests {
         for v in TREE_VERBS {
             assert!(needs_sync(v, false), "{v}");
         }
+        assert!(needs_sync("submit", false), "a member's closing verb syncs as review does");
         assert!(needs_sync("anything", true), "the shim's mark is still enough");
         for v in ["say", "note", "lease", "ls"] {
             assert!(!needs_sync(v, false), "{v}");
@@ -1643,8 +1644,9 @@ mod tests {
         for v in ["checkout", "land"] {
             let w = executor_refusal(v).unwrap();
             assert!(w.contains(v) && w.contains("not run from an executor"), "{w}");
+            assert!(w.contains("finish with `wsp submit`") && !w.contains("wsp review"), "{w}");
         }
-        for v in ["verify", "review", "commit-help", "say", "note", "lease"] {
+        for v in ["verify", "review", "submit", "commit-help", "say", "note", "lease"] {
             assert_eq!(executor_refusal(v), None, "{v}");
         }
     }
@@ -1744,7 +1746,7 @@ mod tests {
     #[test]
     fn the_shim_marks_tree_verbs_and_only_those_and_refuses_checkout_and_land() {
         let record = "printf '%s\\n' \"$*\" > \"$ARGS_OUT\"";
-        for v in ["verify", "review", "commit-help", "checkpoint"] {
+        for v in ["verify", "review", "submit", "commit-help", "checkpoint"] {
             let (code, _, err, _, d) = shim(&format!("shim-tree-{v}"), record, &[v, "--json"]);
             assert_eq!(code, 0, "{err}");
             let sent = fs::read_to_string(d.0.join("args")).unwrap();
@@ -1757,7 +1759,7 @@ mod tests {
         for v in ["checkout", "land"] {
             let (code, _, err, _, d) = shim(&format!("shim-no-{v}"), record, &[v, "agent-9"]);
             assert_eq!(code, 2, "{err}");
-            assert!(err.contains("is not run from an executor"), "{err}");
+            assert!(err.contains("is not run from an executor") && err.contains("finish with `wsp submit`"), "{err}");
             assert!(!d.0.join("args").exists(), "the seat was never asked");
         }
     }

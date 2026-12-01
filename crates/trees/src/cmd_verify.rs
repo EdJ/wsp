@@ -2683,7 +2683,7 @@ bench::b: benchmark
 #[cfg(test)]
 mod jobs_tests {
     use super::*;
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::SocketAddr;
     use wsp_host_api::{Role, Token};
     use wsp_manager::{Config, Manager, TOKEN_FILE};
     use wsp_wire::host::{Host, JobClass, JobState, Tcp};
@@ -2752,10 +2752,6 @@ mod jobs_tests {
         }
     }
 
-    fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-    }
-
     /// A manager on loopback whose tree root is the place's, and a client
     /// for it as wsp dials one.
     fn manager(place: &Place) -> (Manager, Tcp) {
@@ -2768,10 +2764,13 @@ mod jobs_tests {
     }
 
     /// The manager alone, and the port and token a client dials it with.
+    ///
+    /// Port 0, and the port read from what the manager bound: one picked here
+    /// and let go can be taken before the manager binds it (wsp-838).
     fn manager_at(place: &Place) -> (Manager, u16, String) {
         let exec = place.top.join("exec");
         let mut cfg = Config::new(&exec, &host());
-        cfg.port = free_port();
+        cfg.port = 0;
         cfg.tree_root = place.root.clone();
         cfg.job_grace = Duration::from_millis(500);
         let since = Instant::now();
@@ -2785,7 +2784,8 @@ mod jobs_tests {
             }
         };
         let token = std::fs::read_to_string(exec.join(TOKEN_FILE)).unwrap().trim().to_string();
-        (m, cfg.port, token)
+        let port = m.addrs()[0].port();
+        (m, port, token)
     }
 
     fn run(row: &str, mark: &str) -> sharing::Run {

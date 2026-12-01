@@ -30,7 +30,7 @@
 #      come back exit 0 behind a pipe; nothing but this status says it did not run.
 #      The time is the first failure since the last success, kept in
 #      $WSP_LINK_FILE (default $WSP_EXEC_DIR/link-down, else ~/.wsp-executor/).
-#   4. Tree verbs (docs/remote-agents.md section 5). `verify`, `review` and
+#   4. Tree verbs (docs/remote-agents.md section 5). `verify`, `review`, `submit` and
 #      `commit-help` are run with WSP_EXECUTOR_TREE=1, which makes the seat copy
 #      the agent's work back first (refusing on a stale conflict) and run on the
 #      seat's tree. `checkpoint` is the far tree's `Stop` hook (spawn writes it):
@@ -53,7 +53,7 @@ fi
 
 case "${1:-}" in
     checkout | land)
-        echo "wsp: \`wsp $1\` is not run from an executor — the seat made this row's worktree and a verifier lands it; finish with \`wsp review\`." >&2
+        echo "wsp: \`wsp $1\` is not run from an executor — the seat made this row's worktree and a verifier lands it; finish with \`wsp submit\`." >&2
         exit 2
         ;;
 esac
@@ -74,7 +74,7 @@ env="WSP_SEAT_ID=$(q "${WSP_SEAT_ID:-}")"
 env="$env WSP_PROJECT=$(q "${WSP_PROJECT:-}") WSP_TASK=$(q "${WSP_TASK:-}")"
 env="$env WSP_TERSE=$(q "${WSP_TERSE:-}") WSP_EXECUTOR=1"
 case "${1:-}" in
-    verify | review | commit-help | checkpoint) env="$env WSP_EXECUTOR_TREE=1" ;;
+    verify | review | submit | commit-help | checkpoint) env="$env WSP_EXECUTOR_TREE=1" ;;
 esac
 
 # Not `exec`: the status is read here. Anything but 255 is the seat's own.
