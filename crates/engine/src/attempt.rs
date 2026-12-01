@@ -380,6 +380,10 @@ fn ran_clauses<'a>(a: &mut Attempt, clauses: impl Iterator<Item = &'a str>) {
             a.peak = util::count_of(n).unwrap_or(0);
         } else if let Some(spend) = Spend::of_clause(clause) {
             a.spend = spend;
+        } else if clause == crate::leg_seat::EXIT_BLOCKED {
+            // A leg's try whose exit blocked the row ended there, and is
+            // seated again once the row is answered (`wsp-1125`).
+            a.outcome = Outcome::Blocked;
         } else if clause == "workspace closed" {
             // Not `dropped`. The agent did not put this down and may
             // never have known it had stopped holding it, so counting

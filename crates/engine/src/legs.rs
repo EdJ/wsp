@@ -1060,9 +1060,10 @@ pub fn rework_by(old: &[Leg], verdict: &str, head: &str) -> Result<Option<Vec<Le
 /// which is not the same as free.
 ///
 /// **The leg's last try, and only once it is done.** A leg whose exit blocked
-/// the row is seated again with no end line for the try before, which is closed
-/// where the next began: that span is the row's wait for its answer, and read as
-/// the leg's it was 91 hours on a leg of 15 minutes (`wsp-910`).
+/// the row is seated again after it, and the try before is not this one's: it
+/// ends at its own end line, written at that exit (`wsp-1125`), and a try from
+/// before that line was written is closed where the next began, a span that is
+/// the row's wait for its answer — 91 hours on a leg of 15 minutes (`wsp-910`).
 fn spent(ran: &[crate::attempt::Attempt], l: &Leg) -> Option<wsp_view::task::Spent> {
     if l.state != State::Done {
         return None;

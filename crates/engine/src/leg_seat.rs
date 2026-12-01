@@ -86,11 +86,36 @@ pub fn unopen(store: &Store, id: &str, name: &str) {
 /// written names no seat of its own any more (`wsp-945`): nothing is returned
 /// to end, and the binding under that id is left alone.
 pub fn reset(store: &Store, id: &str, name: &str) -> Option<Option<String>> {
+    reset_saying(store, id, name, None)
+}
+
+/// The clause a leg's end line carries when its exit blocked the row: the
+/// attempt record reads that try as `blocked`, not `done` (`wsp-1125`).
+pub const EXIT_BLOCKED: &str = "its exit blocked the row";
+
+/// A running leg whose exit blocked the row: its end line written at that exit
+/// (ended, the tier that ran, turns and spend, as a done leg's), and the leg put
+/// back to pending as [`reset`] does, for the run to seat again once the row is
+/// answered — one section under the lock. With no end line the try was closed
+/// where the next began, its turns and spend lost and its window the row's wait
+/// for an answer (`wsp-1125`; wsp-587 read 91 h). `None` when the leg was not
+/// running, as [`reset`].
+pub fn end_blocked(store: &Store, id: &str, name: &str, pane: &str) -> Option<Option<String>> {
+    let t = store.find_task(id)?;
+    let leg = legs::legs(&t).into_iter().find(|l| l.name == name && l.state == State::Running)?;
+    let line = ended_line(store, &leg, pane, &format!(" · {EXIT_BLOCKED}"));
+    reset_saying(store, id, name, Some(&line))
+}
+
+fn reset_saying(store: &Store, id: &str, name: &str, line: Option<&str>) -> Option<Option<String>> {
     let seat = store.locked(|| {
         let mut t = store.find_task(id)?;
         let old = legs::legs(&t);
         let new = legs::reset(&old, name).ok()?;
         let seat = old.iter().find(|l| l.name == name).and_then(|l| l.held_seat().map(str::to_string));
+        if let Some(l) = line {
+            t.log(l);
+        }
         legs::write(&mut t, &new);
         store.save_task(&t).ok()?;
         crate::closing::clear_baton(store, id, name);
@@ -687,6 +712,58 @@ mod tests {
         assert_eq!(ls[0].pane.as_deref(), Some("cpd-31"));
         assert!(ls[0].started.is_some());
         assert!(log_of(&store).contains("leg scout started by pane cpd-31 · spawned at sonnet/medium"), "{}", log_of(&store));
+    }
+
+    /// `wsp-1125`: a leg whose exit blocks the row writes its end line at that
+    /// exit, as a done leg does, and is pending again; seated again, the second
+    /// try is a window of its own, not the row's wait for an answer added on.
+    #[test]
+    fn a_blocked_exit_writes_the_legs_end_line_and_the_next_try_is_its_own_window() {
+        let env = util::isolated("leg-blocked-exit");
+        let (store, tree) = staged(&env, chain());
+        seat_leg(&store, &tree, "scout", "cpd-31");
+        // The first try began an hour ago.
+        let hour_ago = util::iso_at(util::epoch_secs() - 3600);
+        let mut t = store.find_task("m-1").unwrap();
+        let started = legs::legs(&t)[0].started.clone().unwrap();
+        let line = t.section("Log").unwrap().lines().find(|l| l.contains("leg scout started by pane cpd-31")).unwrap().to_string();
+        let stamp = line.trim_start_matches("- ").split(' ').next().unwrap().to_string();
+        t.body = t.body.replace(&line, &line.replace(&stamp, &hour_ago)).replace(&started, &hour_ago);
+        store.save_task(&t).unwrap();
+
+        assert_eq!(end_blocked(&store, "m-1", "scout", "cpd-31"), Some(Some("cpd-31".into())));
+        assert_eq!(end_blocked(&store, "m-1", "scout", "cpd-31"), None, "a pending leg has no try to end");
+        let log = log_of(&store);
+        let ended = log.lines().find(|l| l.contains("leg scout ended")).unwrap_or_else(|| panic!("no end line: {log}"));
+        assert!(ended.contains("ended after 1h") && ended.contains(&format!(" · {EXIT_BLOCKED}")), "{ended}");
+        let ls = legs::legs(&store.find_task("m-1").unwrap());
+        assert_eq!((ls[0].state, ls[0].pane.as_deref()), (State::Pending, None));
+        assert!(!store.bindings().contains_key("cpd-31"), "the binding goes with the seat");
+
+        let first = crate::attempt::attempts_of(&store.find_task("m-1").unwrap());
+        let first = first.iter().find(|a| a.leg.as_deref() == Some("scout")).unwrap();
+        assert_eq!(first.outcome, crate::attempt::Outcome::Blocked, "ended by its own line, not dropped at the next start");
+        let end_stamp = ended.trim_start_matches("- ").split(' ').next().unwrap();
+        assert_eq!(first.until, end_stamp);
+        assert!((3600..3700).contains(&first.seconds()), "{}", first.seconds());
+
+        // The row answered, the run seats the leg again and it ends done.
+        seat_leg(&store, &tree, "scout", "cpd-32");
+        let baton = env.home().join("baton.md");
+        std::fs::write(&baton, "three layers").unwrap();
+        let flags = [("caption", "three layers found"), ("from", baton.to_str().unwrap())];
+        assert_eq!(cmd_done(&store, &Args::synth("leg", &["done", "m-1"], &flags), Some("cpd-32")), 0, "{}", log_of(&store));
+
+        let t = store.find_task("m-1").unwrap();
+        let tries: Vec<_> = crate::attempt::attempts_of(&t).into_iter().filter(|a| a.leg.as_deref() == Some("scout")).collect();
+        assert_eq!(tries.len(), 2, "{tries:?}");
+        assert_eq!((tries[0].pane.as_str(), tries[0].outcome), ("cpd-31", crate::attempt::Outcome::Blocked));
+        assert_eq!((tries[1].pane.as_str(), tries[1].outcome), ("cpd-32", crate::attempt::Outcome::Done));
+        assert_eq!(tries[0].until, end_stamp, "the first try's window is unchanged by the second");
+        assert!(util::epoch_of(&tries[0].until) <= util::epoch_of(&tries[1].at));
+        assert!(tries[1].seconds() < 60, "the second try's window is its own: {}", tries[1].seconds());
+        assert!(legs::json(&t)[0]["spent"]["seconds"].as_i64().unwrap() < 60, "the done leg's spend is its last try's");
+        assert_eq!(log_of(&store).matches("leg scout ended").count(), 2, "{}", log_of(&store));
     }
 
     /// A leg that waits cannot open; the refusal names what is open.

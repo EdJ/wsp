@@ -1622,14 +1622,15 @@ fn leg_of(t: &Task, me: Option<&str>) -> Option<String> {
 /// The last leg's end, when its exit has moved the row: in review, the leg is
 /// done ([`crate::leg_seat::on_review`], with the seat that submitted rather
 /// than the pane `review` reads for itself, which may name no leg); blocked,
-/// the leg goes back to pending, so the run seats it again once the row is
-/// answered rather than reading it as running in a seat that is closing.
+/// the leg's end line is written at this exit and it goes back to pending
+/// ([`crate::leg_seat::end_blocked`]), so the run seats it again once the row
+/// is answered rather than reading it as running in a seat that is closing.
 /// Nothing, for a seat that is no leg's. The line for the row's log.
 fn close_my_leg(store: &Store, id: &str, account: &str, blocked: bool, me: Option<&str>) -> Option<String> {
     let t = store.find_task(id)?;
     let name = leg_of(&t, me)?;
     if blocked {
-        crate::leg_seat::reset(store, id, &name)?;
+        crate::leg_seat::end_blocked(store, id, &name, me.unwrap_or_default())?;
         return Some(format!("submit: leg {name} is pending again — its exit blocked the row, and the run seats it once the row is answered"));
     }
     match crate::leg_seat::on_review(store, id, account, me) {
