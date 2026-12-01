@@ -48,7 +48,8 @@ What the revision changed from the chain design (29779a8, decision d1 on
   lease is kept in the spoke's book, renewed while a leg runs, and given
   back once the row leaves `doing` (its last leg's review or a block), as
   `wsp start`'s lease goes back at `done` or `park`
-  (`crates/spoke/src/hub_lease.rs`, `finished` and `renew_legs`).
+  (`crates/spoke/src/hub_lease.rs`, `finished` and `renew_parts`). Pieces do
+  the same (wsp-911, `docs/pieces.md`, *A piece is a seat*).
 - **A leg that can run beside another gets a tree of its own**, branched from
   the row's branch. Its branch is merged back before the leg that waits on it
   opens (*Trees*).

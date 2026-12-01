@@ -873,34 +873,35 @@ pub fn forget_row(store: &Store, row: &str, token: Token) {
 }
 
 /// Whether `row`'s work here is over as far as its lease goes: done, parked,
-/// put back (`todo`, `inbox`) or gone. A row run as legs (wsp-896) is over
-/// too once its last leg has ended, by review or a block: its legs' starts
-/// took the lease, and a rework's leg takes it again.
+/// put back (`todo`, `inbox`) or gone. A row run as legs (wsp-896) or pieces
+/// (wsp-911) is over too at review or blocked: their starts took the lease, and
+/// a rework's takes it again.
 fn finished(store: &Store, row: &str) -> bool {
     use wsp_engine::model::Status;
     store.find_task(row).is_none_or(|t| {
         matches!(t.status(), Status::Done | Status::Parked | Status::Todo | Status::Inbox)
-            || (wsp_engine::legs::staged(&t) && matches!(t.status(), Status::Review | Status::Blocked))
+            || ((wsp_engine::legs::staged(&t) || wsp_engine::pieces::staged(&t)) && matches!(t.status(), Status::Review | Status::Blocked))
     })
 }
 
-/// Whether a leg of `row` is running here: its row lease, which no claim
-/// holds, is renewed while one is ([`renew_legs`]).
-fn leg_running(store: &Store, row: &str) -> bool {
-    store
-        .find_task(row)
-        .is_some_and(|t| wsp_engine::legs::legs(&t).iter().any(|l| l.state == wsp_engine::legs::State::Running))
+/// Whether a leg or a piece of `row` is running here: its row lease, which no
+/// claim holds, is renewed while one is ([`renew_parts`]).
+fn part_running(store: &Store, row: &str) -> bool {
+    store.find_task(row).is_some_and(|t| {
+        wsp_engine::legs::legs(&t).iter().any(|l| l.state == wsp_engine::legs::State::Running)
+            || wsp_engine::pieces::record(&t).pieces.iter().any(|p| p.state == wsp_engine::pieces::State::Running)
+    })
 }
 
-/// The row leases in the book that no claim holds and that a running leg
-/// works under (wsp-896), renewed on [`renew_due`]'s margin; how many. One
-/// the hub refuses is forgotten, said once in `cycle.log`, and the next leg's
-/// start takes it again or is refused naming who has it.
-pub fn renew_legs(store: &Store, client: &mut Client, now: i64) -> usize {
+/// The row leases in the book that no claim holds and that a running leg or
+/// piece works under (wsp-896, wsp-911), renewed on [`renew_due`]'s margin; how
+/// many. One the hub refuses is forgotten, said once in `cycle.log`, and the
+/// next start takes it again or is refused naming who has it.
+pub fn renew_parts(store: &Store, client: &mut Client, now: i64) -> usize {
     let claims = store.claims();
     let mut renewed = 0;
     for (row, d) in Book::read(store).rows {
-        if claims.get(&row).and_then(token_of) == Some(d.token) || !leg_running(store, &row) {
+        if claims.get(&row).and_then(token_of) == Some(d.token) || !part_running(store, &row) {
             continue;
         }
         let margin = d.ttl.min(3600).min(d.ttl / 2).max(0);
@@ -921,7 +922,7 @@ pub fn renew_legs(store: &Store, client: &mut Client, now: i64) -> usize {
             Err(HubError::Refused(r, text)) => {
                 forget_row(store, &row, d.token);
                 let why = crate::hub_client::words::refusal(&r, &text);
-                wsp_store::store::log_line(store, &format!("{row}: the hub lease its legs run under is gone: renewing it was refused ({why})"));
+                wsp_store::store::log_line(store, &format!("{row}: the hub lease its legs or pieces run under is gone: renewing it was refused ({why})"));
             }
             Err(_) => {}
         }
@@ -1828,6 +1829,19 @@ pub mod tests {
         store.save_task(&t).unwrap();
     }
 
+    /// A shared row run as pieces, at `status`, with one piece in `piece`.
+    fn pieced_row(store: &Store, id: &str, status: &str, piece: wsp_engine::pieces::State) {
+        let mut t = wsp_store::model::Task::new(id, id);
+        t.status_raw = status.into();
+        t.workspace = "shared:team".parse().unwrap();
+        let mut rec = wsp_engine::pieces::Record::default();
+        let mut p = wsp_engine::pieces::Piece::pending(1, "part", 1);
+        p.state = piece;
+        rec.pieces.push(p);
+        wsp_engine::pieces::write(&mut t, &rec);
+        store.save_task(&t).unwrap();
+    }
+
     /// wsp-896: the lease a leg's start took, which no claim holds, stands
     /// while the row is `doing` (a leg running, or between two legs) and goes
     /// back once its last leg has ended by review or a block; a row with no
@@ -1853,15 +1867,23 @@ pub mod tests {
         plain.status_raw = "review".into();
         plain.workspace = "shared:team".parse().unwrap();
         store.save_task(&plain).unwrap();
-        book(&[("wsp-1", 1), ("wsp-2", 2), ("wsp-3", 3), ("wsp-4", 4), ("wsp-5", 5)]);
+        // wsp-911: a row run as pieces, by the same rule.
+        use wsp_engine::pieces::State as Piece;
+        pieced_row(&store, "wsp-6", "doing", Piece::Running);
+        pieced_row(&store, "wsp-7", "doing", Piece::Done);
+        pieced_row(&store, "wsp-8", "review", Piece::Done);
+        pieced_row(&store, "wsp-9", "blocked", Piece::Running);
+        book(&[("wsp-1", 1), ("wsp-2", 2), ("wsp-3", 3), ("wsp-4", 4), ("wsp-5", 5), ("wsp-6", 6), ("wsp-7", 7), ("wsp-8", 8), ("wsp-9", 9)]);
 
         let names: Vec<String> = finished_unheld(&store).into_iter().map(|(r, _)| r).collect();
-        assert_eq!(names, ["wsp-3", "wsp-4"], "a leg running or between legs keeps it; review and a block give it back; `wsp start`'s rule stands");
-        assert!(leg_running(&store, "wsp-1") && !leg_running(&store, "wsp-2"));
+        assert_eq!(names, ["wsp-3", "wsp-4", "wsp-8", "wsp-9"], "a part running or between parts keeps it; review and a block give it back; `wsp start`'s rule stands");
+        assert!(part_running(&store, "wsp-1") && !part_running(&store, "wsp-2"));
+        assert!(part_running(&store, "wsp-6") && !part_running(&store, "wsp-7"));
     }
 
-    /// wsp-896: [`renew_legs`] renews a book lease while a leg of its row runs,
-    /// on the margin, and leaves one whose row runs no leg to its expiry.
+    /// wsp-896, wsp-911: [`renew_parts`] renews a book lease while a leg or a
+    /// piece of its row runs, on the margin, and leaves one whose row runs
+    /// neither to its expiry.
     #[test]
     fn hub_lease_a_running_legs_row_lease_is_renewed_and_an_idle_ones_is_not() {
         use wsp_engine::legs::State;
@@ -1872,17 +1894,19 @@ pub mod tests {
         store.ensure_dirs().unwrap();
         legged_row(&store, "wsp-1", "doing", State::Running);
         legged_row(&store, "wsp-2", "doing", State::Done);
+        pieced_row(&store, "wsp-3", "doing", wsp_engine::pieces::State::Running);
+        pieced_row(&store, "wsp-4", "doing", wsp_engine::pieces::State::Blocked);
         let now = util::epoch_secs();
-        for row in ["wsp-1", "wsp-2"] {
+        for row in ["wsp-1", "wsp-2", "wsp-3", "wsp-4"] {
             let h = take(&mut ann, "shared:team", row).unwrap();
             Book::edit(&store, |b| drop(b.rows.insert(row.to_string(), Drive { token: h.token, expires: h.expires, ttl: (h.expires - now).max(0) })));
         }
-        assert_eq!(renew_legs(&store, &mut ann, now), 0, "not due yet");
+        assert_eq!(renew_parts(&store, &mut ann, now), 0, "not due yet");
         // Past the margin by the clock passed in; the hub's own TTL, so its new
         // expiry is a second or two on from the first.
         let (before, ttl) = { let d = &Book::read(&store).rows["wsp-1"]; (d.expires, d.ttl) };
         std::thread::sleep(Duration::from_millis(2100));
-        assert_eq!(renew_legs(&store, &mut ann, now + ttl), 1, "only the row a leg runs on");
+        assert_eq!(renew_parts(&store, &mut ann, now + ttl), 2, "only the rows a leg or a piece runs on");
         assert!(Book::read(&store).rows["wsp-1"].expires > before, "its expiry moved to the hub's");
         drop(running);
     }

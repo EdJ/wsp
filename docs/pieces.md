@@ -195,6 +195,14 @@ and the start-miss backoff (`starts.json`, `untaken`, `legs::reset`). A piece
 takes all of it, and the binding adds `"piece": n` beside `"leg"`, so a
 command from a piece's pane knows which piece it is.
 
+A shared row's hub lease is taken all the same, as a leg's is (wsp-911,
+`docs/legs.md`): each piece's spawn asks `lease.take` once the piece is open
+and the row `doing` (refused, the open is undone), so another user's spoke is
+refused the row. The lease is renewed while any piece runs and given back once
+the row reaches review or blocked; a rework piece takes it again. A blocked
+piece does not block the row: with nothing else running, the lease is not
+renewed and runs to its expiry.
+
 - **Lines.** `piece 2 started by pane cpd-36 · spawned at sonnet/medium` and
   `piece 2 ended after 12m · ran sonnet-5-5/medium · 23 turns · … · peak …`.
   `cmd_attempts` pairs them by piece number, as it pairs legs by name.

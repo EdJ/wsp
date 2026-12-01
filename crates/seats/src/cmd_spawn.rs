@@ -3227,7 +3227,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         if let Err(why) = crate::addon::get().before_claim(store, task) {
             leg_seat::unopen(store, task, name);
             if was_todo {
-                put_back_todo(store, task);
+                put_back_todo(store, task, "leg");
             }
             eprintln!("wsp: not starting leg {name} of {task}: {why}");
             return 1;
@@ -3236,9 +3236,20 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     }
     // And a piece, the same: `running` under the store lock before the seat exists
     // (refused for a later batch, naming what is open), taken back if none comes.
+    // It claims nothing either, so the row's hub lease is taken as a leg's is
+    // (wsp-911).
     if let (Some(pc), Some(task)) = (&piece_rec, work.task.as_deref()) {
+        let was_todo = store.find_task(task).is_some_and(|t| t.status() == crate::model::Status::Todo);
         if let Err(why) = crate::piece_seat::open(store, task, pc.n) {
             eprintln!("wsp: {why}");
+            return 1;
+        }
+        if let Err(why) = crate::addon::get().before_claim(store, task) {
+            crate::piece_seat::unopen(store, task, pc.n);
+            if was_todo {
+                put_back_todo(store, task, "piece");
+            }
+            eprintln!("wsp: not starting piece {} of {task}: {why}", pc.n);
             return 1;
         }
         crate::piece_seat::record_tree(store, task, pc.n, &piece_prepared);
@@ -6436,14 +6447,16 @@ impl Fleet {
 }
 
 
-/// A row a leg's open moved from `todo` to `doing`, put back when the leg did
-/// not start after all (its hub lease was refused): `todo`, said in its log.
-fn put_back_todo(store: &Store, id: &str) {
+/// A row the open of a leg or a piece (`part`) moved from `todo` to `doing`, put
+/// back when it did not start after all (its hub lease was refused): `todo`, said
+/// in its log. Not under a sibling piece opened since, which is still running.
+fn put_back_todo(store: &Store, id: &str, part: &str) {
     store.locked(|| {
         let Some(mut t) = store.find_task(id) else { return };
-        if t.status() == crate::model::Status::Doing {
+        let sibling = crate::pieces::record(&t).pieces.iter().any(|p| p.state == crate::pieces::State::Running);
+        if t.status() == crate::model::Status::Doing && !sibling {
             t.set_status(crate::model::Status::Todo);
-            t.log("→ todo: its leg did not start, the hub lease was refused");
+            t.log(&format!("→ todo: its {part} did not start, the hub lease was refused"));
             let _ = store.save_task(&t);
         }
     });

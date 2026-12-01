@@ -1,9 +1,10 @@
-//! wsp-896: a shared row run as legs holds its hub lease while a leg runs.
+//! wsp-896, wsp-911: a shared row run as legs or as pieces holds its hub lease
+//! while a leg or a piece runs.
 //!
-//! A leg's seat claims no row, so before wsp-896 a row worked by legs held no
+//! Neither seat claims a row, so without this a row worked in parts held no
 //! hub lease: another user's spoke could take it, and `ls --json` drew it as
-//! unheld. Each leg's spawn now takes the row's lease into the spoke's book;
-//! it goes back once the last leg ends (review or a block).
+//! unheld. Each leg's or piece's spawn takes the row's lease into the spoke's
+//! book; it goes back once the row reaches review or is blocked.
 //!
 //! One real `wsp-hub` over TLS (`wsp_spoke::testhub`: `WSP_HUB_BIN` or
 //! `WSP_HUB_IMAGE`; with neither the test is skipped, as the other hub tests
@@ -90,6 +91,7 @@ esac
 
 /// The hub over TLS, its users' tokens, the shared remote.
 struct HubRig {
+    tag: &'static str,
     dir: PathBuf,
     hub: TestHub,
     tokens: BTreeMap<String, String>,
@@ -97,13 +99,14 @@ struct HubRig {
 }
 
 impl HubRig {
-    /// `None` when no hub is named: the test is skipped.
-    fn up() -> Option<HubRig> {
+    /// `None` when no hub is named: the test is skipped. `tag` keeps one case's
+    /// files and sandboxes apart from another's in the same process.
+    fn up(tag: &'static str) -> Option<HubRig> {
         let hub = TestHub::start(Setup::default().tls())?;
         let core: &[&str] = &["core"];
         let tokens = hub.seed(&["core"], &[("ed", core), ("jesper", core)]);
         // Under /tmp: a fake's socket path must fit a sockaddr.
-        let dir = PathBuf::from("/tmp").join(format!("hll-{}", std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!("hl{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let remote = dir.join("remote.git");
@@ -115,7 +118,7 @@ impl HubRig {
         git(&seed, &["add", "."]);
         git(&seed, &["commit", "-q", "-m", "trunk"]);
         git(&seed, &["push", "-q", "origin", "master"]);
-        Some(HubRig { dir, hub, tokens, remote })
+        Some(HubRig { tag, dir, hub, tokens, remote })
     }
 
     fn ca(&self) -> &Path {
@@ -217,7 +220,7 @@ impl Spoke {
         ]
         .into();
         bare(&outer, &home).arg("init").output().unwrap();
-        let name = format!("hll{}{}", &who[..1], std::process::id());
+        let name = format!("hl{}{}{}", rig.tag, &who[..1], std::process::id());
         let out = bare(&outer, &home).args(["sandbox", "--fake", "--json", "--name", &name]).env("WSP_SANDBOX_TETHER", std::process::id().to_string()).output().unwrap();
         let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("sandbox json: {e}: {}", String::from_utf8_lossy(&out.stderr)));
         let mut env: BTreeMap<String, String> = v["env"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
@@ -405,6 +408,70 @@ fn play_first_turns(manager: Arc<wsp_manager::Manager>, state: PathBuf) -> (Arc<
 
 const LEGS: &str = "wsp-896 (a shared row run as legs on Ed's spoke holds his hub lease while a leg runs)";
 
+/// Both spokes up and syncing.
+fn two_spokes(rig: &HubRig, case: &str) -> (Spoke, Spoke) {
+    let mut ed = Spoke::up(rig, "ed");
+    let mut jesper = Spoke::up(rig, "jesper");
+    ed.start_daemon();
+    jesper.start_daemon();
+    for s in [&ed, &jesper] {
+        s.wait(case, "a first sync turn", |s| s.turns() >= 1);
+    }
+    (ed, jesper)
+}
+
+/// Ed's row titled `title`, published to `shared:core` and on the hub; its id.
+fn shared_row(rig: &HubRig, ed: &Spoke, case: &str, title: &str) -> String {
+    let out = ed.ok(&["add", title, "-p", "alpha"]);
+    let private = out.split_whitespace().find(|w| w.starts_with("alpha-")).unwrap_or_else(|| panic!("{case}: add printed no id: {out}")).to_string();
+    ed.ok(&["caption", &private, title]);
+    let out = ed.ok(&["publish", &private, "--to", SHARED]);
+    let row = out
+        .lines()
+        .find_map(|l| l.split_once(" -> ").filter(|(a, _)| a.trim() == private).map(|(_, b)| b.trim().to_string()))
+        .unwrap_or_else(|| panic!("{case}: {private} not renumbered: {out}"));
+    ed.wait(case, "the row on the hub", |_| rig.row_head(&row));
+    row
+}
+
+/// While a seat of `row` runs on Ed's spoke: the hub records his lease, his
+/// `ls --json` reads it held by him and his, and Jesper's spawn is refused.
+fn held_by_ed(rig: &HubRig, ed: &Spoke, jesper: &Spoke, case: &str, row: &str, spawned: &str) {
+    assert_eq!(
+        rig.holder(row).as_deref(),
+        Some("ed"),
+        "{case}: the hub records Ed's lease on {row}\nspawn: {spawned}\nbook: {}\nhub leases: {}",
+        ed.book(),
+        rig.leases()
+    );
+    // `ls --json` writes the add-on's row facts as strings (`"mine": "true"`).
+    let shown = ed.row(row);
+    assert_eq!((shown["held_by"].as_str(), shown["mine"].as_str()), (Some("ed"), Some("true")), "{case}: Ed's ls --json reads {row} held by him: {shown}\nids: {:?}\nls: {:?}", ed.ids(), ed.run(&["ls"]));
+
+    // Jesper's spoke sees the row, and its spawn is refused.
+    jesper.wait(case, &format!("{row} on Jesper's spoke"), |s| s.ids().contains(row));
+    let (ok, said) = jesper.run(&["spawn", row, "-p", "alpha", "--agent"]);
+    assert!(!ok && said.contains("leased by ed"), "{case}: Jesper's spawn of {row} is refused naming Ed: {said}");
+    assert!(!jesper.claimed(row), "{case}: Jesper holds no claim on {row}: {}", jesper.show(row));
+    assert_eq!(rig.holder(row).as_deref(), Some("ed"), "{case}: {row} is still Ed's on the hub");
+}
+
+/// A commit of `name` in `dir`, if it is a tree.
+fn commit_in(dir: &Path, name: &str) {
+    if dir.is_dir() {
+        std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
+        git(dir, &["add", name]);
+        git(dir, &["commit", "-q", "-m", name]);
+    }
+}
+
+/// Once `row` is at review, the lease is gone from the hub and `ls --json`.
+fn given_back(rig: &HubRig, ed: &Spoke, case: &str, row: &str) {
+    ed.wait(case, &format!("{row}'s lease gone from the hub"), |_| rig.holder(row).is_none());
+    let shown = ed.row(row);
+    assert!(shown["held_by"].as_str().is_none(), "{case}: Ed's ls --json reads {row} unheld once its parts ended: {shown}");
+}
+
 /// A shared row run as legs on Ed's spoke is leased to him on the hub while
 /// its leg runs, though a leg's seat claims nothing; his `ls --json` reads it
 /// held by him and his; Jesper's spoke sees the row and is refused it, naming
@@ -412,25 +479,11 @@ const LEGS: &str = "wsp-896 (a shared row run as legs on Ed's spoke holds his hu
 /// from Ed's `ls --json`.
 #[test]
 fn a_row_run_as_legs_on_one_spoke_is_refused_to_the_other_while_a_leg_runs() {
-    let Some(rig) = HubRig::up() else { return };
-    let mut ed = Spoke::up(&rig, "ed");
-    let mut jesper = Spoke::up(&rig, "jesper");
-    ed.start_daemon();
-    jesper.start_daemon();
-    for s in [&ed, &jesper] {
-        s.wait("setup", "a first sync turn", |s| s.turns() >= 1);
-    }
+    let Some(rig) = HubRig::up("l") else { return };
+    let (ed, jesper) = two_spokes(&rig, LEGS);
 
-    // Ed's row, published to shared:core, with one leg staged on it.
-    let out = ed.ok(&["add", "Legged row", "-p", "alpha"]);
-    let private = out.split_whitespace().find(|w| w.starts_with("alpha-")).unwrap_or_else(|| panic!("{LEGS}: add printed no id: {out}")).to_string();
-    ed.ok(&["caption", &private, "Legged row"]);
-    let out = ed.ok(&["publish", &private, "--to", SHARED]);
-    let row = out
-        .lines()
-        .find_map(|l| l.split_once(" -> ").filter(|(a, _)| a.trim() == private).map(|(_, b)| b.trim().to_string()))
-        .unwrap_or_else(|| panic!("{LEGS}: {private} not renumbered: {out}"));
-    ed.wait(LEGS, "the row on the hub", |_| rig.row_head(&row));
+    // Ed's row, with one leg staged on it.
+    let row = shared_row(&rig, &ed, LEGS, "Legged row");
     let order = ed.dir.join("build.order");
     std::fs::write(&order, "Write legs.txt in the row's tree and review it.\n").unwrap();
     ed.ok(&["leg", "add", &row, "build", "--order", order.to_str().unwrap()]);
@@ -445,34 +498,46 @@ fn a_row_run_as_legs_on_one_spoke_is_refused_to_the_other_while_a_leg_runs() {
         .filter(|_| legs[0]["state"] == "running")
         .unwrap_or_else(|| panic!("{LEGS}: leg build is not running on a seat: {legs}\n{out}"))
         .to_string();
-    assert_eq!(
-        rig.holder(&row).as_deref(),
-        Some("ed"),
-        "{LEGS}: the hub records Ed's lease on {row} while its leg runs\nspawn: {out}\nbook: {}\nhub leases: {}",
-        ed.book(),
-        rig.leases()
-    );
-    // `ls --json` writes the add-on's row facts as strings (`"mine": "true"`).
-    let shown = ed.row(&row);
-    assert_eq!((shown["held_by"].as_str(), shown["mine"].as_str()), (Some("ed"), Some("true")), "{LEGS}: Ed's ls --json reads {row} held by him: {shown}\nids: {:?}\nls: {:?}", ed.ids(), ed.run(&["ls"]));
-
-    // Jesper's spoke sees the row, and its spawn is refused while the leg runs.
-    jesper.wait(LEGS, &format!("{row} on Jesper's spoke"), |s| s.ids().contains(&row));
-    let (ok, said) = jesper.run(&["spawn", &row, "-p", "alpha", "--agent"]);
-    assert!(!ok && said.contains("leased by ed"), "{LEGS}: Jesper's spawn of {row} is refused naming Ed: {said}");
-    assert!(!jesper.claimed(&row), "{LEGS}: Jesper holds no claim on {row}: {}", jesper.show(&row));
-    assert_eq!(rig.holder(&row).as_deref(), Some("ed"), "{LEGS}: {row} is still Ed's on the hub");
+    held_by_ed(&rig, &ed, &jesper, LEGS, &row, &out);
 
     // The last leg ends by review: the lease goes back to the hub.
-    let tree = ed.repo.join(".worktrees").join(&row);
-    if tree.is_dir() {
-        std::fs::write(tree.join("legs.txt"), format!("{row}\n")).unwrap();
-        git(&tree, &["add", "legs.txt"]);
-        git(&tree, &["commit", "-q", "-m", &format!("{row}: legs.txt")]);
-    }
+    commit_in(&ed.repo.join(".worktrees").join(&row), "legs.txt");
     let (ok, said) = ed.as_seat(&seat, &["review", &row, "Wrote legs.txt; nothing left."], "");
     assert!(ok, "{LEGS}: the leg's seat reviews {row}: {said}");
-    ed.wait(LEGS, &format!("{row}'s lease gone from the hub"), |_| rig.holder(&row).is_none());
-    let shown = ed.row(&row);
-    assert!(shown["held_by"].as_str().is_none(), "{LEGS}: Ed's ls --json reads {row} unheld once its last leg ended: {shown}");
+    given_back(&rig, &ed, LEGS, &row);
+}
+
+const PIECES: &str = "wsp-911 (a shared row run as pieces on Ed's spoke holds his hub lease while a piece runs)";
+
+/// The same for pieces: a piece's seat claims nothing, the row is Ed's on the
+/// hub while the piece runs and refused to Jesper, and still his after the
+/// piece is done until the row reaches review, when the lease goes back.
+#[test]
+fn a_row_run_as_pieces_on_one_spoke_is_refused_to_the_other_while_a_piece_runs() {
+    let Some(rig) = HubRig::up("p") else { return };
+    let (ed, jesper) = two_spokes(&rig, PIECES);
+
+    let row = shared_row(&rig, &ed, PIECES, "Pieced row");
+    let overview = ed.dir.join("part.overview");
+    std::fs::write(&overview, "Write pieces.txt in the row's tree.\n").unwrap();
+    ed.ok(&["piece", "add", &row, "part", "--batch", "1", "--overview", overview.to_str().unwrap(), "--done-when", "pieces.txt is committed"]);
+    assert_eq!(rig.holder(&row), None, "{PIECES}: nobody holds {row} before its piece starts");
+
+    let out = ed.ok(&["spawn", &row, "-p", "alpha", "--agent", "--piece", "1"]);
+    assert!(!ed.claimed(&row), "{PIECES}: a piece's seat claims no row: {}", ed.show(&row));
+    let pieces: Value = serde_json::from_str(&ed.ok(&["show", &row, "--json"])).unwrap_or_else(|e| panic!("{PIECES}: show --json: {e}: {out}"));
+    let seat = pieces["pieces"][0]["seat"]
+        .as_str()
+        .filter(|_| pieces["pieces"][0]["state"] == "running")
+        .unwrap_or_else(|| panic!("{PIECES}: piece 1 is not running on a seat: {pieces}\n{out}"))
+        .to_string();
+    held_by_ed(&rig, &ed, &jesper, PIECES, &row, &out);
+
+    // The piece ends; the run closes the batch and reviews the row, which is
+    // what gives the lease back.
+    commit_in(&ed.repo.join(".worktrees").join(&row), "pieces.txt");
+    let (ok, said) = ed.as_seat(&seat, &["review", &row, "Wrote pieces.txt; nothing left."], "");
+    assert!(ok, "{PIECES}: the piece's seat ends it: {said}");
+    ed.wait(PIECES, &format!("{row} at review"), |s| s.row(&row)["status"] == "review");
+    given_back(&rig, &ed, PIECES, &row);
 }
