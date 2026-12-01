@@ -718,11 +718,35 @@ pub fn covers_list(store: &Store, scope: &str, list: &str) -> bool {
 }
 
 /// Whether a governor of `scope` answers for row `t`: the primary, the
-/// governor of the row's project, or one that answers for the list it is on.
+/// governor of the row's project, or one that answers for a list it is on.
+///
+/// Membership is read from the lists' groups whatever their status, not from
+/// the running ones alone: a list's governor gives rework legs to its members
+/// while a barrier holds the list (`wsp-1128`'s verdict), and a held, parked or
+/// draft list has no place in [`crate::worklist::Running`]. A list scope
+/// answers for the members of that list; a project scope for the members of a
+/// list homed on it that has not ended. A verifier is read as its parent, and
+/// a barrier row as the list it is named after.
 pub fn covers_row(store: &Store, scope: &str, t: &Task) -> bool {
-    crate::governors::is_primary(scope)
-        || t.project.as_deref() == Some(scope)
-        || crate::cycle::list_of(store, t).is_some_and(|w| covers_list(store, scope, &w.id))
+    if crate::governors::is_primary(scope) || t.project.as_deref() == Some(scope) {
+        return true;
+    }
+    if crate::cycle::list_of(store, t).is_some_and(|w| covers_list(store, scope, &w.id)) {
+        return true;
+    }
+    let id = match t.tags.iter().any(|g| g == crate::cycle::VERIFY_TAG) {
+        true => t.parent.clone().unwrap_or_default(),
+        false => t.id.clone(),
+    };
+    let member = |w: &Worklist| w.groups().iter().any(|g| g.members.iter().any(|m| *m == id));
+    if let Some(w) = store.worklist(scope) {
+        return member(&w);
+    }
+    store
+        .worklists()
+        .into_iter()
+        .filter(|w| !matches!(w.status(), crate::model::WorklistStatus::Done))
+        .any(|w| member(&w) && covers_list(store, scope, &w.id))
 }
 
 #[cfg(test)]

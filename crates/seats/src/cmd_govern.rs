@@ -2896,4 +2896,31 @@ mod from_handover {
         assert_eq!(despawn("cpd-961", "m-1"), Ok(()), "the seat of a row on its own list");
         assert_eq!(despawn("cpd-962", "m-2"), Err(2), "not the seat of another list's row");
     }
+
+    /// A barrier `hold` sets the list `held`, and a held list has no place
+    /// among the running ones. Its governor still gives its members rework
+    /// legs (the verdict on `wsp-1128` at 494f7d2e: `covers_row` read only
+    /// the running lists and refused it "cpd-958 governs run, and m-1 is not
+    /// on it"), and still none to another list's rows.
+    #[test]
+    fn a_governor_gives_legs_to_its_own_held_lists_members_and_not_to_another_lists() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (env, store) = scratch("held");
+        list(&store, "run", "m-0", &["m-1", "m-3"]);
+        list(&store, "other", "o-0", &["m-2", "o-3"]);
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Held);
+        store.save_worklist(&w).unwrap();
+        crate::cmd_govern::take(&store, "run", "cpd-958", "cpd-958").unwrap();
+        assert_eq!(crate::room::governs_by_name(&store, "cpd-958").as_deref(), Some("run"));
+
+        let order = env.home().join("order.md");
+        std::fs::write(&order, "Rework it.").unwrap();
+        let order = order.to_string_lossy().to_string();
+        let add = |row: &str| crate::legs::run(&store, &parse(&["leg", "add", row, "rework", "--order", &order]), Some("cpd-958"));
+        assert_eq!(add("m-1"), 0, "a rework leg on its own held list's member");
+        assert_eq!(crate::legs::legs(&store.find_task("m-1").unwrap()).len(), 1);
+        assert_eq!(add("m-2"), 1, "no leg on another list's row");
+        assert!(crate::legs::legs(&store.find_task("m-2").unwrap()).is_empty(), "nothing was written");
+    }
 }
