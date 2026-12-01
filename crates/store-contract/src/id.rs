@@ -273,7 +273,9 @@ pub enum Principal {
     /// wsp itself, as one instance (`wsp:<instance>`): the tick, a sweep, a barrier.
     Wsp(String),
     /// A person's agent (`agent:ed`): a seat that speaks for its person
-    /// (docs/personal-agents.md). Not an entity of its own; which seat speaks
-    /// as it is the server's to bind (wsp-874).
+    /// (docs/personal-agents.md, d8). Not an entity of its own. The person's
+    /// own wsp records which of its seats is the agent, and only a send from
+    /// that seat asks to speak as it (wsp-874); the hub stamps `agent:<user>`
+    /// only on `<user>`'s own login (wsp-984).
     Agent(UserName),
 }

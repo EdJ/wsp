@@ -139,8 +139,9 @@ the table in "Phase 1 on the hub" (wsp-984, d8), and an end's record follows wha
 invented: the agent is one more principal, and a message is an `Ask`.
 
 - **`Principal::Agent(UserName)`**: a person's agent, `{"agent": "ed"}` in serde's form, `agent:ed` in the API's text
-  form. Not an entity: a seat speaks as it, bound by the server (wsp-874). `UserName` is the hub's user name (wsp-560's
-  `EngineerName` became it when that row was re-scoped).
+  form. Not an entity: the person's own wsp records which of its seats is the agent and only that seat asks to speak
+  as it (wsp-874), and the hub stamps `agent:<user>` only on that user's own login (wsp-984, d8). `UserName` is the
+  hub's user name (wsp-560's `EngineerName` became it when that row was re-scoped).
 - **`AskKind::Tell`**: an ask that wants no answer. `Ask.to` names the agent; `from` is the principal `apply` was called
   with, never an argument.
 - **The legs on `Ask`**: `deliver: Deliver` (`when_active`, the default; `urgent`; `agent_only`; `{"by": <At>}`), `leg:
