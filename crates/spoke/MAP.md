@@ -18,7 +18,8 @@ through the engine's installed `cycle::seats()`). Neither `wsp-engine` nor `wsp-
 - `hub_journal`, `hub_cache` — what the spoke keeps of the hub between runs (the offline journal and side chains; the
   cache and the merge after a stale)
 - `hub_ids`, `hub_members` — a shared row's id from the hub (or a provisional one), and the user's workspaces as the
-  hub last said, so a filing into one the user is not a member of is refused when it is filed
+  hub last said, so a filing into one the user is not a member of is refused when it is filed, and whether the hub
+  holds the user an active admin (wsp-1097), for the knowledge owner rule
 - `hub_lists` — a shared list whose slug another list here holds (another workspace's, or a private one), kept
   under a local name of its own and renamed to its hub id at the sync's edge
 - `hub_holders` — who holds each shared row's lease (user, machine, expiry), as the stream's lease events last said

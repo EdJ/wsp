@@ -4,7 +4,7 @@
 //! a repeat writes none.
 
 use serde_json::json;
-use wsp_machines::knowledge::{Knowledge, NOT_INSTANCE, NOT_OWNER};
+use wsp_machines::knowledge::{Admins, Knowledge, NOT_INSTANCE, NOT_OWNER};
 use wsp_store_contract::*;
 
 fn person(n: &str) -> Principal {
@@ -149,6 +149,28 @@ fn no_principal_but_a_person_owns_a_scope() {
         for scope in [private(), acme(), KnowledgeScope::Org] {
             assert_eq!(refused(&hub(), set(scope.clone(), "/r"), by.clone()), illegal(&scope, NOT_OWNER, "knowledge.repo.set"), "{by:?}");
         }
+    }
+}
+
+/// wsp-1097: admins kept outside the store (a spoke's members.json, as the
+/// hub last said) own the org's and a group's scope where the store holds no
+/// user; anyone they do not name is still refused, and a person's agent is
+/// no person.
+#[test]
+fn a_kept_admin_owns_shared_scopes_where_the_store_holds_no_user() {
+    let kept: Admins = [UserName("ed".into())].into();
+    let empty = State::default();
+    for scope in [KnowledgeScope::Org, acme()] {
+        assert!(Knowledge::owner_with(&empty, &kept, &scope, &person("ed")), "{scope}");
+        let drafts = Knowledge.kept(&empty, &kept, &set(scope.clone(), "/srv/k"), &person("ed")).unwrap();
+        assert_eq!(drafts.len(), 1, "{scope}: {drafts:?}");
+        assert_eq!(
+            Knowledge.kept(&empty, &kept, &set(scope.clone(), "/srv/k"), &person("bo")),
+            Err(illegal(&scope, NOT_OWNER, "knowledge.repo.set")),
+            "{scope}"
+        );
+        assert!(!Knowledge::owner_with(&empty, &kept, &scope, &Principal::Agent(UserName("ed".into()))), "{scope}");
+        assert!(!Knowledge::owner(&empty, &scope, &person("ed")), "{scope}: none kept, none in the store");
     }
 }
 

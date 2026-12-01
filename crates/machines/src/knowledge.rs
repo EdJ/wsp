@@ -24,6 +24,14 @@
 //! A person's agent (`agent:<p>`), a seat, a manager, an executor and the
 //! instance own no scope.
 //!
+//! **Admins kept outside the store** (wsp-1097). A spoke's store folds no
+//! `hub.user.add` (the mirror refuses it), so its [`State::users`] is empty
+//! and nobody there is an admin by it. The hub stays the authority: the spoke
+//! keeps what the hub last said of its user, admin or not, in
+//! `members.json`, and hands the admins it names to [`Knowledge::kept`]
+//! (the server's composed domain carries them). A person is an active hub
+//! admin when either the store's users or those kept say so.
+//!
 //! **The refusals.** The contract has no `not_owner` or `not_instance` code,
 //! and a new one is a contract change of its own (R5), so each is
 //! [`Refusal::Illegal`] on the scope's repo with the name as its state, as
@@ -40,6 +48,7 @@
 //! was for every other event.
 
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::result::Result;
 use wsp_store_contract::*;
 
@@ -55,6 +64,10 @@ pub const NOT_INSTANCE: &str = "not_instance";
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Knowledge;
 
+/// Active hub admins as someone outside the store keeps them (wsp-1097: a
+/// spoke's `members.json`, as the hub last said), read beside [`State::users`].
+pub type Admins = BTreeSet<UserName>;
+
 impl Knowledge {
     /// Whether `cmd` is one of this machine's: `knowledge.repo.set` and `knowledge.moved`.
     pub fn owns(cmd: &Command) -> bool {
@@ -63,14 +76,25 @@ impl Knowledge {
 
     /// Whether `by` owns `scope` in `state`: may set its repo.
     pub fn owner(state: &State, scope: &KnowledgeScope, by: &Principal) -> bool {
+        Knowledge::owner_with(state, &Admins::new(), scope, by)
+    }
+
+    /// [`Knowledge::owner`], with `kept` admins read beside the store's users.
+    pub fn owner_with(state: &State, kept: &Admins, scope: &KnowledgeScope, by: &Principal) -> bool {
         let Principal::Person(p) = by else { return false };
         match scope {
             KnowledgeScope::Workspace(WorkspaceId::Private) => true,
-            KnowledgeScope::Workspace(WorkspaceId::Shared(_)) | KnowledgeScope::Org => state
-                .users
-                .get(&UserName(p.clone()))
-                .is_some_and(|u| u.admin && active(u)),
+            KnowledgeScope::Workspace(WorkspaceId::Shared(_)) | KnowledgeScope::Org => {
+                let me = UserName(p.clone());
+                kept.contains(&me) || state.users.get(&me).is_some_and(|u| u.admin && active(u))
+            }
         }
+    }
+
+    /// [`Domain::decide`], with `kept` admins read beside the store's users
+    /// ([`Knowledge::owner_with`]).
+    pub fn kept(&self, state: &State, kept: &Admins, cmd: &Command, by: &Principal) -> Result<Vec<Draft>, Refusal> {
+        decide(state, kept, cmd, by)
     }
 }
 
@@ -101,49 +125,53 @@ fn blank(what: &str, verb: &str) -> Refusal {
     Refusal::Invalid { reason: format!("{verb} names no {what}") }
 }
 
+fn decide(state: &State, kept: &Admins, cmd: &Command, by: &Principal) -> Result<Vec<Draft>, Refusal> {
+    match cmd {
+        Command::KnowledgeRepoSet { scope, root } => {
+            const VERB: &str = "knowledge.repo.set";
+            if !Knowledge::owner_with(state, kept, scope, by) {
+                return Err(illegal(scope, NOT_OWNER, VERB));
+            }
+            if root.trim().is_empty() {
+                return Err(blank("root", VERB));
+            }
+            if state.knowledge.get(scope).is_some_and(|r| r.root == *root) {
+                return Ok(vec![]);
+            }
+            let repo = KnowledgeRepo { scope: scope.clone(), root: root.clone(), head: None };
+            Ok(vec![Draft {
+                kind: EventKind::KnowledgeRepoSet,
+                subject: subject(scope),
+                workspace: workspace(scope),
+                payload: serde_json::to_value(&repo).unwrap_or_default(),
+            }])
+        }
+        Command::KnowledgeMoved { scope, head } => {
+            const VERB: &str = "knowledge.moved";
+            if !matches!(by, Principal::Wsp(_)) {
+                return Err(illegal(scope, NOT_INSTANCE, VERB));
+            }
+            if head.trim().is_empty() {
+                return Err(blank("head", VERB));
+            }
+            let repo = state.knowledge.get(scope).ok_or_else(|| Refusal::NotFound { subject: subject(scope) })?;
+            if repo.head.as_deref() == Some(head.as_str()) {
+                return Ok(vec![]);
+            }
+            Ok(vec![Draft {
+                kind: EventKind::KnowledgeMoved,
+                subject: subject(scope),
+                workspace: workspace(scope),
+                payload: json!({ "head": head }),
+            }])
+        }
+        _ => Err(Refusal::Invalid { reason: "the knowledge machine decides knowledge.repo.set and knowledge.moved alone".into() }),
+    }
+}
+
 impl Domain for Knowledge {
     fn decide(&self, state: &State, cmd: &Command, by: &Principal) -> Result<Vec<Draft>, Refusal> {
-        match cmd {
-            Command::KnowledgeRepoSet { scope, root } => {
-                const VERB: &str = "knowledge.repo.set";
-                if !Knowledge::owner(state, scope, by) {
-                    return Err(illegal(scope, NOT_OWNER, VERB));
-                }
-                if root.trim().is_empty() {
-                    return Err(blank("root", VERB));
-                }
-                if state.knowledge.get(scope).is_some_and(|r| r.root == *root) {
-                    return Ok(vec![]);
-                }
-                let repo = KnowledgeRepo { scope: scope.clone(), root: root.clone(), head: None };
-                Ok(vec![Draft {
-                    kind: EventKind::KnowledgeRepoSet,
-                    subject: subject(scope),
-                    workspace: workspace(scope),
-                    payload: serde_json::to_value(&repo).unwrap_or_default(),
-                }])
-            }
-            Command::KnowledgeMoved { scope, head } => {
-                const VERB: &str = "knowledge.moved";
-                if !matches!(by, Principal::Wsp(_)) {
-                    return Err(illegal(scope, NOT_INSTANCE, VERB));
-                }
-                if head.trim().is_empty() {
-                    return Err(blank("head", VERB));
-                }
-                let repo = state.knowledge.get(scope).ok_or_else(|| Refusal::NotFound { subject: subject(scope) })?;
-                if repo.head.as_deref() == Some(head.as_str()) {
-                    return Ok(vec![]);
-                }
-                Ok(vec![Draft {
-                    kind: EventKind::KnowledgeMoved,
-                    subject: subject(scope),
-                    workspace: workspace(scope),
-                    payload: json!({ "head": head }),
-                }])
-            }
-            _ => Err(Refusal::Invalid { reason: "the knowledge machine decides knowledge.repo.set and knowledge.moved alone".into() }),
-        }
+        decide(state, &Admins::new(), cmd, by)
     }
 
     fn evolve(&self, mut state: State, event: &Event) -> State {

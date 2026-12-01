@@ -34,7 +34,9 @@ rows and lists come with steps 3 and 4. wsp-server composes `Orders` with its `M
   `illegal { knowledge_repo, "not_owner" }` (`NOT_OWNER`); `knowledge.moved` from `wsp:<instance>` alone, else
   `illegal { knowledge_repo, "not_instance" }` (`NOT_INSTANCE`), and `not_found` with no repo; blank root or head
   `invalid`; the same root or head again an empty decision. `evolve` folds both into `State::knowledge`; a new
-  root clears the head. `Knowledge::owns` and `Knowledge::owner` for a server's routing and reads
+  root clears the head. `Knowledge::owns` and `Knowledge::owner` for a server's routing and reads;
+  `Knowledge::owner_with` and `Knowledge::kept` read `Admins` kept outside the store (wsp-1097: a spoke's
+  members.json `admin`, as the hub last said) beside `State::users`
 - `tests/knowledge_guards.rs` — one case per row of that table: each legal command's one event and its fold, each
   refusal exact and drafting nothing, each repeat drafting nothing
 - `src/orders.rs` — `Orders`, 3.1's machine: `Orders::owns(&Command)` (the seven `order.*` verbs, so a server
