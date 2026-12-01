@@ -2442,7 +2442,9 @@ fn run_again_as(dir: &Path, step: &Step, as_run: &Step, log: &Path, reuse: Optio
 // that names one pulls the row into the running group
 // ([`crate::cycle::pull_trunk_red`]). Decision d1, 2026-11-23. A declaration
 // counts only for a test the same step fails at the trunk's tip too ([`at_trunk`],
-// wsp-1001): a note alone is never believed.
+// wsp-1001): a note alone is never believed. A red whose row is `inbox`,
+// `parked` or `blocked` is not held over (wsp-1000): no run starts that row, so
+// the hold would have no end.
 
 /// What opens the log line a row declares its trunk red with.
 pub const TRUNK_RED: &str = "trunk red:";
@@ -2471,13 +2473,16 @@ fn declared_reds(t: &Task) -> Vec<String> {
 }
 
 /// The trunk reds `own`'s check may hold over: those declared by another row of
-/// its project that has not landed. Never one `own` declares itself.
+/// its project that is `todo`, `doing` or `review` and has not landed. Never one
+/// `own` declares itself.
 pub fn known_reds(store: &Store, own: &Task) -> Vec<TrunkRed> {
     let mine = declared_reds(own);
     store
         .tasks_shared()
         .iter()
-        .filter(|t| t.id != own.id && t.project == own.project && t.status() != Status::Done)
+        .filter(|t| t.id != own.id && t.project == own.project)
+        // A run starts `todo` and `doing`, and `review` is on its way to land.
+        .filter(|t| matches!(t.status(), Status::Todo | Status::Doing | Status::Review))
         .filter(|t| crate::repair::landed_since_sent_back(t).is_none())
         .flat_map(|t| declared_reds(t).into_iter().map(|name| TrunkRed { row: t.id.clone(), name }))
         .filter(|r| !mine.contains(&r.name))
@@ -5636,6 +5641,21 @@ mod tests {
         red.set_status(Status::Done);
         store.save_task(&red).unwrap();
         assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[("again", "true")])), 1);
+    }
+
+    /// wsp-1000: no run starts an `inbox`, `parked` or `blocked` row, so its
+    /// red is not held over and the row is not pulled in.
+    #[test]
+    fn a_trunk_red_whose_row_no_run_starts_is_not_held_over() {
+        for status in [Status::Inbox, Status::Parked, Status::Blocked] {
+            let (_env, store) = trunk_red_world(&format!("trunk-unstarted-{}", status.as_str()), TP1_RED);
+            let mut red = store.find_task("pj-002").unwrap();
+            red.set_status(status);
+            store.save_task(&red).unwrap();
+            assert_eq!(check(&store, &Args::synth("check", &["pj-001"], &[])), 1, "{}", status.as_str());
+            assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Doing, "sent back");
+            assert_eq!(store.worklist("run").unwrap().groups()[0].members, ["pj-001"], "nothing pulled in");
+        }
     }
 
     /// wsp-1001: the trunk's tip is asked once. A confirmed red is recorded

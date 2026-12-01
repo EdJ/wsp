@@ -106,7 +106,9 @@ does not name, is not held over and pulls no row in; the check says so and fails
 cannot be asked (no trunk branch, a run that hung or named no test) confirms nothing, and the
 check fails saying why. The review rule steps in a seat run nothing on the trunk: they read only
 what is recorded, and a red on a declared red with nothing recorded is said and passed on to the
-verifier's check. While that row is open and not landed:
+verifier's check. A red whose row is `inbox`, `parked` or `blocked` is not held over and pulls
+nothing in (wsp-1000): no run starts that row, so the check fails on it as on any other test. While
+that row is `todo`, `doing` or `review` and not landed:
 
 - the first check in its project that names a confirmed red pulls the row into the current group of the
   running list that holds the checked row. The barrier waits on it, and it starts beside the
