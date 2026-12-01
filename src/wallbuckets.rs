@@ -235,11 +235,20 @@ pub(crate) struct GroupWall {
     /// Parked seconds by what parked the list (who, when, why): the whole list
     /// stood still, so nobody's working, waiting or barrier run is in them.
     pub parked: BTreeMap<String, i64>,
+    /// Of `waiting`, the seconds a person's hold of the list covered, by the
+    /// hold's words (`wsp-925`): named as the hold, whatever the members were
+    /// waiting on under it, so the wall can be read without it.
+    pub held: BTreeMap<String, i64>,
 }
 
 impl GroupWall {
     pub(crate) fn seconds(&self, bucket: &str) -> i64 {
         self.by.get(bucket).copied().unwrap_or(0)
+    }
+
+    /// The seconds a person's hold of the list covered (`wsp-925`).
+    pub(crate) fn held_seconds(&self) -> i64 {
+        self.held.values().sum()
     }
 }
 
@@ -299,14 +308,19 @@ pub(crate) fn group_wall(members: &[MemberIn], open: Option<i64>, pass: Option<i
 /// members or the barrier were doing or owed there (the barrier's wait is not
 /// its run, `compounding-464`).
 pub(crate) fn group_wall_parked(members: &[MemberIn], open: Option<i64>, pass: Option<i64>, parks: &[(i64, i64, String)]) -> Option<GroupWall> {
-    group_wall_for(members, open, pass, parks, false)
+    group_wall_for(members, open, pass, parks, &[], false)
 }
 
 /// [`group_wall_parked`] for a group that is `manual` or not: a manual group's
 /// stretch from the previous pass to its first start is a person's wait for a
 /// hand to start it, `waiting` and named, not `between_groups` (where the run
 /// itself is the one starting the next group).
-pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Option<i64>, parks: &[(i64, i64, String)], manual: bool) -> Option<GroupWall> {
+///
+/// `holds` are the stretches a person held the list, `(start, end, words)`: a
+/// waiting second inside one is waiting on the hold, booked under its words in
+/// `waits` and in `held`, whatever a member or the pass was waiting on under it
+/// (`wsp-925`). A member working there is still working.
+pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Option<i64>, parks: &[(i64, i64, String)], holds: &[(i64, i64, String)], manual: bool) -> Option<GroupWall> {
     let started: Vec<(&MemberIn, i64, i64)> = members
         .iter()
         .filter_map(|m| {
@@ -328,6 +342,18 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
     let close = pass.unwrap_or_else(|| shared.iter().map(|s| s.end).max().unwrap_or(last_member)).max(barrier_from);
     let mut g = GroupWall { open, close, ..Default::default() };
     let add = |g: &mut GroupWall, k: &'static str, secs: i64| *g.by.entry(k).or_insert(0) += secs;
+    let held_at = |t: i64| holds.iter().find(|(x, y, _)| t >= *x && t < *y).map(|(_, _, w)| w.clone());
+    // A wait the hold covers is the hold's: named for it, and counted in `held`.
+    let wait = |g: &mut GroupWall, row: &str, cause: String, a: i64, b: i64| {
+        *g.by.entry("waiting").or_insert(0) += b - a;
+        match held_at(a) {
+            Some(w) => {
+                *g.held.entry(w.clone()).or_insert(0) += b - a;
+                *g.waits.entry((String::new(), w)).or_insert(0) += b - a;
+            }
+            None => *g.waits.entry((row.to_string(), cause)).or_insert(0) += b - a,
+        }
+    };
 
     // A park before the group's first start is the list's, not a pass waiting
     // for a start.
@@ -358,7 +384,7 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
     for s in &shared {
         cuts.extend([s.start, s.end]);
     }
-    for (a, b, _) in parks {
+    for (a, b, _) in parks.iter().chain(holds) {
         cuts.extend([*a, *b]);
     }
     for (m, ..) in &started {
@@ -386,8 +412,7 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
             // nobody is running the barrier, the group is waiting for its pass
             // (a manual group's is given by a person), so it is not the
             // barrier's run (`wsp-568` booked it there).
-            add(&mut g, "waiting", b - a);
-            *g.waits.entry((String::new(), pass_wait.into())).or_insert(0) += b - a;
+            wait(&mut g, "", pass_wait.into(), a, b);
             continue;
         }
         if within(&barrier, a) {
@@ -395,8 +420,13 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
             let held = shared.iter().filter(at).find_map(|s| if let Class::BarrierWait(c) = &s.class { Some(c.clone()) } else { None });
             let running = shared.iter().filter(at).any(|s| matches!(s.class, Class::Barrier | Class::Check));
             if let (Some(cause), false) = (held, running) {
-                // Held by a named wait: nobody is running the barrier.
+                // Held by a named wait: nobody is running the barrier. One the
+                // list's hold covers keeps the barrier's own words (`wsp-090`)
+                // and is in `held`.
                 add(&mut g, "waiting", b - a);
+                if let Some(w) = held_at(a).filter(|_| cause.contains(crate::timeline::HELD_FOR_STEP)) {
+                    *g.held.entry(w).or_insert(0) += b - a;
+                }
                 *g.waits.entry((String::new(), cause)).or_insert(0) += b - a;
             } else if shared.iter().filter(at).any(|s| s.class == Class::Check) {
                 add(&mut g, "check_seat", b - a);
@@ -430,13 +460,11 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
                 g.legs += b - a;
             }
         } else if let Some((_, row, cause)) = waiting {
-            add(&mut g, "waiting", b - a);
-            *g.waits.entry((row.to_string(), cause)).or_insert(0) += b - a;
+            wait(&mut g, row, cause, a, b);
         } else if not_started {
             add(&mut g, "serialised", b - a);
         } else {
-            add(&mut g, "waiting", b - a);
-            *g.waits.entry((String::new(), "every member done, the barrier not yet started".into())).or_insert(0) += b - a;
+            wait(&mut g, "", "every member done, the barrier not yet started".into(), a, b);
         }
     }
     Some(g)
@@ -573,11 +601,11 @@ mod tests {
             barrier(&mut ms, (600, 700), (700, 720));
             ms
         };
-        let g = group_wall_for(&mk(), Some(400), Some(720), &[], true).unwrap();
+        let g = group_wall_for(&mk(), Some(400), Some(720), &[], &[], true).unwrap();
         assert_eq!(g.seconds("between_groups"), 0);
         assert_eq!(g.waits.get(&(String::new(), START_WAIT_MANUAL.to_string())), Some(&100));
         assert_eq!(g.by.values().sum::<i64>(), 320, "the window still tiles");
-        let run = group_wall_for(&mk(), Some(400), Some(720), &[], false).unwrap();
+        let run = group_wall_for(&mk(), Some(400), Some(720), &[], &[], false).unwrap();
         assert_eq!(run.seconds("between_groups"), 100, "a run-started group's stretch is unchanged");
     }
 

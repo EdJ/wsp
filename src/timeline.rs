@@ -447,6 +447,51 @@ fn row_parked_spans(i: &Inputs) -> Vec<(i64, i64)> {
     out
 }
 
+/// What a stretch a hold of the list covers is booked under: the hold, since
+/// when, and the reason it was given (`wsp-902`, `wsp-925`).
+pub(crate) fn hold_words(start: i64, said: &str) -> String {
+    let said = if said.trim().is_empty() { "no reason given".to_string() } else { cut_at_word(said, 300) };
+    format!("{LIST_HELD} — since {}: {said}", clock(start))
+}
+
+/// A member's wait `from..to`, labelled `label`, cut where a hold of the list
+/// begins or ends: a piece a hold covers is the hold (`wsp-925`: mp-coord's
+/// 3298m held by a person booked as nothing the logs name), and every other
+/// piece is named by [`wait_name`] for itself.
+fn member_wait(i: &Inputs, label: &str, from: i64, to: i64, who: &str) -> Vec<Phase> {
+    let mut cuts = vec![from, to];
+    cuts.extend(i.holds.iter().flat_map(|h| [h.0, h.1]).filter(|t| *t > from && *t < to));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<Phase> = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let phase = match i.holds.iter().find(|h| h.0 <= a && a < h.1) {
+            Some((s, _, said)) => Phase::gap(format!("{label}: list held from {}", clock(a)), a, b, hold_words(*s, said)),
+            None => Phase::gap(label.to_string(), a, b, wait_name(i, a, b, who)),
+        };
+        match out.last_mut().filter(|p| p.waiting_for == phase.waiting_for && p.label == phase.label) {
+            Some(p) => p.end = b,
+            None => out.push(phase),
+        }
+    }
+    out
+}
+
+/// The holds of the list after a leg's last attempt ended at `end` with no
+/// start and no review after it (`wsp-925`): the row waits on, and the stretch
+/// a hold covers is the hold; the rest is open, and not booked here.
+fn held_after_reset(i: &Inputs, name: &str, end: i64) -> Vec<Phase> {
+    i.holds
+        .iter()
+        .filter(|h| h.1 > end)
+        .map(|(s, e, said)| {
+            let a = (*s).max(end);
+            Phase::gap(format!("leg {name}: list held from {}", clock(a)), a, *e, hold_words(*s, said))
+        })
+        .collect()
+}
+
 /// The stretch `from..to` between two attempts at leg `name`, cut where what
 /// held it changes: the list held, the list parked, the row parked, and else
 /// `why`, what ended the attempt before it.
@@ -461,8 +506,7 @@ fn between_leg_attempts(i: &Inputs, name: &str, from: i64, to: i64, why: &str) -
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let (what, cause) = if let Some((s, _, said)) = i.holds.iter().find(|h| h.0 <= a && a < h.1) {
-            let said = if said.is_empty() { "no reason given".to_string() } else { cut_at_word(said, 300) };
-            ("list held", format!("{LIST_HELD} — since {}: {said}", clock(*s)))
+            ("list held", hold_words(*s, said))
         } else if let Some(p) = i.parks.iter().find(|p| p.start <= a && a < p.end) {
             ("list parked", format!("{PARKED_LIST} — {}", p.words()))
         } else if let Some((s, _)) = parked.iter().find(|p| p.0 <= a && a < p.1) {
@@ -513,8 +557,11 @@ fn ended_attempt(i: &Inputs, name: &str, s: i64, next: Option<i64>, nth: String)
     if end > s {
         out.push(Phase::work(format!("leg {name} ({nth})"), s, end));
     }
-    if let Some(n) = next.filter(|n| *n > end) {
-        out.extend(between_leg_attempts(i, name, end, n, &why));
+    match next {
+        Some(n) if n > end => out.extend(between_leg_attempts(i, name, end, n, &why)),
+        Some(_) => {}
+        None if mark.is_some() => out.extend(held_after_reset(i, name, end)),
+        None => {}
     }
     let stop = next.map_or(end, |n| n.max(end));
     (out, stop)
@@ -941,10 +988,10 @@ fn verifier_phases(i: &Inputs, r: i64, verdict: Option<i64>, out: &mut Vec<Phase
         Some((c, event)) => {
             out.push(Phase::work(format!("the row's own check (wsp check, run by review){}", check_start_note(event)), r, c));
             if s > c {
-                out.push(Phase::gap("row's check ended → verifier spawn requested", c, s, wait_name(i, c, s, id)));
+                out.extend(member_wait(i, "row's check ended → verifier spawn requested", c, s, id));
             }
         }
-        None => out.push(Phase::gap("review typed → verifier spawn requested", r, s, wait_name(i, r, s, id))),
+        None => out.extend(member_wait(i, "review typed → verifier spawn requested", r, s, id)),
     }
     // The seat's own first line, when its transcript was read; wsp's line
     // is the fallback, and says it lags. Neither is looked for past the
@@ -1081,14 +1128,14 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             let mut from = ready;
             for (r, c, event) in own_checks(i, &reviews, ready, to) {
                 if r > from {
-                    out.push(Phase::gap(format!("gap before leg {}", leg.name), from, r, wait_name(i, from, r, id)));
+                    out.extend(member_wait(i, &format!("gap before leg {}", leg.name), from, r, id));
                 }
                 out.push(Phase::work(format!("the row's own check (wsp check, run by review — sent the row back){}", check_start_note(event)), r, c));
                 from = c;
             }
             if to > from {
                 let label = if from > ready { format!("row's check ended → leg {} started", leg.name) } else { format!("gap before leg {}", leg.name) };
-                out.push(Phase::gap(label, from, to, wait_name(i, from, to, id)));
+                out.extend(member_wait(i, &label, from, to, id));
             }
         }
         // Every start before the last is an attempt that ran to its own end;
@@ -3270,8 +3317,48 @@ mod tests {
         let mut open = i;
         open.events.retain(|(_, k, _)| k != "leg-done");
         open.cycle.retain(|(t, _)| *t < at("07:45:15"));
-        let last = build(&open).into_iter().filter(|p| !p.gap && p.label.starts_with("leg ")).map(|p| p.end).max();
+        let ph = build(&open);
+        let last = ph.iter().filter(|p| !p.gap && p.label.starts_with("leg ")).map(|p| p.end).max();
         assert_eq!(last, Some(at("00:48:56")));
+        // The hold after it is still named, with no start after it (`wsp-925`).
+        let held: Vec<(i64, i64)> = ph.iter().filter(|p| p.waiting_for.as_deref().is_some_and(|w| w.starts_with(LIST_HELD) && w.contains("/tmp inodes"))).map(|p| (p.start, p.end)).collect();
+        assert_eq!(held, [(at("02:15:11"), at("05:39:03"))], "{ph:#?}");
+    }
+
+    /// mp-coord's group 18 (`wsp-925`): a person held the list from
+    /// 2026-11-25T10:07:53Z to 2026-11-27T17:05:55Z inside a member's wait, and
+    /// effort.json booked it as nothing the logs name. A wait a hold covers is
+    /// the hold, the rest of it keeps its own name, and the list's wall can be
+    /// read without it.
+    #[test]
+    fn a_hold_inside_a_members_wait_is_the_hold_and_the_wall_can_take_it_out() {
+        let at = |s: &str| util::epoch_of(s);
+        let (go, held, freed, start) = (at("2026-11-25T08:00:00Z"), at("2026-11-25T10:07:53Z"), at("2026-11-27T17:05:55Z"), at("2026-11-27T18:00:00Z"));
+        let id = "wsp-587".to_string();
+        let i = Inputs {
+            id: id.clone(),
+            events: vec![(go, "leg-added".into(), json!({"id": id, "leg": "two-machines"}))],
+            cycle: vec![(start, format!("mp-coord group 18: starting leg two-machines of {id}"))],
+            legs: vec![LegIn { name: "two-machines".into(), ..Default::default() }],
+            window: Some(go),
+            holds: vec![(held, freed, "the runbook needs a person on both machines".into())],
+            ..Default::default()
+        };
+        let ph = build(&i);
+        let gaps: Vec<(i64, i64, &str)> = ph.iter().filter(|p| p.gap && p.end <= start && p.start >= go).map(|p| (p.start, p.end, p.waiting_for.as_deref().unwrap())).collect();
+        assert_eq!(gaps.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(), [(go, held), (held, freed), (freed, start)], "{ph:#?}");
+        assert!(gaps[1].2.starts_with(LIST_HELD) && gaps[1].2.contains("since 10:07:53") && gaps[1].2.contains("both machines"), "{gaps:?}");
+        assert!(gaps[0].2.starts_with("nothing the logs name") && gaps[2].2.starts_with("nothing the logs name"), "the rest keeps its own name: {gaps:?}");
+
+        // In the wall: the hold's seconds are waiting, named for the hold, and
+        // in `held`, so the wall can be read without them.
+        let words = hold_words(held, "the runbook needs a person on both machines");
+        let m = crate::wallbuckets::MemberIn { id: id.clone(), spans: ph.iter().filter(|p| p.start >= go).map(crate::wallbuckets::Span::of).collect(), measured: true, ..Default::default() };
+        let g = crate::wallbuckets::group_wall_for(&[m], Some(go), Some(start + 100), &[], &[(held, freed, words.clone())], false).unwrap();
+        assert_eq!(g.held, [(words.clone(), freed - held)].into_iter().collect(), "{g:?}");
+        assert_eq!(g.waits.get(&(String::new(), words)), Some(&(freed - held)), "{g:?}");
+        assert!(!g.waits.iter().any(|((_, c), s)| c.contains("nothing the logs name") && *s >= freed - held), "{:?}", g.waits);
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets still tile the window");
     }
 
     /// A row released before its review and started again is two seats, and the
