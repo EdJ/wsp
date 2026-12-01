@@ -112,7 +112,7 @@ except `base` and `testkit`, whose names are also modules of `wsp-base` and `wsp
 | `spoke` | `cmd_allocate`, `cmd_hub`, `cmd_login`, `cmd_publish`, `cmd_safeguards`, `hub_admin`, `hub_cache`, `hub_client`, `hub_holders`, `hub_ids`, `hub_journal`, `hub_lease`, `hub_lists`, `hub_members`, `hub_retire`, `hub_switch`, `hub_sync`, `reconcile`, `spoke`, `testhub` |
 | `timeline` | `timeline`, `cmd_cost`, `cmd_burn`, `spend`, `cmd_calls`, `cmd_report`, `wallbuckets`, `cmd_attempts`, `cmd_verifications`, `retro`, `retro_run`, `retro_series`, `stale` |
 | `surface` | `panel`, `detail`, `draw`, `kanban`, `live`, `story`, `arrange` |
-| `top` | `main`, `registry`, `readonly`, `daemon`, `readings`, `knowledge`, `cmd_knowledge`, `cmd_piece` |
+| `top` | `main`, `registry`, `readonly`, `daemon`, `readings`, `knowledge`, `cmd_knowledge`, `knowledge_test`, `cmd_piece` |
 
 **499 distinct symbols cross a component boundary today, and 49 of the 72 possible component pairs have an edge.**
 Those two figures are the seam count to ratchet down, in the sense of `compounding-004` (95 seams to 70).
