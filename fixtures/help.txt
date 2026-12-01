@@ -458,6 +458,10 @@ AGENTS
   wsp agent order [<user>]          the order your agent seat is given, rendered
                                     from your mandate: what it may share and agree
                                     to, what it never does, what it asks you
+  wsp agent said [--since T] [--json]
+                                    what your agent said for you here, oldest
+                                    first. T: today (the default, from local
+                                    midnight), a date, or 2026-11-30T09:00:00Z
   wsp agent mandate [--json|--form] what your agent may share, agree to, who may
                                     interrupt you and your quiet hours; kept on
                                     this machine. Not `wsp mandate` (a seat's)

@@ -1,4 +1,4 @@
-//! `wsp agent enable|disable|status`: the person's side of their own agent on
+//! `wsp agent enable|disable|status|said`: the person's side of their own agent on
 //! this wsp (docs/personal-agents.md, "Phase 1 on the hub"; wsp-878).
 //!
 //! These write and read the setting ([`wsp_store::agent_seat::Setting`], beside
@@ -41,16 +41,17 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use wsp_store::agent_seat::{self, AgentSeat, Setting};
-use wsp_store_contract::{AgentMandate, SeatId, ShareTopic, SharedName, Subject, UserName};
+use wsp_store_contract::{AgentMandate, AskKind, EventKind, Leg, Principal, SeatId, ShareTopic, SharedName, Subject, UserName};
 
 use crate::agent_commands::ProfileForm;
 use crate::base::args::Args;
+use crate::cmd_message::{agent_user, hub_box, quoted, HubBox, HubFacts, AGENT_ANSWERED, AGENT_QUEUED};
 use crate::store::Store;
 
 const USAGE: &str = "usage: wsp agent enable [--kind K] [--model M] [--effort E] [--ask-after SECS] | wsp agent disable | \
-wsp agent status [--json] | wsp agent order [<user>]";
+wsp agent status [--json] | wsp agent order [<user>] | wsp agent said [--since today|<time>] [--json]";
 
 /// What a verb says and the code it exits with: stdout for 0, stderr otherwise.
 type Said = (String, i32);
@@ -87,6 +88,7 @@ fn answer(store: &Store, args: &Args) -> Said {
         "enable" => enable(store, args),
         "disable" => disable(store, crate::cycle::seats()),
         "status" => status(store, args.json()),
+        "said" => said(store, args.get("since").as_deref(), args.json()),
         _ => (format!("wsp agent: {USAGE}"), 2),
     }
 }
@@ -177,6 +179,174 @@ fn disable(store: &Store, seats: &dyn crate::cycle::Seats) -> Said {
         Some(Ok(pane)) => (format!("{said}; its seat {pane} ends at its next idle"), 0),
         Some(Err(e)) => (format!("{said}, but its seat's ending could not be arranged: {e} — the daemon tries again"), 1),
     }
+}
+
+// ---- wsp-651: what the agent said ----------------------------------------
+
+/// One thing the agent said or did, as this wsp's records have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+    /// Epoch seconds.
+    at: i64,
+    /// `told`, `asked`, `answered`, `queued`, `refused` or `mandate`.
+    kind: &'static str,
+    /// The message's id; a refusal or a mandate command has none, and is
+    /// named by its place in the mandate's record (`mandate:<n>`).
+    id: String,
+    to: Option<String>,
+    text: String,
+    why: Option<String>,
+}
+
+/// The most characters of a message a line carries.
+const SHORT: usize = 72;
+
+fn short(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.chars().count() > SHORT {
+        true => format!("{}…", text.chars().take(SHORT - 1).collect::<String>()),
+        false => text,
+    }
+}
+
+/// The moment `--since` names, epoch seconds: `today` (and nothing given) is
+/// the reader's local midnight, as is the start of a bare date; a time is
+/// read as UTC and ends in `Z`.
+fn since_of(since: Option<&str>, now: i64) -> Result<i64, String> {
+    let Some(s) = since.map(str::trim).filter(|s| *s != "today") else {
+        return Ok(crate::util::local_midnight(now));
+    };
+    let shaped = |shape: &str| s.len() == shape.len() && s.bytes().zip(shape.bytes()).all(|(c, w)| if w == b'0' { c.is_ascii_digit() } else { c == w });
+    if shaped("0000-00-00") {
+        let noon = crate::util::epoch_of(s) + 43_200;
+        return Ok(crate::util::local_midnight(noon));
+    }
+    if shaped("0000-00-00T00:00Z") {
+        return Ok(crate::util::epoch_of(&format!("{}:00Z", &s[..16])));
+    }
+    if shaped("0000-00-00T00:00:00Z") {
+        return Ok(crate::util::epoch_of(s));
+    }
+    Err(format!("--since {s}: `today`, a date (2026-11-30) or a UTC time (2026-11-30T09:00:00Z)"))
+}
+
+/// `address` as the person it reaches, in the sender line.
+fn whom(address: &str, user: &str) -> String {
+    let user = UserName(user.to_string());
+    match crate::address::parse(address) {
+        Some(crate::address::Address::Agent(u)) => wsp_engine::sender::line(&Principal::Agent(UserName(u.trim().to_string()))),
+        _ => wsp_engine::sender::line(&Principal::Person(user.0)),
+    }
+}
+
+/// Everything this wsp's records hold that its agent said or did at or after
+/// `since`, oldest first. Only this wsp's records are read.
+fn lines(store: &Store, since: i64) -> Vec<Line> {
+    let text_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let at_of = |v: &Value| v.get("at").and_then(Value::as_i64).unwrap_or(0);
+    let received = hub_box(store, HubBox::Received);
+    let mut out = Vec::new();
+
+    for (id, r) in hub_box(store, HubBox::Sent) {
+        if r.get("as_agent").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let facts = HubFacts::of(&r);
+        let kind = match (r.get("re").and_then(Value::as_str), facts.kind) {
+            (Some(_), _) => "answered",
+            (None, AskKind::Ask) => "asked",
+            (None, _) => "told",
+        };
+        let to = whom(&text_of(&r, "to"), &text_of(&r, "user"));
+        out.push(Line { at: at_of(&r), kind, id, to: Some(to), text: short(&text_of(&r, "text")), why: None });
+    }
+
+    for e in store.events_of(AGENT_ANSWERED) {
+        let to = wsp_api::principal::parse(&text_of(&e, "to")).ok().map(|p| wsp_engine::sender::line(&p));
+        out.push(Line { at: at_of(&e), kind: "answered", id: text_of(&e, "id"), to, text: short(&text_of(&e, "text")), why: None });
+    }
+
+    // What it queued: its own moves, then what stands queued that no move of
+    // its seat recorded (wsp queues for it: an urgent message, an unanswered ask).
+    let queued = |id: &str, at: i64, why: Option<String>| {
+        let r = received.get(id);
+        let user = r.and_then(agent_user);
+        Line {
+            at,
+            kind: "queued",
+            id: id.to_string(),
+            to: user.map(|u| wsp_engine::sender::line(&Principal::Person(u))),
+            text: short(&r.map(|r| text_of(r, "text")).unwrap_or_default()),
+            why,
+        }
+    };
+    let mut moved = BTreeSet::new();
+    for e in store.events_of(AGENT_QUEUED) {
+        let id = text_of(&e, "id");
+        out.push(queued(&id, at_of(&e), e.get("why").and_then(Value::as_str).map(str::to_string)));
+        moved.insert(id);
+    }
+    for (id, r) in &received {
+        let facts = HubFacts::of(r);
+        if facts.leg == Leg::Queued && agent_user(r).is_some() && !moved.contains(id) {
+            out.push(queued(id, at_of(r), facts.why));
+        }
+    }
+
+    for e in wsp_engine::agent_mandate::said(store) {
+        let payload = |k: &str| text_of(&e.payload, k);
+        let (kind, text, why) = match e.kind {
+            EventKind::MandateRefused => ("refused", format!("`wsp {}`", payload("verb")), Some(payload("why"))),
+            EventKind::MandateSet => ("mandate", "the mandate was set".to_string(), None),
+            EventKind::ShareMarked => {
+                let on = e.payload.get("on").and_then(Value::as_bool).unwrap_or(false);
+                let what = subject_word(&e.subject);
+                ("mandate", format!("share mark {} {what}", if on { "set on" } else { "cleared from" }), None)
+            }
+            _ => continue,
+        };
+        out.push(Line { at: (e.at.0 / 1000) as i64, kind, id: format!("mandate:{}", e.id.0), to: None, text, why });
+    }
+
+    out.retain(|l| l.at >= since);
+    out.sort_by_key(|l| l.at);
+    out
+}
+
+/// `wsp agent said [--since today|<time>] [--json]`.
+fn said(store: &Store, since: Option<&str>, json_out: bool) -> Said {
+    let since = match since_of(since, crate::util::epoch_secs()) {
+        Ok(s) => s,
+        Err(why) => return (format!("wsp agent said: {why}"), 2),
+    };
+    let lines = lines(store, since);
+    if json_out {
+        let all: Vec<Value> = lines
+            .iter()
+            .map(|l| json!({ "at": crate::util::iso_at(l.at), "kind": l.kind, "id": l.id, "to": l.to, "text": l.text, "why": l.why }))
+            .collect();
+        return (Value::Array(all).to_string(), 0);
+    }
+    if lines.is_empty() {
+        return (format!("your agent said nothing on this wsp since {}", crate::util::iso_at(since)), 0);
+    }
+    let drawn: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            let at = crate::util::iso_at(l.at);
+            let mut line = format!("{} {}  {:<8}", crate::util::local_ymd(&at), crate::util::local_hm(l.at), l.kind);
+            if let Some(to) = &l.to {
+                line.push_str(&format!("  → {to}"));
+            }
+            // Words that may be another user's are quoted, so they stay on their line.
+            line.push_str(&format!("  {}  {}", wsp_engine::sender::escape(&l.id), quoted(&l.text)));
+            if let Some(why) = &l.why {
+                line.push_str(&format!("  why: {}", quoted(why)));
+            }
+            line
+        })
+        .collect();
+    (drawn.join("\n"), 0)
 }
 
 /// The bound on an unanswered ask, as `status` says it.
@@ -1133,5 +1303,65 @@ mod tests {
         assert_eq!(code, 0);
         assert!(said.starts_with("You are agent:jesper,"), "{said}");
         assert_eq!(go(&store, &["order", "ed", "x"], &[]).1, 2);
+    }
+
+    // ---- wsp-651: what the agent said ----------------------------------------
+
+    fn sent_record(store: &Store, id: &str, to: &str, kind: AskKind, re: Option<&str>, as_agent: bool) {
+        let mut m = crate::addon::Outgoing::tell(to.into(), "cpd-7".into(), None, format!("words of {id}"), re.map(str::to_string));
+        m.kind = kind;
+        m.as_agent = as_agent;
+        crate::cmd_message::note_sent(store, id, "ed", &m).unwrap();
+    }
+
+    #[test]
+    fn said_lists_what_the_agent_sent_answered_queued_and_was_refused() {
+        let store = crate::testkit::store("pa-said");
+        let _hub = login();
+        assert!(go(&store, &["said"], &[]).0.starts_with("your agent said nothing"));
+
+        sent_record(&store, "h-1", "agent:ed", AskKind::Tell, None, true);
+        sent_record(&store, "h-2", "agent:ed", AskKind::Ask, None, true);
+        sent_record(&store, "h-3", "agent:ed", AskKind::Tell, Some("h-9"), true);
+        sent_record(&store, "h-4", "agent:ed", AskKind::Tell, None, false);
+        let now = crate::util::epoch_secs();
+        store.log_event(AGENT_ANSWERED, json!({ "id": "h-5", "to": "person:ed", "text": "friday works", "at": now }));
+        store.log_event(AGENT_QUEUED, json!({ "id": "h-6", "why": "lunch is yours", "at": now }));
+        wsp_engine::agent_mandate::refused(&store, &UserName("jesper".into()), "add", "an agent adds no row").unwrap();
+
+        let (said, code) = go(&store, &["said"], &[("json", "true")]);
+        assert_eq!(code, 0, "{said}");
+        let all: Vec<Value> = serde_json::from_str(&said).unwrap();
+        let mut got: Vec<(&str, &str)> = all.iter().map(|l| (l["kind"].as_str().unwrap(), l["id"].as_str().unwrap())).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [("answered", "h-3"), ("answered", "h-5"), ("asked", "h-2"), ("queued", "h-6"), ("refused", "mandate:1"), ("told", "h-1")],
+            "{said}"
+        );
+        let at = |id: &str| all.iter().find(|l| l["id"] == id).unwrap();
+        assert_eq!(at("h-1")["to"], "Ed's agent (agent:ed)");
+        assert_eq!(at("h-5")["to"], "Ed (person:ed)");
+        assert_eq!(at("h-6")["why"], "lunch is yours");
+        assert_eq!((at("mandate:1")["text"].as_str(), at("mandate:1")["why"].as_str()), (Some("`wsp add`"), Some("an agent adds no row")));
+        assert!(all.windows(2).all(|w| w[0]["at"].as_str() <= w[1]["at"].as_str()), "oldest first: {said}");
+
+        let text = go(&store, &["said"], &[]).0;
+        assert!(text.contains("told") && text.contains("\"words of h-1\"") && text.contains("why: \"an agent adds no row\""), "{text}");
+        let later = go(&store, &["said"], &[("since", "2999-01-01"), ("json", "true")]).0;
+        assert_eq!(later, "[]");
+    }
+
+    #[test]
+    fn since_takes_today_a_date_or_a_utc_time_and_refuses_anything_else() {
+        let now = crate::util::epoch_secs();
+        assert_eq!(since_of(None, now), since_of(Some("today"), now));
+        assert!(since_of(None, now).unwrap() <= now);
+        assert_eq!(since_of(Some("2026-11-30T09:00:00Z"), now), Ok(crate::util::epoch_of("2026-11-30T09:00:00Z")));
+        assert_eq!(since_of(Some("2026-11-30T09:00Z"), now), Ok(crate::util::epoch_of("2026-11-30T09:00:00Z")));
+        assert!(since_of(Some("2026-11-30"), now).is_ok());
+        for bad in ["yesterday", "2h", "2026-11-30T09:00:00", ""] {
+            assert!(since_of(Some(bad), now).is_err(), "{bad}");
+        }
     }
 }
