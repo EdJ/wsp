@@ -2114,4 +2114,28 @@ mod bank_tests {
         assert_eq!((seats.len(), distinct.len()), (3 * SEATS, 3 * SEATS));
         let _ = fs::remove_dir_all(&state);
     }
+
+    static HUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    extern "C" fn count_hup(_: i32) {
+        HUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// wsp-873: a record naming this process's own group (not only its own pid)
+    /// must not be signalled, or `cargo test` HUPs the whole run. A handler counts
+    /// the HUPs that arrive, so without the guard this fails instead of dying.
+    #[test]
+    fn signal_group_leaves_the_callers_own_group_alone() {
+        extern "C" {
+            fn getpgrp() -> i32;
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        const SIGHUP: i32 = 1;
+        // SAFETY: installing a handler that only bumps an atomic.
+        unsafe { signal(SIGHUP, count_hup) };
+        // SAFETY: getpgrp(2) cannot fail.
+        let own = unsafe { getpgrp() } as u32;
+        signal_group(own, "HUP");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(HUPS.load(std::sync::atomic::Ordering::SeqCst), 0, "own group was signalled");
+    }
 }
