@@ -304,7 +304,8 @@ impl Client<'_> {
     fn knowledge(&self, verb: Verb) -> Result<Answer, Failure> {
         let (state, _) = self.shared.store.snapshot().map_err(store_failure)?;
         let cfg = &self.shared.cfg;
-        crate::knowledge::answer(&state, cfg.person.as_deref(), &cfg.instance, &self.by, verb)
+        let kept = cfg.members.as_ref().map(|m| m.members()).unwrap_or_default();
+        crate::knowledge::answer_with(&state, &kept, cfg.person.as_deref(), &cfg.instance, &self.by, verb)
     }
 
     /// One command: the orders machine's, from a principal that may send it,

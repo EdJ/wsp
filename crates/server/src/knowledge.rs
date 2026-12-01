@@ -19,12 +19,15 @@
 //! connection's principal; a scope it may not read is `not_found`, and every
 //! item carries its [`KnowledgeMeta`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use wsp_api::{Answer, Code, Failure, KnowledgeDoc, KnowledgeHit, KnowledgeMeta, Verb};
-use wsp_store_contract::{AskState, KnowledgeRepo, KnowledgeScope, Principal, State, UserName, WorkspaceId};
+use wsp_store_contract::{AskState, KnowledgeRepo, KnowledgeScope, Principal, SharedName, State, UserName, WorkspaceId};
+
+/// Shared workspaces' members, by workspace, as [`State::members`] keeps them.
+pub type Members = BTreeMap<SharedName, BTreeSet<UserName>>;
 
 /// A layer [`fits`](Load::fits) a context when its estimate is under this many tokens.
 pub const FITS_UNDER: usize = 200_000;
@@ -362,16 +365,21 @@ pub fn lint_at(root: &Path, head: &str) -> Result<Vec<wsp_knowledge::Finding>, S
 /// - `seat:<s>`: what the store's person reads; a seat on this wsp works for
 ///   them. None where the server was told no person.
 /// - Anyone else (a manager, an executor, `wsp:<instance>`): nothing.
-pub fn scopes_for(state: &State, person: Option<&str>, instance: &str, by: &Principal) -> Vec<KnowledgeScope> {
+///
+/// `kept` is membership the store does not fold (wsp-1095: the daemon's spoke
+/// keeps it in `members.json`, [`crate::Config::members`]), read beside
+/// [`State::members`]: a member in either reads the workspace.
+pub fn scopes_for(state: &State, kept: &Members, person: Option<&str>, instance: &str, by: &Principal) -> Vec<KnowledgeScope> {
     let of = |p: &str, private: bool| {
         let mut out = Vec::new();
         if private && person == Some(p) {
             out.push(KnowledgeScope::Workspace(WorkspaceId::Private));
         }
-        for (name, members) in &state.members {
-            if members.contains(&UserName(p.to_string())) {
-                out.push(KnowledgeScope::Workspace(WorkspaceId::Shared(name.clone())));
-            }
+        let me = UserName(p.to_string());
+        let names: BTreeSet<&SharedName> =
+            state.members.iter().chain(kept.iter()).filter(|(_, users)| users.contains(&me)).map(|(name, _)| name).collect();
+        for name in names {
+            out.push(KnowledgeScope::Workspace(WorkspaceId::Shared(name.clone())));
         }
         out.push(KnowledgeScope::Org);
         out
@@ -465,7 +473,13 @@ fn checked(doc: &str, at: Option<&str>) -> Result<(), Failure> {
 /// for this request): its scopes from [`scopes_for`], its repos from
 /// `state.knowledge`. Out of scope is `not_found`, never `forbidden`.
 pub fn answer(state: &State, person: Option<&str>, instance: &str, by: &Principal, verb: Verb) -> Result<Answer, Failure> {
-    let readable = scopes_for(state, person, instance, by);
+    answer_with(state, &Members::new(), person, instance, by, verb)
+}
+
+/// [`answer`], with membership the store does not fold read beside its own
+/// ([`scopes_for`]'s `kept`; the server's [`crate::Config::members`]).
+pub fn answer_with(state: &State, kept: &Members, person: Option<&str>, instance: &str, by: &Principal, verb: Verb) -> Result<Answer, Failure> {
+    let readable = scopes_for(state, kept, person, instance, by);
     let repos = Repos::new(state.knowledge.clone());
     // A scope with no repo here is passed over when the request named none, and `not_found` when it did.
     let open = |scope: &KnowledgeScope, named: bool| match repos.open(scope) {
