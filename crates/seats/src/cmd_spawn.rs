@@ -5287,6 +5287,9 @@ fn standing_of(store: &Store, pane: Option<&str>) -> (Option<String>, bool) {
 /// Refused for a local seat, which has a stop that can be asked and a plain
 /// `wsp despawn` that does it; "lost" is a claim about a machine, and a verb
 /// that let it be made of one that is answering would release live work.
+///
+/// Who may run it is who may end that seat with a plain despawn
+/// ([`gate_caller`], `wsp-1147`).
 fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     let p = Paint::new();
     let index = Index::new(store.projects());
@@ -5296,6 +5299,10 @@ fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
             eprintln!("wsp: {e}");
             return 2;
         }
+    };
+    let line = match gate_caller(store, args, me, &seat, task.as_deref()) {
+        Ok(line) => line,
+        Err(code) => return code,
     };
     // A far seat is the one whose record names a machine (`place_compound`).
     let machine = crate::place_compound::seat_machine(store, seat.as_str());
@@ -5322,7 +5329,6 @@ fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     };
     // The claim is let go of, so the despawn has happened: its line, as
     // [`end_work`] writes one.
-    let line = crate::cmd_role::despawn_line(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref());
     crate::store::log_line(store, &format!("{line} [--lost, with {machine}]"));
     let far = lost.as_ref().and_then(|l| l.far.clone());
     if args.json() {
@@ -5754,42 +5760,15 @@ pub fn seat_is_live(seat: &str) -> bool {
     cmd_agent::locate_seat(&crate::place::local_backends(), seat).is_some()
 }
 
-/// `me` is which seat this process is standing in, passed in rather than read
-/// here: the refusal below is the one behaviour of this verb that depends on the
-/// environment, and a test that had to export `WSP_BACKEND_PANE_ID` to reach it would
-/// be changing a process-wide variable every other test can see — which is a
-/// flake somebody else's test pays for. It has already happened once in this
-/// tree, to `cmd_install`'s lock test, from the first draft of these tests.
-fn end_work(
-    place: &dyn Place,
-    store: &Store,
-    args: &Args,
-    me: Caller,
-    tidy: &dyn Fn(&Seat, Option<&str>, Option<&str>) -> Leftovers,
-) -> i32 {
+/// What a despawn refuses for who is asking, in one body for the plain verb
+/// and `--lost` (`wsp-1147`). `Ok` carries the `cycle.log` line to write once
+/// the ending has happened; `Err` the exit code, the refusal already said.
+fn gate_caller(store: &Store, args: &Args, me: Caller, seat: &Seat, task: Option<&str>) -> Result<String, i32> {
     let p = Paint::new();
-    let index = Index::new(store.projects());
-    let (seat, task) = match seat_of(store, args, &index, me.live) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("wsp: {e}");
-            return 2;
-        }
-    };
-
-    // Read for every caller, and not only the ones the gate below asks: `wsp
-    // done` passes one from outside any seat too, and a reason nothing read is
-    // reported as a flag `despawn` does not have (`wsp-930`). A bare `--why`
-    // is no reason.
-    let why = args.get("why").map(|w| util::fold(&w)).filter(|w| !w.is_empty() && w != "true");
-
     // Who is asking decides how far this reaches (`wsp-473`): the primary seat
     // any seat, with a why and not mid-turn; a governor the seats of rows on
     // its own list. A caller in no seat is as free as ever.
-    let line = match crate::cmd_role::gate_despawn(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref()) {
-        Ok(line) => line,
-        Err(code) => return code,
-    };
+    let line = crate::cmd_role::gate_despawn(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref())?;
 
     // Ending the seat you are standing in kills this process partway through,
     // which is the one case where stopping first cannot work: there would be
@@ -5798,7 +5777,7 @@ fn end_work(
     // a loop that has resolved its own seat by accident wants to be told.
     if me.pane == Some(seat.as_str()) {
         eprintln!("wsp: {seat} is this pane — `wsp release`, then leave");
-        return 2;
+        return Err(2);
     }
 
     // Not yours, and not yet. Since `wsp-128` the successor is never told to
@@ -5831,9 +5810,46 @@ fn end_work(
             eprintln!("{} {seat} is still the {scope} seat — the rotation has not landed", p.yellow("✗"));
             eprintln!("  {}", p.dim("it is running `wsp govern --rotate`, which moves the slot to you once your first turn is confirmed"));
             eprintln!("  {}", p.dim(&format!("and then ends {from} itself - it is not yours to end")));
-            return 1;
+            return Err(1);
         }
     }
+
+    Ok(line)
+}
+
+/// `me` is which seat this process is standing in, passed in rather than read
+/// here: the refusal below is the one behaviour of this verb that depends on the
+/// environment, and a test that had to export `WSP_BACKEND_PANE_ID` to reach it would
+/// be changing a process-wide variable every other test can see — which is a
+/// flake somebody else's test pays for. It has already happened once in this
+/// tree, to `cmd_install`'s lock test, from the first draft of these tests.
+fn end_work(
+    place: &dyn Place,
+    store: &Store,
+    args: &Args,
+    me: Caller,
+    tidy: &dyn Fn(&Seat, Option<&str>, Option<&str>) -> Leftovers,
+) -> i32 {
+    let p = Paint::new();
+    let index = Index::new(store.projects());
+    let (seat, task) = match seat_of(store, args, &index, me.live) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("wsp: {e}");
+            return 2;
+        }
+    };
+
+    // Read for every caller, and not only the ones the gate below asks: `wsp
+    // done` passes one from outside any seat too, and a reason nothing read is
+    // reported as a flag `despawn` does not have (`wsp-930`). A bare `--why`
+    // is no reason.
+    let why = args.get("why").map(|w| util::fold(&w)).filter(|w| !w.is_empty() && w != "true");
+
+    let line = match gate_caller(store, args, me, &seat, task.as_deref()) {
+        Ok(line) => line,
+        Err(code) => return code,
+    };
 
     // A governing pane is the one agent that cannot be restarted. Everything
     // else here is replaceable — despawn and respawn is the ordinary way to
@@ -10868,6 +10884,55 @@ mod tests {
         assert!(body.contains("/far/exec/trees/t-260816-095") && body.contains("never read"), "{body}");
 
         assert!(release_lost(&store, "t-260816-095", "again").is_err(), "nothing holds it now");
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// A seat on a machine, working `task`.
+    fn working_far(store: &Store, task: &str, seat: &str) {
+        let dir = store.state.join("compound-seats").join(seat);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seat.json"), json!({ "machine": "mb2" }).to_string()).unwrap();
+        working(store, task, seat);
+    }
+
+    /// `wsp-1147`: `--lost` is refused to whoever a plain despawn of that seat
+    /// is refused to, and the claim stays; the governor of the row's list
+    /// releases it.
+    #[test]
+    fn despawn_lost_passes_the_gate_a_plain_despawn_does() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-gate");
+        working_far(&store, "t-260816-095", "cpd-far");
+        let mut w = crate::model::Worklist::new("run", "r");
+        w.set_groups(&[crate::model::Group { members: vec!["t-260816-095".into()], ..Default::default() }]);
+        w.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        let args = Args::synth("despawn", &["095"], &[("lost", "true")]);
+        let kept = |who: &str| {
+            assert!(store.claims().contains_key("t-260816-095"), "{who}: the claim was released");
+            assert!(store.bindings().contains_key("cpd-far"), "{who}: the binding was released");
+            assert_eq!(despawn_lines(&store), Vec::<String>::new(), "{who}");
+        };
+
+        let member = Caller { pane: Some("w9:p1"), bound: true, ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, member), 2);
+        kept("a member");
+        let elsewhere = Caller { pane: Some("w9:p3"), governs: Some("other"), ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, elsewhere), 2);
+        kept("another list's governor");
+        // A successor whose slot has not moved yet.
+        store.set_handover("core", json!({ "from": "cpd-far", "to": "w9:p2" }));
+        let early = Caller { pane: Some("w9:p2"), bound: true, ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, early), 1);
+        kept("an early successor");
+
+        let governor = Caller { pane: Some("w9:p4"), governs: Some("run"), ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, governor), 0);
+        assert!(!store.claims().contains_key("t-260816-095"), "the claim is released");
+        assert!(store.panes_for_task("t-260816-095").is_empty());
+        let lines = despawn_lines(&store);
+        assert!(lines.len() == 1 && lines[0].ends_with("[--lost, with mb2]"), "{lines:?}");
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
