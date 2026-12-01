@@ -5204,8 +5204,9 @@ fn restart_the_moved(store: &Store, w: &Worklist, at: usize, pos: &worklist::Pos
 }
 
 /// What a refusal says when its cause is the same for every row of the list,
-/// not the row's own: the pack builder is not built.
-const LIST_WIDE: &[&str] = &["the pack builder is not built", "WSP_PACK_BIN="];
+/// not the row's own: a `WSP_PACK_BIN` that names no file. A builder that is
+/// not built is not one: the spawn goes on without a packet (wsp-1099).
+const LIST_WIDE: &[&str] = &["WSP_PACK_BIN="];
 
 /// Whether a spawn was refused for a cause no other row of the list escapes.
 fn is_list_wide(why: &str) -> bool {
@@ -5214,17 +5215,22 @@ fn is_list_wide(why: &str) -> bool {
 
 /// What every seat of a group needs and does not have yet, in one line, or
 /// `None`. Checked before any seat is opened: a start that fails this fails for
-/// every row, five times over, with a seat's minute each (wsp-017).
+/// every row, five times over, with a seat's minute each (wsp-017). Only a
+/// `WSP_PACK_BIN` set to no file counts: a host with no builder at all starts
+/// its rows the ordinary way, as `packet_gen` says it may (wsp-1099).
 fn list_wide_blocker(store: &Store, rows: &[String]) -> Option<String> {
+    let why = crate::packet_gen::misnamed(pack_bin_var().as_deref())?;
+    let needs = rows.iter().any(|id| store.find_task(id).is_some_and(|t| t.status() == Status::Todo && crate::packet_gen::eligible(&t).is_ok()));
+    needs.then_some(why)
+}
+
+/// `WSP_PACK_BIN` as this process reads it; under test, as the thread sets it.
+fn pack_bin_var() -> Option<String> {
     #[cfg(any(test, feature = "test-support"))]
     if crate::base::under_test() {
-        return tests::PACK_MISSING.with(|p| p.borrow().clone());
+        return tests::PACK_BIN.with(|p| p.borrow().clone());
     }
-    let needs = rows.iter().any(|id| store.find_task(id).is_some_and(|t| t.status() == Status::Todo && crate::packet_gen::eligible(&t).is_ok()));
-    if !needs {
-        return None;
-    }
-    crate::packet_gen::pack_bin().err()
+    std::env::var("WSP_PACK_BIN").ok()
 }
 
 /// Park the list for a cause shared by every row, after one try. The row is
@@ -7159,8 +7165,8 @@ pub mod tests {
         pub(super) static FAIL: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and [`FAIL`] fails the starts of this one seat only.
         pub(super) static FAIL_ON: RefCell<Option<String>> = const { RefCell::new(None) };
-        /// Set, and the pack builder is missing for every start in this thread.
-        pub(super) static PACK_MISSING: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// `WSP_PACK_BIN` as every start in this thread reads it.
+        pub(super) static PACK_BIN: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and every verifier seat this thread ends fails with it.
         pub(super) static END_FAIL: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and it runs for each seat an end on this thread ends, standing
@@ -10469,20 +10475,45 @@ fn only_a_working_screen_is_ever_overruled() {
     }
 
     /// The cap is on the work, and a member already going counts against it.
+    /// `wsp-1099`: a host with no pack builder starts its rows the ordinary
+    /// way; only a `WSP_PACK_BIN` that names no file parks the list, untried.
     #[test]
-    fn a_group_start_with_no_pack_builder_makes_no_spawn_attempt_and_names_it() {
-        let (_env, store) = scratch("nopack");
-        for m in ["m-1", "m-2"] {
-            task(&store, m, Status::Todo);
+    fn a_missing_pack_builder_starts_the_rows_and_a_misnamed_one_parks_the_list() {
+        for (tag, named) in [("nopack", None), ("emptypack", Some("")), ("misnamed", Some("/nonexistent/ixv2"))] {
+            let (_env, store) = scratch(tag);
+            for m in ["m-1", "m-2"] {
+                let mut t = Task::new("Fix the typo in the help text", m);
+                t.status_raw = Status::Todo.as_str().into();
+                assert!(crate::packet_gen::eligible(&t).is_ok(), "{tag}: a row a packet is made for");
+                store.save_task(&t).unwrap();
+            }
+            let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+            PACK_BIN.with(|p| *p.borrow_mut() = named.map(String::from));
+            step(&store, &w, &Blind);
+            PACK_BIN.with(|p| *p.borrow_mut() = None);
+            let w = store.worklist(&w.id).unwrap();
+            let log = w.section("Log").unwrap_or_default();
+            match named {
+                Some(p) if !p.is_empty() => {
+                    let s = spawned();
+                    assert!(s.is_empty(), "{tag}: nothing is started while every seat is misconfigured alike: {s:?} {log}");
+                    assert_eq!(w.status(), WorklistStatus::Parked, "{tag}");
+                    assert!(log.contains("WSP_PACK_BIN=/nonexistent/ixv2 is not a file"), "{tag}: {log}");
+                }
+                _ => {
+                    assert!(!spawned().is_empty(), "{tag}: the rows start without a builder");
+                    assert_ne!(w.status(), WorklistStatus::Parked, "{tag}: {log}");
+                }
+            }
         }
-        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
-        PACK_MISSING.with(|p| *p.borrow_mut() = Some("the pack builder is not built: set WSP_PACK_BIN".into()));
-        step(&store, &w, &Blind);
-        PACK_MISSING.with(|p| *p.borrow_mut() = None);
-        assert!(spawned().is_empty(), "nothing is started while a seat cannot be given a packet");
-        let w = store.worklist(&w.id).unwrap();
-        assert_eq!(w.status(), WorklistStatus::Parked);
-        assert!(w.section("Log").unwrap_or_default().contains("the pack builder is not built"), "{}", w.section("Log").unwrap_or_default());
+    }
+
+    /// A spawn whose notes say only that the builder is not built is no
+    /// list-wide refusal: the builder is optional (wsp-1099).
+    #[test]
+    fn a_pack_builder_not_built_is_not_list_wide_but_a_misnamed_one_is() {
+        assert!(!is_list_wide("m-1 is not given a packet: the pack builder is not built: set WSP_PACK_BIN"));
+        assert!(is_list_wide("m-1 is not given a packet: WSP_PACK_BIN=/nonexistent/ixv2 is not a file"));
     }
 
     #[test]
@@ -10492,7 +10523,7 @@ fn only_a_working_screen_is_ever_overruled() {
             task(&store, m, Status::Todo);
         }
         let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
-        FAIL.with(|f| *f.borrow_mut() = Some("m-1 is not given a packet: the pack builder is not built".into()));
+        FAIL.with(|f| *f.borrow_mut() = Some("m-1 is not given a packet: WSP_PACK_BIN=/nonexistent/ixv2 is not a file".into()));
         step(&store, &w, &Blind);
         FAIL.with(|f| *f.borrow_mut() = None);
         assert_eq!(spawned().len(), 1, "one try, and the second row is not tried");

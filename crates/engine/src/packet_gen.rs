@@ -185,7 +185,21 @@ pub fn overview_of(t: &Task) -> String {
 
 /// `WSP_PACK_BIN`, else the build in compounding's checkout of `indexing-v2`.
 pub fn pack_bin() -> Result<PathBuf, String> {
-    let named = std::env::var("WSP_PACK_BIN").ok().filter(|p| !p.is_empty()).map(|p| util::expand(&p));
+    pack_bin_named(std::env::var("WSP_PACK_BIN").ok().as_deref())
+}
+
+/// What a `WSP_PACK_BIN` of `named` that names no file says, or `None`: unset
+/// or empty, it is the builder left out, which is no fault, since a spawn goes
+/// the ordinary way without it (wsp-1099); set to nothing there, it is a
+/// misconfiguration every row of a list shares.
+pub fn misnamed(named: Option<&str>) -> Option<String> {
+    named.filter(|p| !p.is_empty())?;
+    pack_bin_named(named).err()
+}
+
+/// [`pack_bin`] with `WSP_PACK_BIN` read as `named`.
+pub fn pack_bin_named(named: Option<&str>) -> Result<PathBuf, String> {
+    let named = named.filter(|p| !p.is_empty()).map(util::expand);
     let path = named.clone().unwrap_or_else(|| util::expand("~/claude/compounding/spikes/indexing-v2/target/release/ixv2"));
     if path.is_file() {
         return Ok(path);
