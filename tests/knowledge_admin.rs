@@ -25,19 +25,16 @@ use wsp_store_contract::{KnowledgeScope, SharedName, WorkspaceId};
 const WSP: &str = env!("CARGO_BIN_EXE_wsp");
 
 /// `wsp` with none of this seat's own `WSP_*`, `COMPOUND_*` or `CLAUDE*`, and
-/// `home` for both `HOME` and the hub home, so no developer's login is read.
+/// `home` for `HOME` and the hub home, so no developer's login is read.
 fn bare(env: &BTreeMap<String, String>, home: &Path) -> Command {
-    let mut c = Command::new(WSP);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("WSP_") || k.starts_with("COMPOUND_") || k.starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = wsp_testkit::command(WSP, home);
+    c.envs(env).env("WSP_HUB_HOME", home);
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         c.env_remove(k);
     }
     for (k, v) in [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")] {
         c.env(k, v);
     }
-    c.envs(env).env("HOME", home).env("WSP_HUB_HOME", home).env_remove("XDG_CONFIG_HOME");
     c
 }
 
