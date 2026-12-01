@@ -119,3 +119,10 @@ exist (`wsp edit`), move them (`wsp worklist mv|rm`), edit increments
 an assumption the request overturns `--status changed`. File a new row only
 for work no row holds; never file a duplicate of a row or a list that is
 already there. A group that has started is not yours to edit.
+
+On a building initiative, add increments after the last one (`increment add`)
+and edit only rows of groups that have not started. A passed increment, its
+align and any started or landed list are read-only: wsp refuses `increment
+edit|rm` of a passed increment and `worklist add|mv|rm` on a started group,
+with the reason. The initiative stays `building`; `state=planned` on it is
+refused.

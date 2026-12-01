@@ -628,6 +628,10 @@ fn set(store: &Store, args: &Args) -> i32 {
                     eprintln!("wsp: `{v}` is not a state — {}", STATES.join(" → "));
                     return 2;
                 }
+                if v == "planned" && i.state == "building" {
+                    eprintln!("wsp: {} is building — a replan extends a building initiative and does not move it back to planned", i.id);
+                    return 1;
+                }
                 i.state = v.to_string();
             }
             "product" => match product_of(store, v) {
@@ -901,6 +905,10 @@ fn increment(store: &Store, args: &Args) -> i32 {
                 eprintln!("wsp: no increment `{rid}` on {} — it has {}", i.id, if incs.is_empty() { "none".into() } else { incs.iter().map(|r| r.id.clone()).collect::<Vec<_>>().join(" ") });
                 return 1;
             };
+            if incs[pos].aligned.as_ref().is_some_and(|a| a.state == "passed") {
+                eprintln!("wsp: {rid} of {} has passed its align — a passed increment is read-only; add an increment after the last one instead", i.id);
+                return 1;
+            }
             if verb == "rm" {
                 incs.remove(pos);
                 what = format!("increment {rid} removed");
@@ -1149,6 +1157,9 @@ pub fn plan_order(store: &Store, i: &Initiative, changes: Option<&str>) -> Strin
     let replan = changes.is_some_and(|c| !c.trim().is_empty());
     if replan {
         o.push_str(&format!("This is a replan of {}: the person asked for changes (below). Edit the lists, rows and increments that exist; file nothing that duplicates them.\n\n", i.id));
+        if i.state == "building" {
+            o.push_str(&format!("{} is building, so this replan extends it: add increments after the last one (`wsp initiative increment add`), and edit only rows of groups that have not started. A passed increment, its align and any started or landed list are read-only (wsp refuses an edit of them), and the initiative stays building: do not set state=planned.\n\n", i.id));
+        }
     } else {
         o.push_str(&format!("You plan {}. Nothing here is a task to implement.\n\n", i.id));
     }
@@ -1197,8 +1208,8 @@ fn plan_seat(store: &Store, args: &Args, needle: &str) -> i32 {
         },
         Some(c) => Some(c),
     };
-    if matches!(i.state.as_str(), "building" | "closed") {
-        eprintln!("wsp: {} is {} — a plan is made before the build, not during it", i.id, i.state);
+    if i.state == "closed" {
+        eprintln!("wsp: {} is closed — a closed initiative is not planned again", i.id);
         return 1;
     }
     let model = args.get("model").filter(|m| !m.is_empty() && m != "true").unwrap_or_else(|| PLANNER_MODEL.to_string());
@@ -1306,8 +1317,8 @@ fn changes(store: &Store, args: &Args) -> i32 {
         eprintln!("usage: {USAGE}");
         return 2;
     }
-    if i.state != "planned" {
-        eprintln!("wsp: {} is {} — changes are asked of a plan, and only a planned initiative has one waiting", i.id, i.state);
+    if !matches!(i.state.as_str(), "planned" | "building") {
+        eprintln!("wsp: {} is {} — changes are asked of a plan, and only a planned or building initiative has one", i.id, i.state);
         return 1;
     }
     let n = add_change(&mut i, &text);
@@ -2495,7 +2506,9 @@ mod tests {
         assert!(find(&store, "init-1").unwrap().tasks.is_empty(), "a dry run links nothing");
 
         run(&store, &["set", "init-1", "state=building"], &[]);
-        assert_eq!(run(&store, &["plan", "init-1"], &[("dry-run", "true")]), 1, "no plan during the build");
+        assert_eq!(run(&store, &["plan", "init-1"], &[("dry-run", "true"), ("changes", "add a phase")]), 0, "a building initiative is replanned");
+        run(&store, &["set", "init-1", "state=closed"], &[]);
+        assert_eq!(run(&store, &["plan", "init-1"], &[("dry-run", "true")]), 1, "no plan of a closed one");
     }
 
     /// `wsp-731`: increments over 2 lists, 5 groups, 2 increments — the verbs'
@@ -2719,6 +2732,40 @@ mod tests {
         assert_eq!(run(&store, &["align", "pass", "init-1", "I1", "again"], &[]), 1, "passed once");
         // The wait the queue tells.
         assert_eq!(crate::waits::Wait::Align("align I1 of init-1".into()).text(), "waiting on align I1 of init-1");
+    }
+
+    /// `wsp-820`: a building initiative is replanned by adding increments after
+    /// the last; a passed increment and a started list are read-only.
+    #[test]
+    fn a_building_initiative_is_replanned_by_appending_and_a_passed_increment_is_read_only() {
+        let store = two_increments("replan-building", true);
+        run(&store, &["set", "init-1", "state=building"], &[]);
+        assert_eq!(run(&store, &["align", "pass", "init-1", "I1", "ok"], &[]), 0);
+        // The replan order is printed, not refused, and the change is taken.
+        assert_eq!(run(&store, &["changes", "init-1", "add", "a", "third", "phase"], &[]), 0);
+        assert_eq!(run(&store, &["plan", "init-1"], &[("dry-run", "true")]), 0);
+        let o = plan_order(&store, &find(&store, "init-1").unwrap(), Some("add a third phase"));
+        assert!(o.contains("is building, so this replan extends it") && o.contains("add a third phase"), "{o}");
+        // A new increment after the passed one.
+        assert_eq!(run(&store, &["increment", "add", "init-1", "Third"], &[("criteria", "C2")]), 0);
+        let i = find(&store, "init-1").unwrap();
+        assert_eq!(i.increments().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["I1", "I2", "I3"]);
+        // A passed increment is not edited or removed; one not passed is.
+        let before = i.increments()[0].clone();
+        assert_eq!(run(&store, &["increment", "edit", "init-1", "I1", "renamed"], &[]), 1);
+        assert_eq!(run(&store, &["increment", "rm", "init-1", "I1"], &[]), 1);
+        assert_eq!(find(&store, "init-1").unwrap().increments()[0].caption, before.caption);
+        assert_eq!(run(&store, &["increment", "edit", "init-1", "I3", "Third, tightened"], &[]), 0);
+        // It stays building.
+        assert_eq!(run(&store, &["set", "init-1", "state=planned"], &[]), 1);
+        assert_eq!(find(&store, "init-1").unwrap().state, "building");
+        // A started list keeps its rows.
+        let mut w = store.worklist("n1").unwrap();
+        w.status_raw = "running".into();
+        store.save_worklist(&w).unwrap();
+        let wl = |rest: &[&str]| crate::cmd_worklist::dispatch(&store, &Args::synth("worklist", rest, &[]));
+        assert_eq!(wl(&["rm", "n1", "q-1"]), 1, "a started group is not taken from");
+        assert_eq!(store.worklist("n1").unwrap().groups()[0].members, ["q-1"]);
     }
 
     #[test]
