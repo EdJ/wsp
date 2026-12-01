@@ -13,7 +13,8 @@
 //! Pane ids are handed out again, so every entry, whatever its role, reads the
 //! session of its id that ran from the entry's opening (see [`Sessions`]), not
 //! the newest one. An entry is *shared* only where its seat was still in a
-//! session already counted when it opened. Member attempts are read in the
+//! session already counted when it opened, or its session is one a check or
+//! pass opened after it was counted for (`wsp-1148`). Member attempts are read in the
 //! order they were claimed, whatever group or row they are listed under, so the
 //! session is the first claim's (`wsp-1143`).
 //!
@@ -298,8 +299,13 @@ impl Sessions {
     /// hold an earlier row's window too and names no transcript to say when it
     /// began (`wsp-956`, `wsp-1030`), so a caller keeps the claim's own window.
     pub(crate) fn reading(&self, pane: &str, opened: i64) -> Option<Value> {
+        self.session(pane, opened).filter(|r| self.all_its_own(pane, opened, r))
+    }
+
+    /// Whether the session `r` is the entry's to read whole (see [`reading`](Self::reading)).
+    fn all_its_own(&self, pane: &str, opened: i64, r: &Value) -> bool {
         let attempt = self.claimed.iter().any(|c| c.0 == pane && c.1 == opened);
-        self.session(pane, opened).filter(|r| !(attempt && session_start(r).is_none() && self.took_an_earlier_row(pane, opened)))
+        !(attempt && session_start(r).is_none() && self.took_an_earlier_row(pane, opened))
     }
 
     /// The session that ran from the entry's opening: the one of that id that
@@ -356,14 +362,25 @@ struct Counted(BTreeMap<String, Vec<(i64, i64)>>);
 
 impl Counted {
     /// The reading for `e`, opened at `opened`; marks it shared, and reads
-    /// nothing, where its seat was still in a session already counted.
+    /// nothing, where its seat was still in a session already counted, or its
+    /// session is one that an entry opened later was read for first: a check or
+    /// pass is read ahead of the claims (`wsp-1148`).
     fn read(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
         if self.holding(&e.seat, opened).is_some() {
             e.shared = true;
             return None;
         }
-        let r = sessions.reading(&e.seat, opened)?;
-        self.0.entry(e.seat.clone()).or_default().push((opened, ended_of(&r).unwrap_or(i64::MAX)));
+        let r = sessions.session(&e.seat, opened)?;
+        // A seat's session ends once, so its end names it.
+        let to = ended_of(&r).unwrap_or(i64::MAX);
+        if self.0.get(&e.seat).is_some_and(|w| w.iter().any(|w| w.1 == to)) {
+            e.shared = true;
+            return None;
+        }
+        if !sessions.all_its_own(&e.seat, opened, &r) {
+            return None;
+        }
+        self.0.entry(e.seat.clone()).or_default().push((opened, to));
         Some(r)
     }
 
@@ -1411,5 +1428,47 @@ mod tests {
         let es = entries(&store, "run").unwrap();
         assert_eq!(read_as(&es, "worker"), [own("cpd-7", 100)]);
         assert!(es.iter().any(|e| e.role == "rework" && e.shared), "{es:?}");
+    }
+
+    /// `wsp-1148`: a seat governing another project claims a rework, then
+    /// verifies or is checked on. Passes and checks are read before claims.
+    fn governing_claim(tag: &str, earlier: bool) -> (util::Isolated, Store) {
+        let (env, store) = fixture(tag);
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "governor-set", "ts": "2026-11-17T09:00:00Z", "data": { "project": "other", "workspace": "cpd-9" } }).to_string() + "\n").unwrap();
+        let spend = "ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out";
+        let mut t = store.find_task("m-1").unwrap();
+        t.body = format!("## Log\n- 2026-11-17T01:00:00Z claimed by pane cpd-2\n- 2026-11-17T01:30:00Z released after 30m · {spend}\n- 2026-11-17T10:00:00Z claimed by pane cpd-9\n- 2026-11-17T10:30:00Z released after 30m · {spend}\n");
+        store.save_task(&t).unwrap();
+        if earlier {
+            // A row of the seat's own before it, with a window of its own.
+            store.save_task(&Task { body: format!("## Log\n- 2026-11-17T09:10:00Z claimed by pane cpd-9\n- 2026-11-17T09:40:00Z released after 30m · {spend}\n"), ..Task::new("m-0", "m-0") }).unwrap();
+        }
+        ledger(&env.state(), &[spent("cpd-9", "2026-11-17T12:00:00Z", 8, 900)]);
+        (env, store)
+    }
+
+    #[test]
+    fn a_claim_opened_before_a_pass_on_a_governing_seat_does_not_sum_its_session_again() {
+        for earlier in [false, true] {
+            let (_env, store) = governing_claim("cost-claim-pass", earlier);
+            verifier_at(&store, "m-2", "2026-11-17T11:00:00Z", "cpd-9");
+            let es = entries(&store, "run").unwrap();
+            assert_eq!(read_as(&es, "verifier"), [own("cpd-9", 900)]);
+            let rework = es.iter().find(|e| e.role == "rework").unwrap();
+            assert_eq!((rework.shared, &rework.fig), (true, &Fig::default()), "earlier {earlier}: {es:?}");
+            let of_seat = Sum::of(es.iter().filter(|e| e.seat == "cpd-9"));
+            assert_eq!((of_seat.turns, of_seat.usd, of_seat.seats), (8, 900, 1), "earlier {earlier}: {es:?}");
+        }
+    }
+
+    /// A check on the id is a new seat: the claim's session ended before it.
+    #[test]
+    fn a_claim_opened_before_a_check_on_a_governing_seat_holds_none_of_its_turns() {
+        let (_env, store) = governing_claim("cost-claim-check", false);
+        checked(&store, &[("2026-11-17T11:00:00Z", "cpd-9")]);
+        let es = entries(&store, "run").unwrap();
+        assert_eq!(read_as(&es, "barrier"), [own("cpd-9", 900)]);
+        let rework = es.iter().find(|e| e.role == "rework").unwrap();
+        assert_eq!((rework.fig.exact, rework.fig.turns), (false, 3), "its own window only: {es:?}");
     }
 }
