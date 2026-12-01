@@ -4,10 +4,17 @@
 //!
 //! - `wsp knowledge test <scope> --questions FILE [--baseline RESULTS.json]
 //!   [--out DIR] [--timeout SECS]` asks each question of a fresh seat: the
-//!   agent command (`WSP_KNOWLEDGE_AGENT`, else `claude -p`), started for that
-//!   question alone, given the session brief (`wsp brief --session`, which
-//!   loads Layer 1 of the org, the group and the person, wsp-666) and the
-//!   question on stdin, with the knowledge verbs (wsp-665) on its `PATH`.
+//!   agent command (`WSP_KNOWLEDGE_AGENT`, else `claude -p` allowed the
+//!   knowledge verbs and nothing else), started for that question alone,
+//!   given the question and the Layer 1 of the scope under test on stdin, with
+//!   the knowledge verbs (wsp-665) on its `PATH`.
+//! - That Layer 1 is the harness's own, built once for the run whoever runs
+//!   it, pane or none, daemon or none: the scopes a seat's brief loads for a
+//!   row in that scope ([`crate::cmd_brief::layer1_scopes`]: the org's, a
+//!   `shared:<g>`'s group, the person's), each read as the caller through the
+//!   knowledge verbs' own path ([`crate::cmd_knowledge::layer1_docs`]) and
+//!   drawn as the brief draws it (wsp-666). A scope under test with no Layer 1
+//!   the caller may read stops the run before any seat is asked.
 //! - Per question it records the question, the answer (the seat's stdout),
 //!   each knowledge call the seat made (verb, documents, versions: the verbs
 //!   append a line to `WSP_KNOWLEDGE_CALLS`, [`note_call`]) and the seconds it
@@ -32,6 +39,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use wsp_store_contract::{KnowledgeScope, WorkspaceId};
+
 use crate::base::args::Args;
 use crate::store::Store;
 
@@ -40,7 +49,9 @@ pub const VERDICTS: &[&str] = &["right", "wrong_routing", "lacked_recall", "retr
 
 /// The agent command a seat runs, through `sh -c`; the prompt is its stdin.
 pub const AGENT_ENV: &str = "WSP_KNOWLEDGE_AGENT";
-const DEFAULT_AGENT: &str = "claude -p";
+/// `claude -p` denies a tool call no rule allows, so the default agent is
+/// allowed the knowledge verbs (and nothing else) or it records no call.
+pub const DEFAULT_AGENT: &str = "claude -p --allowedTools 'Bash(wsp knowledge:*)'";
 
 /// Where the knowledge verbs append one JSON line per call, set for a seat.
 pub const CALLS_ENV: &str = "WSP_KNOWLEDGE_CALLS";
@@ -51,7 +62,6 @@ pub const QUESTION_ENV: &str = "WSP_QUESTION";
 pub const SCOPE_ENV: &str = "WSP_KNOWLEDGE_SCOPE";
 
 const DEFAULT_TIMEOUT: u64 = 900;
-const BRIEF_WAIT: Duration = Duration::from_secs(30);
 
 // ---- the knowledge verbs' half ---------------------------------------------
 
@@ -85,7 +95,7 @@ pub fn test(store: &Store, args: &Args, rest: &[&str]) -> i32 {
         (Some(q), base) => {
             let Some(word) = rest.first() else { return usage("which scope? wsp knowledge test <scope> --questions FILE") };
             let scope = match crate::cmd_knowledge::scope_of(word) {
-                Ok(s) => s.to_string(),
+                Ok(s) => s,
                 Err(e) => return usage(&e),
             };
             let timeout = match timeout.as_deref().map(str::parse::<u64>).transpose() {
@@ -127,39 +137,56 @@ pub fn questions_of(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn prompt(scope: &str, question: &str, brief: &str) -> String {
+fn prompt(scope: &str, question: &str, layer1: &str) -> String {
     format!(
         "You are a fresh agent answering one question for wsp's knowledge test of the {scope} scope. \
-Answer from the knowledge you may read: the Layer 1 in your brief below, and `wsp knowledge ls`, `read`, `load` \
+Answer from the knowledge you may read: the Layer 1 below, and `wsp knowledge ls`, `read`, `load` \
 and `grep` for Layer 2. Facts about current work are fetched live (`wsp show <row> --json`), never recalled. \
 Name the documents you relied on, say so where two scopes disagree and which one wins, and quote nothing from a \
-scope the asker may not read. Answer in a few sentences, then stop.\n\nQuestion: {question}\n\n--- your brief ---\n{brief}\n"
+scope the asker may not read. Answer in a few sentences, then stop.\n\nQuestion: {question}\n\n--- your brief: Layer 1 ---\n{layer1}\n"
     )
 }
 
-/// The session brief a fresh seat is given: `wsp brief --session` from this
-/// binary, empty where it says nothing in time.
-fn session_brief(dir: &Path) -> String {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wsp"));
-    let at = dir.join("brief.txt");
-    let Ok(file) = std::fs::File::create(&at) else { return String::new() };
-    let Ok(mut child) = Command::new(exe).args(["brief", "--session"]).stdin(Stdio::null()).stdout(file).stderr(Stdio::null()).spawn()
-    else {
-        return String::new();
+/// The scopes a seat asked about `scope` is briefed with, as a session brief
+/// loads them for a row in that scope: the org's, the group's for
+/// `shared:<g>`, the person's.
+pub fn briefed_scopes(scope: &KnowledgeScope) -> Vec<KnowledgeScope> {
+    let group = match scope {
+        KnowledgeScope::Workspace(w @ WorkspaceId::Shared(_)) => Some(w.clone()),
+        _ => None,
     };
-    let began = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if began.elapsed() < BRIEF_WAIT => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
+    crate::cmd_brief::layer1_scopes(group.as_ref())
+}
+
+/// The Layer 1 every seat of the run is briefed with: each of
+/// [`briefed_scopes`] read as the caller and drawn as the brief draws it,
+/// with the scopes it holds. A briefed scope with nothing to read is left out;
+/// the scope under test with nothing is the run's refusal.
+fn layer1_brief(store: &Store, scope: &KnowledgeScope) -> Result<(String, Vec<String>), String> {
+    let mut lines = Vec::new();
+    let mut held = Vec::new();
+    for s in briefed_scopes(scope) {
+        let block = crate::cmd_knowledge::layer1_docs(store, &s)
+            .ok()
+            .and_then(|docs| crate::cmd_brief::layer1_block(&s, &docs));
+        match block {
+            Some(b) => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.extend(b.lines(&crate::util::Paint::plain()));
+                held.push(s.to_string());
             }
+            None if &s == scope => {
+                return Err(format!(
+                    "the {scope} scope has no Layer 1 you may read (premises.md, routing.md), so no seat is asked: \
+`wsp knowledge init` it, or `wsp knowledge load {scope}` to see what you may read"
+                ))
+            }
+            None => eprintln!("wsp knowledge test: no Layer 1 of {s} to brief with: left out"),
         }
     }
-    std::fs::read_to_string(&at).unwrap_or_default()
+    Ok((lines.join("\n"), held))
 }
 
 // ---- seats -----------------------------------------------------------------
@@ -257,7 +284,7 @@ fn ask_one(agent: &str, n: usize, scope: &str, question: &str, prompt_at: &Path,
 
 // ---- the run ---------------------------------------------------------------
 
-fn run(store: &Store, scope: &str, questions_at: &Path, baseline: Option<&Path>, out: Option<PathBuf>, timeout: Duration) -> i32 {
+fn run(store: &Store, scope: &KnowledgeScope, questions_at: &Path, baseline: Option<&Path>, out: Option<PathBuf>, timeout: Duration) -> i32 {
     let text = match std::fs::read_to_string(questions_at) {
         Ok(t) => t,
         Err(e) => return usage(&format!("{}: {e}", questions_at.display())),
@@ -270,6 +297,15 @@ fn run(store: &Store, scope: &str, questions_at: &Path, baseline: Option<&Path>,
         Ok(b) => b,
         Err(e) => return usage(&e),
     };
+    let (layer1, briefed) = match layer1_brief(store, scope) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("wsp knowledge test: {e}");
+            return 1;
+        }
+    };
+    let scope_text = scope.to_string();
+    let scope = scope_text.as_str();
     let at = crate::util::now_iso();
     let dir = out.unwrap_or_else(|| {
         let stamp: String = at.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -284,7 +320,7 @@ fn run(store: &Store, scope: &str, questions_at: &Path, baseline: Option<&Path>,
         let n = i + 1;
         eprintln!("wsp knowledge test: {n}/{}: {q}", questions.len());
         let prompt_at = dir.join(format!("prompt-{n}.md"));
-        if let Err(e) = std::fs::write(&prompt_at, prompt(scope, q, &session_brief(&dir))) {
+        if let Err(e) = std::fs::write(&prompt_at, prompt(scope, q, &layer1)) {
             return usage(&format!("{}: {e}", prompt_at.display()));
         }
         let a = ask_one(&agent, n, scope, q, &prompt_at, &dir, timeout);
@@ -298,11 +334,11 @@ fn run(store: &Store, scope: &str, questions_at: &Path, baseline: Option<&Path>,
             "verdict": "",
         }));
     }
-    let _ = std::fs::remove_file(dir.join("brief.txt"));
     let results = json!({
         "scope": scope,
         "questions_file": questions_at.display().to_string(),
         "agent": agent,
+        "briefed": briefed,
         "at": at,
         "questions": asked,
     });
@@ -367,6 +403,10 @@ pub fn markdown(r: &Value) -> String {
         qs.len(),
         r["questions_file"].as_str().unwrap_or("?"),
     );
+    let briefed: Vec<&str> = r["briefed"].as_array().map(|b| b.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if !briefed.is_empty() {
+        out.push_str(&format!("Briefed with the Layer 1 of: {}\n", briefed.join(", ")));
+    }
     let mut tally: Vec<(String, usize)> = Vec::new();
     for q in &qs {
         let v = q["verdict"].as_str().filter(|v| !v.is_empty()).unwrap_or("unjudged").to_string();

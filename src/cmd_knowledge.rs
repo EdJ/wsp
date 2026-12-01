@@ -133,7 +133,8 @@ fn state_of(store: &Store) -> State {
 }
 
 /// One `knowledge.*` verb, asked of the daemon's API as the caller; with no
-/// API answering, answered here by the server's own code over `state.db`.
+/// API answering, answered here by the server's own code over `state.db` and
+/// the spoke's membership, as the daemon hands it the server (wsp-1095).
 fn ask(store: &Store, verb: Verb) -> Result<Answer, Fail> {
     let by = caller(store);
     if let Ok(mut client) = wsp_client::Client::dial(&store.state, by.clone(), DIAL_WAIT) {
@@ -150,7 +151,19 @@ fn ask(store: &Store, verb: Verb) -> Result<Answer, Fail> {
     }
     let state = state_of(store);
     // The instance the daemon's server names itself (wsp_server::Config's default).
-    wsp_server::knowledge::answer(&state, login().as_deref(), "wsp", &by, verb).map_err(from_failure)
+    let members = crate::daemon::spoke_members(store);
+    wsp_server::knowledge::answer_with(&state, &members, login().as_deref(), "wsp", &by, verb).map_err(from_failure)
+}
+
+/// `scope`'s Layer 1 as `(path, text)`, read as the caller through the same
+/// path the knowledge verbs take ([`ask`]: the API, else in-process), and
+/// noted as no call: the question harness briefs its seats with it (wsp-667).
+pub fn layer1_docs(store: &Store, scope: &KnowledgeScope) -> Result<Vec<(String, String)>, String> {
+    match ask(store, Verb::KnowledgeLoad { scope: scope.clone(), layer: 1 }) {
+        Ok(Answer::KnowledgeLoad { docs, .. }) => Ok(docs.into_iter().filter_map(|d| Some((d.path, d.text?))).collect()),
+        Ok(other) => Err(format!("answered {other:?}")),
+        Err(f) => Err(f.text().to_string()),
+    }
 }
 
 // ---- lines -----------------------------------------------------------------
@@ -681,8 +694,11 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
             order: 70,
             text: r##"  wsp knowledge test <scope> --questions FILE [--baseline RESULTS.json] [--out DIR] [--timeout SECS]
                                     ask each question of a fresh seat, one at a
-                                    time ($WSP_KNOWLEDGE_AGENT, else claude -p),
-                                    briefed with Layer 1; write results.json and
+                                    time ($WSP_KNOWLEDGE_AGENT, else claude -p
+                                    --allowedTools 'Bash(wsp knowledge:*)'),
+                                    briefed with the Layer 1 of the org, the
+                                    group (for shared:<g>) and the person, as
+                                    you may read it; write results.json and
                                     results.md: answer, knowledge calls, seconds
                                     and an empty verdict. --baseline prints the
                                     questions whose verdict changed

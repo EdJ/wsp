@@ -258,9 +258,15 @@ struct SpokeMembers {
 
 impl wsp_server::Membership for SpokeMembers {
     fn members(&self) -> wsp_server::knowledge::Members {
-        let store = Store::at(self.root.clone(), self.state.clone());
-        wsp_spoke::hub_members::Members::read(&store).map(|m| membership_of(&m)).unwrap_or_default()
+        spoke_members(&Store::at(self.root.clone(), self.state.clone()))
     }
+}
+
+/// The spoke's membership as [`SpokeMembers`] reads it, for the knowledge
+/// verbs' own answer when no API is up (`cmd_knowledge::ask`), so a
+/// `shared:<name>` member reads the group's scope with or without a daemon.
+pub(crate) fn spoke_members(store: &Store) -> wsp_server::knowledge::Members {
+    wsp_spoke::hub_members::Members::read(store).map(|m| membership_of(&m)).unwrap_or_default()
 }
 
 /// `members.json` as the store would keep it: each `shared:<name>` the user

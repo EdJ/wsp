@@ -1884,7 +1884,7 @@ pub struct Layer1 {
 impl Layer1 {
     /// The block's lines: the scope's name, then its premises and its card,
     /// each line under the label column.
-    fn lines(&self, p: &Paint) -> Vec<String> {
+    pub fn lines(&self, p: &Paint) -> Vec<String> {
         let mut out = vec![format!("{} {}", p.dim(&util::pad("layer1", 6)), self.scope)];
         let mut under = |l: &str| {
             out.push(match l.trim_end() {

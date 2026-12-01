@@ -903,8 +903,11 @@ KNOWLEDGE
                                     A scope is me, <group>, shared:<group> or org
   wsp knowledge test <scope> --questions FILE [--baseline RESULTS.json] [--out DIR] [--timeout SECS]
                                     ask each question of a fresh seat, one at a
-                                    time ($WSP_KNOWLEDGE_AGENT, else claude -p),
-                                    briefed with Layer 1; write results.json and
+                                    time ($WSP_KNOWLEDGE_AGENT, else claude -p
+                                    --allowedTools 'Bash(wsp knowledge:*)'),
+                                    briefed with the Layer 1 of the org, the
+                                    group (for shared:<g>) and the person, as
+                                    you may read it; write results.json and
                                     results.md: answer, knowledge calls, seconds
                                     and an empty verdict. --baseline prints the
                                     questions whose verdict changed
