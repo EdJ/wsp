@@ -1254,7 +1254,10 @@ fn cmd_add(store: &Store, args: &Args, pane: Option<&str>) -> i32 {
         (Err(_), Some(line)) if args.get("order").is_none() => line.clone(),
         (Err(why), _) => return refuse(why),
     };
-    let after = args.get("after").map(|_| args.all("after").into_iter().filter(|a| a != "-").collect::<Vec<_>>());
+    // `--after -` reads as a bare flag, as `--order -` does ([`order_text`]), and
+    // waits on nothing; `true` is never taken for a leg's name.
+    let bare_dash = args.rest.iter().skip(3).any(|r| r == "-");
+    let after = args.get("after").map(|_| args.all("after").into_iter().filter(|a| a != "-" && !(a == "true" && bare_dash)).collect::<Vec<_>>());
     let new = New {
         name: name.clone(),
         agent: args.get("agent"),
@@ -2000,6 +2003,19 @@ pub mod tests {
         assert_eq!(ls[4].skipped.as_deref(), Some("the split was wrong"));
         assert_eq!(ls[3].after, Some(vec![]));
         assert_eq!(go(&["leg", "bogus"]), 2);
+    }
+
+    /// `wsp-994`: `--after -` waits on nothing, not on a leg called `true`.
+    #[test]
+    fn a_leg_added_after_a_dash_waits_on_nothing() {
+        let (env, store) = scratch("after-dash");
+        let p = env.home().join("order.md");
+        std::fs::write(&p, "Build it.").unwrap();
+        let file = p.to_string_lossy().to_string();
+        assert_eq!(run(&store, &parse(&["leg", "add", "m-1", "x", "--order", &file, "--after", "-"]), None), 0);
+        let ls = legs(&store.find_task("m-1").unwrap());
+        assert_eq!(ls[0].name, "x");
+        assert!(waits(&ls)[0].is_empty());
     }
 
     /// `wsp-499`: a planner, which holds no row, files legs on a row at todo, and
