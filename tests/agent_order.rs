@@ -34,6 +34,8 @@ const WAIT: Duration = Duration::from_secs(90);
 /// repair pass, which is due every 60 s (`wsp_engine::repair`'s `EVERY`), so
 /// two take up to 120 s.
 const TWO_PASSES: Duration = Duration::from_secs(150);
+/// How often a fake agent says again that it is idle ([`play_first_turns`]).
+const VOUCH_AGAIN: Duration = Duration::from_secs(30);
 
 /// The context-pack builder a spawn asks for: a stub that answers `meta` with
 /// no likely files and anything else with one line.
@@ -395,6 +397,12 @@ impl Drop for Spoke {
 /// The fake agents' first turn: every seat the spoke's manager starts begins a
 /// turn (what a spawn waits for to read the agent ready) and, a moment later,
 /// ends it with the hook's word that it is idle.
+///
+/// That word is then said again every [`VOUCH_AGAIN`]. A hook's word vouches
+/// for a seat for two minutes (`place_compound`'s `VOUCH_SECS`), after which a
+/// real seat is read off its screen, and this fake draws none: unrefreshed, an
+/// idle fake seat reads `Unknown` past two minutes, its `agent:<user>` resolves
+/// to nobody, and a message the hub delivers for it stays queued there.
 fn play_first_turns(manager: Arc<wsp_manager::Manager>, state: PathBuf) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     use wsp_host_api::{At, Message, Turn, TurnEdge};
     let stop = Arc::new(AtomicBool::new(false));
@@ -402,21 +410,27 @@ fn play_first_turns(manager: Arc<wsp_manager::Manager>, state: PathBuf) -> (Arc<
     let t = std::thread::spawn(move || {
         let now = || At(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
         let mut began: BTreeMap<(String, u64), Instant> = BTreeMap::new();
-        let mut ended: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut ended: BTreeMap<(String, u64), Instant> = BTreeMap::new();
+        let idle = |seat: &str| {
+            let said = state.join(wsp_wire::place_compound::SEATS).join(seat).join("said.json");
+            if let Some(dir) = said.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&said, serde_json::json!({ "state": "idle", "at": wsp_base::util::now_iso() }).to_string());
+        };
         while !flag.load(Ordering::SeqCst) {
             for s in manager.seats() {
                 let key = (s.seat.0.clone(), s.epoch.0 as u64);
                 if !began.contains_key(&key) {
                     let _ = manager.emit(Message::Turn(Turn { seat: s.seat.clone(), epoch: s.epoch, edge: TurnEdge::Began, at: now(), order: None }));
                     began.insert(key.clone(), Instant::now());
-                } else if !ended.contains(&key) && began[&key].elapsed() > Duration::from_secs(1) {
-                    let said = state.join(wsp_wire::place_compound::SEATS).join(&s.seat.0).join("said.json");
-                    if let Some(dir) = said.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let _ = std::fs::write(&said, serde_json::json!({ "state": "idle", "at": wsp_base::util::now_iso() }).to_string());
+                } else if !ended.contains_key(&key) && began[&key].elapsed() > Duration::from_secs(1) {
+                    idle(&s.seat.0);
                     let _ = manager.emit(Message::Turn(Turn { seat: s.seat.clone(), epoch: s.epoch, edge: TurnEdge::Ended, at: now(), order: None }));
-                    ended.insert(key);
+                    ended.insert(key, Instant::now());
+                } else if let Some(at) = ended.get_mut(&key).filter(|at| at.elapsed() > VOUCH_AGAIN) {
+                    idle(&s.seat.0);
+                    *at = Instant::now();
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
