@@ -6262,7 +6262,9 @@ pub fn hold_by(store: &Store, args: &Args, here: Option<&[String]>) -> i32 {
     crate::cycle::poke_list(store, &w.id, "hold", None);
     // `wsp-158`: a `hold` stops nothing that is already in flight, and says so
     // above. What it must not leave behind is an agent with nothing left to do —
-    // a verifier that has recorded its verdict, a member, a helper. `wsp
+    // a verifier that has recorded its verdict, or a claimed member or helper
+    // whose row is no longer at `doing`. A claimed row still at `doing` and a
+    // verifier pass with no verdict are left to finish (`wsp-905`). `wsp
     // release` is refused for a seat, so the honest ending is the whole one, and
     // it is the seat that is told what happened. Not the barrier check: this is
     // usually its turn, and it ends at `review` on a tick (`wsp-209`).
