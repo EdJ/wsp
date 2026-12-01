@@ -270,12 +270,16 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
                 // The cost block has a seat for each attempt, in the log's
                 // order. A start that never took is no attempt there, and none
                 // here (`cmd_cost::entries`, `wsp-1120`).
-                let mut attempt_seats = row_cost.and_then(|x| x["seats"].as_array()).into_iter().flatten().filter(|s| matches!(s["role"].as_str(), Some("worker" | "rework" | "leg")));
+                let attempt_seats: Vec<&Value> = row_cost.and_then(|x| x["seats"].as_array()).into_iter().flatten().filter(|s| matches!(s["role"].as_str(), Some("worker" | "rework" | "leg"))).collect();
+                let mut at = 0;
                 for a in crate::cmd_attempts::attempts_of(&t).into_iter().filter(|a| !a.never_took()) {
                     use crate::cmd_attempts::Outcome;
-                    // An unmeasured or shared seat has no figures of its own:
-                    // the attempt keeps what its log line says.
-                    let seat = attempt_seats.next().filter(|s| s["measured"] == true);
+                    // An unmeasured or shared seat has no figures of its own,
+                    // and one whose pane's next seat is shared read that
+                    // attempt's turns too (`wsp-1122`): the attempt keeps what
+                    // its log line says.
+                    let seat = attempt_seats.get(at).filter(|s| s["measured"] == true && attempt_seats[at + 1..].iter().find(|n| n["seat"] == s["seat"]).is_none_or(|n| n["shared"] != true));
+                    at += 1;
                     let counts = match a.outcome {
                         Outcome::Blocked => {
                             blocked += 1;
@@ -455,7 +459,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
         "generated": util::now_iso(),
         "status": w.status().as_str(),
         "scope": {
-            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
+            "cost": "whole row: every seat — members, verifiers, barrier checks, governors. A member whose row has a seat unmeasured or unpriced has no cost (cost.groups[].members[].total.usd_micros null, with why); a group's or the list's total is then a floor (floor, why; totals.usd_floor, totals.usd_why), null where nothing was read. A seat not measured says why (cost.groups[] …seats[], governor[] and barrier[]: why). A rework attempt's turns and price are its seat's in cost.groups[] …seats[]; its log line's where the seat is unmeasured or shared, or the pane's next seat on the row is shared (one session, both attempts), and the price alone where the seat has none. rework.usd_micros sums its attempts the same way: rework.floor and rework.why where one has no price, null where none has, 0 only where there are none",
             "full_suite": "full_suite_runs: full-suite `cargo test` runs started in a member's or verifier's seat (the shim's note, wsp-389), by row and group. The barrier's own run is one per group and is not counted here; the aim is zero in seats.",
             "barrier_scope": "groups[].barrier_scope: the barrier's run scoped to what the group touched (wsp-431) — scoped or full and why, the targets it ran, shared paths that widened it, its seconds against the last full run's, and net_red: scoped barriers a red full run stood behind, which is what scoping let through",
             "governor_wall": "groups[].governor_wall: between a group's barrier pass and the next group's first and last member start (wsp-398) — the seconds to each, the cycle-log line saying why a member waited (held_by), and the governor's turns, model and tool seconds and idle in each window, with the turns that only looked (a watch, a listing) and the model seconds they held, which is what a governor that skips a turn when nothing needs judgement would give back. Totals are over the windows to the last start: governor_wall_windows is how many there were and governor_wall_windows_unread how many had no governor transcript read; the governor_* sums are over the windows read, and null (not measured, never 0) where none was. A window is null where no group follows or no pass is found; the governor figures are null where its transcript is not found; its transcript is the one the seat's burn.json names, for each pane `governor-set` seated, clipped to the stretch it held the slot; burn.json holds only a seat's latest session and goes when the seat stops, and then the session ids the ledger (spent.jsonl) banked at each stop are read, so the figures are a floor",
@@ -1711,6 +1715,45 @@ mod tests {
         let r = read();
         assert_eq!(figures(&r), [row("reopened", 7, Some(3000)), row("blocked", 11, Some(5000))], "{r}");
         assert_eq!((r["dropped"].as_u64(), r["usd_micros"].as_u64(), &r["floor"], &r["why"]), (Some(0), Some(8000), &json!(false), &Value::Null), "{r}");
+    }
+
+    /// `wsp-1122`: one session that claimed its row twice is one seat reading,
+    /// both attempts' turns in it. The first attempt is priced at its own log
+    /// line, never the whole session; an earlier session on the pane keeps its.
+    #[test]
+    fn a_session_that_claimed_its_row_twice_prices_each_rework_attempt_at_its_own_line() {
+        let (env, store, w) = list("rewtwice", &["r-1"]);
+        let claim = |hour: u8, said: &str, tokens: &str| {
+            format!("- 2026-10-18T{hour:02}:00:00Z claimed by pane cpd-1 · spawned at sonnet/high\n\
+- 2026-10-18T{hour:02}:10:00Z {said}\n\
+- 2026-10-18T{hour:02}:10:00Z released after 10m · ran sonnet-5-5/high · 9 turns · {tokens}\n")
+        };
+        let (first, second) = ("1M cache 1k in 1k out", "2M cache 2k in 2k out");
+        let line = |hour: u8, cost: u64| format!("{}\n", json!({ "seat": "cpd-1", "ended": format!("2026-10-18T{hour:02}:11:00Z"), "session_id": format!("s-{hour}"), "turns": 40, "input": 10, "output": 100, "cache_read": 5, "cache_write": 2, "cost": cost }));
+        let read = |log: String, ledger: String| {
+            let mut t = store.find_task("r-1").unwrap();
+            t.body = format!("## Log\n{log}");
+            store.save_task(&t).unwrap();
+            std::fs::write(env.state().join(crate::place_super::SPENT_FILE), ledger).unwrap();
+            effort(&store, &w, None)["rework"].clone()
+        };
+        let priced = |r: &Value| r["attempts"].as_array().unwrap().iter().map(|a| a["usd_micros"].as_u64().unwrap()).collect::<Vec<_>>();
+
+        let r = read(claim(9, "review: first", first) + &claim(10, "review: good", second), line(10, 2_000_000));
+        let own = priced(&r)[0];
+        assert!(own > 0 && own < 2_000_000, "{r}");
+        assert_eq!((priced(&r), r["usd_micros"].as_u64(), r["attempts"][0]["turns"].as_u64()), (vec![own], Some(own), Some(9)), "{r}");
+
+        let r = read(claim(9, "review: first", first) + &claim(10, "blocked: stuck", second), line(10, 2_000_000));
+        let each = priced(&r);
+        assert_eq!((each.len(), each[0]), (2, own), "{r}");
+        assert!(each[1] > own, "{r}");
+        assert_eq!((r["usd_micros"].as_u64(), &r["floor"]), (Some(each.iter().sum()), &json!(false)), "{r}");
+        assert!(each.iter().sum::<u64>() <= 2_000_000, "{r}");
+
+        // A session before the shared one is its attempt's alone.
+        let r = read(claim(8, "review: early", first) + &claim(9, "review: first", first) + &claim(10, "review: good", second), line(8, 700_000) + &line(10, 2_000_000));
+        assert_eq!(priced(&r), [700_000, own], "{r}");
     }
 
     #[test]
