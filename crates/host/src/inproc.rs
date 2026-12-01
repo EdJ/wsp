@@ -1513,6 +1513,16 @@ pub fn signal_group(group: u32, sig: &str) {
     if group == std::process::id() {
         return;
     }
+    // Nor the group this process belongs to: `cargo test` runs a binary whole
+    // in one group, and a stand-in record naming that group's leader would HUP
+    // the run itself (wsp-873).
+    extern "C" {
+        fn getpgrp() -> i32;
+    }
+    // SAFETY: getpgrp(2) takes no arguments and cannot fail.
+    if i64::from(unsafe { getpgrp() }) == i64::from(group) {
+        return;
+    }
     let _ = Command::new("kill")
         .arg(format!("-{sig}"))
         .arg(format!("-{group}"))
