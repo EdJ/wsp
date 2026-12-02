@@ -105,6 +105,10 @@ pub(crate) struct Inputs {
     /// the answer it got ([`check_asks_of`]): the stretch between them is the
     /// check waiting on a person, not the check seat's work (`wsp-1066`).
     pub check_asks: Vec<CheckAsk>,
+    /// The rows cut from the row's group while it ran ([`left_in`]): a barrier
+    /// that waited on one is waiting on its person's step, not on nothing
+    /// (`wsp-1161`).
+    pub(crate) left: Vec<Left>,
     /// The row's decisions still in force (none superseded them), `(instant,
     /// id, text)`, oldest first: one that says the row holds for the person
     /// names the stretch after a review as a person's step, not rework (`wsp-311`).
@@ -223,6 +227,69 @@ pub(crate) fn list_events(store: &Store, kinds: &[&str]) -> Vec<(i64, String, Va
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
             if let (Some(ts), Some(kind)) = (v["ts"].as_str(), v["kind"].as_str()) {
                 ev.push((util::epoch_of(ts), kind.to_string(), v["data"].clone()));
+            }
+        }
+    }
+    ev
+}
+
+/// A row cut from a group the barrier waited on (`wsp-1161`), and the stretches
+/// it stood blocked before the cut: the group's other members landed and the
+/// barrier could not start until the cut took the row out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Left {
+    pub row: String,
+    pub cut: i64,
+    /// `(from, to, cause)` of each blocked stretch up to the cut, the cause
+    /// the barrier's wait is booked under.
+    pub spans: Vec<(i64, i64, String)>,
+}
+
+/// The rows `list`'s events cut from group `at` (from 1), each with what it
+/// waited on before the cut, read from its own events (`events_of`): a row
+/// that was cut and then removed is in no group's members, so only the cut
+/// names it. A stretch ends at the cut, and one still blocked then runs to it.
+pub(crate) fn left_in(cuts: &[(i64, String, Value)], list: &str, at: usize, events_of: &dyn Fn(&str, i64) -> Vec<(i64, String, Value)>) -> Vec<Left> {
+    let mut out = Vec::new();
+    for (cut, kind, d) in cuts {
+        if kind != "worklist-edited" || d["what"] != "cut" || d["id"].as_str() != Some(list) || d["group"].as_u64() != Some(at as u64) {
+            continue;
+        }
+        let by = d["by"].as_str().filter(|b| !b.is_empty()).map(|b| format!(", by {b}")).unwrap_or_default();
+        for row in d["rows"].as_array().into_iter().flatten().filter_map(|r| r.as_str()) {
+            let sub = Inputs { id: row.to_string(), events: events_of(row, *cut), ..Default::default() };
+            let spans = blocks(&sub, *cut)
+                .into_iter()
+                .map(|(from, to, asks)| {
+                    let to = to.min(*cut);
+                    let held = block_cause(&sub, from, to, &asks);
+                    let cause = format!("{}{row} was cut from group {at} at {}{by}; the barrier waited on it until then — {held}", crate::wallbuckets::BARRIER_HOLD, clock(*cut));
+                    (from, to, cause)
+                })
+                .filter(|(from, to, _)| from < to)
+                .collect::<Vec<_>>();
+            if !spans.is_empty() {
+                out.push(Left { row: row.to_string(), cut: *cut, spans });
+            }
+        }
+    }
+    out
+}
+
+/// A row's own events up to `until`, and the questions asked about it, off the
+/// event log: what [`blocks`] and [`block_cause`] read for a row that is in no
+/// group any more.
+fn row_events(store: &Store, row: &str, until: i64) -> Vec<(i64, String, Value)> {
+    let mut ev = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(store.state_file("events.jsonl")) {
+        for line in text.lines().filter(|l| l.contains(row)) {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let (Some(ts), Some(kind)) = (v["ts"].as_str(), v["kind"].as_str()) else { continue };
+            let t = util::epoch_of(ts);
+            let d = &v["data"];
+            let asked = kind == "message-raised" && d["about"]["task"].as_str() == Some(row) && (d["shape"] == "question" || d["reply_to"].is_string());
+            if t <= until && (d["id"].as_str() == Some(row) || asked) {
+                ev.push((t, kind.to_string(), d.clone()));
             }
         }
     }
@@ -440,8 +507,52 @@ fn wait_name(i: &Inputs, from: i64, to: i64, who: &str) -> String {
         format!("{TICK_CAUSE} (every {TICK}s) — nothing poked the step")
     } else {
         // Named for its row, so the bucket in a list's report says whose.
-        format!("nothing the logs name — the step of {who} did not run for longer than a tick")
+        format!("{UNNAMED} — the step of {who} did not run for longer than a tick")
     }
+}
+
+/// What a stretch is booked under where nothing in the logs says what it waited on.
+const UNNAMED: &str = "nothing the logs name";
+
+/// The barrier's wait from `from` to `to` as phases: one, or where nothing
+/// names it and a row cut from the group stood blocked inside it, the stretch
+/// from its block to the end of the wait is that row's person step and the
+/// rest keeps its own cause (`wsp-1161`: wsp-fixes-5's group 1 booked 795 s as
+/// nothing the logs name, the time wsp-1130 held it blocked until it was cut).
+fn barrier_wait(i: &Inputs, label: String, from: i64, to: i64, who: &str) -> Vec<Phase> {
+    let whole = wait_name(i, from, to, who);
+    if !whole.starts_with(UNNAMED) {
+        return vec![Phase::gap(label, from, to, whole).shared()];
+    }
+    // The wait ends at the barrier's start, which is after the cut: the cut
+    // takes effect at the run's next step, and that stretch is the cut's too.
+    // A stretch that ended before the cut was a reopened row's, and ends there.
+    let mut held: Vec<(i64, i64, &str)> = i
+        .left
+        .iter()
+        .flat_map(|l| l.spans.iter().map(move |(a, b, c)| (*a.max(&from), if *b >= l.cut { to } else { *b.min(&to) }, c.as_str())))
+        .filter(|(a, b, _)| a < b)
+        .collect();
+    held.sort_by_key(|h| h.0);
+    let mut out = Vec::new();
+    let mut at = from;
+    for (a, b, cause) in held {
+        if a < at {
+            continue;
+        }
+        if a > at {
+            out.push(Phase::gap(label.clone(), at, a, wait_name(i, at, a, who)).shared());
+        }
+        out.push(Phase::gap(label.clone(), a, b, cause.to_string()).shared());
+        at = b;
+    }
+    if out.is_empty() {
+        return vec![Phase::gap(label, from, to, whole).shared()];
+    }
+    if at < to {
+        out.push(Phase::gap(label, at, to, wait_name(i, at, to, who)).shared());
+    }
+    out
 }
 
 /// The causes [`wait_name`] gives a stretch no longer than the run's own
@@ -1594,7 +1705,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
                 // follow-up's own time.
                 let waited_from = if n == 0 { verdicts_of_group.iter().copied().filter(|v| *v <= start).max().unwrap_or(prev).max(prev) } else { from.max(prev) };
                 if waited_from < start && (n == 0 || from < start) {
-                    out.push(Phase::gap(format!("last verdict → barrier {at} run started{others}"), waited_from, start, wait_name(i, waited_from, start, &who)).shared());
+                    out.extend(barrier_wait(i, format!("last verdict → barrier {at} run started{others}"), waited_from, start, &who));
                 }
                 out.push(Phase::work(run_label(*at, line), start, *e).shared());
                 // A run that failed had its own check seat, before the next
@@ -1626,7 +1737,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
                 out.push(Phase::work(format!("barrier {at} run ended → passed"), end, p).shared());
             }
         } else if let Some(b) = req.or(seat_up) {
-            out.push(Phase::gap(format!("last verdict → barrier {at} started{others}"), from, b, wait_name(i, from, b, &who)).shared());
+            out.extend(barrier_wait(i, format!("last verdict → barrier {at} started{others}"), from, b, &who));
             // A hold inside it is the hold here too, with no run line to
             // read (`wsp-852`: cr-linux-panes' group 1).
             // With no run line, a check seat's spawn line says the stretch
@@ -2143,6 +2254,9 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         i.parks = parks_of(&ev, l, util::epoch_secs());
         i.holds = holds_of(&ev, l, util::epoch_secs());
         i.passes = passes_in(&ev, l);
+        if let Some((_, n, _)) = &group {
+            i.left = left_in(&list_events(store, &["worklist-edited"]), l, *n, &|row, until| row_events(store, row, until));
+        }
         let groups = store.worklist(l).map(|w| w.groups()).unwrap_or_default();
         i.window = group.as_ref().and_then(|(_, n, _)| {
             let passed = i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min();
@@ -4819,6 +4933,65 @@ mod tests {
         i.cycle.insert(0, (at(15, 0, 0), "cr-events-3 group 1: barrier waits: r-1's verifier is still seated".into()));
         let g = wall_of(&build(&i), at(16, 17, 37));
         assert!(g.waits.iter().any(|((_, c), s)| c.contains("r-1's verifier is still seated") && *s >= 6900), "{g:?}");
+    }
+
+    /// wsp-fixes-5's group 1 (`wsp-1161`): wsp-1130 blocked on the person's
+    /// question while the other members landed, was cut from the group, and the
+    /// barrier started at its next advance. wsp-1130 is in no group's members,
+    /// so only the cut names it; effort.json booked the 795 s as nothing the
+    /// logs name. Times are seconds from the last verdict (wsp-1078's, 17:33:35).
+    #[test]
+    fn a_barrier_that_waited_on_a_cut_row_blocked_on_the_person_is_waiting_on_that_step() {
+        let verdict = 380;
+        let at = |s: i64| verdict + s;
+        let mut i = row();
+        i.group = Some(("wsp-fixes-5".into(), 1, vec!["r-1".into()]));
+        // wsp-1130: blocked 17:25:03 with the person's question, cut at 17:45:54, the barrier at 17:46:51.
+        let (blocked, cut, started) = (at(-512), at(740), at(796));
+        let ask = "m-dn9kl11ufztp";
+        let events_of = |row: &str, until: i64| -> Vec<(i64, String, Value)> {
+            assert_eq!(row, "wsp-1130");
+            let all = vec![
+                ev(blocked - 5, "message-raised", json!({"id": ask, "for": "person", "shape": "question", "title": "May the corrected script be published?", "about": {"task": "wsp-1130"}})),
+                ev(blocked, "task-blocked", json!({"id": "wsp-1130", "asks": [ask]})),
+                ev(cut + 28, "task-note", json!({"id": "wsp-1130"})),
+            ];
+            all.into_iter().filter(|e| e.0 <= until).collect()
+        };
+        let cuts = vec![
+            ev(cut, "worklist-edited", json!({"id": "wsp-fixes-5", "what": "cut", "group": 1, "rows": ["wsp-1130"], "by": "`wsp-fixes-5`'s governor"})),
+            ev(cut, "worklist-edited", json!({"id": "wsp-fixes-5", "what": "cut", "group": 2, "rows": ["wsp-999"]})),
+            ev(cut + 28, "worklist-edited", json!({"id": "wsp-fixes-5", "what": "rm"})),
+        ];
+        let line = "wsp-fixes-5 group 1: barrier run — 7 step(s), 2 reused, 5 ran, 0 failed, 48s";
+        i.cycle.push((started, "wsp-fixes-5 group 1: started wsp-fixes-5 · barrier 1".into()));
+        i.cycle.push((started + 48, line.into()));
+        i.cycle.push((started + 49, "tell wsp-fixes-5: Barrier 1 of wsp-fixes-5 passed".into()));
+        let unnamed = |i: &Inputs| {
+            let g = wall_of(&build(i), started + 49);
+            (g.waits.iter().filter(|((_, c), _)| c.starts_with(UNNAMED)).map(|(_, s)| *s).sum::<i64>(), g)
+        };
+
+        assert_eq!(unnamed(&i).0, started - verdict, "with no cut read, the stretch is unnamed");
+
+        i.left = left_in(&cuts, "wsp-fixes-5", 1, &events_of);
+        assert_eq!(i.left.len(), 1, "only the cut of group 1: {:?}", i.left);
+        assert_eq!((i.left[0].row.as_str(), i.left[0].cut), ("wsp-1130", cut));
+        assert_eq!(i.left[0].spans.len(), 1);
+        assert_eq!((i.left[0].spans[0].0, i.left[0].spans[0].1), (blocked, cut), "the block runs to the cut");
+
+        let (none, g) = unnamed(&i);
+        assert_eq!(none, 0, "{g:?}");
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with(crate::wallbuckets::BARRIER_HOLD) && c.contains("wsp-1130") && c.contains(PERSON_STEP_CAUSE) && c.contains(ask)).map(|(_, s)| *s).sum();
+        assert_eq!(waited, started - verdict, "the whole stretch is wsp-1130's person step: {g:?}");
+        assert!(g.waits.iter().any(|((_, c), _)| c.contains("cut from group 1 at") && c.contains("by `wsp-fixes-5`'s governor")), "{g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+
+        // A block that ended before the barrier's wait began (the row was reopened) is not the wait.
+        let mut gone = i.left.clone();
+        gone[0].spans[0].1 = at(-100);
+        i.left = gone;
+        assert_eq!(unnamed(&i).0, started - verdict, "{:?}", i.left);
     }
 
     /// cr-linux-panes' group 1 (2026-11-23): no barrier run line, the check
