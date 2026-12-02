@@ -1257,6 +1257,13 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
         return code;
     }
 
+    // A tell from a caller with no seat and no terminal is a script's or a
+    // watcher's, not a person's: named so, and with no reply asked for.
+    let (from, reply_to) = match from_a_script(std::env::var_os(OWN_SENTENCE).is_some(), crate::place::seat_from_env().is_some(), typed_here()) {
+        true => (SCRIPT.to_string(), None),
+        false => (from, reply_to),
+    };
+
     // Not `peek_target`, and the difference is worth a line rather than the
     // reuse. That resolver's whole value is that it also finds the panel, the
     // view and the board, which are wsp's own panes and hold no agent — the
@@ -1287,6 +1294,24 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
         },
     };
     tell_seat(store, args, &p, &from, reply_to.as_deref(), re.as_deref(), &text, &needle, addressed.is_some(), None, seat, what)
+}
+
+/// Who a tell from a caller with no seat and no terminal speaks as.
+const SCRIPT: &str = "script";
+
+/// Whether this process has a terminal, so a person typed what it runs. A person
+/// can pipe a tell from their own shell (`wsp tell <row> -`), so stdin alone
+/// does not say; any of the three being a terminal does, as `wsp check --set`
+/// reads it.
+fn typed_here() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
+}
+
+/// Whether a tell is a script's: not wsp's own sentence, from no seat, and with
+/// no terminal. Pure, so the cases are proved without an environment.
+fn from_a_script(own_sentence: bool, in_a_seat: bool, typed: bool) -> bool {
+    !own_sentence && !in_a_seat && !typed
 }
 
 /// Who a sentence of wsp's own ([`OWN_SENTENCE`]) is signed by, and the address
@@ -7381,6 +7406,20 @@ mod tests {
         assert!(!bare.contains("reply:"));
         // A sentence that ends in a newline does not leave the footer on its own line.
         assert!(!dressed("primary", "m-1", "go on\n", true).contains('\n'));
+    }
+
+    /// `wsp-1158`: a tell from no seat and no terminal is a script's, named so
+    /// and asking no reply; a person piping a tell from their shell has a
+    /// terminal on the other two streams, and a seat is a seat.
+    #[test]
+    fn a_tell_from_no_seat_and_no_terminal_is_a_scripts() {
+        assert!(from_a_script(false, false, false));
+        assert!(!from_a_script(false, false, true), "a person piping from their shell");
+        assert!(!from_a_script(false, true, false), "a seat");
+        assert!(!from_a_script(true, false, false), "wsp's own sentence is signed by wsp");
+        let said = dressed_to(SCRIPT, None, "m-1", "the build is red");
+        assert_eq!(said, "script says: the build is red");
+        assert_eq!(speaker(&said), Some("script"));
     }
 
     /// `wsp-1107`: wsp's own sentence run by a person logged in, with no seat,
