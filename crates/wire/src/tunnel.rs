@@ -1604,7 +1604,10 @@ esac
         // The cut: the master fails at connect and the machine reads unreachable.
         sup.tick(&store);
         let give_up = Instant::now() + Duration::from_secs(120);
-        while sup.tunnels["mb2"].live.tunnel != "retrying" {
+        // On a loaded machine the fake ssh can take past STARTING_WITHIN to fail,
+        // and the master is then replaced as stalled, "retrying" with a different
+        // error; keep stepping until the dead link itself is what it reads (wsp-888).
+        while !(sup.tunnels["mb2"].live.tunnel == "retrying" && crate::far::dead_link(&sup.tunnels["mb2"].live.error)) {
             assert!(Instant::now() < give_up, "{:?}", sup.tunnels["mb2"].live);
             std::thread::sleep(Duration::from_millis(50));
             sup.tick(&store);
