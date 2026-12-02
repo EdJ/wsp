@@ -60,9 +60,11 @@
 //! `effort.json`, so a retro can tell a cold start from a slow machine. The
 //! cold build (`cold.rs`) is cold by design and takes no seed.
 //!
-//! The commands run with every `WSP_*` and `backend` variable removed. A test
-//! suite that finds `WSP_HOME` set fails four store tests and reads as the
-//! change under check being wrong.
+//! The commands run with every `WSP_*` and `backend` variable removed, save
+//! `WSP_JOBS`: a test suite that finds `WSP_HOME` set fails four store tests
+//! and reads as the change under check being wrong, but the cargo a step runs
+//! reads `WSP_JOBS` in the shim, and under `inproc` (M3's rollback) it builds
+//! in this process, not as a job at the manager (wsp-774).
 //!
 //! # The result, on the row
 //!
@@ -1536,7 +1538,7 @@ impl<'a> Jobs<'a> {
         let job = format!("{}:{name}@{}.{n}", self.place.kind.word(), self.run);
         let mut argv = vec!["env".to_string()];
         for (k, _) in std::env::vars() {
-            if k.starts_with("WSP_") || k == "GIT_INDEX_FILE" {
+            if util::is_wsp_own_var(&k) {
                 argv.extend(["-u".to_string(), k]);
             }
         }
@@ -5374,6 +5376,24 @@ mod tests {
             assert_eq!(r.done, Done::Passed, "{how}: WSP_* reached the command");
         }
         std::env::remove_var("WSP_CHECK_PROBE");
+    }
+
+    /// wsp-774: `WSP_JOBS=inproc` reaches the cargo a step runs. The shim in
+    /// the step reads it as `inproc` and builds here, where an unset one is
+    /// `manager` and sends the build to the manager; and the store's own
+    /// variables are still off, which is why the others are stripped.
+    #[test]
+    fn a_step_keeps_wsp_jobs_and_no_other_wsp_variable() {
+        let _env = util::isolated("check-jobs-kept");
+        let (dir, log) = scratch_log("jobs-kept");
+        std::env::set_var(crate::host_tcp::JOBS_ENV, "inproc");
+        std::env::set_var("WSP_HOME", "/nowhere");
+        for (how, runner) in both(&dir) {
+            let r = run_step(&dir, &sh(r#"test "$WSP_JOBS" = inproc && test -z "$WSP_HOME""#, 10), &log, &runner);
+            assert_eq!(r.done, Done::Passed, "{how}: {}", r.tail);
+        }
+        std::env::remove_var("WSP_HOME");
+        std::env::remove_var(crate::host_tcp::JOBS_ENV);
     }
 
     // ---- what a row's step leaves in its tree (wsp-848) ----

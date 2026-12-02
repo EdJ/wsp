@@ -1369,10 +1369,24 @@ pub fn captures(glob: &str, path: &str) -> Option<Vec<String>> {
     segs(&p, &s, &mut caps).then_some(caps)
 }
 
-/// The environment a check's commands get: the caller's, less wsp's own.
+/// The one `WSP_*` variable a step's environment keeps: `WSP_JOBS`, the choice
+/// of where jobs run. It is not the store's (`WSP_HOME`, `WSP_STATE`), which is
+/// why the rest are taken off; and a step whose cargo goes through the shim
+/// (`wsp throttle run`) must read the choice the caller made, or
+/// `WSP_JOBS=inproc` (M3's rollback) reads as unset there, which is `manager`
+/// (wsp-774).
+pub const KEPT_WSP_VAR: &str = "WSP_JOBS";
+
+/// Whether `k` is wsp's own variable, one a step's commands must not see.
+pub fn is_wsp_own_var(k: &str) -> bool {
+    (k.starts_with("WSP_") && k != KEPT_WSP_VAR) || k == "GIT_INDEX_FILE"
+}
+
+/// The environment a check's commands get: the caller's, less wsp's own
+/// (save [`KEPT_WSP_VAR`]).
 pub fn clean_env(cmd: &mut crate::calls::Command) {
     for (k, _) in std::env::vars() {
-        if k.starts_with("WSP_") || k.starts_with("WSP_BACKEND_") || k == "GIT_INDEX_FILE" {
+        if is_wsp_own_var(&k) {
             cmd.env_remove(k);
         }
     }

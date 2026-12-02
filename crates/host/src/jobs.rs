@@ -575,6 +575,25 @@ mod tests {
         f()
     }
 
+    /// wsp-774: a job run in this process (a verify's or a barrier's cargo, a
+    /// check's step) keeps `WSP_JOBS` and none of wsp's other variables.
+    #[test]
+    fn a_job_keeps_wsp_jobs_and_loses_the_stores_variables() {
+        let (host, dir) = (InProcess::default(), scratch("env-kept"));
+        let argv = sh(r#"test "$WSP_JOBS" = inproc && test -z "$WSP_HOME" && test -z "$WSP_STATE""#);
+        std::env::set_var("WSP_JOBS", "inproc");
+        std::env::set_var("WSP_HOME", "/nowhere");
+        std::env::set_var("WSP_STATE", "/nowhere");
+        let job = start(&host, &dir, &spec("env-kept+0+x@1.1", &argv, &dir, 60, None));
+        std::env::remove_var("WSP_JOBS");
+        std::env::remove_var("WSP_HOME");
+        std::env::remove_var("WSP_STATE");
+        let _job = job.unwrap();
+        assert!(within(20, || exit_path(&dir, "env-kept+0+x@1.1").exists()));
+        let end = read_end(&dir, "env-kept+0+x@1.1").expect("the job ended");
+        assert_eq!(end.exit, Some(0));
+    }
+
     /// `wsp-444`: a running job's leader names its job on its command line, as
     /// `ps` prints it, so the leftover sweep can tell a job's group from a
     /// stray without asking whoever runs it; no other command line does.
