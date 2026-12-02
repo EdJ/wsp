@@ -914,6 +914,8 @@ WORKLISTS
   backtick inside the double quotes a paragraph needs.
   wsp retro <list> | show <list>      the retro that ran on a cleared list: row, seat, the
                                     `done` text, outputs; starts nothing
+  wsp retro recorded <list>           exit 0 only when the list's retro has recorded its `done`;
+                                    a read, so a barrier can re-run it as a check
   wsp retro <list> --packet|--check   its packet, or whether it gets a retro and why not
   wsp retro start <list> [--replaces ROW]
                                     start a retro by hand; refused while the list's retro

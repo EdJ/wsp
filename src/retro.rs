@@ -27,6 +27,7 @@ wsp retro note <list> <row> FILE
 wsp retro done <list> FILE
 wsp retro withdraw <list> [--notes]
 wsp retro show <list>
+wsp retro recorded <list>
 wsp retro start <list> [--replaces ROW]";
 
 /// The bucket names of the wall, as `effort.json` spells them under
@@ -246,7 +247,7 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
 
     o.push_str("\n## How you file\n\nOnly through these verbs; each FILE is a file you wrote (prose goes through a file, written with `<<'EOF'`):\n\n```\n");
     o.push_str(SYNTAX);
-    o.push_str("\n```\n\n`done` takes prose: a summary in plain text, with the causes you attributed the wall to and what you filed or noted. Nothing in it is parsed; `retro.html` shows it as written.\n\n");
+    o.push_str(&format!("\n```\n\n`done` takes prose: a summary in plain text, with the causes you attributed the wall to and what you filed or noted. Nothing in it is parsed; `retro.html` shows it as written.\n\nThe check you record for your exit is `wsp retro recorded {}`, never `wsp retro done`: a barrier re-runs a check at the trunk, `recorded` only reads (exit 0 once a `done` is recorded, 1 before) and `done` would fail there.\n\n", w.id));
 
     let standing = standing_questions(DOC);
     if !standing.is_empty() {
@@ -340,6 +341,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
         order: 290,
         text: r##"  wsp retro <list> | show <list>      the retro that ran on a cleared list: row, seat, the
                                     `done` text, outputs; starts nothing
+  wsp retro recorded <list>           exit 0 only when the list's retro has recorded its `done`;
+                                    a read, so a barrier can re-run it as a check
   wsp retro <list> --packet|--check   its packet, or whether it gets a retro and why not
   wsp retro start <list> [--replaces ROW]
                                     start a retro by hand; refused while the list's retro
@@ -356,6 +359,7 @@ pub fn retro(store: &Store, args: &Args) -> i32 {
         Some("done") if args.rest.len() > 1 => return crate::retro_run::done(store, args),
         Some("withdraw") if args.rest.len() > 1 => return crate::retro_run::withdraw(store, args),
         Some("show") if args.rest.len() > 1 => return crate::retro_run::show(store, &args.rest[1]),
+        Some("recorded") if args.rest.len() > 1 => return crate::retro_run::recorded(store, &args.rest[1]),
         Some("start") if args.rest.len() > 1 => return crate::retro_run::start_by_hand(store, args),
         _ => {}
     }

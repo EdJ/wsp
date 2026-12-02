@@ -243,6 +243,19 @@ pub fn show(store: &Store, slug: &str) -> i32 {
     0
 }
 
+/// `wsp retro recorded <list>`: exit 0 only when the list's retro has recorded
+/// its `done`. A read that writes nothing, so a barrier can re-run it as the
+/// retro row's check (`wsp retro done` cannot be re-run: the retro is no longer
+/// running and its FILE is in the member's tree, not the trunk's).
+pub fn recorded(store: &Store, slug: &str) -> i32 {
+    let Some(w) = store.worklist(slug) else { return fail(&format!("no list `{slug}`")) };
+    if w.retro.is_some() && state(&w.id)["done"] == true {
+        println!("{} retro recorded", w.id);
+        return 0;
+    }
+    fail(&format!("{} has no retro recorded — `wsp retro show {}` reads where it stands", w.id, w.id))
+}
+
 /// Why a hand start is refused, if it is: from a verifier seat, or while the
 /// list's retro row is still open or at review and not named as replaced.
 pub fn start_refusal(store: &Store, w: &Worklist, replaces: Option<&str>, seat: Option<&str>) -> Option<String> {
@@ -874,6 +887,36 @@ mod tests {
         assert_eq!(arr(&s, "notes").len(), 1);
         assert!(show_text(&store, &store.worklist("e").unwrap()).contains("filed one defect"));
         assert_eq!(store.task(&seat).unwrap().status_raw, "review");
+    }
+
+    #[test]
+    fn recorded_exits_zero_only_once_done_and_again_on_a_second_run() {
+        let (env, store) = crate::testkit::isolated_store("retro-recorded");
+        let mut w = Worklist::new("g", "A list");
+        w.body = "## Groups\n\n1. a-1\n".into();
+        store.save_worklist(&w).unwrap();
+        assert_eq!(recorded(&store, "g"), 1, "no retro has run");
+        assert_eq!(recorded(&store, "nope"), 1, "no such list");
+        start(&store, &w, true).unwrap();
+        assert_eq!(recorded(&store, "g"), 1, "running, not recorded");
+        let tmp = env.home().join("scratch");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ok = put(&tmp, "ok", "nothing to file: all clear");
+        let args = Args::synth("retro", &["done", "g", &ok], &[]);
+        assert_eq!(done(&store, &args), 0);
+        assert_eq!(recorded(&store, "g"), 0, "recorded");
+        assert_eq!(recorded(&store, "g"), 0, "a barrier's second run, with no FILE in its tree, holds too");
+        assert_eq!(done(&store, &args), 1, "whereas `done` refuses once the retro is no longer running");
+    }
+
+    #[test]
+    fn the_packet_names_recorded_as_the_check() {
+        let (_env, store) = crate::testkit::isolated_store("retro-packet-check");
+        let mut w = Worklist::new("g", "A list");
+        w.body = "## Groups\n\n1. a-1\n".into();
+        store.save_worklist(&w).unwrap();
+        let p = retro::packet(&store, &w);
+        assert!(p.contains("`wsp retro recorded g`, never `wsp retro done`"));
     }
 
     #[test]
