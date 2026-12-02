@@ -5397,6 +5397,14 @@ pub mod tests {
         }
     }
 
+    /// `wsp-892`: `wsp submit <id> --anyway "why"` carries its reason, as `review` does.
+    #[test]
+    fn submit_anyway_carries_its_reason() {
+        let a = parse(&["submit", "wsp-101", "--anyway", "the red is the tree's"]);
+        assert_eq!(a.get("anyway").as_deref(), Some("the red is the tree's"));
+        assert_eq!(a.rest, vec!["wsp-101".to_string()]);
+    }
+
     /// `wsp-529`: a commit a verifier blocked is not put up again unchanged —
     /// refused with the verdict's head, the row does not move; a new commit is
     /// allowed; `--anyway "why"` puts it up as it is and the log says so.

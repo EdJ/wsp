@@ -268,6 +268,9 @@ pub const VALUED_ON: &[(&str, &str)] = &[
     // `wsp review <id> --anyway "why"` carries its reason (`wsp-529`); elsewhere
     // `anyway` stands alone.
     ("review", "anyway"),
+    // `wsp submit <id> --anyway "why"` is the same override, forwarded to the review
+    // (`wsp-892`); read as a bare flag its reason was lost and the gate refused again.
+    ("submit", "anyway"),
     ("project", "status"),
     // `spawn --agent` stands alone; on a worklist it names who runs a group.
     ("worklist", "agent"),
