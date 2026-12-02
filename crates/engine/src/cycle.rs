@@ -1075,7 +1075,16 @@ const OWN_CODE: &str = "crates/engine/src/cycle.rs";
 /// 2026-11-24: the governor installs as soon as the fix's barrier passes, and a
 /// seat never does.
 fn install_owed(store: &Store, w: &Worklist, n: usize) -> Option<String> {
-    let (landed, build) = uninstalled(store, w, n)?;
+    let (landed, build, hold) = uninstalled(store, w, n)?;
+    if let Some(until) = hold {
+        return Some(format!(
+            "Install owed, and held: barrier {n} of {} passed changes to wsp's own code ({landed}), and the daemon runs \
+             the old build. The project holds installs until {until} (`install_hold`, wsp-1085): the standing approval of \
+             2026-11-24 is suspended, so do not install now. Acknowledge this and report the install as deferred; one \
+             install at or after {until} covers every commit owed by then ({build}).",
+            w.id,
+        ));
+    }
     Some(format!(
         "Install owed: barrier {n} of {} passed changes to wsp's own code ({landed}), and the daemon runs the old build \
          until they are installed. You, the governor, install now (standing approval, 2026-11-24): {build}, {INSTALL_STEPS}",
@@ -1097,7 +1106,16 @@ fn install_on_hold(store: &Store, w: &Worklist) -> Option<String> {
         return None;
     }
     let n = worklist::position(store, w, Reading::Landed).at?;
-    let (landed, build) = uninstalled(store, w, n)?;
+    let (landed, build, hold) = uninstalled(store, w, n)?;
+    if let Some(until) = hold {
+        return Some(format!(
+            "The hold says `cause: env`, and barrier {n}'s group changed wsp's own code ({landed}), which the daemon does \
+             not run until it is installed. The project holds installs until {until} (`install_hold`, wsp-1085), so do \
+             not install now: the hold stands until then, after one install ({build}) and a fresh check \
+             (`wsp worklist park {id} \"installed, check again\"`, `wsp worklist resume {id}`).",
+            id = w.id,
+        ));
+    }
     Some(format!(
         "The hold says `cause: env`, and barrier {n}'s group changed wsp's own code ({landed}), which the daemon does \
          not run until it is installed. If the code is verified and the install is all the hold waits on, you, the \
@@ -1113,12 +1131,15 @@ const INSTALL_STEPS: &str = "run `wsp install`, check jobs.json and the seat hoo
      and report after. A worker seat never installs, so do not hand this to one.";
 
 /// The members of group `n` that landed a commit in wsp's own repository, each
-/// with its commit, and which build holds them. `None` where there are none.
-fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)> {
+/// with its commit, which build holds them, and the stamp until which their
+/// project holds installs (`install_hold`, `wsp-1085`) where that is still in
+/// the future. `None` where there are none.
+fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String, Option<String>)> {
     let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
     let g = w.groups().into_iter().nth(n.checked_sub(1)?)?;
     let index = crate::resolve::Index::new(store.projects());
     let own = |root: &std::path::Path| root.join(OWN_CODE).is_file();
+    let mut hold: Option<String> = None;
     let landed: Vec<String> = g
         .members
         .iter()
@@ -1127,12 +1148,21 @@ fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)
             let sha = crate::repair::landed_line(&t)?;
             let project = t.project?;
             // A sub-project with no root of its own works in its parent's.
-            let roots = std::iter::once(project.clone())
+            let chain: Vec<crate::model::Project> = std::iter::once(project.clone())
                 .chain(index.ancestors(&project))
                 .filter_map(|p| store.project(&p))
-                .find(|p| !p.roots.is_empty())?
-                .roots;
-            roots.iter().any(|r| own(&util::expand(r))).then(|| format!("{m} at {sha}"))
+                .collect();
+            let roots = chain.iter().find(|p| !p.roots.is_empty())?.roots.clone();
+            let ours = roots.iter().any(|r| own(&util::expand(r)));
+            if ours && hold.is_none() {
+                hold = chain
+                    .iter()
+                    .map(|p| p.install_hold.trim())
+                    .find(|h| !h.is_empty())
+                    .filter(|h| util::epoch_of(h) > util::epoch_secs())
+                    .map(str::to_string);
+            }
+            ours.then(|| format!("{m} at {sha}"))
         })
         .collect();
     if landed.is_empty() {
@@ -1149,7 +1179,7 @@ fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)
         Some(sha) => format!("build {sha}, the barrier-checked commit"),
         None => "build the trunk commit that holds them".to_string(),
     };
-    Some((landed.join(", "), build))
+    Some((landed.join(", "), build, hold))
 }
 
 /// A block on anything in a run is a decision somebody owes, so the seat
@@ -8911,6 +8941,25 @@ fn only_a_working_screen_is_ever_overruled() {
         let said = passed_sentence(&store, &w, Some(1));
         assert!(said.contains("Install owed") && said.contains("m-1 at 323faba83e4c"), "{said}");
         assert!(said.contains("build c9a5c581639b, the barrier-checked commit") && said.contains("`wsp install`"), "{said}");
+        assert!(said.contains("install now"), "{said}");
+
+        // wsp-1085: a project's `install_hold` still ahead suspends the standing
+        // approval; the notice says the install is owed and held, until when.
+        let mut p = store.project("p").unwrap();
+        p.install_hold = "2999-12-11T16:29:00Z".into();
+        store.save_project(&p).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(said.contains("Install owed, and held") && said.contains("2999-12-11T16:29:00Z"), "{said}");
+        assert!(!said.contains("install now") || said.contains("do not install now"), "{said}");
+        assert!(!said.contains("`wsp install`"), "no install order while held: {said}");
+
+        // A hold that has passed orders nothing special: the install is ordered again.
+        p.install_hold = "2020-01-01T00:00:00Z".into();
+        store.save_project(&p).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(said.contains("You, the governor, install now") && !said.contains("held"), "{said}");
+        p.install_hold.clear();
+        store.save_project(&p).unwrap();
 
         std::fs::remove_file(&own).unwrap();
         let said = passed_sentence(&store, &w, Some(1));

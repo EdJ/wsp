@@ -921,8 +921,19 @@ pub fn set(store: &Store, args: &Args) -> i32 {
                     return 2;
                 }
             },
+            // wsp-1085: no governor installs wsp for this project before this
+            // UTC stamp; the barrier's install notice says so. Empty or `off`
+            // lifts it.
+            "install_hold" => match v.trim() {
+                "" | "off" | "no" => proj.install_hold.clear(),
+                at if at.len() >= 10 && util::epoch_of(at) > 0 => proj.install_hold = at.to_string(),
+                _ => {
+                    eprintln!("wsp: install_hold: `{v}` is not a UTC stamp like 2026-12-11T16:29:00Z, or off");
+                    return 2;
+                }
+            },
             other => {
-                eprintln!("wsp: cannot set `{other}` (name|brief|status|parent|tags|roots|at_stop|at_review|light|lands|auto_start)");
+                eprintln!("wsp: cannot set `{other}` (name|brief|status|parent|tags|roots|at_stop|at_review|light|lands|auto_start|install_hold)");
                 return 2;
             }
         }

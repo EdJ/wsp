@@ -274,9 +274,23 @@ green and stood held 115 minutes waiting for the install (Jesper, 2026-11-24).
 **At the barrier.** A check whose only miss is the install, with the code
 verified, holds with `cause: env`. Where the group changed wsp's own code, wsp
 then tells the governor to install at once (the standing approval of
-2026-11-24) and to have the barrier checked again: `wsp worklist park <list>
-"…"`, then `wsp worklist resume <list>`. The fresh check re-reads the figure.
-`go` is not used for it, since it passes the barrier unchecked.
+2026-11-24, unless the project holds installs, below) and to have the barrier
+checked again: `wsp worklist park <list> "…"`, then `wsp worklist resume
+<list>`. The fresh check re-reads the figure. `go` is not used for it, since it
+passes the barrier unchecked.
+
+**A hold on installs (wsp-1085).** A measure that must run on one install (a
+fortnight of the installed fleet's own records) is spoiled by every install
+before it ends, and the barrier notice, which knows nothing of the measure,
+told governors "install now" through it: wsp-611's earliest count moved from
+2026-12-11 to 2026-12-13 on four installs. The person's rulings (wsp-1085 d1,
+project d10) hold over the standing approval. They are recorded where the notice
+reads them: `wsp project set <project> install_hold=<UTC stamp>`. While the
+stamp is ahead, a pass over wsp's own code says **Install owed, and held** and
+names the date, with no install order; the governor acknowledges it and reports
+the install deferred, and one install at or after the stamp covers everything
+owed. `install_hold=off` lifts it; a stamp that has passed does nothing. The row
+that starts a measure sets the hold, and the row that ends it lifts it.
 
 ## A figure that needs a day (wsp-617)
 
