@@ -39,6 +39,17 @@ action="${1:-}"
 #   - a `pkill` or `killall` with no pattern and nothing that narrows it to a
 #     pidfile, a parent other than 0 or 1, a process group or a tty (`pkill -u
 #     me` is every process you own).
+# Also refused (wsp-1178): a `pgrep -f` inside a `while` or `until` loop whose
+# pattern matches the command line it is in. The pattern is on the line of the
+# shell that runs the loop, so pgrep finds that shell: a `while` never ends, an
+# `until` ends at once. On 2026-12-02 a member waited 601 s, the Bash tool's cap,
+# in `while pgrep -f "cargo test -p wsp-engine"; do sleep 5; done`. The pattern
+# is tried against the command as an ERE, so `[c]argo test` (which the line does
+# not match) and a pattern the line never spells out (`"$PAT"` from the
+# environment) still run, as does a `pgrep -f` outside a loop, a plain `pgrep`
+# (it matches the process name) and `-x`. The reason names `kill -0 $pid` and
+# run_in_background.
+#
 # Looked through: `VAR=x`, sudo, env, nice, nohup, timeout, xargs, command,
 # exec, `sh -c '…'` and `eval`. Everything else, `kill $(cat pidfile)` and
 # `pkill -f "vite --port 5199"` included, runs.
@@ -49,7 +60,11 @@ action="${1:-}"
 # Tested by claude-code/test-kill-guard.sh.
 if [ "$action" = PreToolUse ]; then
   payload="$(cat 2>/dev/null || true)"
-  case "$payload" in *kill*) ;; *) exit 0 ;; esac
+  case "$payload" in
+    *kill*) ;;
+    *pgrep*) case "$payload" in *while*|*until*) ;; *) exit 0 ;; esac ;;
+    *) exit 0 ;;
+  esac
   why="$(printf '%s' "$payload" | awk '
 function base(p) { sub(/.*\//, "", p); return p }
 
@@ -193,6 +208,79 @@ function pk(w, nw, i, name,   j, a, dd, seen, k, ch, letters, exact, narrow, nxt
   return ""
 }
 
+# Whether pattern p holds no regex metacharacter, so it matches as itself.
+function plain(p,   k) {
+  for (k = 1; k <= length(p); k++) if (index("[](){}*+?|\\^$", substr(p, k, 1))) return 0
+  return 1
+}
+
+# Whether awk can be trusted to compile p as an ERE: a bad one is a fatal error
+# for the whole program, and the kill checks would go with it.
+function safe(p,   k, c, o, b) {
+  if (p ~ /^[*+?]/ || p ~ /\\$/ || index(p, "{")) return 0
+  o = 0; b = 0
+  for (k = 1; k <= length(p); k++) {
+    c = substr(p, k, 1)
+    if (c == "\\") { k++; continue }
+    if (c == "(") o++
+    if (c == ")") o--
+    if (c == "[") b++
+    if (c == "]") b--
+    if (o < 0 || b < 0) return 0
+  }
+  return o == 0 && b == 0
+}
+
+# Whether `pgrep -f p` run from this command line would find the shell running
+# it: p, as pgrep reads it (an ERE), matches the command.
+function selfmatch(p) {
+  if (p == "") return 0
+  if (plain(p)) return index(fullcmd, p) > 0
+  if (!safe(p)) return 0
+  return match(fullcmd, p) > 0
+}
+
+function waitwhy(p) {
+  return "wsp refused this command: `pgrep -f \"" p "\"` in a `while`/`until` loop finds the loop'"'"'s own shell, because the pattern is on the command line that shell was started with. A `while` loop like that never ends (on 2026-12-02 a member waited 601 s, the Bash tool'"'"'s cap, in `while pgrep -f \"cargo test -p wsp-engine\"`), and an `until` loop ends at once. Wait on a pid instead: `cmd & pid=$!; while kill -0 $pid; do sleep 5; done`, or start the command with run_in_background and wait for its completion notification. A `pgrep -f` outside a loop, or with a pattern this command line does not spell out, still runs."
+}
+
+# `pgrep` from word i on, in a wait loop: "" or why it is refused (wsp-1178).
+function selfwait(w, nw, i,   j, a, dd, full, exact, np, pats, k, ch, letters, p, nm) {
+  dd = 0; full = 0; exact = 0; np = 0
+  for (j = i + 1; j <= nw; j++) {
+    a = w[j]
+    if (!dd && a == "--") { dd = 1; continue }
+    if (!dd && a ~ /^-./) {
+      if (a ~ /^--/) {
+        if (a == "--full") full = 1
+        if (a == "--exact") exact = 1
+        if (a !~ /=/ && a ~ /^--(delimiter|pgroup|group|parent|session|terminal|euid|uid|pidfile|runstates|ns|nslist|older)$/) j++
+        continue
+      }
+      letters = substr(a, 2)
+      for (k = 1; k <= length(letters); k++) {
+        ch = substr(letters, k, 1)
+        if (ch == "f") full = 1
+        if (ch == "x") exact = 1
+        if (index("dgGPstuUFr", ch)) { if (k == length(letters)) j++; break }
+      }
+      continue
+    }
+    pats[++np] = a
+  }
+  if (!full || exact) return ""
+  for (k = 1; k <= np; k++) {
+    p = pats[k]
+    nm = ""
+    if (p ~ /^\$[A-Za-z_][A-Za-z0-9_]*$/) nm = substr(p, 2)
+    else if (p ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/) nm = substr(p, 3, length(p) - 3)
+    if (nm != "") { if (!(nm in asg)) continue; p = asg[nm] }
+    if (index(p, "$") || index(p, "`")) continue
+    if (selfmatch(p)) return waitwhy(p)
+  }
+  return ""
+}
+
 function ka(w, nw, i,   j, a, dd, seen, k, ch, letters) {
   dd = 0; seen = ""
   for (j = i + 1; j <= nw; j++) {
@@ -217,11 +305,11 @@ function ka(w, nw, i,   j, a, dd, seen, k, ch, letters) {
 }
 
 # One simple command, words 1..nw: "" or why it is refused.
-function simple(w, nw, haskill, depth,   i, h, b, j, sc) {
+function simple(w, nw, haskill, depth, inwait,   i, h, b, j, sc, r, nm) {
   i = 1
   while (i <= nw) {
     h = w[i]; b = base(h)
-    if (h ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { i++; continue }
+    if (h ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { nm = h; sub(/=.*/, "", nm); asg[nm] = substr(h, length(nm) + 2); i++; continue }
     if (h == "!" || h == "{" || h == "}" || h == "if" || h == "then" || h == "do" || h == "else" || h == "elif" || h == "while" || h == "until" || h == "time" || h == "command" || h == "builtin" || h == "exec" || h == "nohup") { i++; continue }
     if (b == "sudo" || b == "doas" || b == "env" || b == "nice" || b == "timeout" || b == "gtimeout" || b == "xargs" || b == "caffeinate") {
       i++
@@ -234,7 +322,10 @@ function simple(w, nw, haskill, depth,   i, h, b, j, sc) {
   if (i > nw) return ""
   b = base(w[i])
   if (b == "pkill") return pk(w, nw, i, "pkill")
-  if (b == "pgrep") return haskill ? pk(w, nw, i, "pgrep") : ""
+  if (b == "pgrep") {
+    if (inwait) { r = selfwait(w, nw, i); if (r != "") return r }
+    return haskill ? pk(w, nw, i, "pgrep") : ""
+  }
   if (b == "killall") return ka(w, nw, i)
   if ((b == "sh" || b == "bash" || b == "zsh" || b == "dash" || b == "ksh") && depth < 4) {
     for (j = i + 1; j < nw; j++) {
@@ -250,15 +341,31 @@ function simple(w, nw, haskill, depth,   i, h, b, j, sc) {
   return ""
 }
 
-function check(s, depth,   tok, typ, n, i, haskill, words, nw, r, skip) {
+# The first word of a simple command that is not a prefix of one: `do`, `then`,
+# `!` and the like come before the command (or loop keyword) itself.
+function lead(w, nw,   i) {
+  for (i = 1; i <= nw; i++)
+    if (w[i] != "do" && w[i] != "then" && w[i] != "else" && w[i] != "elif" && w[i] != "if" && w[i] != "{" && w[i] != "!" && w[i] != "time") break
+  return i
+}
+
+function check(s, depth,   tok, typ, n, i, haskill, words, nw, r, skip, stk, k) {
   n = tokenize(s, tok, typ)
   haskill = 0
   for (i = 1; i <= n; i++) if (typ[i] == "w" && base(tok[i]) == "kill") haskill = 1
-  nw = 0; skip = 0
+  nw = 0; skip = 0; stk = ""
   for (i = 1; i <= n + 1; i++) {
     if (i <= n && typ[i] == "w") { if (skip) { skip = 0; continue }; words[++nw] = tok[i]; continue }
     if (i <= n && typ[i] == "r") { skip = 1; continue }
-    if (nw > 0) { r = simple(words, nw, haskill, depth); if (r != "") return r }
+    if (nw > 0) {
+      k = lead(words, nw)
+      if (k <= nw) {
+        if (words[k] == "while" || words[k] == "until") stk = stk "w"
+        else if (words[k] == "for" || words[k] == "select") stk = stk "f"
+        else if (words[k] == "done") stk = substr(stk, 1, length(stk) - 1)
+      }
+      r = simple(words, nw, haskill, depth, index(stk, "w") > 0); if (r != "") return r
+    }
     nw = 0; skip = 0
   }
   return ""
@@ -267,6 +374,7 @@ function check(s, depth,   tok, typ, n, i, haskill, words, nw, r, skip) {
 { doc = doc $0 "\n" }
 END {
   cmd = json_command(doc)
+  fullcmd = cmd
   if (cmd != "") { r = check(cmd, 0); if (r != "") print r }
 }
 ' 2>/dev/null || true)"
