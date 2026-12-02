@@ -337,6 +337,8 @@ back as events, never as a re-read of the OS.
 | `acknowledged` | seat `idle` after it → `done` | | the 6-minute wait loop: the waiter subscribes to `order.done` |
 | any | `cancel` → `cancelled` | not `done` | |
 
+**A queued order the worker never asks** (wsp-1065). The worker asks a seat's oldest `queued` order only where the fold reads the seat `idle`; a seat the fold reads `working` that the place reads idle (a turn's end the mirror never heard) left four tells to a verifier queued for 77 min with nothing in `cycle.log`. A seat's oldest queued order that has gone `deliver::STALL` (3 min) unasked is said in `cycle.log` with what holds it; for a seat the fold reads `working` the place is then asked anyway, once per stall (its own reading types an idle seat and answers busy, no attempt, for a busy one); for a seat the machine cannot deliver to (absent, `gone`, `lost`, `ending`, `requested`, `spawning`, `started` for a later order) the order is `cancelled` after `deliver::GIVE_UP` (15 min), which every sender reads as a failure (`orders::said`), with the reason in `cycle.log` and as a note on the row the seat is bound to. A seat the place itself reads busy or blocked stays queued: that is a person's or a turn's wait, not a lost order.
+
 The `first-orders.json` file (repair.rs:773) becomes "a `queued` order exists for a seat in `started`" and needs no
 file of its own.
 
