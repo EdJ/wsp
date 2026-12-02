@@ -11,30 +11,29 @@ then, so no seat is held for the fortnight:
     wsp worklist resume s2-state-core-2       # end the `--until` hold; group 1 stays held by wsp-611's collecting measure, with no seat
     # wsp-611 is parked on `after`: its ledger is the after; it is made ready when 14 d is covered
 
-The four counts wsp-611 lists, and the metric each reads:
+The four counts wsp-611 lists, the metric that reads each, and the line or record it matches:
 
-| count | metrics |
-|---|---|
-| typed-but-unsent incidents | unsent-sat, unsent-not-received, unsent-refused-delivery, orders-failed (examples keep the line, with order id and why) |
-| wait-loop stalls | wait-wake-unconfirmed, wait-tell-left-typed |
-| screen renders per tick | screen-renders ÷ ticks |
-| wsp calls, a day before and after the install | wsp-calls, wsp-wall-ms, in spans `before` and `after` |
+| count | metric | matches |
+|---|---|---|
+| typed-but-unsent incidents | `unsent-sat` | cycle.log `pressed submit in`, written when a typed-and-unsent order is pressed (crates/engine/src/untaken.rs) |
+| | `unsent-refused-delivery` | cycle.log `ticks running`, written when a delivery is refused for running ticks (crates/seats/src/wake.rs, crates/engine/src/repair.rs) |
+| | `orders-failed` | the order records in state `failed` |
+| wait-loop stalls | `delivery-failed` | cycle.log `delivery failed —`, written when the seat's supervisor answers `failed` after its retries: `told X: delivery failed — …` (wake.rs `escalate`, sent.rs for a direct tell) |
+| screen renders per tick | `screen-renders` ÷ `ticks` | calls.jsonl tick records (`k: tick`); renders are the sum of `children.compound-reader.n` (compound-reader is the Linux renderer, crates/host/src/inproc.rs; on macOS it is `compound-render`) |
+| wsp calls, a day before and after the install | `wsp-calls`, `wsp-wall-ms` | calls.jsonl call records (no `k`, or `k: call`), in spans `before` and `after` |
 
-Sources, as pinned against the code and the live files (wsp-778 rework):
+Examples keep the matched line, with the order id and why.
 
-- A `.jsonl` metric reads one record kind: `kind` is `call` (the default; a record with no `k` is a
-  call) or `tick`. calls.jsonl holds both, so `wsp-calls` and `wsp-wall-ms` count calls only, and
-  `ticks` is `kind: tick`.
-- `screen-renders` is `kind: tick` with `child: compound-reader`: the sum of `children.compound-reader.n`
-  over the ticks. compound-reader is the renderer on Linux (crates/host/src/inproc.rs; on macOS it is
-  `compound-render`, which this machine's ticks never show). The live calls.jsonl has no call with
-  either as its verb, so a verb count was always 0.
-- cycle.log patterns: `pressed submit in` (the press of a typed-and-unsent order, crates/engine/src/cycle.rs,
-  tested there) and `ticks running` (wake.rs: "refused N ticks running") are lines the code writes.
-  **Not pinned:** `order not received` is the word a pane is drawn with, not a logged line;
-  `unconfirmed` and `left typed` are not text any code writes to cycle.log today. Those three read 0 whatever
-  happens until a line exists to match, so a 0 from them is not evidence of no stall: wsp-611 must say
-  so, or the stalls be read from the order and wait records instead.
+What the wait-loop stall count is, and is not: `delivery-failed` counts a delivery that failed
+after the supervisor's own retries, so a wake or tell that never reached its seat. It does **not**
+count a wake emit that merely goes unconfirmed past its wait, nor a tell left `typed` past its
+lease: no code logs either, so they are not declared. A line for each would have to be added
+(with a test that it is written) before they can be counted; until then wsp-611 reads stalls as
+delivery failures only. Every pattern in the file is text a line in the code writes, so a 0 can
+be read as no incident.
+
+A `.jsonl` metric reads one record kind: `kind` is `call` (the default; a record with no `k` is a
+call) or `tick`. calls.jsonl holds both.
 
 Check `wsp measure status s2-fortnight` after the first sample and fix the metrics file
 (`wsp measure rm`, add again) before the fortnight is far along.
