@@ -487,9 +487,16 @@ fn wait_name(i: &Inputs, from: i64, to: i64, who: &str) -> String {
         let head = format!("{list} group {at}: barrier waits: ");
         i.cycle.iter().filter(|(t, _)| *t >= from && *t <= to).filter_map(|(_, l)| l.split_once(&head).map(|(_, w)| w.trim().to_string())).last()
     });
+    // The barrier's run said it waited for the tree lock, and whose it was
+    // (`wsp-1168`): that is what the stretch was, not nothing the logs name.
+    let lock = crate::barrier::parse_label(who).and_then(|(list, at)| {
+        i.cycle.iter().filter(|(t, _)| *t >= from && *t <= to).filter_map(|(_, l)| crate::barrier_run::tree_lock_holder(l, list, at)).last()
+    });
     if let Some(held) = hold.filter(|h| !h.is_empty()) {
         let held = cut_at_word(&held, 300);
         format!("{}{held}", crate::wallbuckets::BARRIER_HOLD)
+    } else if let Some(by) = lock {
+        format!("the barrier waits for the tree lock — held by {by}")
     } else if let Some(after) = cap {
         let held = cap_holders(i, &after, to);
         if held.is_empty() { "the seat's cap (a place to come free)".into() } else { format!("the seat's cap (a place to come free) — held by {held}") }
@@ -5238,6 +5245,43 @@ mod tests {
         gone[0].spans[0].1 = at(-100);
         i.left = gone;
         assert_eq!(unnamed(&i).0, started - verdict, "{:?}", i.left);
+    }
+
+    /// wsp-fixes-4's group 6 (`wsp-1168`): the barrier started at 15:40:43Z, its
+    /// run said it waited for the tree lock, held by pid 4150321 since
+    /// 15:39:45Z, and ran nothing (2 reused) by 15:43:17Z. effort.json booked
+    /// the 154 s as nothing the logs name. The line names it, and a stretch with
+    /// no such line is still unnamed.
+    #[test]
+    fn a_barrier_that_waited_for_the_tree_lock_is_waiting_on_whose_lock_it_was() {
+        // Seconds on from the group's start, 15:40:10Z: the barrier at 15:40:43Z, its run line at 15:43:17Z.
+        let (started, ran) = (400 + 33, 400 + 33 + 154);
+        let mut i = row();
+        i.group = Some(("wsp-fixes-4".into(), 6, vec!["r-1".into()]));
+        i.cycle.push((started, "wsp-fixes-4 group 6: started wsp-fixes-4 · barrier 6".into()));
+        i.cycle.push((ran, "wsp-fixes-4 group 6: barrier run — 2 step(s), 2 reused, 0 ran, 0 failed, 0s".into()));
+        i.cycle.push((ran + 1, "tell wsp-fixes-4: Barrier 6 of wsp-fixes-4 passed".into()));
+        let unnamed = |i: &Inputs| {
+            let g = wall_of(&build(i), ran + 1);
+            (g.waits.iter().filter(|((_, c), _)| c.starts_with(UNNAMED)).map(|(_, s)| *s).sum::<i64>(), g)
+        };
+        let (none, g) = unnamed(&i);
+        let before = none;
+        assert!(before >= ran - started, "with no tree-lock line the stretch is unnamed: {g:?}");
+
+        i.cycle.push((started + 1, "barrier wsp-fixes-4 6: waits for the tree lock in ~/.local/state/wsp/barrier/wsp-wsp — held by pid 4150321, since 2026-12-01T15:39:45Z".into()));
+        i.cycle.sort_by_key(|(t, _)| *t);
+        let (none, g) = unnamed(&i);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with("the barrier waits for the tree lock") && c.contains("pid 4150321") && c.contains("15:39:45")).map(|(_, s)| *s).sum();
+        assert_eq!(waited, before, "the whole unnamed stretch, the 154 s of the barrier's run among it: {g:?}");
+        assert_eq!(none, 0, "{g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+
+        // Another group's line, or another list's, is not this barrier's.
+        let held = crate::barrier_run::tree_lock_holder;
+        assert_eq!(held("barrier wsp-fixes-4 6: waits for the tree lock in /d — held by another run", "wsp-fixes-4", 6), Some("another run"));
+        assert_eq!(held("barrier wsp-fixes-4 6: waits for the tree lock in /d — held by another run", "wsp-fixes-4", 1), None);
+        assert_eq!(held("barrier wsp-fixes-4 60: waits for the tree lock in /d — held by another run", "wsp-fixes-4", 6), None);
     }
 
     /// cr-linux-panes' group 1 (2026-11-23): no barrier run line, the check

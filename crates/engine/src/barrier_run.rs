@@ -462,7 +462,7 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
     // How each unit's tree stood when its steps began (`wsp-566`).
     let mut starts: Vec<String> = Vec::new();
     for unit in &plan.units {
-        let (r, w, narrowed, start) = run_unit_scoped(store, unit, &barrier_key(list, at), &format!("barrier {list} {at}"), Some((&scope, &changed)));
+        let (r, w, narrowed, start) = run_unit_scoped(store, unit, &barrier_key(list, at), &barrier_who(list, at), Some((&scope, &changed)));
         waited += w;
         starts.extend(start.map(|s| format!("{}: {}", unit.project, s.line())));
         ranged.push(r);
@@ -622,6 +622,32 @@ pub fn barrier_key(list: &str, at: usize) -> String {
 /// its members landed.
 type Scoping<'a> = Option<(&'a scope::Scope, &'a [String])>;
 
+/// What a run says of itself as it waits for the tree lock, after `<who>: `
+/// (`wsp-1168`): [`tree_lock_line`] writes it and [`tree_lock_holder`] reads it,
+/// so the wording is in one place.
+const TREE_LOCK_WAITS: &str = "waits for the tree lock in ";
+const TREE_LOCK_HELD_BY: &str = " — held by ";
+
+/// The cycle-log line for `who` waiting for the lock in `dir`, held by `by`
+/// (`pid N, since T`, or `another run`).
+fn tree_lock_line(who: &str, dir: &str, by: &str) -> String {
+    format!("{who}: {TREE_LOCK_WAITS}{dir}{TREE_LOCK_HELD_BY}{by}")
+}
+
+/// What a barrier of `list` is called in the lines it writes about itself.
+fn barrier_who(list: &str, at: usize) -> String {
+    format!("barrier {list} {at}")
+}
+
+/// Who held the tree lock the barrier of `list`'s group `at` waited for, as
+/// its log line `l` says (`pid N, since T`, or `another run`).
+pub fn tree_lock_holder<'a>(l: &'a str, list: &str, at: usize) -> Option<&'a str> {
+    let head = format!("{}: {TREE_LOCK_WAITS}", barrier_who(list, at));
+    let (_, rest) = l.split_once(&head)?;
+    let (_, by) = rest.split_once(TREE_LOCK_HELD_BY)?;
+    Some(by.trim()).filter(|b| !b.is_empty())
+}
+
 /// [`run_unit`], and how long it waited for the tree lock, and what scoping did
 /// to the unit's steps (so the caller reads results against the steps that ran).
 /// A wait is said in the log, with whose lock it was.
@@ -636,7 +662,7 @@ fn run_unit_scoped(store: &Store, unit: &Unit, key: &str, who: &str, scoping: Sc
             Some((pid, since)) => format!("pid {pid}, since {since}"),
             None => "another run".to_string(),
         };
-        crate::store::log_line(store, &format!("{who}: waits for the tree lock in {} — held by {by}", util::contract(&dir)));
+        crate::store::log_line(store, &tree_lock_line(who, &util::contract(&dir), &by));
     });
     // Everything up to the lock is waiting; the checkout and the steps are not.
     let waited = if lock.is_ok() { before.elapsed() } else { std::time::Duration::ZERO };
