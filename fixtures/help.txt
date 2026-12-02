@@ -817,13 +817,15 @@ WORKLISTS
                                     shown as needing the person before that is
                                     all that is left; on a held list they
                                     re-describe the wait, with no reason
-  wsp worklist followup <slug> <task>… --blocking|--next --from FILE
+  wsp worklist followup <slug> <task>… --blocking|--next|--after-plan --from FILE
                                     the barrier check's verdict with up to four
                                     rows attached: --blocking holds, and they
                                     join the group, started at once with
                                     --start-now, else at the next `go` of the
-                                    held list; --next passes, and they are
-                                    the next group. One round, and only the
+                                    held list; --next passes, and they join
+                                    the next planned group; --after-plan
+                                    passes, and they are a group after the
+                                    plan (not the group's work). One round, and only the
                                     check's own seat may run it. A row an open
                                     one, or one landed since the check's tree
                                     was cut, already covers is refused and the
