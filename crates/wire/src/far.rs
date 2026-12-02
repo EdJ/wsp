@@ -1598,7 +1598,9 @@ mod tests {
                 Some(Machine::new(name, name))
             }
             fn run(&self, m: &Machine, cmd: &str, timeout: Duration) -> Result<String, Failed> {
-                ssh_run_with(&self.0, m, None, cmd, timeout)
+                // The scripts exit at once; the production 8 s bound is off this test's path,
+                // so a loaded machine cannot outrun it (wsp-888).
+                ssh_run_with(&self.0, m, None, cmd, timeout.max(Duration::from_secs(120)))
             }
             fn forward(&self, _: &Machine, _: &str, _: &Path, _: &str) -> Result<(), String> {
                 Ok(())
