@@ -89,7 +89,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "plan", "auto", "set", "barrier", "inner", "affected", "tiers", "barrier-tree",
     // `wsp worklist followup <slug> <task>… --blocking|--next`: the rows are
     // positionals, and a flag between them must not eat the one after it.
-    "blocking", "next",
+    "blocking", "next", "own-group",
     // `worklist add|followup … --start-now` (`wsp-979`), beside the rows.
     "start-now",
     // `wsp ask <id> --person "…"` and `wsp answer <id> --as-person "…"`

@@ -240,7 +240,9 @@ pub fn of(w: &Worklist, groups: &[Group]) -> History {
         } else if let Some(rest) = text.strip_prefix("passed ") {
             events.push(event("passed", rest.split_once(" · ").map(|(_, why)| why).unwrap_or("")));
         } else if let Some(rest) = text.strip_prefix("follow-up by ") {
-            // `<row> passes: <ids> · group N (new), ahead of M planned`, or
+            // `<row> passes: <ids> · group N (new), ahead of M planned`,
+            // `<row> passes: <ids> · join group N, the head of M planned`
+            // (`wsp-1172`: at the head of the group, not after its members), or
             // `<row> holds: <ids> · join group N · <verdict>`.
             let Some((head, tail)) = rest.split_once(':') else { continue };
             let mut head = head.split_whitespace();
@@ -251,19 +253,15 @@ pub fn of(w: &Worklist, groups: &[Group]) -> History {
             let why = parts.next().unwrap_or("");
             let maker = Maker { at: at.clone(), by: Some(row.to_string()), via: "followup" };
             let joins = how == "holds";
-            match joins {
-                true => {
-                    if let Some((n, _)) = place.strip_prefix("join group ").and_then(ordinal) {
-                        if let Some(s) = slots.get_mut(n - 1) {
-                            s.members.extend(rows.iter().cloned());
-                        }
+            if let Some((n, _)) = place.strip_prefix("join group ").and_then(ordinal) {
+                if let Some(s) = slots.get_mut(n - 1) {
+                    match joins {
+                        true => s.members.extend(rows.iter().cloned()),
+                        false => s.members.splice(0..0, rows.iter().cloned()).for_each(drop),
                     }
                 }
-                false => {
-                    if let Some((n, _)) = place.strip_prefix("group ").and_then(ordinal) {
-                        make(&mut slots, n - 1, rows.clone(), Some(maker.clone()), true, running);
-                    }
-                }
+            } else if let Some((n, _)) = place.strip_prefix("group ").and_then(ordinal) {
+                make(&mut slots, n - 1, rows.clone(), Some(maker.clone()), true, running);
             }
             for r in &rows {
                 if running && !planned.contains(r) {
@@ -616,6 +614,33 @@ mod tests {
         let j = &h.groups[4].joined["c-10"];
         assert_eq!((j.by.as_deref(), j.via), (Some("wsp-for-ux"), "add"));
         assert_eq!(timeline(&h.groups[4].events), vec![("2026-10-08T08:10:46Z", "held"), ("2026-10-08T08:48:01Z", "started_again")]);
+    }
+
+    /// `wsp-1172`: a pass whose follow-ups joined the next planned group puts
+    /// them at the group's head, with no group of their own, and the event says
+    /// it was not a hold.
+    #[test]
+    fn a_follow_up_that_joined_a_planned_group_is_at_its_head_and_makes_no_group() {
+        let mut w = Worklist::new("j", "j");
+        w.body = "\
+## Groups
+- 1  c-1
+  verdict: 2026-10-07T09:37:36Z passes, with follow-ups c-8 joining group 2
+- 2  c-8  c-2
+
+## Log
+- 2026-10-05T12:04:35Z c-1 → group 1 (new)
+- 2026-10-05T12:04:35Z c-2 → group 2 (new)
+- 2026-10-07T08:12:26Z started · go
+- 2026-10-07T09:37:35Z follow-up by c-369 passes: c-8 · join group 2, the head of 1 planned
+- 2026-10-07T09:37:36Z passed c-1 · passes, with follow-ups
+"
+        .to_string();
+        let groups = w.groups();
+        let h = of(&w, &groups);
+        assert_eq!(h.groups.len(), 2, "no group of their own");
+        assert_eq!(timeline(&h.groups[0].events)[1..], vec![("2026-10-07T09:37:35Z", "followup"), ("2026-10-07T09:37:36Z", "passed")][..]);
+        assert_eq!(h.groups[0].events[1].followup, Some(("c-369".to_string(), vec!["c-8".to_string()], false)));
     }
 
     /// The check's word for holding the barrier is `hold` in the JSON, so the

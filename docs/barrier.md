@@ -169,3 +169,24 @@ auto-pass: off
 The first real signal is the log: with it off, each barrier `wsp` would have
 passed says so in `cycle.log`, and a week of those against what the agents found
 at the same barriers is the second replay.
+
+## Where a check's follow-ups go
+
+`wsp worklist followup <list> <id>… --next` (`wsp-1172`, the person's pick on
+`wsp-1170`, 2026-12-02) puts the rows at the head of the **next planned group**,
+and passes the barrier. They share that group's work, its verifier and its
+barrier: the group keeps its agent line, and where it has a stop, the stop gains
+each row's done-when. A group of their own cost a whole round of spawn,
+verifier and check; `wsp-1131` as one cost the `wsp-fixes-4` list 1053 s, where
+in group 4 it would have cost about 140 s.
+
+- **The last barrier**: no group is planned after it, so the rows are a group of
+  their own straight after it, on the line of the group that found them.
+- **`--next --own-group`**: the same placement, for a check that knows a planned
+  group depends on the tail and must not start before it. Not valid with
+  `--blocking`, which joins the group being run.
+- **One round**: read off the list's log by member id, as before. The log line
+  names the group joined (`follow-up by <row> passes: <ids> · join group N, the
+  head of M planned`, or `group N (new), …` for a group of their own), so a group
+  the rows joined has spent its round, and its own check is refused a second one:
+  the rows go to the governor as a decision.

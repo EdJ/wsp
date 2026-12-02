@@ -5162,7 +5162,9 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str, live: bool) -
              holds it open), with a **Done when:** line in its overview, then run one of \
              these in place of `go` or `hold`:\n\
              - it passes, with follow-ups: `wsp worklist followup {list} <id>… --next --from FILE --caption \"…\"`. The rows \
-             become the next group, ahead of anything planned, on this group's agent line;\n\
+             join the head of the next planned group and share its work, verifier and barrier; after the last \
+             barrier they are a group of their own. Add `--own-group` when a planned group depends on the tail, \
+             so the rows run and are read first as a group of their own, on this group's agent line;\n\
              - it holds, pending follow-ups: `wsp worklist followup {list} <id>… --blocking --start-now --from FILE --caption \"…\"`. The \
              rows join this group, wsp starts them, and a fresh check reads it again once they land. Leave out \
              `--start-now` for a row somebody should read before it runs, such as a design question: the list is held until a `go`.\n\
@@ -7657,6 +7659,10 @@ pub mod tests {
         assert!(
             order.contains("wsp worklist followup run <id>… --next") && order.contains("--blocking"),
             "the check is told it can attach what it finds: {order}"
+        );
+        assert!(
+            order.contains("join the head of the next planned group") && order.contains("`--own-group`") && order.contains("after the last barrier"),
+            "and where `--next` puts the rows: {order}"
         );
         assert!(
             order.contains("A hold that owes work attaches it with `wsp worklist followup run <id>… --blocking --start-now`, and never leaves it in prose"),
