@@ -1598,8 +1598,18 @@ answer is `wsp answer` as ever, and it lands **in place**: a `## Decisions`
 entry on the task it is about, or a line on the list's log, and the list's seat
 is told. While one about a group, or about a member of it, is open, `wsp
 worklist go` refuses that group's barrier: a governor passing it would be
-answering for Ed. The refusal
-is the line itself: a seat, a pane holding an agent, or a process under Claude
+answering for Ed.
+
+**The asker says, when it files, whether the answer holds its group**
+(`wsp-1067`). `wsp ask <id> --person --no-hold "…"` is for a question whose
+answer changes nothing in the group: a yes would be a later row and undoes
+nothing in it. It stays the person's, in `wsp yours` and `wsp answer` as ever,
+with `holds nothing` where `holds <list> group N` was, and no barrier waits for
+it: `go` passes and the barrier check seats. Without the flag it holds, as
+above. pa1-tell's group 3 waited 615 minutes overnight on a question that did
+not need to.
+
+The refusal to answer is the line itself: a seat, a pane holding an agent, or a process under Claude
 or opencode (`CLAUDECODE`, `OPENCODE`) may raise one and is refused when it
 answers or abandons one. The person typing in an agent's pane
 says so with `--as-person`. It is a guard against habit, not identity. The

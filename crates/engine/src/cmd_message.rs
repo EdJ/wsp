@@ -370,6 +370,20 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
         None => q = q.for_the_person(),
     }
 
+    // **The asker says, at filing, whether the answer holds its group**
+    // (`wsp-1067`). A question to the person holds the barrier it is about by
+    // default, since a governor passing it would be answering for them; one
+    // whose answer changes nothing in the group says so, and the barrier passes
+    // with it open. Only the asker can know, and nobody can withdraw or re-file
+    // it later, so group 3 of pa1-tell waited 615 minutes overnight.
+    if args.has("no-hold") {
+        if !q.for_person {
+            eprintln!("wsp: --no-hold is for a question to the person — add --person");
+            return 2;
+        }
+        q = q.letting_the_barrier_pass();
+    }
+
     if let Some(c) = choices {
         // Choices are buttons for the person. A seat's question is answered in
         // words by a seat, and an answer that had to be one of a list would
@@ -476,7 +490,9 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
                     _ => println!("  {}", p.dim(&format!("{} · answered with `wsp answer {} --choice …`: {}", c.kind(), q.id, c.options_line()))),
                 }
             }
-            if let Some(holds) = unblocks(store, &q) {
+            if q.lets_pass {
+                println!("  {}", p.dim("holds nothing · its group's barrier does not wait for the answer"));
+            } else if let Some(holds) = unblocks(store, &q) {
                 println!("  {}", p.dim(&format!("holds {holds}")));
             }
         }
@@ -2674,7 +2690,10 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 text: r##"  wsp ask <id|list> --person "…"    a question only the person may answer: it is
                                     in `wsp yours`, holds the barrier of the
                                     group it names, and a seat or an agent may
-                                    raise one and never close one"##,
+                                    raise one and never close one
+  wsp ask <id> --person --no-hold "…"  the same, when the answer changes
+                                    nothing in the group: the barrier passes
+                                    with it open; say so when you file it"##,
             },
         ],
     },
@@ -5644,6 +5663,11 @@ pub mod tests {
         assert!(store.find_task("pa1-tell").is_some(), "the premise: a title search finds wsp-993");
 
         std::env::set_var(crate::base::seat::SEAT_ENV, "cpd-1310");
+        // `--no-hold` waives a hold on the person's barrier; a question for a
+        // seat holds none, so it is refused rather than dropped.
+        let before = message::all(&store).len();
+        let code = ask(&store, &crate::base::args::Args::synth("ask", &["pa1-tell", "can the item be reworded?"], &[("no-hold", "")]));
+        assert_eq!((code, message::all(&store).len()), (2, before), "for a seat: refused, nothing raised");
         let code = ask(&store, &crate::base::args::Args::synth("ask", &["pa1-tell", "can the item be reworded?"], &[]));
         assert_eq!(code, 0);
 
@@ -5657,6 +5681,28 @@ pub mod tests {
         std::env::remove_var(crate::base::seat::SEAT_ENV);
         assert_eq!(code, 0);
         assert_eq!(last_question(&store).about, About::Task("wsp-993".into()));
+    }
+
+    /// `wsp-1067`: `--no-hold` is the asker's word, at filing, that the answer
+    /// changes nothing in the group, and it marks the question.
+    #[test]
+    fn ask_person_no_hold_marks_the_question() {
+        let _env = util::isolated("ask-no-hold");
+        let store = scratch("ask-no-hold");
+        task(&store, "lone-1");
+        std::env::set_var(crate::base::seat::SEAT_ENV, "cpd-977");
+        let asked = |flags: &[(&str, &str)]| {
+            let before = message::all(&store).len();
+            let code = ask(&store, &crate::base::args::Args::synth("ask", &["lone-1", "add it in both repos?"], flags));
+            (code, message::all(&store).len() - before)
+        };
+        assert_eq!(asked(&[("person", "")]).0, 0);
+        assert!(!last_question(&store).lets_pass, "holds unless the asker says");
+        assert_eq!(asked(&[("person", ""), ("no-hold", "")]).0, 0);
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        let q = last_question(&store);
+        assert!(q.for_person && q.lets_pass, "{}", q.to_json());
+        assert_eq!(q.to_json()["holds"], false);
     }
 
     /// `wsp-276`'s done-when: an authored caption is the question's line in

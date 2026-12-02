@@ -1089,6 +1089,9 @@ PLUMBING
                                     in `wsp yours`, holds the barrier of the
                                     group it names, and a seat or an agent may
                                     raise one and never close one
+  wsp ask <id> --person --no-hold "…"  the same, when the answer changes
+                                    nothing in the group: the barrier passes
+                                    with it open; say so when you file it
   wsp yours [-p <proj>] [--json]    what waits on the person, and how many rows
                                     wait at review (a count, not items), and how
                                     many the run closed since you looked;

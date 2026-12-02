@@ -1369,7 +1369,7 @@ pub fn project_of(store: &Store, about: &About) -> Option<String> {
 
 /// What an item holds: the list and group it unblocks, or the row.
 pub fn unblocks(store: &Store, q: &Message) -> Option<String> {
-    if crate::lapse::is_standing_notice(q) {
+    if crate::lapse::is_standing_notice(q) || q.lets_pass {
         return None;
     }
     match &q.about {

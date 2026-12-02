@@ -11140,6 +11140,33 @@ mod tests {
         assert_eq!(gate_of(&store, "batch"), "ready wl-002");
     }
 
+    /// `wsp-1067`: a member's question the asker filed with `--no-hold` is
+    /// still the person's, and the barrier passes with it open — pa1-tell's
+    /// group 3 waited 615 minutes overnight on a yes that undid nothing in it.
+    /// The same question without the flag still holds.
+    #[test]
+    fn a_member_question_filed_without_a_hold_does_not_stop_the_barrier() {
+        use crate::message::{self, About, Kind, Message, Party, Waiting};
+        let (_env, store) = running("lets-pass");
+        task(&store, "wl-001", "review");
+        task(&store, "wl-002", "todo");
+        run(&store, &["new", "batch", "b"]);
+        run(&store, &["add", "batch", "wl-001"]);
+        run(&store, &["add", "batch", "wl-002"]);
+        started(&store, "batch");
+        let q = Message::question(Party::pane("w1:p1", "w1"), Kind::Note, "should both repos add unicode-security?", Waiting::new("w1:p1", "wl-001"))
+            .about(About::Task("wl-001".into()))
+            .for_the_person()
+            .letting_the_barrier_pass();
+        message::raise(&store, &q).unwrap();
+        assert!(message::holding_group(&store, "batch", 1).is_empty(), "it holds nothing");
+        assert_eq!(message::for_the_person(&store).len(), 1, "and is still on the person's list");
+        assert_eq!(crate::cmd_message::unblocks(&store, &q), None, "yours does not say it holds a group");
+        assert_eq!(run(&store, &["go", "batch"]), 0, "the barrier passes with it open");
+        assert_eq!(gate_of(&store, "batch"), "ready wl-002");
+        assert_eq!(message::for_the_person(&store).len(), 1, "still the person's to answer");
+    }
+
     /// `wsp-233`: a member's question for the person holds its group too —
     /// `wsp yours` says it does (compound-391's Touch Bar close, owed by
     /// gpui-migration group 12), and a `go` that passed it would make that

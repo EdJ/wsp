@@ -181,6 +181,25 @@ a member that did not hold still holds the barrier. A `manual` group whose stop
 states a default, and is not the last, gets a check agent even where the stop
 names the person.
 
+## A question to the person says whether it holds the group (wsp-1067)
+
+A question to the person about a group, or about one of its members, holds that
+group's barrier until they answer: `wsp worklist go` refuses it and no check is
+seated. That is right for a call the group's stop turns on, and wrong for a
+question whose answer changes nothing in the group. pa1-tell's group 3 stood 615
+minutes overnight on one, "should both repos add unicode-security?", which the
+check judged, eight minutes after it was asked, would be a later row in both
+repos and undo nothing in the group.
+
+The asker is the one who knows, and no seat may withdraw or re-file the item, so
+it says so when it files: `wsp ask <row> --person --no-hold "…"`. The item stays
+on the person's list and is answered as ever; it is written `"holds": false`,
+`wsp yours` says `holds nothing`, and the barrier does not wait for it. Without
+`--no-hold` it holds, as before. File it with `--no-hold` only when a no, or no
+answer at all, would leave the group's stop met; where the answer may change a
+later group's plan, say so in the question, since the answer lands as a decision
+on the row either way.
+
 ## A step only the person can do (wsp-920)
 
 A run, a click, an install: a step, not a decision.

@@ -95,6 +95,9 @@ pub const BOOL_FLAGS: &[&str] = &[
     // `wsp ask <id> --person "…"` and `wsp answer <id> --as-person "…"`
     // (`wsp-233`): each is followed by the sentence, which it must not eat.
     "person", "as-person",
+    // `wsp ask <id> --person --no-hold "…"` (`wsp-1067`): the question's answer
+    // changes nothing in its group, so no barrier waits for it.
+    "no-hold",
     // `wsp ask <id> --person --wait "…"` (`wsp-300`) blocks on the answer.
     "wait",
     // `wsp ask --cancel <mid> "why"` (`wsp-308`): the id and the reason follow.
