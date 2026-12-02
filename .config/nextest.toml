@@ -37,3 +37,10 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 [[profile.default.overrides]]
 filter = 'test(/place_super::tests::(a_quiet_long_tool_is_kept_fresh|the_pi_extension_does_not_carry)/)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+# wsp-892: the view_golden and view_state tests run the whole CLI over every
+# projection: 150 s alone in a debug build, past two minutes on a loaded box
+# (load 100+ of 8 cores). Slow, not hung: the default ended them as hangs.
+[[profile.default.overrides]]
+filter = 'binary(view_golden) | binary(view_state)'
+slow-timeout = { period = "60s", terminate-after = 8 }
