@@ -2494,6 +2494,32 @@ fn primary_root(index: &Index) -> Option<String> {
     index.root_of(PRIMARY_STANDS_IN)
 }
 
+/// Where a list's own seat starts: the root of the list's home project, the
+/// one its governor answers for (`worklist::home`: stated, then the members'
+/// shared one, then the one that made it), and only when that project has no
+/// root, the root its members stand in most ([`crate::resolve::list_root`]).
+///
+/// **Never a member's first** (`wsp-767`). The list's seat is the list's, not
+/// a member's: `retro-8` began with `inbox-001`, a project with no root, and
+/// its reseat failed with "no directory to start the agent in" there and after
+/// that row moved, though the list's own project had a root all along.
+fn list_seat_root(store: &Store, index: &Index, list: &str) -> Option<String> {
+    store
+        .worklist(list)
+        .and_then(|w| crate::worklist::home(store, &w))
+        .and_then(|h| index.root_of(&h.project))
+        .or_else(|| crate::resolve::list_root(store, index, list))
+}
+
+/// What to say when [`list_seat_root`] finds nothing: which project lacks a
+/// root, rather than the bare "no directory".
+fn list_has_no_root(store: &Store, list: &str) -> String {
+    match store.worklist(list).and_then(|w| crate::worklist::home(store, &w)) {
+        Some(h) => format!("the list {list}'s project {} has no root, and none of its members' projects has one", h.project),
+        None => format!("the list {list} has no project (give it one with `wsp worklist edit {list} --project`), and none of its members' projects has a root"),
+    }
+}
+
 /// `wsp spawn --primary`: fill the primary interface's seat if nobody is in it,
 /// and say who is if somebody is (`wsp-279`).
 ///
@@ -2959,7 +2985,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     let cwd = args
         .get("cwd")
         .or(project_root)
-        .or_else(|| work.list.as_deref().and_then(|l| crate::resolve::list_root(store, &index, l)))
+        .or_else(|| work.list.as_deref().and_then(|l| list_seat_root(store, &index, l)))
         .or_else(|| work.primary.then(|| primary_root(&index)).flatten());
 
     // One tree per agent, which is the whole of robustness-010 and is done here
@@ -4586,11 +4612,15 @@ fn rotate_as(
         .project
         .as_deref()
         .and_then(|proj| index.root_of(proj))
-        .or_else(|| work.list.as_deref().and_then(|l| crate::resolve::list_root(store, &index, l)))
+        .or_else(|| work.list.as_deref().and_then(|l| list_seat_root(store, &index, l)))
         .or_else(|| work.primary.then(|| primary_root(&index)).flatten());
     let cwd = match grounded(&index, cwd.as_deref()) {
         Ok(c) => Some(c),
         Err(e) => {
+            let e = match (&cwd, work.list.as_deref()) {
+                (None, Some(l)) => format!("{e} ({})", list_has_no_root(store, l)),
+                _ => e,
+            };
             eprintln!("wsp: {e}");
             if vacant {
                 cmd_govern::reseat_failed(store, &scope, &e);
@@ -7545,6 +7575,43 @@ mod tests {
         place_work(&place, &store, &Args::synth("spawn", &[], &flags));
         let cwd = place.1.borrow().first().and_then(|o| o.cwd.clone());
         assert_eq!(cwd.as_deref(), Some(most.as_str()), "the root holding most rows, not {few} and not home");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-767`: a list's own seat stands in its list's project root, never a
+    /// member's. `retro-8` began with a row in a project with no root, and the
+    /// seat could not be reseated for want of a directory.
+    #[test]
+    fn a_list_seat_stands_in_its_projects_root_when_its_first_member_has_none() {
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("list-seat-home-root");
+        let (home, other) = (rooted(&store, "home"), rooted(&store, "other"));
+        store.save_project(&Project::new("bare")).unwrap();
+        list_of(&store, "batch", &[("t-1", "bare"), ("t-2", "other"), ("t-3", "other")]);
+        let mut w = store.worklist("batch").unwrap();
+        w.project = Some("home".into());
+        store.save_worklist(&w).unwrap();
+        let index = Index::new(store.projects());
+        assert_eq!(list_seat_root(&store, &index, "batch"), Some(home.clone()), "the list's own project, not {other}");
+
+        // With no root there, the members' is still the answer it was.
+        let mut w = store.worklist("batch").unwrap();
+        w.project = Some("bare".into());
+        store.save_worklist(&w).unwrap();
+        assert_eq!(list_seat_root(&store, &index, "batch"), Some(other.clone()));
+        assert!(list_has_no_root(&store, "batch").contains("project bare has no root"));
+
+        // And it is what the spawn opens the seat in.
+        let mut w = store.worklist("batch").unwrap();
+        w.project = Some("home".into());
+        store.save_worklist(&w).unwrap();
+        let place = Started(std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let flags = [("project", "batch"), ("govern", "true"), ("kind", "opencode")];
+        place_work(&place, &store, &Args::synth("spawn", &[], &flags));
+        let cwd = place.1.borrow().first().and_then(|o| o.cwd.clone());
+        assert_eq!(cwd.as_deref(), Some(home.as_str()));
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
