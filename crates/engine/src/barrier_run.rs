@@ -655,6 +655,11 @@ fn run_unit_scoped(store: &Store, unit: &Unit, key: &str, who: &str, scoping: Sc
     if unit.items.is_empty() {
         return (Ranged::Ran(Vec::new()), std::time::Duration::ZERO, None, None);
     }
+    // `wsp-1176`: a unit whose every step already has a green at its commit runs
+    // nothing, so it needs neither the shared tree nor its lock.
+    if let Some(ran) = all_reused(store, unit) {
+        return (Ranged::Ran(ran), std::time::Duration::ZERO, None, None);
+    }
     let dir = check::barrier_dir(store, &unit.project, &unit.repo);
     let before = Instant::now();
     let lock = check::TreeLock::take_saying(dir.join("lock"), check::TREE_WAIT, |by| {
@@ -668,6 +673,23 @@ fn run_unit_scoped(store: &Store, unit: &Unit, key: &str, who: &str, scoping: Sc
     let waited = if lock.is_ok() { before.elapsed() } else { std::time::Duration::ZERO };
     let (ranged, narrowed, start) = run_unit_locked(store, unit, key, who, &dir, lock, scoping);
     (ranged, waited, narrowed, start)
+}
+
+/// Each of `unit`'s steps as reused, when every one has a green in the ledger at
+/// exactly the unit's commit (the commit the checkout would give), read without
+/// the tree or its lock. `None` when any step has none: the unit then takes the
+/// lock and the checkout, where a green carried by an input hash is also found
+/// and a scope narrows the steps. A unit whose full steps are all green has
+/// nothing a narrower run could add, so it is reported as its own steps.
+fn all_reused(store: &Store, unit: &Unit) -> Option<Vec<Ran>> {
+    let greens = crate::greens::Greens::open(store, &unit.project, &unit.repo);
+    unit.items
+        .iter()
+        .map(|i| {
+            let green = greens.lookup(&unit.sha, &i.step.command, crate::greens::Env::Warm)?;
+            Some(Ran { step: i.step.clone(), done: Done::Passed, took: std::time::Duration::ZERO, tail: String::new(), first: None, reused: Some(green), build: None, via: None })
+        })
+        .collect()
 }
 
 fn run_unit_locked(
@@ -1618,6 +1640,48 @@ mod tests {
         assert!(reused.iter().all(|r| r.done == Done::Passed && r.reused.is_some()), "every step reused");
         let text = results_text(&plan, &[second], &[], &Decision { pass: false, would_pass: true, needs: vec![] });
         assert!(text.contains("reused"), "{text}");
+    }
+
+    /// `wsp-1176`: a unit whose every step has a green at its commit takes no
+    /// lock; one step without a green still waits for the lock and runs.
+    #[test]
+    fn a_unit_with_every_step_green_does_not_wait_for_the_tree_lock_and_one_without_does() {
+        let (_env, store) = world("reuse-no-lock", "exit 0\n", "");
+        let w = store.worklist("run").unwrap();
+        let plan = plan(&store, &w, 1);
+        let unit = &plan.units[0];
+        assert!(ran_of(run_unit(&store, unit, "barrier run 1")).iter().all(|r| r.reused.is_none()));
+        let lock_path = check::barrier_dir(&store, &unit.project, &unit.repo).join("lock");
+        let first = check::TreeLock::take(lock_path, std::time::Duration::from_secs(1)).unwrap();
+        let _ = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+
+        let started = Instant::now();
+        let (r, waited, _, start) = run_unit_scoped(&store, unit, "barrier run 1", "barrier run 1", None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "no wait for the lock: {:?}", started.elapsed());
+        assert_eq!(waited, std::time::Duration::ZERO);
+        assert!(start.is_none(), "no checkout was made");
+        let ran = ran_of(r);
+        assert_eq!(ran.len(), unit.items.len());
+        assert!(ran.iter().all(|x| x.done == Done::Passed && x.reused.is_some()), "every step reused");
+        let said = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        assert!(!said.iter().any(|l| l.contains("waits for the tree lock")), "{said:?}");
+
+        let mut more = unit.clone();
+        add(&mut more, step("extra", "exit 0 # not green"), Kind::Member, None);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            drop(first);
+        });
+        let started = Instant::now();
+        let (r, _, _, start) = run_unit_scoped(&store, &more, "barrier run 1", "barrier run 1", None);
+        holder.join().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(4), "waited for the lock: {:?}", started.elapsed());
+        assert!(start.is_some());
+        let ran = ran_of(r);
+        let extra = ran.iter().find(|x| x.step.name == "extra").unwrap();
+        assert!(extra.reused.is_none() && extra.done == Done::Passed, "the step without a green ran");
+        let said = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        assert!(said.iter().any(|l| l.contains("waits for the tree lock")), "{said:?}");
     }
 
     #[test]
