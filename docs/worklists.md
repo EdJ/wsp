@@ -194,7 +194,8 @@ repos and undo nothing in the group.
 The asker is the one who knows, and no seat may withdraw or re-file the item, so
 it says so when it files: `wsp ask <row> --person --no-hold "…"`. The item stays
 on the person's list and is answered as ever; it is written `"holds": false`,
-`wsp yours` says `holds nothing`, and the barrier does not wait for it. Without
+`wsp yours` leaves out the `holds <list> group N` part for it (only the `wsp ask`
+receipt says `holds nothing`), and the barrier does not wait for it. Without
 `--no-hold` it holds, as before. File it with `--no-hold` only when a no, or no
 answer at all, would leave the group's stop met; where the answer may change a
 later group's plan, say so in the question, since the answer lands as a decision

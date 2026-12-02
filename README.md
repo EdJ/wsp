@@ -1604,9 +1604,9 @@ answering for Ed.
 (`wsp-1067`). `wsp ask <id> --person --no-hold "…"` is for a question whose
 answer changes nothing in the group: a yes would be a later row and undoes
 nothing in it. It stays the person's, in `wsp yours` and `wsp answer` as ever,
-with `holds nothing` where `holds <list> group N` was, and no barrier waits for
-it: `go` passes and the barrier check seats. Without the flag it holds, as
-above. pa1-tell's group 3 waited 615 minutes overnight on a question that did
+and no barrier waits for it: `go` passes and the barrier check seats. `wsp
+yours` leaves out the `holds <list> group N` part for it, and the `wsp ask`
+receipt says `holds nothing`. Without the flag it holds, as above. pa1-tell's group 3 waited 615 minutes overnight on a question that did
 not need to.
 
 The refusal to answer is the line itself: a seat, a pane holding an agent, or a process under Claude
