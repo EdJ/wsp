@@ -4782,8 +4782,12 @@ touched run again. Otherwise it runs in a **warm tree of wsp's own** (`<state>/c
 moved to the landed commit and left standing so the next build is incremental,
 one check at a time (a lock beside it); not under `.worktrees/`, where
 `checkout --sweep` and the check-tree sweeps would take it. The commands get the
-caller's environment less every `WSP_*` and backend variable. Steps stop at the
-first failure.
+caller's environment less every `WSP_*` and backend variable. Steps run
+**shortest declared limit first** (`wsp-1162`; steps of one limit keep the
+member's, then the project's, order) and stop at the first failure, so a red
+short step is not behind a long green one: in `wsp-1060` a seconds-long guard
+test sat in a 5 min step behind a 10 min green one and was red at 15 min
+instead of 5. `wsp check <id> --plan` lists them in that order.
 
 The result is one entry under `## Verification` beside the verifiers' — each
 step, its time, and the tail of the failing one:
