@@ -26,6 +26,7 @@ mod cmd_burn;
 mod cmd_calls;
 mod cmd_cost;
 mod cmd_knowledge;
+mod cmd_measure;
 mod cmd_report;
 mod cmd_verifications;
 mod cmd_piece;

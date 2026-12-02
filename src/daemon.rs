@@ -418,10 +418,12 @@ fn reap_on_term(store: &Store) {
         signal(2, on_term as extern "C" fn(i32) as usize);
     }
     let state = store.state.clone();
+    let root = store.root.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(200));
         if TERMED.load(std::sync::atomic::Ordering::SeqCst) {
             crate::tunnel::reap_masters(&state);
+            crate::cmd_measure::on_stop(&root, &state);
             wsp_base::calls::exit(0);
         }
     });
@@ -542,6 +544,10 @@ pub fn run(store: &Store, verbose: bool) -> i32 {
     if let Some(n) = crate::follow_up::migrate_once(store).filter(|n| verbose && *n > 0) {
         eprintln!("wsp daemon: {n} sub-task(s) of closed rows made follow-ups");
     }
+
+    // Declared measures (wsp-778): a start line and a sample, so a restart is a
+    // line and a long silence a gap.
+    crate::cmd_measure::on_start(store);
 
     // The first pass runs at once; every later one a `TICK` after the last.
     let mut first = true;
@@ -771,6 +777,10 @@ pub fn run(store: &Store, verbose: bool) -> i32 {
         // (wsp-691), read here so `wip` itself runs no `ps` (wsp-716).
         wsp_base::calls::phase("burners");
         crate::cmd_role::stamp_burners(store, now);
+
+        // Declared measures whose beat is due, sampled into their ledgers (wsp-778).
+        wsp_base::calls::phase("measures");
+        crate::cmd_measure::on_beat(store);
 
         crate::place_compound::tick_deliver_budget(false);
         wsp_base::calls::tick_end();

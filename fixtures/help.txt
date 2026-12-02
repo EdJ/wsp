@@ -137,11 +137,27 @@ TASKS
   wsp verifications --transcript FILE
                                     the ran/drove/read lines that session's
                                     transcript would give a verdict
+  wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader ROW]
+                                    declare a measure over a span of time (1h, 24h,
+                                    7d, 14d): the daemon samples it into a ledger in
+                                    the store as it runs, and no seat is held while
+                                    it collects
   wsp done <id> [--force]           the person's verb (a member finishes with
                                     `wsp submit`); complete; --force over open sub-tasks. Its
                                     worktree and branch go too when the work is
                                     on the trunk and nobody is in it; otherwise
                                     kept and said why. --keep-tree leaves it
+  wsp measure status [<name>] [--json]
+                                    coverage (the sum of sampled intervals), gaps,
+                                    installs and the running totals per metric
+  wsp measure ls [--json]
+                                    the declared measures and how far each is
+  wsp measure report <name> [--json]
+                                    the read of the ledger, labelled interim until
+                                    the span is covered
+  wsp measure mark <name> <event> | sample [<name>] | rm <name>
+                                    an event that splits a paired measure; a sample
+                                    now; remove a declaration (its ledger stays)
   wsp block <id> "reason"           stop it: somebody owes you an answer
   wsp park <id> "reason"            not yet, deliberately — say what brings
                                     it back. Open work, sorted last and drawn
