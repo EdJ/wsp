@@ -2635,6 +2635,18 @@ mod tests {
     }
 
     #[test]
+    fn stale_before_the_source_does_not_eat_it() {
+        let dir = scratch("stale-first");
+        let src = dir.join("named/wsp");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        wsp_testkit::script(&src, "#!/bin/sh\necho 'wsp 0.1.0 (c52f3c8)'\n");
+        let a = line(&["install", "--stale", src.to_str().unwrap(), "--to", "/x/wsp", "--why", "t"]);
+        assert!(a.has("stale"));
+        assert_eq!(a.rest.first().map(String::as_str), src.to_str(), "--stale ate the source");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_smoke_run_refuses_a_guard_build_and_lets_a_good_one_by() {
         let dir = scratch("smoke-run");
         let make = |name: &str, body: &str| {

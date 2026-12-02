@@ -10,6 +10,8 @@ pub const BOOL_FLAGS: &[&str] = &[
     "help", "version", "no-commit", "closed", "here", "agent", "focus", "no-tree", "terse", "seen", "full", "no-packet", "regen",
     // `worklist show --all --json --include-closed`.
     "include-closed",
+    // `install --stale <src>` (wsp-884): the positional is the source binary.
+    "stale",
     // `calls --polls` (wsp-488); `calls --all` is the existing "all".
     "polls",
     // `attempts --cost <row>`, whose positional is a task id.
