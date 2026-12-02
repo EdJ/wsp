@@ -1251,18 +1251,19 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
         eprintln!("wsp: `{needle}` takes a reply to a message it sent here, named with `--re` — `wsp tell person \"…\"` tells the person here");
         return 1;
     }
+    // A tell from a caller with no seat and no terminal is a script's or a
+    // watcher's, not a person's: named so, and with no reply asked for.
+    // Ahead of the hub (wsp-1166): a tell to another user's spoke is signed so too.
+    let (from, reply_to) = match from_a_script(std::env::var_os(OWN_SENTENCE).is_some(), crate::place::seat_from_env().is_some(), typed_here()) {
+        true => (SCRIPT.to_string(), None),
+        false => (from, reply_to),
+    };
+
     // Another user's seat, or a reply to a message the hub delivered here:
     // through the hub (wsp-470). An address this spoke holds never goes there.
     if let Some(code) = crate::cmd_message::tell_via_hub(store, args, &needle, &text, re.as_deref(), &from) {
         return code;
     }
-
-    // A tell from a caller with no seat and no terminal is a script's or a
-    // watcher's, not a person's: named so, and with no reply asked for.
-    let (from, reply_to) = match from_a_script(std::env::var_os(OWN_SENTENCE).is_some(), crate::place::seat_from_env().is_some(), typed_here()) {
-        true => (SCRIPT.to_string(), None),
-        false => (from, reply_to),
-    };
 
     // Not `peek_target`, and the difference is worth a line rather than the
     // reuse. That resolver's whole value is that it also finds the panel, the
@@ -1299,12 +1300,22 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
 /// Who a tell from a caller with no seat and no terminal speaks as.
 const SCRIPT: &str = "script";
 
+/// A test's answer to [`typed_here`], where a harness's own terminal would decide it.
+#[cfg(test)]
+thread_local! {
+    static TYPED_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether this process has a terminal, so a person typed what it runs. A person
 /// can pipe a tell from their own shell (`wsp tell <row> -`), so stdin alone
 /// does not say; any of the three being a terminal does, as `wsp check --set`
 /// reads it.
 fn typed_here() -> bool {
     use std::io::IsTerminal;
+    #[cfg(test)]
+    if let Some(typed) = TYPED_HERE.with(|t| t.get()) {
+        return typed;
+    }
     std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
 }
 
@@ -7467,6 +7478,40 @@ mod tests {
             assert!(items[0].text.contains("on the last check") && items[0].for_person);
             assert_eq!(store.events_of("agent-told").last().unwrap()["re"], json!(id));
         }
+    }
+
+    /// `wsp-1166`: a script's tell to another user's spoke goes through the hub
+    /// from `script`, not `person`, as one to a seat here does (`wsp-1158`); a
+    /// person's own shell still signs as the person.
+    #[test]
+    fn a_scripts_tell_through_the_hub_goes_out_from_script() {
+        use crate::addon::{Outgoing, SharedWork};
+        #[derive(Default)]
+        struct Hub(std::sync::Mutex<Vec<Outgoing>>);
+        impl SharedWork for Hub {
+            fn active(&self, _: &Store) -> bool {
+                true
+            }
+            fn user(&self) -> Option<String> {
+                Some("jesper".into())
+            }
+            fn send(&self, _: &Store, m: Outgoing) -> Result<(String, String), String> {
+                self.0.lock().unwrap().push(m);
+                Ok(("h-1".into(), "ed".into()))
+            }
+        }
+        let (_env, store) = scratch("tell-hub-script");
+        std::env::remove_var(OWN_SENTENCE);
+        let hub = std::sync::Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        let args = Args::synth("tell", &["primary:ed", "the build is red"], &[]);
+        for (typed, from) in [(false, "script"), (true, "person")] {
+            TYPED_HERE.with(|t| t.set(Some(typed)));
+            assert_eq!(tell(&store, &args), 0);
+            let sent = hub.0.lock().unwrap().pop().expect("sent through the hub");
+            assert_eq!((sent.to.as_str(), sent.from.as_str()), ("primary:ed", from), "typed: {typed}");
+        }
+        TYPED_HERE.with(|t| t.set(None));
     }
 
     /// A direct `wsp tell` that the seat's supervisor acknowledged leaves the
