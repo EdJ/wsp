@@ -90,6 +90,11 @@ pub const STALL: Duration = Duration::from_secs(180);
 /// before it is cancelled with its reason.
 pub const GIVE_UP: Duration = Duration::from_secs(900);
 
+/// What `cycle.log` says of an order found still `typed` past its lease
+/// (`wsp-1181`), after `deliver: <order> to <seat> `. Not reworded without
+/// `docs/measures/s2-fortnight.metrics.json`, which pins `wait-tell-left-typed` to it.
+pub const TELL_LEFT_TYPED: &str = "tell left typed past its lease";
+
 /// The longest wait on the head: the stop is heard, and a lease left by a
 /// dead holder is taken, within it.
 const WAIT: Duration = Duration::from_secs(5);
@@ -398,6 +403,14 @@ impl Worker {
             if !self.apply(Command::OrderDeliver { order: id.clone(), fence }, format!("order:{}:deliver:{}", id.0, token.0)) {
                 return false;
             }
+        }
+        // **A wait-loop stall** (`wsp-1181`): an order found still `typed`, its
+        // lease run out or its ask gone unanswered past [`AGAIN`], is asked again
+        // under the same id. One line per re-ask, with the stable phrase
+        // [`TELL_LEFT_TYPED`] that `s2-fortnight.metrics.json` pins
+        // `wait-tell-left-typed` to.
+        if o.state == OrderState::Typed {
+            (self.log)(&format!("deliver: {} to {} {TELL_LEFT_TYPED} — asked again under the same id", id.0, o.to.0));
         }
         let said = (self.ask)(&o.to, id, &o.text);
         match Answer::of(&o.to, said) {
@@ -722,15 +735,23 @@ mod tests {
         seat(&db, "cpd-1", SeatState::Idle);
         let sup = Sup::default();
         let again = Duration::from_millis(200);
-        let mut w = Worker::new(db.clone(), "wsp", sup.ask()).timed(LEASE, again);
+        let w = Worker::new(db.clone(), "wsp", sup.ask()).timed(LEASE, again);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        let mut w = w.logging(move |line| l.lock().unwrap().push(line.to_string()));
+        let stalled = || lines.lock().unwrap().iter().filter(|l| l.contains("tell left typed past its lease —")).count();
         let id = send(&db, "cpd-1", "go", false);
         sup.script(vec![Err(Said::Backend("cpd-1: delivery still pending after 30s".into()))]);
         assert_eq!(w.pass(), vec![id.clone()]);
         assert_eq!(order(&db, &id).state, OrderState::Typed);
+        assert_eq!(stalled(), 0, "the first ask is not a stall");
         assert!(w.pass().is_empty(), "not due yet");
         assert!(w.next_wait() <= again);
         std::thread::sleep(again);
         assert_eq!(w.pass(), vec![id.clone()]);
+        // wsp-1181: found still typed past its lease, it is one line in cycle.log.
+        assert_eq!(stalled(), 1, "{:?}", lines.lock().unwrap());
+        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with(&format!("deliver: {} to cpd-1 tell left typed", id.0))));
         assert_eq!(order(&db, &id).state, OrderState::Acknowledged);
         assert_eq!(kinds(&db, &id).iter().filter(|k| **k == EventKind::OrderTyped).count(), 1);
     }

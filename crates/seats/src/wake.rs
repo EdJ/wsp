@@ -1197,6 +1197,12 @@ const NOT_FOUND: &str = "somebody is in the seat and wsp could not find them to 
 /// stamp says when it was last typed, and the retry waits [`RETYPED`].
 const UNREAD: &str = "typed at the seat — no turn seen yet, and still owed";
 
+/// The `cycle.log` line (after `told <scope>: `) for a wake emit given up as
+/// unconfirmed past its wait (`wsp-1181`). `docs/measures/s2-fortnight.metrics.json`
+/// pins `wait-wake-unconfirmed` to the text up to the dash, so it is not reworded
+/// without that file.
+const WAKE_UNCONFIRMED: &str = "wake unconfirmed — typed at the seat and no turn seen within its wait; held as typed, not typed again for a while";
+
 /// Whether anybody is in this scope's seat, said as `--status` prints it —
 /// `None` where somebody is, and the sentence a wake is held under where nobody
 /// is.
@@ -1677,6 +1683,15 @@ impl Tell<'_> {
                 // Typed, and nothing read it. Returning false puts the whole
                 // batch back, and the stamp is what tells the next tick to look
                 // for a turn rather than to type again.
+                //
+                // **A wait-loop stall, said once per typing** (`wsp-1181`): the
+                // emit was given up as unconfirmed past its wait. The stamp
+                // keeps the next tick from typing it for [`RETYPED`], so this
+                // is one line per typing and not one per tick. An unsubmitted
+                // draft is its own count (`pressed submit in`), not this one.
+                if !matches!(outcome, Err(crate::place::Refusal::Unsubmitted(_))) {
+                    crate::store::log_line(self.store, &format!("told {}: {WAKE_UNCONFIRMED}", self.scope));
+                }
                 accepted(self.store, &self.scope);
                 self.why = UNREAD.into();
                 self.typed = true;
@@ -2338,6 +2353,16 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         assert!(!tell.typed && tell.typed_at.is_none());
         assert!(log().contains("told demo: delivered, acknowledged"), "and cycle.log says so: {}", log());
         assert_eq!(raised(), 0);
+
+        // wsp-1181: a wake given up as unconfirmed past its wait writes one line, the
+        // stall wsp-611 counts; a draft left unsubmitted is not that count.
+        let mut tell = Tell::new(&store, &Working, "stalled");
+        assert!(!tell.settle(Ok(Delivery::Unconfirmed), before));
+        assert!(tell.typed && tell.typed_at == Some(before), "held as typed");
+        assert_eq!(log().matches("told stalled: wake unconfirmed —").count(), 1, "{}", log());
+        let mut tell = Tell::new(&store, &Working, "drafted");
+        assert!(!tell.settle(Err(Refusal::Unsubmitted(crate::place::Seat::new("cpd-1"))), before));
+        assert!(!log().contains("told drafted: wake unconfirmed"), "{}", log());
 
         // A failed after the supervisor's own retries: raised, and held as typed.
         let mut tell = Tell::new(&store, &Working, "demo");
