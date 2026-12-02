@@ -381,6 +381,17 @@ struct Built {
     built: u64,
 }
 
+/// The stale refusal's line: the commit the binary was built from and the one
+/// the tree is at now (what a fresh build would carry).
+fn stale_refusal(src: &str, ours: &Built) -> String {
+    let short = |c: &Option<String>| c.as_deref().map_or("unknown".to_string(), |c| c.chars().take(12).collect());
+    format!(
+        "{src} is stale — built from {}, the tree is at {}",
+        short(&ours.commit),
+        short(&ours.head)
+    )
+}
+
 impl Built {
     /// One word for this build, the same one a `wsp watch` registers for
     /// itself: `c52f3c8`, `c52f3c8+dirty`, or empty.
@@ -1422,14 +1433,11 @@ fn install_with(
         if json_out {
             println!(
                 "{}",
-                json!({"ok": false, "installed": false, "reason": "stale", "source": util::contract(&src)})
+                json!({"ok": false, "installed": false, "reason": "stale", "source": util::contract(&src),
+                       "built_from": ours.commit, "expected": ours.head})
             );
         } else {
-            eprintln!(
-                "{} {} is stale — the tree has changed since it was built",
-                p.red("✗"),
-                util::contract(&src)
-            );
+            eprintln!("{} {}", p.red("✗"), stale_refusal(&util::contract(&src), &ours));
             eprintln!("  {}", p.dim("`wsp verify --release` to rebuild, or --stale if you mean it"));
         }
         return 1;
@@ -2599,6 +2607,26 @@ mod tests {
         let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t"]);
         assert_eq!(install_with(&store, &a, &sign, &ok), 1, "a stale build was installed");
         assert!(!dst.exists(), "a refused install placed something");
+        let head = wsp_base::calls::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        let built = Built {
+            commit: Some("be58dac1234567".into()),
+            dirty: false,
+            dirty_files: vec![],
+            asked: true,
+            head: Some(head.clone()),
+            newer: false,
+            built: 0,
+        };
+        let msg = stale_refusal("wsp", &built);
+        assert!(msg.contains("be58dac12345"), "{msg}");
+        assert!(msg.contains(&head[..12]), "{msg}");
 
         let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t", "--stale"]);
         assert_eq!(install_with(&store, &a, &sign, &ok), 0);
