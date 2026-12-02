@@ -123,6 +123,30 @@ pub fn trust(sandbox: Option<PathBuf>, tree: &str) -> Result<Option<String>, Str
     Ok(Some(format!("trusted {tree} in {} before claude starts (`wsp sandbox rm` removes it)", file.display())))
 }
 
+/// The same, for a spawn outside any sandbox (`wsp-893`): a verifier or seat in
+/// a new `.worktrees/<id>` tree of the person's own repository stopped at the
+/// dialog with "No, exit" selected. The tree is trusted before claude starts,
+/// unless it or an ancestor already is. There is no ledger here, so nothing is
+/// taken back: the entry is for a worktree wsp made, in a repository the person
+/// already works in. `state` is where the helper script is written.
+pub fn trust_home(state: &Path, tree: &str) -> Result<Option<String>, String> {
+    let t = Path::new(tree);
+    let a_worktree = t.parent().and_then(Path::file_name).is_some_and(|n| n == crate::cmd_checkout::WORKTREES) && t.join(".git").exists();
+    if !a_worktree {
+        return Ok(None);
+    }
+    let file = claude_json();
+    // A test never writes the person's record.
+    if crate::base::under_test() && !file.starts_with(std::env::temp_dir()) {
+        return Ok(None);
+    }
+    if untrusted(t).is_none() {
+        return Ok(None);
+    }
+    helper(state, "add", tree).map_err(|e| format!("trusting {tree}: {e}"))?;
+    Ok(Some(format!("trusted {tree} in {} before claude starts", file.display())))
+}
+
 /// What `wsp sandbox rm` does about the trust this sandbox added: the lines to
 /// say, and whether an entry could not be removed (the caller then keeps the
 /// directory, which holds the record, so a second `rm` can try again).
@@ -271,6 +295,30 @@ mod tests {
         assert!(!sb.join(LEDGER).exists());
         // Outside a sandbox nothing is written at all.
         assert_eq!(trust(None, &new).unwrap(), None);
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A new worktree outside a sandbox is trusted once, and a tree under a
+    /// trusted ancestor or a non-worktree is left alone (`wsp-893`).
+    #[test]
+    fn a_new_worktree_outside_a_sandbox_is_trusted_before_claude_starts() {
+        let _env = crate::util::isolated("local-trust-home");
+        let root = tmp("home");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join(".claude.json");
+        std::fs::write(&file, r#"{"projects":{}}"#).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &home);
+        let tree = root.join("repo/.worktrees/t-1");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        let tree = tree.display().to_string();
+        let state = root.join("state");
+        assert_eq!(trust_home(&state, &root.join("elsewhere").display().to_string()).unwrap(), None);
+        assert!(trust_home(&state, &tree).unwrap().is_some());
+        let real = std::fs::canonicalize(&tree).unwrap();
+        assert_eq!(json_of(&file)["projects"][real.display().to_string()]["hasTrustDialogAccepted"], true);
+        assert_eq!(trust_home(&state, &tree).unwrap(), None, "already trusted: nothing more");
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&root);
     }

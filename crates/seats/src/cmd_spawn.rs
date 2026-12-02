@@ -3676,7 +3676,11 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         // A sandbox seat's new tree is trusted before claude starts in it, so it
         // reaches its first turn with no folder-trust dialog (`wsp-466`).
         if kind == "claude" && !far_start {
-            match cwd.as_deref().map(|c| crate::local_trust::trust(crate::cmd_sandbox::dir_of(store), c)) {
+            let sandbox = crate::cmd_sandbox::dir_of(store);
+            match cwd.as_deref().map(|c| match sandbox {
+                Some(_) => crate::local_trust::trust(sandbox, c),
+                None => crate::local_trust::trust_home(&store.state, c),
+            }) {
                 Some(Ok(Some(said))) => eprintln!("wsp: {said}"),
                 Some(Err(why)) => eprintln!("wsp: {why}; the seat may stop at Claude Code's folder-trust dialog"),
                 _ => {}
