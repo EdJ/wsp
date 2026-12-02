@@ -1,0 +1,4 @@
+[
+  {"name": "ticks", "source": "calls.jsonl", "stat": "count", "kind": "tick"},
+  {"name": "tick-wall-ms", "source": "calls.jsonl", "stat": "dist", "kind": "tick", "value": "wall_ms"}
+]
