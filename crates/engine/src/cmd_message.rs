@@ -2080,7 +2080,7 @@ fn deliver_as_order(
         receipt(false, true, &format!("{pane}: {why} — sent as order {}, typed there by the daemon when it is next idle", id.0));
         return Some(0);
     }
-    let now = match crate::orders::answer(store, &id, crate::orders::TELL_WAIT) {
+    let now = match crate::orders::answer_or_held(store, &id, crate::orders::TELL_WAIT) {
         Ok(Some(o)) => Some(o),
         _ => crate::orders::order(store, &id).ok().flatten(),
     };

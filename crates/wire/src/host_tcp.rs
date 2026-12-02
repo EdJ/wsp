@@ -103,6 +103,10 @@ pub enum HostError {
     /// Nothing answered `hello` within [`SILENT`], or the connection closed
     /// without an answer: "host silent", never an empty census.
     Silent { addr: SocketAddr, why: String },
+    /// The manager took the request and then closed the connection before it
+    /// answered: it is up (it answered `hello` on this connection), so
+    /// `wsp install --daemon` is not what is wanted (wsp-1084).
+    Dropped { addr: SocketAddr, why: String },
     /// No local machine record to dial (`wsp install` writes it, wsp-024).
     NoRecord(PathBuf),
     /// It answered, and refused: a token that is not its token, the protocol.
@@ -124,6 +128,9 @@ impl std::fmt::Display for HostError {
                 "host silent: the manager at {addr} did not answer within {}s ({why}) — `wsp install --daemon` loads it, or {ENV}=inproc runs the host in this process",
                 SILENT.as_secs()
             ),
+            HostError::Dropped { addr, why } => {
+                write!(f, "the manager at {addr} is up and closed the connection before it answered ({why}); asked again under the same id")
+            }
             HostError::NoRecord(at) => write!(
                 f,
                 "{ENV}=manager and no manager record at {} — `wsp install` writes it, or {ENV}=inproc runs the host in this process",
@@ -626,6 +633,7 @@ impl Tcp {
         };
         let silent = |why: String| HostError::Silent { addr: self.addr, why };
         sent.map_err(|e| silent(format!("the request was not taken: {e:?}")))?;
+        let dropped = |why: String| HostError::Dropped { addr: self.addr, why };
         let live = guard.as_mut().expect("connected above");
         live.sent = Instant::now();
         let deadline = Instant::now() + wait;
@@ -652,7 +660,7 @@ impl Tcp {
                 Err(e) => {
                     *guard = None;
                     return match said.is_empty() {
-                        true => Err(silent(format!("the connection dropped before an answer: {e:?}"))),
+                        true => Err(dropped(format!("{e:?}"))),
                         false => Ok(said),
                     };
                 }

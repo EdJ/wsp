@@ -1642,7 +1642,7 @@ pub fn tell_as_order(
     wait: std::time::Duration,
 ) -> Result<(wsp_store_contract::OrderId, Option<crate::place::Result<Delivery>>), crate::orders::Error> {
     let id = crate::orders::send(store, &wsp_store_contract::SeatId(seat.into()), said, &crate::orders::principal(from), false)?;
-    let now = match crate::orders::answer(store, &id, wait)? {
+    let now = match crate::orders::answer_or_held(store, &id, wait)? {
         Some(o) => Some(o),
         None => crate::orders::order(store, &id)?,
     };

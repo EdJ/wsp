@@ -118,6 +118,13 @@ impl Client {
     /// server that cannot be reached for the dial's `wait` is
     /// [`Error::Silent`], never a hang.
     pub fn await_order(&mut self, id: &OrderId, settled: &[OrderState], wait: Duration) -> Result<Option<Order>, Error> {
+        self.await_order_when(id, &|o| settled.contains(&o.state), wait)
+    }
+
+    /// [`Client::await_order`] for any reading of the order that ends the
+    /// wait, not only a state: a `queued` order that carries a refusal's `why`
+    /// is one a sender may stop waiting on (wsp-1084).
+    pub fn await_order_when(&mut self, id: &OrderId, ends: &dyn Fn(&Order) -> bool, wait: Duration) -> Result<Option<Order>, Error> {
         let deadline = Instant::now() + wait;
         // The head first: events written between it and the read are seen twice
         // (once in the read, once in the feed) and not missed.
@@ -127,7 +134,7 @@ impl Client {
             Err(e) => return Err(e),
         };
         let mut held = self.read_order(id)?;
-        if let Some(o) = held.as_ref().filter(|o| settled.contains(&o.state)) {
+        if let Some(o) = held.as_ref().filter(|o| ends(o)) {
             return Ok(Some(o.clone()));
         }
         let mut feed = self.subscribe(from);
@@ -170,7 +177,7 @@ impl Client {
                 }
                 _ => continue,
             }
-            if let Some(o) = held.as_ref().filter(|o| settled.contains(&o.state)) {
+            if let Some(o) = held.as_ref().filter(|o| ends(o)) {
                 return Ok(Some(o.clone()));
             }
         }

@@ -374,27 +374,55 @@ fn dial(store: &Store, by: &Principal) -> Result<wsp_client::Client, Error> {
     wsp_client::Client::dial(&store.state, by.clone(), DIAL_WAIT).map_err(|s| Error::Silent(s.to_string()))
 }
 
+/// Whether a sender may stop waiting on `o`: it is settled ([`SETTLED`]), or
+/// the delivery worker asked and was told "not now" (a `queued` order that
+/// carries the refusal's `why`), so the order waits for the seat's next idle
+/// and no answer is coming for the sender to wait out (wsp-1084).
+pub fn answered_or_held(o: &Order) -> bool {
+    SETTLED.contains(&o.state) || (o.state == OrderState::Queued && o.why.is_some())
+}
+
 /// Order `id` once it is settled ([`SETTLED`]); `None` when `wait` runs out
 /// first, or when no store holds such an order by then.
 pub fn answer(store: &Store, id: &OrderId, wait: Duration) -> Result<Option<Order>, Error> {
+    answer_when(store, id, &|o| SETTLED.contains(&o.state), wait)
+}
+
+/// [`answer`] for a sender that returns with the order queued: it also ends
+/// when the first delivery was refused for now ([`answered_or_held`]), instead
+/// of waiting out `wait` for a seat that cannot take the order yet.
+pub fn answer_or_held(store: &Store, id: &OrderId, wait: Duration) -> Result<Option<Order>, Error> {
+    answer_when(store, id, &answered_or_held, wait)
+}
+
+fn answer_when(store: &Store, id: &OrderId, ends: &dyn Fn(&Order) -> bool, wait: Duration) -> Result<Option<Order>, Error> {
     match in_process() {
-        Some(db) => answer_in(db, id, wait),
+        Some(db) => answer_in_when(db, id, ends, wait),
         None => {
             let mut client = dial(store, &Principal::Wsp("orders".into()))?;
-            client.await_order(id, SETTLED, wait).map_err(from_client)
+            client.await_order_when(id, ends, wait).map_err(from_client)
         }
     }
+}
+
+/// [`answer_or_held`] on an open store.
+pub fn answer_or_held_in(db: &SharedStore, id: &OrderId, wait: Duration) -> Result<Option<Order>, Error> {
+    answer_in_when(db, id, &answered_or_held, wait)
 }
 
 /// [`answer`] on an open store: the order read after each move of the head,
 /// the head followed with `wait_for`. No poll: a quiet store is one wait.
 pub fn answer_in(db: &SharedStore, id: &OrderId, wait: Duration) -> Result<Option<Order>, Error> {
+    answer_in_when(db, id, &|o| SETTLED.contains(&o.state), wait)
+}
+
+fn answer_in_when(db: &SharedStore, id: &OrderId, ends: &dyn Fn(&Order) -> bool, wait: Duration) -> Result<Option<Order>, Error> {
     let deadline = Instant::now() + wait;
     loop {
         // The head before the read: a move between the two wakes the wait at once.
         let head = db.head().map_err(from_store)?;
         let (state, _) = db.snapshot().map_err(from_store)?;
-        if let Some(o) = state.orders.get(id).filter(|o| SETTLED.contains(&o.state)) {
+        if let Some(o) = state.orders.get(id).filter(|o| ends(o)) {
             return Ok(Some(o.clone()));
         }
         let left = deadline.saturating_duration_since(Instant::now());

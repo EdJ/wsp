@@ -28,7 +28,13 @@
 //! | `Unconfirmed` (or `NotTaken`: it arrived) | `order.delivered` |
 //! | `NoSeat`, `Failed`, `Unsupported`, `Unsubmitted` | `order.refused` (counts) |
 //! | `NotReady` (busy) | `order.refused { counts: false }` |
-//! | `Unreachable`, `Backend` (the host's "still pending") | nothing: the order stays `typed` |
+//! | `Unreachable` (the manager did not take the ask, or dropped it) | `order.refused { counts: false }`, the reason as its `why` (wsp-1084) |
+//! | `Backend` (the host's "still pending") | nothing: the order stays `typed` |
+//!
+//! The not-counted refusals put the order back to `queued` with the reason, so
+//! a `wsp tell` that is waiting on it ends its wait ([`crate::orders::answered_or_held`])
+//! instead of sitting out its 30 s, and the order is asked again at the seat's
+//! next idle or [`AGAIN`] on.
 //!
 //! **A queued order that is never asked** (wsp-1065). The fold's reading of a
 //! seat can say `working` for a seat the place reads idle (a turn's end the
@@ -113,7 +119,10 @@ impl Answer {
             Err(e @ (Said::NoSeat(_) | Said::Failed(_) | Said::Unsupported(_) | Said::Unsubmitted(_))) => {
                 Answer::Refused { why: e.to_string(), counts: true }
             }
-            Err(e @ (Said::Unreachable(_) | Said::Backend(_))) => Answer::Pending(e.to_string()),
+            // The ask was not taken, or the connection it went on dropped: not
+            // an attempt, and the order says why while it waits for another.
+            Err(e @ Said::Unreachable(_)) => Answer::Refused { why: e.to_string(), counts: false },
+            Err(e @ Said::Backend(_)) => Answer::Pending(e.to_string()),
         }
     }
 }
@@ -403,7 +412,9 @@ impl Worker {
                 if !counts {
                     self.busy.insert(o.to.clone(), Instant::now());
                 }
-                if counts || self.waiting.get(id).is_some_and(|w| w.said) {
+                // Said when it counts, when the order was already said to wait,
+                // and when the reason is a new one (a tell's first refusal).
+                if counts || self.waiting.get(id).is_some_and(|w| w.said) || o.why.as_deref() != Some(why.as_str()) {
                     (self.log)(&format!("deliver: {} to {} refused{}: {why}", id.0, o.to.0, if counts { " (counts)" } else { "" }));
                 }
                 self.apply(Command::OrderRefused { order: id.clone(), why, counts }, format!("order:{}:refused:{}", id.0, token.0));
@@ -846,6 +857,48 @@ mod tests {
         thread.join().unwrap();
     }
 
+    /// wsp-1084: the manager drops the ask for a seat the fold reads idle (a
+    /// stale mirror) and the seat is in fact working. A tell waits on its
+    /// order, and it is back within 5 s (it sat out its 30 s before) with the
+    /// order queued and the reason on it and in `cycle.log`; once the seat is
+    /// read working and then idle again the order is asked again, under the
+    /// same id, and typed.
+    #[test]
+    fn a_tell_whose_ask_the_manager_drops_returns_queued_with_the_reason_and_is_typed_at_the_next_idle() {
+        let env = crate::util::isolated("deliver-dropped");
+        let store = Store::open();
+        let db = db(&env.state().join("db"), wsp_server::Mode::Owned);
+        seat(&db, "cpd-1", SeatState::Idle);
+        let sup = Sup::default();
+        let dropped = "the manager at 127.0.0.1:7487 is up and closed the connection before it answered (Closed); asked again under the same id";
+        sup.script(vec![Err(Said::Unreachable(dropped.into()))]);
+        let (thread, stop) = start_with(&store, db.clone(), sup.ask()).expect("started");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let sent = Instant::now();
+        let id = send(&db, "cpd-1", "go", false);
+        let o = crate::orders::answer_or_held_in(&db, &id, crate::orders::TELL_WAIT).unwrap().expect("held, not waited out");
+        assert!(sent.elapsed() < Duration::from_secs(5), "returned after {:?}", sent.elapsed());
+        assert_eq!((o.state, o.attempts), (OrderState::Queued, 0), "queued, and no attempt counted");
+        assert!(o.why.as_deref().is_some_and(|w| w.contains("closed the connection before it answered")), "{:?}", o.why);
+        assert!(crate::orders::said(&o).is_none(), "the tell reads it as left for the daemon");
+        assert!(sup.typed().is_empty(), "nothing was typed");
+        let log = std::fs::read_to_string(store.state.join("cycle.log")).unwrap_or_default();
+        assert!(log.contains(&format!("deliver: {} to cpd-1 refused: ", id.0)) && log.contains("closed the connection before it answered"), "{log}");
+        assert!(!log.contains("wsp install --daemon"), "{log}");
+
+        // The seat goes working and idle again: the next idle asks it again.
+        seat(&db, "cpd-1", SeatState::Working);
+        std::thread::sleep(Duration::from_millis(200));
+        seat(&db, "cpd-1", SeatState::Idle);
+        let o = crate::orders::answer_in(&db, &id, Duration::from_secs(5)).unwrap().expect("typed at the next idle");
+        assert_eq!(o.state, OrderState::Acknowledged);
+        assert_eq!(sup.typed(), [(id.0.clone(), "go".to_string())]);
+        assert_eq!(sup.asks.lock().unwrap().iter().filter(|a| **a == id.0).count(), 2, "asked again under the same id");
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+    }
+
     /// Without `WSP_ORDERS=store` under the manager, no worker starts.
     #[test]
     fn no_worker_starts_unless_the_mode_is_store() {
@@ -870,6 +923,7 @@ mod tests {
             Answer::of(&s, Err(Said::NotReady(crate::place::State::Working))),
             Answer::Refused { counts: false, .. }
         ));
-        assert!(matches!(Answer::of(&s, Err(Said::Unreachable("x".into()))), Answer::Pending(_)));
+        assert!(matches!(Answer::of(&s, Err(Said::Unreachable("x".into()))), Answer::Refused { counts: false, .. }));
+        assert!(matches!(Answer::of(&s, Err(Said::Backend("x".into()))), Answer::Pending(_)));
     }
 }
