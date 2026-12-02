@@ -174,7 +174,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
     let (mut scoped_n, mut full_n, mut saved_secs, mut net_reds) = (0u64, 0u64, 0u64, 0u64);
     let mut net_red_rows: Vec<Value> = Vec::new();
     let (mut fixed_first, mut fixed_vfirst, mut fixed_held): (Vec<i64>, Vec<i64>, Vec<i64>) = Default::default();
-    let mut fixed_tests = 0i64;
+    let mut fixed_tests: Option<i64> = None;
     let mut group_starts: Vec<(i64, i64)> = Vec::new();
     let passes = passes_of(store, &w.id);
     // A group with no pass before it opens at the list's start.
@@ -320,7 +320,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             }));
             fixed_first.extend(f.spawn_to_first);
             fixed_vfirst.extend(f.verifier_spawn_to_first);
-            fixed_tests += f.verifier_test_secs;
+            fixed_tests = f.verifier_test_secs.map(|t| fixed_tests.unwrap_or(0) + t).or(fixed_tests);
             fixed_held.extend(f.verdict_to_despawn);
         }
         if let Some(sh) = shared {
@@ -974,7 +974,7 @@ fn against(now: &Value, slug: &str) -> Value {
         "turns": ratio("turns"), "usd_micros": cost, "full_suite_runs": ratio("full_suite_runs"),
         "spawn_to_first_line_median_seconds": median_ratio("spawn_to_first_line_median_seconds"),
         "verifier_spawn_to_first_line_median_seconds": median_ratio("verifier_spawn_to_first_line_median_seconds"),
-        "verifier_test_seconds": ratio("verifier_test_seconds"),
+        "verifier_test_seconds": median_ratio("verifier_test_seconds"),
         "verdict_to_despawn_median_seconds": median_ratio("verdict_to_despawn_median_seconds"),
         "waits_seconds": { "now": wa, "baseline": wb, "ratio": (wb > 0).then(|| (wa as f64 / wb as f64 * 100.0).round() / 100.0) },
     })
@@ -1033,7 +1033,7 @@ pub fn effort_html(v: &Value) -> String {
             vec!["safety-net reds scoping let through".into(), n(t, "safety_net_reds").to_string()],
             vec!["seat spawn to its first line (median per row)".into(), or_unread(&t["spawn_to_first_line_median_seconds"], &|x| hms(x as i64))],
             vec!["verifier spawn to its first line (median per row)".into(), or_unread(&t["verifier_spawn_to_first_line_median_seconds"], &|x| hms(x as i64))],
-            vec!["verifier test and build time (all passes)".into(), hms(n(t, "verifier_test_seconds") as i64)],
+            vec!["verifier test and build time (all passes)".into(), or_unread(&t["verifier_test_seconds"], &|x| hms(x as i64))],
             vec!["verdict to the last seat's despawn (median per row)".into(), or_unread(&t["verdict_to_despawn_median_seconds"], &|x| hms(x as i64))],
         ],
     ));
@@ -1994,8 +1994,8 @@ mod tests {
         assert_eq!(run(&store, &["add", "sums", "r-3"], &[]), 0);
         let w = store.worklist("sums").unwrap_or(w);
         let fig = |id: &str| match id {
-            "r-1" => RowFigures { start: 100, end: 400, wall: 300, gap: 40, model_secs: 120, calls: 5, tokens_in: 10, tokens_out: 4, cache_read: 7, waits: [("a tick".to_string(), 25), ("the cap".to_string(), 15)].into(), tools: [("Bash".to_string(), 50)].into(), spawn_to_first: Some(20), verifier_spawn_to_first: Some(7), verifier_test_secs: 40, verdict_to_despawn: Some(180), ..Default::default() },
-            "r-2" => RowFigures { start: 90, end: 300, wall: 210, gap: 30, model_secs: 60, calls: 3, waits: [("a tick".to_string(), 30)].into(), tools: [("Bash".to_string(), 10), ("Read".to_string(), 5)].into(), missing: 1, spawn_to_first: Some(10), verifier_spawn_to_first: Some(9), verifier_test_secs: 5, verdict_to_despawn: Some(60), ..Default::default() },
+            "r-1" => RowFigures { start: 100, end: 400, wall: 300, gap: 40, model_secs: 120, calls: 5, tokens_in: 10, tokens_out: 4, cache_read: 7, waits: [("a tick".to_string(), 25), ("the cap".to_string(), 15)].into(), tools: [("Bash".to_string(), 50)].into(), spawn_to_first: Some(20), verifier_spawn_to_first: Some(7), verifier_test_secs: Some(40), verdict_to_despawn: Some(180), ..Default::default() },
+            "r-2" => RowFigures { start: 90, end: 300, wall: 210, gap: 30, model_secs: 60, calls: 3, waits: [("a tick".to_string(), 30)].into(), tools: [("Bash".to_string(), 10), ("Read".to_string(), 5)].into(), missing: 1, spawn_to_first: Some(10), verifier_spawn_to_first: Some(9), verifier_test_secs: Some(5), verdict_to_despawn: Some(60), ..Default::default() },
             _ => RowFigures { start: 500, end: 600, wall: 100, gap: 0, model_secs: 20, calls: 1, ..Default::default() },
         };
         let v = effort_with(&store, &w, None, &fig);
@@ -2035,6 +2035,7 @@ mod tests {
             ("spawn_to_first_line_median_seconds", "seat spawn to its first line (median per row)"),
             ("verifier_spawn_to_first_line_median_seconds", "verifier spawn to its first line (median per row)"),
             ("verdict_to_despawn_median_seconds", "verdict to the last seat's despawn (median per row)"),
+            ("verifier_test_seconds", "verifier test and build time (all passes)"),
         ] {
             assert_eq!(v["totals"].get(k), Some(&Value::Null), "{k}");
             assert!(html.contains(&format!("<td>{label}</td><td>not measured</td>")), "{k}: {html}");
@@ -2044,6 +2045,9 @@ mod tests {
         let want = json!({ "now": null, "baseline": null, "ratio": null });
         assert_eq!(b["spawn_to_first_line_median_seconds"], want);
         assert_eq!(b["verifier_spawn_to_first_line_median_seconds"], want);
+        assert_eq!(b["verifier_test_seconds"], want, "tests nobody read are not a ratio of 0 to 0");
+        let member = &v["groups"][0]["members"][0];
+        assert_eq!(member.get("verifier_test_seconds"), Some(&Value::Null), "a row's tests with no reading are null, not 0");
     }
 
     /// `wsp-089`: a check seat opened with no check to go on is a standing

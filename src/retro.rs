@@ -290,12 +290,12 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
             let id = m["task"].as_str().unwrap_or("");
             let s = |k: &str| m[k].as_i64().map_or("—".to_string(), |v| format!("{v}s"));
             o.push_str(&format!(
-                "### {id} (group {})\n\nwall {} · spawn to first line {} · verifier spawn to first line {} · verifier tests {}s · verdict to despawn {}\n\n",
+                "### {id} (group {})\n\nwall {} · spawn to first line {} · verifier spawn to first line {} · verifier tests {} · verdict to despawn {}\n\n",
                 gi + 1,
                 s("wall_seconds"),
                 s("spawn_to_first_line_seconds"),
                 s("verifier_spawn_to_first_line_seconds"),
-                m["verifier_test_seconds"].as_i64().unwrap_or(0),
+                m["verifier_test_seconds"].as_i64().map_or("not measured".to_string(), |v| format!("{v}s")),
                 s("verdict_to_despawn_seconds"),
             ));
             let life = row_life(store, id);

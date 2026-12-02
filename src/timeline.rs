@@ -1883,7 +1883,7 @@ fn render(i: &Inputs, phases: &[Phase], p: &Paint) -> String {
         "fixed parts: seat spawn → first line {} · verifier spawn → first line {} · verifier test and build {} · verdict → despawn {}\n",
         secs(member),
         secs(verifier),
-        if i.verifiers.is_empty() { "not read".to_string() } else { format!("{tests}s") },
+        secs(tests),
         secs(held)
     ));
     let seats = holds_after_verdict(i, phases);
@@ -2377,13 +2377,6 @@ fn untimed_calls(text: &str) -> bool {
     text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|v| v["type"] == "assistant" && v["timestamp"].as_str().map(util::epoch_of).is_none_or(|t| t <= 0))
 }
 
-/// A session's test and build seconds and the time of its first line, as
-/// `util::iso_at` writes it: what a verifier's pass keeps (`wsp-429`).
-pub(crate) fn session_fixed(session: &str) -> Option<(i64, String)> {
-    let text = transcript(session)?;
-    Some((test_secs(&text), util::iso_at(first_stamp(&text)?)))
-}
-
 /// A session's model seconds and tool seconds from `since` on, read off its
 /// Claude Code transcript (`compounding-104`: a verifier's usage lands on its
 /// pass). `None` for a session with no transcript to read.
@@ -2850,7 +2843,7 @@ pub(crate) struct RowFigures {
     /// is not read (no transcript, no verifier, no despawn line yet).
     pub spawn_to_first: Option<i64>,
     pub verifier_spawn_to_first: Option<i64>,
-    pub verifier_test_secs: i64,
+    pub verifier_test_secs: Option<i64>,
     pub verdict_to_despawn: Option<i64>,
     /// Each seat that hold is read from, by id ([`holds_after_verdict`]).
     pub verdict_to_despawn_seats: Vec<(String, i64)>,
@@ -3152,7 +3145,7 @@ fn book_blocked(i: &Inputs, out: &mut Vec<Phase>) {
 }
 
 /// The fixed parts of a row, from what [`gather`] read and the phases [`build`] made.
-pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64>, i64, Option<i64>) {
+pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
     let spawn = spawn_line(i).or_else(|| phases.iter().map(|p| p.start).min());
     let member = match (spawn, i.seat_first) {
         (Some(a), Some(b)) if b >= a => Some(b - a),
@@ -3164,7 +3157,9 @@ pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64
     let last = verifier_passes(i, &reviews).last().map_or(0, |p| p.spawn.max(p.from));
     let verifier = phases.iter().find(|p| p.label == VERIFIER_START && p.start >= last).map(|p| p.seconds());
     let held = holds_after_verdict(i, phases).into_iter().map(|(_, s)| s).max();
-    (member, verifier, i.verifiers.iter().map(|v| v.test_secs).sum(), held)
+    // No pass with a reading is no figure: nothing fills one since wsp-028, and 0 would say the checks took no time.
+    let tests = (!i.verifiers.is_empty()).then(|| i.verifiers.iter().map(|v| v.test_secs).sum());
+    (member, verifier, tests, held)
 }
 
 /// Every seat left standing past a verdict that holds, and for how long
@@ -3861,7 +3856,7 @@ mod tests {
         assert_eq!(reads.start, 313, "the reading starts at the first line");
         assert!(!ph.iter().any(|p| p.label == VERIFIER_START_LINE));
         let (member, verifier, tests, _) = fixed_of(&i, &ph);
-        assert_eq!((verifier, tests), (Some(7), 21));
+        assert_eq!((verifier, tests), (Some(7), Some(21)));
         assert_eq!(member, None, "no transcript of the row's own seat was read");
     }
 
@@ -4363,6 +4358,19 @@ mod tests {
         .join("\n");
         assert_eq!(test_secs(&text), 30);
         assert_eq!(first_stamp(&text), Some(10));
+    }
+
+    /// `wsp-1083`: a pass with no reading has no test seconds, which is not
+    /// the 0 of a verifier that read and ran no test command.
+    #[test]
+    fn a_verifier_with_no_reading_has_no_test_seconds_and_one_that_read_has_its_own() {
+        let mut i = row();
+        let ph = build(&i);
+        assert_eq!(fixed_of(&i, &ph).2, None, "no verifier pass was read");
+        i.verifiers = vec![VerifierSeat { learned: 306, first: 313, test_secs: 0 }];
+        assert_eq!(fixed_of(&i, &ph).2, Some(0), "read, and ran no test command");
+        i.verifiers.push(VerifierSeat { learned: 901, first: 904, test_secs: 36 });
+        assert_eq!(fixed_of(&i, &ph).2, Some(36));
     }
 
     #[test]
