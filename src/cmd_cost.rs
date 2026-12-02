@@ -52,6 +52,10 @@ pub struct Fig {
     /// The seconds the seat was seated; `None` where they were not read (a
     /// barrier seat with no reading: not measured, which is not zero).
     pub seconds: Option<i64>,
+    /// The seat's tool seconds by kind, read off its own transcript (`wsp-1164`):
+    /// kept for a barrier check seat, whose time no row's figures hold. `None`
+    /// where not read: not 0, which is a seat that ran no tool.
+    pub tools: Option<BTreeMap<String, i64>>,
     pub exact: bool,
     pub measured: bool,
 }
@@ -97,6 +101,7 @@ fn of_reading(r: &Value, turns_hint: usize, seconds: Option<i64>) -> Fig {
         usd: n("cost"),
         turns: n("turns").map_or(turns_hint, |t| t as usize),
         seconds,
+        tools: None,
         exact: true,
         measured: true,
     }
@@ -114,6 +119,7 @@ fn of_clause(ran: &str, s: &crate::agent_kind::Spend, turns: usize, seconds: Opt
         usd: priced(ran, s),
         turns,
         seconds,
+        tools: None,
         exact: false,
         measured: true,
     }
@@ -423,6 +429,14 @@ fn check_seconds(r: &Value, opened: i64) -> Option<i64> {
     (start > 0 && end >= start).then_some(end - start)
 }
 
+/// A barrier check seat's tool seconds by kind (`wsp-1164`), off the transcript
+/// its reading names (by path, else session id): no row's figures hold them.
+/// `None` where no transcript is found.
+fn check_tools(r: &Value) -> Option<BTreeMap<String, i64>> {
+    let s = |k: &str| r.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    crate::timeline::session_tools(s("transcript").or(s("session_id"))?)
+}
+
 /// One governor seat of a list: the workspace, the group it counts toward, the
 /// pass it sat through (see [`governors`]), the seconds it held the slot, and
 /// each stretch `[from, to)` it held it — `to` is 0 while it still does
@@ -544,6 +558,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             e.opened = opened;
             if let Some(r) = counted.read_for(&sessions, &mut e, opened) {
                 e.fig = of_reading(&r, 0, check_seconds(&r, opened));
+                e.fig.tools = check_tools(&r);
             }
             out.push(e);
         }
@@ -700,7 +715,7 @@ impl Sum {
 
 fn entry_json(e: &Entry) -> Value {
     let f = &e.fig;
-    json!({
+    let mut v = json!({
         "role": e.role, "member": e.member, "leg": (!e.label.is_empty()).then(|| e.label.clone()),
         "seat": e.seat, "tier": e.tier, "dropped": e.dropped, "by_governor": e.by_governor,
         "shared": e.shared, "held_later": e.held_later, "through": e.through,
@@ -708,7 +723,15 @@ fn entry_json(e: &Entry) -> Value {
         "input_tokens": f.input, "output_tokens": f.output,
         "cache_tokens": f.cache_read, "cache_write_tokens": f.cache_write,
         "usd_micros": f.usd, "turns": if f.measured || f.turns > 0 { json!(f.turns) } else { Value::Null }, "seconds": f.seconds,
-    })
+    });
+    // A barrier check seat's tool time is its own (`wsp-1164`): no row's
+    // figures hold it. 0 is a check that ran no tool; null, one whose
+    // transcript was not read.
+    if e.role == "barrier" {
+        v["tool_seconds"] = json!(f.tools.as_ref().map(|t| t.values().sum::<i64>()));
+        v["tool_seconds_by_kind"] = json!(f.tools);
+    }
+    v
 }
 
 pub fn cost_json(slug: &str, es: &[Entry], groups: usize) -> Value {
@@ -773,7 +796,7 @@ fn sum_line(p: &Paint, what: &str, s: &Sum) -> String {
     }
     let f = Fig {
         input: Some(s.input), output: Some(s.output), cache_read: Some(s.cache_read), cache_write: Some(s.cache_write),
-        usd: Some(s.usd), turns: s.turns, seconds: Some(s.seconds), exact: true, measured: true,
+        usd: Some(s.usd), turns: s.turns, seconds: Some(s.seconds), tools: None, exact: true, measured: true,
     };
     let mut l = line(p, what, "", &f, "");
     if let Some(why) = s.why() {

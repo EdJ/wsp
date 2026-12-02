@@ -2528,6 +2528,25 @@ pub(crate) fn session_secs(session: &str, since: i64) -> Option<(i64, i64)> {
     Some((model, tool))
 }
 
+/// The tool seconds of a whole session by kind (`Bash`, `Read`, `Edit`, `Write`,
+/// `other`, as a member's are), read off its transcript: from each call to its
+/// result. `transcript_or_session` is named as [`first_act`] takes it. `None`
+/// where no transcript is found; an empty map is a session that ran no tool
+/// (`wsp-1164`: a barrier check seat's background test run).
+pub(crate) fn session_tools(transcript_or_session: &str) -> Option<std::collections::BTreeMap<String, i64>> {
+    let text = match transcript_or_session {
+        "" => return None,
+        t if t.starts_with('/') => transcript_at(std::path::Path::new(t))?,
+        s => transcript(s)?,
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (_, name, secs) in read_transcript(&text).1 {
+        let kind = if TOOL_KINDS.contains(&name.as_str()) { name } else { "other".to_string() };
+        *out.entry(kind).or_insert(0) += secs;
+    }
+    Some(out)
+}
+
 /// The governor's turns inside one window of the run: from a group's barrier
 /// pass to the next group's first start (`wsp-398`).
 #[derive(Debug, Default, Clone, PartialEq)]
