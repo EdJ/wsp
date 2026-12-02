@@ -736,6 +736,9 @@ mod tests {
         assert_eq!(run(&["set", "init-1", "state=planned"], &[]), 0);
         put("two", &[("no-replan", "true")]);
         assert_eq!(rows(), 0, "--no-replan skips it");
+        let f = src(&t, "showcase-I1-shot.md", "evidence");
+        cmd_put(&store, &root, &Args::synth("artefact", &["put", "init-1", f.to_str().unwrap()], &[])).unwrap();
+        assert_eq!(rows(), 0, "showcase evidence starts none");
         put("three", &[]);
         assert_eq!(rows(), 1);
         let task = crate::cmd_initiative::find(&store, "init-1").unwrap().tasks[0].clone();

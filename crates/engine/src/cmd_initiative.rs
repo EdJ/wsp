@@ -700,7 +700,13 @@ pub fn replan_on_change(store: &Store, id: &str, why: &str) {
 }
 
 /// An artefact put into `<id>/` after approval: its name and version.
+/// A file named `showcase-…` is showcase evidence (`wsp initiative showcase add`
+/// takes it from this folder): it is the initiative showing its work, not a
+/// source, so it starts no replan.
 pub fn artefact_put(store: &Store, owner: &str, file: &str, n: u64) {
+    if file.starts_with("showcase-") {
+        return;
+    }
     if find(store, owner).is_some_and(|i| i.id == owner) {
         replan_on_change(store, owner, &format!("the artefact {file} was put into {owner}/, now version {n}"));
     }
