@@ -14697,6 +14697,22 @@ mod order_tests {
     }
 
     #[test]
+    fn a_row_on_a_planned_list_is_not_called_loose() {
+        let (_env, store) = scratch("loose-planned");
+        spawned();
+        install_tests::SAID_TO.with(|s| s.borrow_mut().clear());
+        task(&store, "a-1", Status::Doing);
+        landed_row(&store, "a-1");
+        loose_after(&store, "b-1", "a-1", "p", false);
+        let mut w = Worklist::new("plan-run", "plan-run");
+        w.set_status(WorklistStatus::Draft);
+        w.set_groups(&[Group { members: vec!["b-1".into()], agent: "claude".into(), ..Group::default() }]);
+        store.save_worklist(&w).unwrap();
+        assert!(crate::loose_waits::tick(&store, &install_tests::Double).is_empty());
+        assert!(install_tests::SAID_TO.with(|s| s.borrow().is_empty()));
+    }
+
+    #[test]
     fn a_decision_on_a_blocked_loose_row_reopens_and_reseats_it() {
         let (_env, store) = scratch("loose-decided");
         crate::cmd_task::tests::reseated();

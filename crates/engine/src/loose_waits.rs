@@ -15,7 +15,7 @@
 //! such row in the store.
 
 use crate::cycle::Seats;
-use crate::model::{Policy, Status, Task};
+use crate::model::{Policy, Status, Task, WorklistStatus};
 use crate::store::Store;
 use crate::util;
 use crate::worklist;
@@ -46,6 +46,9 @@ fn due(store: &Store) -> Vec<Task> {
         .filter(|t| util::since(&t.updated) < FRESH_DAYS * 86_400)
         .filter(|t| !t.section("Log").unwrap_or_default().lines().any(|l| l.contains(CLEARED)))
         .filter(|t| worklist::open_list_of(&lists, &t.id).is_none())
+        // A planned or draft list holds its members too (wsp-890): its own run
+        // starts them, in its order, so the row is not loose.
+        .filter(|t| !lists.iter().any(|w| w.status() != WorklistStatus::Done && w.groups().iter().any(|g| g.members.contains(&t.id))))
         .filter(|t| t.after.iter().all(|o| crate::after::landed(store, &mut repos, o)))
         .cloned()
         .collect()
