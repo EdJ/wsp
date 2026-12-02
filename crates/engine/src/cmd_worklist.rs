@@ -4200,6 +4200,11 @@ fn last_logged(w: &Worklist, mark: &str) -> Option<String> {
     last_entry(w, mark).map(|(_, said, _)| said)
 }
 
+/// The sentence of the newest `parked —` entry in a list's log.
+pub(crate) fn parked_why(w: &Worklist) -> Option<String> {
+    last_logged(w, PARKED)
+}
+
 /// The newest entry under `mark`: its date, its sentence, and the caption
 /// written on it, if one was.
 fn last_entry(w: &Worklist, mark: &str) -> Option<(String, String, Option<String>)> {
@@ -5645,7 +5650,7 @@ fn go_with(
             }
         }
         // Before the poke, whose step is what starts the seats.
-        if park_if_untrusted(store, &w) {
+        if park_if_stale(store, args, &w, starting) || park_if_untrusted(store, &w) {
             w = store.worklist(&w.id).unwrap_or(w);
         }
         crate::cycle::poke_list(store, &w.id, "go", crossed);
@@ -7142,6 +7147,18 @@ pub fn park_for_cause(store: &Store, w: &mut Worklist, why: &str) -> bool {
     }
     store.log_event("worklist-parked", json!({ "id": w.id, "why": why, "was": "running", "by": "wsp" }));
     true
+}
+
+/// Park a planned list wsp has just started when a decision of its project is
+/// newer than its plan (`wsp-1068`), before any seat: [`crate::pickup::stale_plan`]
+/// says which. Only the start wsp makes on its own (`--if-planned`) asks.
+/// `true` when it parked.
+fn park_if_stale(store: &Store, args: &Args, w: &Worklist, starting: bool) -> bool {
+    if !starting || !args.has("if-planned") {
+        return false;
+    }
+    let Some(why) = crate::pickup::stale_plan(store, w) else { return false };
+    crate::cycle::park_list_stale(store, &w.id, &why)
 }
 
 /// Park a list that has just been set running when a row it has still to start

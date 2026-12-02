@@ -229,6 +229,28 @@ With no allowance, the member asks the person as before.
   process that edits its environment. To have Claude Code refuse the grant too,
   add `Bash(wsp grant:*)` to your deny list.
 
+## A plan older than a decision is read again before it runs (wsp-1068)
+
+A list planned on the 19th was started on the 27th, and its groups 2-7 rested on
+a hub design re-scoped on the 23rd. Group 1 ran; its barrier found it; the answer
+took eleven hours.
+
+When wsp itself starts a planned list (the daemon's pickup, and the verbs that
+make a list startable, such as `wsp after`), it asks whether the list's project,
+or one above it, has recorded a decision (`wsp project show <p> --decisions`)
+since the list was last set `planned`. If so, the list starts and is parked
+before any seat, and the log, `cycle.log` and the list's seat name the decisions
+and how old the plan is.
+
+- Read the groups against the named decisions. If the plan holds,
+  `wsp worklist resume <list>` runs it. If it does not, edit it and set it
+  `planned` again: that dates it afresh.
+- It asks of decisions only, so a design change that is not written down as one
+  is not seen. Write it as one.
+- A decision that touches nothing of the list still parks it once. A list planned
+  after the last decision, or in a project with none, starts as before.
+- A person's own `wsp worklist go` is not asked: they have just looked at the list.
+
 ## A done-when that waits on another list's run (wsp-870)
 
 An item such as "the next check of <row> ends with no exit 143" is shown by

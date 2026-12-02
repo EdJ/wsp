@@ -5411,6 +5411,19 @@ pub(crate) fn park_list_for(store: &Store, list: &str, why: &str) {
     }
 }
 
+/// Park a list wsp has just started because its plan is older than a decision
+/// of its project (`wsp-1068`), log it and tell its seat. `true` when parked.
+pub(crate) fn park_list_stale(store: &Store, list: &str, why: &str) -> bool {
+    let Some(mut w) = store.worklist(list) else { return false };
+    let said = format!("stale plan, nothing is started: {why}");
+    if !crate::cmd_worklist::park_for_cause(store, &mut w, &said) {
+        return false;
+    }
+    log_line(store, &format!("{list}: parked at its start — {why}"));
+    tell(store, &w, &format!("wsp parked {list} at its start: {why}. If the plan still holds, `wsp worklist resume {list}`; if not, edit it and set it `planned` again."));
+    true
+}
+
 /// `wsp spawn <id> --agent …`, and its refusal if it refused.
 fn start(store: &Store, id: &str, policy: &Policy, owned: (&str, &str), verify: bool) -> Option<String> {
     // A test's binary is the harness: record what would have started instead.
