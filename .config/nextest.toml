@@ -30,3 +30,10 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 [[profile.default.overrides]]
 filter = 'binary(agent_order) | binary(agent_seat) | binary(personal_agents)'
 slow-timeout = { period = "60s", terminate-after = 8 }
+
+# wsp-888: the two place_super tests that run a real agent loop take about 50 s
+# alone and past two minutes beside a full run on a loaded box (load 100+ of 8
+# cores). Slow, not hung: the default's two minutes ended them as hangs.
+[[profile.default.overrides]]
+filter = 'test(/place_super::tests::(a_quiet_long_tool_is_kept_fresh|the_pi_extension_does_not_carry)/)'
+slow-timeout = { period = "60s", terminate-after = 6 }
