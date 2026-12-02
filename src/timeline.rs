@@ -1640,8 +1640,8 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             .max()
             .unwrap_or(0);
         let from = last.max(verdict.unwrap_or(0));
-        let req = i.first_line(from.saturating_sub(1), |l| l.starts_with(&format!("spawn {list} --agent --check {at}")) || l.contains(&format!("barrier-run {at}")));
-        let seat_up = i.first_line(from, |l| l.contains(&format!("started {list} · barrier {at}")));
+        let req = i.first_line(from.saturating_sub(1), |l| is_request(l, &list, *at));
+        let seat_up = i.first_line(from, |l| is_started(l, &list, *at));
         // The run's own line is written when it ENDS, with its elapsed seconds
         // (lock wait included): it began that long before.
         // Copies of a run share one line of the log, or follow one another; the
@@ -1712,7 +1712,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
                 // run: from its start to the line that settles the barrier
                 // (the follow-ups added), whether or not a row joined after.
                 if let Some(next) = begins.get(n + 1) {
-                    let is_seat = |l: &str| l.starts_with(&format!("spawn {list} --agent --check {at}")) || l.contains(&format!("barrier-run {at}")) || l.contains(&format!("started {list} · barrier {at}"));
+                    let is_seat = |l: &str| is_request(l, &list, *at) || is_started(l, &list, *at);
                     let up = i.first_line(*e, is_seat).filter(|b| b < next);
                     let settled = up.and_then(|u| i.first_line(u, |l| l.contains(&format!("{list}: the check in ")) && l.contains("settled its barrier"))).filter(|d| d <= next);
                     if let (Some(u), Some(d)) = (up, settled) {
@@ -1745,8 +1745,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             // The spawn, where there is one, is `b`: the wait before it is
             // the gap above.
             if let Some(p) = pass.filter(|p| *p >= b) {
-                let spawn = format!("spawn {list} --agent --check {at}");
-                let what = match i.first_line(from.saturating_sub(1), |l| l.starts_with(&spawn)) {
+                let what = match i.first_line(from.saturating_sub(1), |l| is_spawn(l, &list, *at)) {
                     Some(s) if s <= p => "check seat",
                     _ => "runs",
                 };
@@ -1823,6 +1822,34 @@ pub(crate) const PERSON_ITEM: &str = "waiting on a person's item";
 /// What a flag a seat's item raised is named for: wsp's `<what> of <row>: needs
 /// a person — …` line (`wsp-1066`).
 pub(crate) const NEEDS_A_PERSON: &str = "needs a person";
+
+/// Whether `line` holds `marker` followed by the group number `at` as a whole
+/// number: not another digit after it (`barrier 1` is not `barrier 10`, as
+/// `wsp-089` reads the same lines). With `anchored`, the line starts with it.
+fn barrier_line(line: &str, marker: &str, at: usize, anchored: bool) -> bool {
+    let needle = format!("{marker}{at}");
+    let whole = |k: usize| !line[k + needle.len()..].starts_with(|c: char| c.is_ascii_digit());
+    if anchored {
+        line.starts_with(&needle) && whole(0)
+    } else {
+        line.match_indices(&needle).any(|(k, _)| whole(k))
+    }
+}
+
+/// The line that asks for barrier `at` of `list`'s check seat: its spawn, or `barrier-run`.
+fn is_request(line: &str, list: &str, at: usize) -> bool {
+    is_spawn(line, list, at) || barrier_line(line, "barrier-run ", at, false)
+}
+
+/// The line that spawns barrier `at` of `list`'s check seat.
+fn is_spawn(line: &str, list: &str, at: usize) -> bool {
+    barrier_line(line, &format!("spawn {list} --agent --check "), at, true)
+}
+
+/// The line that says barrier `at` of `list`'s check seat started.
+fn is_started(line: &str, list: &str, at: usize) -> bool {
+    barrier_line(line, &format!("started {list} · barrier "), at, false)
+}
 
 /// The stretches the barrier `at` of `list`'s check seat, from `from` to `to`,
 /// stood waiting on a person, `(from, to, cause)`, sorted and apart
@@ -4750,6 +4777,62 @@ mod tests {
         assert!(ph.iter().any(|p| p.label.starts_with("barrier 1 run ended → passed") && p.seconds() == 10), "{ph:?}");
         let unnamed: i64 = ph.iter().filter(|p| p.gap && p.waiting_for.as_deref().is_some_and(|w| w.starts_with("nothing the logs"))).map(|p| p.seconds()).sum();
         assert_eq!(unnamed, 0);
+    }
+
+    /// wsp-1163: wsp-fixes-3's group 1 booked 211 min of "barrier 1 did not run"
+    /// to the line that started group 10's barrier, hours after group 1 passed:
+    /// `barrier 1` is a prefix of `barrier 10`.
+    #[test]
+    fn a_later_groups_barrier_start_is_not_the_check_seat_of_group_1_in_a_list_of_ten_groups() {
+        let mut i = row();
+        i.group = Some(("list".into(), 1, vec!["r-1".into()]));
+        // Group 1's own start comes before its last verdict (380), so the first
+        // line from there on that names "barrier 1" by prefix is group 10's.
+        i.cycle.insert(0, (370, "list group 1: started list · barrier 1".into()));
+        i.cycle.push((1000, "list group 1: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 600s".into()));
+        i.cycle.push((1002, "tell list: Barrier 1 of list passed".into()));
+        i.cycle.push((13000, "list group 10: started list · barrier 10".into()));
+        i.cycle.push((13001, "spawn list --agent --check 10 --kind claude".into()));
+        i.cycle.push((13002, "list group 10: barrier-run 10".into()));
+        let ph = build(&i);
+        let longest = ph.iter().filter(|p| p.gap).map(|p| p.seconds()).max().unwrap_or(0);
+        assert!(longest < 1000, "no gap reaches group 10's lines: {ph:?}");
+        let unnamed: i64 = ph.iter().filter(|p| p.gap && p.waiting_for.as_deref().is_some_and(|w| w.starts_with("nothing the logs"))).map(|p| p.seconds()).sum();
+        assert_eq!(unnamed, 0, "{ph:?}");
+        assert!(ph.iter().all(|p| p.end <= 1002), "nothing of group 1 runs past its pass: {ph:?}");
+    }
+
+    #[test]
+    fn group_10_still_finds_its_own_barrier_lines_and_barrier_1_is_not_barrier_10_or_11() {
+        let mut i = row();
+        i.group = Some(("list".into(), 10, vec!["r-1".into()]));
+        i.cycle.push((1000, "list group 10: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 600s".into()));
+        i.cycle.push((1100, "list group 10: started list · barrier 10".into()));
+        i.cycle.push((1200, "tell list: Barrier 10 of list passed".into()));
+        let ph = build(&i);
+        assert!(ph.iter().any(|p| p.label == "barrier 10 run ended → check seat started" && (p.start, p.end) == (1000, 1100)), "{ph:?}");
+        assert!(ph.iter().any(|p| p.label.starts_with("barrier 10 check seat → passed") && (p.start, p.end) == (1100, 1200)), "{ph:?}");
+
+        for (line, at, hit) in [
+            ("list group 1: started list · barrier 10", 1, false),
+            ("list group 1: started list · barrier 11", 1, false),
+            ("list group 1: started list · barrier 1", 1, true),
+            ("list group 1: started list · barrier 10", 10, true),
+            ("list group 1: started list · barrier 1: held", 1, true),
+        ] {
+            assert_eq!(is_started(line, "list", at), hit, "{line} / {at}");
+        }
+        for (line, at, hit) in [
+            ("spawn list --agent --check 1 --kind claude", 1, true),
+            ("spawn list --agent --check 12 --kind claude", 1, false),
+            ("spawn list --agent --check 1", 1, true),
+            ("spawn list --agent --check 12", 12, true),
+            ("tell list: barrier-run 10", 1, false),
+            ("tell list: barrier-run 1", 1, true),
+            ("tell list: barrier-run 13, then", 1, false),
+        ] {
+            assert_eq!(is_request(line, "list", at), hit, "{line} / {at}");
+        }
     }
 
     #[test]
