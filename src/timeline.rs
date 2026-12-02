@@ -101,6 +101,10 @@ pub(crate) struct Inputs {
     /// what `standing_seats` reads), 0 where none is read. A hold written while
     /// the seat was still open starts at that stop (`wsp-090`).
     pub check_ends: Vec<(usize, i64, i64)>,
+    /// The questions the list's barrier check seats put to a person, each with
+    /// the answer it got ([`check_asks_of`]): the stretch between them is the
+    /// check waiting on a person, not the check seat's work (`wsp-1066`).
+    pub check_asks: Vec<CheckAsk>,
     /// The row's decisions still in force (none superseded them), `(instant,
     /// id, text)`, oldest first: one that says the row holds for the person
     /// names the stretch after a review as a person's step, not rework (`wsp-311`).
@@ -263,6 +267,59 @@ impl Hold {
     pub(crate) fn words(&self) -> String {
         hold_words(self.start, &self.by, &self.why)
     }
+}
+
+/// A question a barrier's check seat put to a person (`wsp-1066`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CheckAsk {
+    /// The barrier's group (from 1).
+    pub group: usize,
+    /// The check seat that asked.
+    pub seat: String,
+    pub at: i64,
+    /// When a person answered; `None` where nobody had by the end of what was read.
+    pub answered: Option<i64>,
+    /// The person's item the check waits on: the open item its question names
+    /// (`the barrier is held on the person's open item m-…`), else the question's own id.
+    pub item: String,
+}
+
+/// The first message id a question's title names other than its own: the item
+/// of the person's the check seat reports the barrier held on.
+fn named_item(title: &str, own: &str) -> Option<String> {
+    title
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .find(|w| w.len() > 4 && w.starts_with("m-") && *w != own && w[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .map(str::to_string)
+}
+
+/// The questions to a person each barrier check seat asked, `seats` being
+/// `(group, pane, opened)` of the list's check entries and `events` the event
+/// log's `message-raised` and `message-answered` lines. A seat's id is handed
+/// out again, so a question counts only from when its check opened to when the
+/// next check of that group did. An answer is a `message-answered` of the
+/// question or a message that replies to it, whichever is first.
+pub(crate) fn check_asks_of(seats: &[(usize, String, i64)], events: &[(i64, String, Value)]) -> Vec<CheckAsk> {
+    let mut out = Vec::new();
+    for (group, pane, opened) in seats {
+        let until = seats.iter().filter(|(g, p, o)| g == group && o > opened && p != pane).map(|(_, _, o)| *o).min().unwrap_or(i64::MAX);
+        for (t, kind, d) in events {
+            let mid = d["id"].as_str().unwrap_or_default();
+            let asked = kind == "message-raised" && d["from"]["pane"].as_str() == Some(pane.as_str()) && d["shape"] == "question" && for_the_person(&d["for"]);
+            if !asked || mid.is_empty() || *t < *opened || *t >= until {
+                continue;
+            }
+            let answered = events
+                .iter()
+                .filter(|(a, k, r)| *a >= *t && ((k == "message-answered" && r["id"] == mid) || (k == "message-raised" && r["reply_to"] == mid)))
+                .map(|(a, _, _)| *a)
+                .min();
+            let item = d["title"].as_str().and_then(|title| named_item(title, mid)).unwrap_or_else(|| mid.to_string());
+            out.push(CheckAsk { group: *group, seat: pane.clone(), at: *t, answered, item });
+        }
+    }
+    out.sort_by_key(|a| a.at);
+    out
 }
 
 /// The holds of `list` in an event log's lines, in order: from a
@@ -1145,6 +1202,7 @@ fn verifier_phases(i: &Inputs, pass: &Pass, out: &mut Vec<Phase>) {
     let step = format!(" {id} · verifying");
     let up = i.first_line(s, |l| l.contains(": started ") && l.contains(&step)).filter(within);
     let started = first.map(|f| (f, VERIFIER_START)).or(up.map(|u| (u, VERIFIER_START_LINE)));
+    let mark = out.len();
     let reads = match pass.outcome {
         Outcome::Blocks => "verifier reads → verdict recorded (sent back on a block)",
         Outcome::Other => "verifier reads → verdict recorded",
@@ -1167,6 +1225,18 @@ fn verifier_phases(i: &Inputs, pass: &Pass, out: &mut Vec<Phase>) {
             out.push(Phase::work(label, s, v));
         }
         _ => {}
+    }
+    // From wsp's flag on the verifier's item to where the pass moved, the seat
+    // waits on a person, whatever it still does (`wsp-1066`: wsp-991's verifier
+    // sat 65 min on a refused exit, flagged at 09:23, booked as working).
+    let flag = format!("the verifier of {id}: {NEEDS_A_PERSON}");
+    if let Some((f, line)) = i.cycle.iter().find(|(t, l)| *t >= s && within(t) && l.starts_with(&flag)) {
+        let hhmm = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
+        let why = cut_at_word(line.split_once(" — ").map_or("", |(_, w)| w), 200);
+        let until = verdict.map_or(String::new(), |v| format!(", until the pass moved at {}", hhmm(v)));
+        let cause = format!("the verifier flagged {NEEDS_A_PERSON} at {}{until}{}", hhmm(*f), if why.is_empty() { String::new() } else { format!(": {why}") });
+        let mine = out.split_off(mark);
+        out.extend(cut_for_waits(mine, &[(*f, i64::MAX, cause)], "verifier flagged needs a person → pass moved", false));
     }
 }
 
@@ -1631,6 +1701,89 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
     if to > cur || out.is_empty() {
         out.push(Phase::work(label, cur, to).shared());
     }
+    let waits = check_waits(i, list, at, from, to);
+    cut_for_waits(out, &waits, &format!("barrier {at} check seat waiting on a person"), true)
+}
+
+/// What a barrier's wait on a person is named for, after
+/// [`crate::wallbuckets::BARRIER_HOLD`]: the check seat's question, naming the
+/// person's item the barrier is held on (`wsp-1066`).
+pub(crate) const PERSON_ITEM: &str = "waiting on a person's item";
+/// What a flag a seat's item raised is named for: wsp's `<what> of <row>: needs
+/// a person — …` line (`wsp-1066`).
+pub(crate) const NEEDS_A_PERSON: &str = "needs a person";
+
+/// The stretches the barrier `at` of `list`'s check seat, from `from` to `to`,
+/// stood waiting on a person, `(from, to, cause)`, sorted and apart
+/// (`wsp-1066`): each question it put to a person, from the ask to its answer
+/// (or the pass), named for the item it names, and from wsp's `needs a person`
+/// flag on the check to the pass. A seat waiting on a person is not at work and
+/// is not the check seat's time (pa1-tell's barrier 3 booked 615 of its 619
+/// check-seat minutes to a night spent on a person's open item).
+fn check_waits(i: &Inputs, list: &str, at: usize, from: i64, to: i64) -> Vec<(i64, i64, String)> {
+    let hhmm = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
+    let mut waits: Vec<(i64, i64, String)> = Vec::new();
+    for a in i.check_asks.iter().filter(|a| a.group == at && a.at < to) {
+        let (start, end) = (a.at.max(from), a.answered.unwrap_or(to).min(to));
+        let until = match a.answered.filter(|e| *e < to) {
+            Some(e) => format!("answered at {}", hhmm(e)),
+            None => "unanswered at the pass".to_string(),
+        };
+        let cause = format!("{}{PERSON_ITEM} {} — the check seat {} asked at {}, {until}", crate::wallbuckets::BARRIER_HOLD, a.item, a.seat, hhmm(a.at));
+        waits.push((start, end, cause));
+    }
+    let flag = format!("the barrier {at} check of {list}: {NEEDS_A_PERSON}");
+    if let Some((f, line)) = i.cycle.iter().find(|(t, l)| *t >= from && *t < to && l.starts_with(&flag)) {
+        let why = cut_at_word(line.split_once(" — ").map_or("", |(_, w)| w), 200);
+        let cause = format!("{}the check seat flagged {NEEDS_A_PERSON} at {}, until the pass{}", crate::wallbuckets::BARRIER_HOLD, hhmm(*f), if why.is_empty() { String::new() } else { format!(": {why}") });
+        waits.push((*f, to, cause));
+    }
+    apart(waits)
+}
+
+/// `waits` sorted by start with what an earlier one covers taken off the later
+/// ones, and the empty ones dropped.
+fn apart(mut waits: Vec<(i64, i64, String)>) -> Vec<(i64, i64, String)> {
+    waits.sort_by_key(|w| (w.0, w.1));
+    let mut out: Vec<(i64, i64, String)> = Vec::new();
+    let mut cursor = i64::MIN;
+    for (a, b, cause) in waits {
+        let a = a.max(cursor);
+        if a < b {
+            out.push((a, b, cause));
+            cursor = b;
+        }
+    }
+    out
+}
+
+/// `phases` with the stretches of each work phase that `waits` (sorted, apart)
+/// cover made a gap of that cause, labelled `label`; the work around them keeps
+/// its label. A phase already a gap is left as it is.
+fn cut_for_waits(phases: Vec<Phase>, waits: &[(i64, i64, String)], label: &str, shared: bool) -> Vec<Phase> {
+    let mut out = Vec::with_capacity(phases.len());
+    for p in phases {
+        if p.gap {
+            out.push(p);
+            continue;
+        }
+        let mut cursor = p.start;
+        for (a, b, cause) in waits {
+            let (a, b) = ((*a).max(cursor), (*b).min(p.end));
+            if a >= b {
+                continue;
+            }
+            if a > cursor {
+                out.push(Phase { start: cursor, end: a, ..p.clone() });
+            }
+            let gap = Phase::gap(label, a, b, cause.clone());
+            out.push(if shared { gap.shared() } else { gap });
+            cursor = b;
+        }
+        if cursor < p.end || cursor == p.start {
+            out.push(Phase { start: cursor, ..p });
+        }
+    }
     out
 }
 
@@ -1995,6 +2148,14 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
             let passed = i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min();
             window_open(&groups, *n, passed, start_in(&ev, l))
         });
+        // The questions the group's check seats put to a person (`wsp-1066`).
+        if let Some(w) = store.worklist(l) {
+            let seats: Vec<(usize, String, i64)> =
+                w.groups().iter().enumerate().flat_map(|(n, g)| g.checks.iter().filter_map(move |c| Some((n + 1, c.pane.clone()?, util::epoch_of(&c.at))))).collect();
+            if !seats.is_empty() {
+                i.check_asks = check_asks_of(&seats, &list_events(store, &["message-raised", "message-answered"]));
+            }
+        }
         // Read only inside a hold ([`seat_stop`]). A check's stop is its own
         // session's: its seat id is handed out again (`wsp-932`).
         if let Some(w) = store.worklist(l).filter(|_| !i.holds.is_empty()) {
@@ -5434,5 +5595,145 @@ mod tests {
         assert_eq!(was.len(), 5, "{was:?}");
         assert!(was.iter().all(|g| g.waiting_for.as_deref().unwrap_or_default().contains("the step of wsp-030 did not run for longer than a tick")), "{was:?}");
         assert_eq!(was.iter().map(|g| g.seconds()).sum::<i64>(), 614);
+    }
+
+    /// pa1-tell's group 3 (`wsp-1066`, 2026-11-28): the check seat cpd-1310 came
+    /// up at 20:26:55, found the barrier held on the person's open item
+    /// m-dn74faxewaqx, asked at 20:28:34 and 20:28:56, and sat until the answers
+    /// at 06:43:50; the pass was 06:46:03. effort.json booked all 619 min as the
+    /// check seat, where 4 were the seat's.
+    fn pa1_tell_group_3() -> (Vec<Phase>, crate::wallbuckets::GroupWall, i64, i64) {
+        let mut i = row();
+        i.group = Some(("pa1-tell".into(), 3, vec!["r-1".into()]));
+        let at = |d: i64, h: i64, m: i64, sec: i64| 1000 + (d * 86_400 + h * 3600 + m * 60 + sec) - (20 * 3600 + 26 * 60 + 55);
+        let (seat, pass) = (at(0, 20, 26, 55), at(1, 6, 46, 3));
+        i.cycle.push((seat, "pa1-tell group 3: barrier run — 13 step(s), 8 reused, 5 ran, 0 failed, 43s · per step: address 15s".into()));
+        i.cycle.push((seat, "spawn pa1-tell --agent --check 3 --kind claude --model opus --effort high".into()));
+        i.cycle.push((at(1, 6, 44, 21), "the pa1-tell barrier 3 check: cpd-1310 idle 614 min with it open — told to close it".into()));
+        i.passes = vec![(3, pass)];
+        let ask = |t: i64, id: &str, from: &str, about: &str| {
+            ev(t, "message-raised", json!({"id": id, "about": {"task": about}, "for": "person", "from": {"pane": from}, "shape": "question",
+                "title": "Barrier 3 holds on the stop condition, but submit is refused: the barrier is held on the person's open item m-dn74faxewaqx-p14cb870 (should both repos add unicode-security?)."}))
+        };
+        let answered = |t: i64, id: &str| ev(t, "message-answered", json!({"id": id, "state": "answered"}));
+        let events = vec![
+            // The item itself, raised by a member's seat before the check came up.
+            ev(at(0, 20, 19, 57), "message-raised", json!({"id": "m-dn74faxewaqx-p14cb870", "for": "person", "from": {"seat": "pa1-tell"}, "shape": "question", "title": "Lookalike user names"})),
+            ask(at(0, 20, 28, 34), "m-dn74lwl1r461-p1559060", "cpd-1310", "wsp-993"),
+            ask(at(0, 20, 28, 56), "m-dn74m6ep9jjj-p155bb20", "cpd-1310", "wsp-993"),
+            // A question another seat put to the person at the same time is not the check's.
+            ask(at(0, 20, 30, 0), "m-other", "cpd-1291", "wsp-992"),
+            answered(at(1, 6, 43, 19), "m-dn74faxewaqx-p14cb870"),
+            answered(at(1, 6, 43, 50), "m-dn74m6ep9jjj-p155bb20"),
+            answered(at(1, 6, 43, 50), "m-dn74lwl1r461-p1559060"),
+        ];
+        i.check_asks = check_asks_of(&[(3, "cpd-1310".into(), seat)], &events);
+        let ph = build(&i);
+        let g = wall_of(&ph, pass);
+        (ph, g, seat, pass)
+    }
+
+    #[test]
+    fn a_check_seat_waiting_on_a_persons_open_item_is_waiting_named_for_the_item_not_the_check_seat() {
+        let (ph, g, seat, pass) = pa1_tell_group_3();
+        let (asked, answered) = (seat + 99, seat + (86_400 - (20 * 3600 + 26 * 60 + 55) + 6 * 3600 + 43 * 60 + 50));
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with(crate::wallbuckets::BARRIER_HOLD) && c.contains("m-dn74faxewaqx-p14cb870")).map(|(_, s)| s).sum();
+        assert_eq!(waited, answered - asked, "20:28:34 to 06:43:50, 615 min: {g:?}");
+        assert_eq!(waited / 60, 615);
+        assert_eq!(g.seconds("check_seat"), (asked - 1000) + (pass - answered), "only the check's own time: the 99 s before its ask and the 133 s after the answer: {g:?}");
+        assert!(g.waits.keys().all(|(_, c)| !c.contains("m-other")), "another seat's question is not the check's: {g:?}");
+        let gap = ph.iter().find(|p| p.gap && p.shared && p.label.contains("check seat waiting on a person")).unwrap_or_else(|| panic!("{ph:#?}"));
+        assert_eq!((gap.start, gap.end), (asked, answered));
+        let clock = |t: i64| util::iso_at(t)[11..16].to_string();
+        assert!(gap.waiting_for.as_deref().is_some_and(|w| w.contains(&format!("cpd-1310 asked at {}, answered at {}", clock(asked), clock(answered)))), "{gap:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+    }
+
+    #[test]
+    fn a_check_seats_question_that_names_no_item_is_named_by_its_own_id_and_one_unanswered_runs_to_the_pass() {
+        let mut i = row();
+        i.group = Some(("l".into(), 1, vec!["r-1".into()]));
+        i.cycle.push((1000, "l group 1: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
+        i.cycle.push((1010, "spawn l --agent --check 1 --kind claude".into()));
+        i.cycle.push((5000, "tell l: Barrier 1 of l passed".into()));
+        let events = vec![
+            ev(1100, "message-raised", json!({"id": "m-q1", "for": "person", "from": {"pane": "cpd-5"}, "shape": "question", "title": "Which of the two?"})),
+            // A pane id handed out again to a later check of the group is that one's.
+            ev(4000, "message-raised", json!({"id": "m-late", "for": "person", "from": {"pane": "cpd-5"}, "shape": "question", "title": "Late"})),
+        ];
+        i.check_asks = check_asks_of(&[(1, "cpd-5".into(), 1010), (1, "cpd-6".into(), 3000)], &events);
+        assert_eq!(i.check_asks.iter().map(|a| (a.at, a.item.as_str(), a.answered)).collect::<Vec<_>>(), vec![(1100, "m-q1", None)]);
+        let g = wall_of(&build(&i), 5000);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.contains(PERSON_ITEM) && c.contains("m-q1") && c.contains("unanswered at the pass")).map(|(_, s)| s).sum();
+        assert_eq!(waited, 5000 - 1100, "{g:?}");
+        assert_eq!(g.seconds("check_seat"), 1100 - 1000, "the run's end to the ask: {g:?}");
+    }
+
+    #[test]
+    fn a_check_seat_flagged_needs_a_person_is_waiting_on_the_flag_to_the_pass() {
+        let mut i = row();
+        i.group = Some(("l".into(), 2, vec!["r-1".into()]));
+        i.cycle.push((1000, "l group 2: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
+        i.cycle.push((1010, "spawn l --agent --check 2 --kind claude".into()));
+        i.cycle.push((1500, "the barrier 2 check of l: needs a person — the exit is refused as it stands".into()));
+        i.cycle.push((1600, "the barrier 1 check of l: needs a person — not this barrier's".into()));
+        i.cycle.push((9000, "tell l: Barrier 2 of l passed".into()));
+        let g = wall_of(&build(&i), 9000);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.contains("the check seat flagged needs a person") && c.contains("the exit is refused")).map(|(_, s)| s).sum();
+        assert_eq!(waited, 9000 - 1500, "{g:?}");
+        assert_eq!(g.seconds("check_seat"), 1500 - 1000, "the run's end to the flag: {g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open);
+    }
+
+    /// pa1-tell's group 7 (`wsp-1066`, 2026-11-29): wsp-991's verifier was
+    /// flagged at 09:23:57, its seat sat on a refused exit, and the run found it
+    /// gone and started another at 10:29:06. The 65 min were booked as working.
+    #[test]
+    fn a_verifier_flagged_needs_a_person_is_waiting_from_the_flag_to_where_the_pass_moved() {
+        let at = |h: i64, m: i64, sec: i64| 1000 + (h * 3600 + m * 60 + sec) - (8 * 3600 + 57 * 60 + 40);
+        let (flag, moved) = (at(9, 23, 57), at(10, 29, 6));
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.legs.clear();
+        i.events.extend([ev(at(8, 57, 40), "task-review", json!({"id": "r-1"})), ev(at(10, 41, 9), "task-verified", json!({"id": "r-1", "verdict": "holds"}))]);
+        i.cycle.retain(|(t, _)| *t < 300);
+        i.cycle.extend([
+            (at(8, 58, 20), "spawn r-1 --agent --verify --kind claude".to_string()),
+            (at(8, 58, 50), "list group 7: started r-1 · verifying".to_string()),
+            (at(9, 8, 28), "the r-1 verifier's pass: cpd-1432 idle 3 min with it open — told to close it".to_string()),
+            (flag, "the verifier of r-1: needs a person — the seat is bound to no tree wsp can read; a verdict was written at 09:12Z; seat idle 8m (the exit is refused as it stands)".to_string()),
+            (moved, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (moved + 1, "list group 7: started r-1 · verifying".to_string()),
+        ]);
+        let ph = build(&i);
+        let first: Vec<(i64, i64, bool)> = ph.iter().filter(|p| p.label.starts_with("verifier") && p.start < flag + 10).map(|p| (p.start, p.end, p.gap)).collect();
+        assert!(first.contains(&(at(8, 58, 50), flag, false)), "the first run reads to the flag: {ph:#?}");
+        let gap = ph.iter().find(|p| p.gap && p.start == flag).unwrap_or_else(|| panic!("{ph:#?}"));
+        assert_eq!(gap.end, moved);
+        let clock = |t: i64| util::iso_at(t)[11..16].to_string();
+        assert!(gap.waiting_for.as_deref().is_some_and(|w| w.starts_with(&format!("the verifier flagged needs a person at {}, until the pass moved at {}", clock(flag), clock(moved))) && w.contains("refused")), "{gap:?}");
+        let g = wall_of(&ph, at(10, 41, 9));
+        let waited: i64 = g.waits.iter().filter(|((r, c), _)| r == "r-1" && c.contains("the verifier flagged needs a person at")).map(|(_, s)| s).sum();
+        assert_eq!(waited, moved - flag, "09:23:57 to 10:29:06: {g:?}");
+        let working_in_it = ph.iter().filter(|p| !p.gap && p.label.starts_with("verifier")).any(|p| p.start < moved && p.end > flag);
+        assert!(!working_in_it, "no verifier run covers the flagged stretch: {ph:#?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+    }
+
+    #[test]
+    fn a_flag_on_another_rows_verifier_or_before_the_run_changes_nothing() {
+        let build_with = |line: Option<(i64, &str)>| {
+            let mut i = row();
+            i.events.retain(|(_, k, _)| k == "task-claimed");
+            i.legs.clear();
+            i.events.extend([ev(400, "task-review", json!({"id": "r-1"})), ev(620, "task-verified", json!({"id": "r-1", "verdict": "holds"}))]);
+            i.cycle.retain(|(t, _)| *t < 300);
+            i.cycle.extend([(410, "spawn r-1 --agent --verify --kind claude".to_string()), (411, "list group 1: started r-1 · verifying".to_string())]);
+            i.cycle.extend(line.map(|(t, l)| (t, l.to_string())));
+            build(&i)
+        };
+        let plain = build_with(None);
+        assert_eq!(build_with(Some((500, "the verifier of r-10: needs a person — x"))), plain);
+        assert_eq!(build_with(Some((405, "the verifier of r-1: needs a person — before the run began"))), plain);
     }
 }
