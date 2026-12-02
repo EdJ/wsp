@@ -2416,8 +2416,15 @@ pub(crate) struct SeatPhase {
     pub tokens_in: u64,
     pub cache_read: u64,
     pub tokens_out: u64,
-    /// Seconds from a tool call to its result, by tool.
+    /// Seconds from a tool call to its result (a background run's, to its
+    /// task-notification), by tool: each kind's own sum, so a background run and
+    /// a call inside it are both in it.
     pub tools: std::collections::BTreeMap<String, i64>,
+    /// The part of those kinds' sum that other tools' intervals already cover
+    /// (`wsp-1175`): the sum less the union of the intervals. Read off
+    /// `tool_spans` when the seat's sessions are all in.
+    pub tool_overlap: i64,
+    tool_spans: Vec<(i64, i64)>,
 }
 
 impl SeatPhase {
@@ -2985,12 +2992,16 @@ pub(crate) fn seat_report(i: &Inputs, phases: &[Phase], run_legs: &[Span], load:
                 let o = (at + secs).min(p.end) - at.max(p.start);
                 if o > 0 {
                     *p.tools.entry(kind.clone()).or_insert(0) += o;
+                    p.tool_spans.push((at.max(p.start), (at + secs).min(p.end)));
                 }
             }
         }
     }
     if during.calls > 0 {
         r.phases.push(during);
+    }
+    for p in r.phases.iter_mut() {
+        p.tool_overlap = (p.tools.values().sum::<i64>() - union_seconds(std::mem::take(&mut p.tool_spans))).max(0);
     }
     r
 }
@@ -3096,6 +3107,9 @@ pub(crate) struct RowFigures {
     pub cache_read: u64,
     pub tokens_out: u64,
     pub tools: std::collections::BTreeMap<String, i64>,
+    /// What `tools` counts twice (`wsp-1175`): a background run and a call inside
+    /// it. The seat's tool seconds are `tools`' sum less this.
+    pub tool_overlap: i64,
     /// Sessions whose transcript was not found: their calls are not counted.
     pub missing: usize,
     /// Sessions read whose model calls carry no time (`wsp-313`).
@@ -3538,6 +3552,7 @@ pub(crate) fn figures_of(phases: &[Phase], seat: &SeatReport) -> RowFigures {
         f.tokens_in += p.tokens_in;
         f.cache_read += p.cache_read;
         f.tokens_out += p.tokens_out;
+        f.tool_overlap += p.tool_overlap;
         for (k, v) in &p.tools {
             *f.tools.entry(k.clone()).or_insert(0) += v;
         }
@@ -5562,6 +5577,31 @@ mod tests {
         assert_eq!(p.tools["Edit"], 5);
         let p = &r.phases[2];
         assert_eq!((p.calls, p.tokens_in, p.tokens_out, p.tools["Write"]), (1, 4, 8, 4));
+    }
+
+    /// `wsp-1175`: a seat's background Bash run is timed to its task-notification,
+    /// a call inside it counts under its own kind, and the overlap is what the
+    /// kinds' sum holds twice.
+    #[test]
+    fn a_seats_background_run_runs_to_its_notification_and_its_overlap_is_named() {
+        let i = two_legs();
+        let ph = build(&i);
+        let started = line(121, json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Command running in background with ID: b1"}]}}));
+        let note = line(180, json!({"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<tool-use-id>t1</tool-use-id>\n</task-notification>"}));
+        let text = [
+            line(118, json!({"type": "user", "message": {"content": "go"}})),
+            asst(120, "q1", (10, 100, 5), Some(("t1", "Bash"))),
+            started,
+            asst(133, "q2", (20, 200, 7), Some(("t2", "Read"))),
+            result(134, "t2"),
+            note,
+        ]
+        .join("\n");
+        let r = seat_report(&i, &ph, &[], &|s| (s == "s").then(|| text.clone()));
+        let p = &r.phases[0];
+        assert_eq!((p.tools["Bash"], p.tools["Read"]), (60, 1), "the run to the notification at 180, not to the result at 121");
+        assert_eq!(p.tool_overlap, 1, "the Read is inside the run");
+        assert_eq!(figures_of(&ph, &r).tool_overlap, 1);
     }
 
     #[test]
