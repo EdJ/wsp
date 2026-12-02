@@ -1552,6 +1552,14 @@ mod tests {
         let prose: Vec<&str> = v["autoMode"]["allow"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
         assert_eq!(prose[0], "$defaults");
         assert!(!prose[1].contains("<row>") && prose[1].contains("wsp-9") && prose[1].contains("Ed"), "{prose:?}");
+        // wsp-1086: read-only search in the own tree is told to the classifier only, never a
+        // permission rule (which cannot say "own tree"), and the rule names what it leaves out.
+        assert_eq!(prose.len(), 3, "{prose:?}");
+        let search = prose[2];
+        for want in ["own working tree", "`grep`", "`rg`", "`git grep`", "`.git`", "`git log`", "authorised by Ed", "does not cover", "~/.claude.json", "transcripts"] {
+            assert!(search.contains(want), "{want:?} missing from {search:?}");
+        }
+        assert!(allow.iter().all(|a| !a.contains("grep") && !a.contains("Bash(find")), "{allow:?}");
         // A retro row's member gets the retro rules in the same one file.
         let r: Value = serde_json::from_str(&member_settings("wsp-9", true)).unwrap();
         let allow: Vec<&str> = r["permissions"]["allow"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
