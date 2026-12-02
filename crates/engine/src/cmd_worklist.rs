@@ -11161,7 +11161,7 @@ mod tests {
         message::raise(&store, &q).unwrap();
         assert!(message::holding_group(&store, "batch", 1).is_empty(), "it holds nothing");
         assert_eq!(message::for_the_person(&store).len(), 1, "and is still on the person's list");
-        assert_eq!(crate::cmd_message::unblocks(&store, &q), None, "yours does not say it holds a group");
+        assert_eq!(crate::cmd_message::yours_holds(&store, &q).as_deref(), Some("holds nothing"), "yours says it holds nothing");
         assert_eq!(run(&store, &["go", "batch"]), 0, "the barrier passes with it open");
         assert_eq!(gate_of(&store, "batch"), "ready wl-002");
         assert_eq!(message::for_the_person(&store).len(), 1, "still the person's to answer");

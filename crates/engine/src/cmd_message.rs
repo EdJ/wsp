@@ -1581,6 +1581,16 @@ pub fn census(store: &Store) -> Vec<(Option<String>, String)> {
     message::for_the_person(store).iter().map(|q| (project_of(store, &q.about), q.title().to_string())).collect()
 }
 
+/// The `holds …` part of an item's line on `wsp yours` (`wsp-1067`): what it holds
+/// open, or `holds nothing` for a question filed `--no-hold`, so the person sees
+/// from their list that it does not hold the run.
+pub(crate) fn yours_holds(store: &Store, q: &Message) -> Option<String> {
+    if q.lets_pass {
+        return Some("holds nothing".to_string());
+    }
+    unblocks(store, q).map(|u| format!("holds {u}"))
+}
+
 /// `wsp yours [-p proj] [--json]` — what waits on the person.
 ///
 /// The questions only the person may answer, oldest first — the questions
@@ -1655,8 +1665,8 @@ pub fn yours(store: &Store, args: &Args) -> i32 {
             }
         }
         let mut parts = vec![format!("from {}", q.from.byline())];
-        if let Some(u) = unblocks(store, q) {
-            parts.push(format!("holds {u}"));
+        if let Some(h) = yours_holds(store, q) {
+            parts.push(h);
         }
         let held = util::since(&q.at);
         if held > 0 {
