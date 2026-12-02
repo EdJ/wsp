@@ -1275,7 +1275,7 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
     // seat id, as it always was. See [`crate::address`].
     let addressed = crate::address::parse(&needle);
     if let Some(crate::address::Address::List(name)) = &addressed {
-        return tell_list(store, args, &from, re.as_deref(), &text, &needle, name);
+        return tell_list(store, args, &from, reply_to.as_deref(), re.as_deref(), &text, &needle, name);
     }
     let (seat, what) = match &addressed {
         Some(addr) => match addressed_seat(store, addr) {
@@ -1343,7 +1343,8 @@ fn signed_by_wsp(store: &Store, row: &str, sender: String) -> (String, Option<St
 /// each as its own message with its own id (the id is of the pane and the
 /// text), and the sender's `cycle.log` gets one line for the lot with its count
 /// (`wsp-523`). The sender's own seat is not told its own sentence.
-fn tell_list(store: &Store, args: &Args, from: &str, re: Option<&str>, text: &str, needle: &str, name: &str) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn tell_list(store: &Store, args: &Args, from: &str, reply_to: Option<&str>, re: Option<&str>, text: &str, needle: &str, name: &str) -> i32 {
     let p = Paint::new();
     let seats = match crate::address::resolve(&crate::address::Address::List(name.into()), &crate::address::Book::read(store)) {
         Ok(v) => v,
@@ -1363,7 +1364,7 @@ fn tell_list(store: &Store, args: &Args, from: &str, re: Option<&str>, text: &st
     // fan-out: the list, the sentence and the moment it went.
     let fan = format!("{}@{}", message_id(needle, text), util::epoch_secs());
     for n in &seats {
-        match tell_seat(store, args, &p, from, Some(from), re, text, needle, true, Some((fan.as_str(), seats.len())), n.pane.clone(), n.what.clone()) {
+        match tell_seat(store, args, &p, from, reply_to, re, text, needle, true, Some((fan.as_str(), seats.len())), n.pane.clone(), n.what.clone()) {
             0 => told += 1,
             _ => failed += 1,
         }
@@ -7420,6 +7421,38 @@ mod tests {
         let said = dressed_to(SCRIPT, None, "m-1", "the build is red");
         assert_eq!(said, "script says: the build is red");
         assert_eq!(speaker(&said), Some("script"));
+    }
+
+    /// `wsp-1158`: the fan-out honours the reply address it is given: a script's
+    /// `list:` tell is typed as `script says: …` with no footer, and one from a
+    /// seat still asks for a reply to that seat.
+    #[test]
+    fn a_scripts_tell_to_a_list_asks_for_no_reply_either() {
+        let (_env, store) = scratch("tell-list-script");
+        let compound = crate::place_compound::Compound::new();
+        let seat = compound.open(&crate::place::Order::default()).expect("a compound seat");
+        let record = compound.dir_of(&seat).unwrap().join("seat.json");
+        let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let _ends = crate::place_compound::EndsOnDrop(rec["pid"].as_u64().expect("a live pid") as u32);
+        rec["pid"] = json!(std::process::id());
+        rec["agent"] = json!({ "kind": "claude", "name": "t-1", "args": [] });
+        std::fs::write(&record, rec.to_string()).unwrap();
+        compound.heard(&seat, "UserPromptSubmit", State::Working, &json!({}));
+        let mut list = crate::model::Worklist::new("tonight", "the list");
+        list.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&list).unwrap();
+        let governors = json!({ "tonight": { "workspace": "w9", "pane": seat.as_str(), "since": "2026-12-02" } });
+        std::fs::write(store.state_file("governors.json"), governors.to_string()).unwrap();
+
+        let args = Args::synth("tell", &["list:tonight", "the build is red"], &[]);
+        let fan = |from: &str, reply_to: Option<&str>| {
+            let code = tell_list(&store, &args, from, reply_to, None, "the build is red", "list:tonight", "tonight");
+            assert_eq!(code, 0);
+            crate::wake::held_tells(&store, seat.as_str()).pop().expect("a held tell").1
+        };
+        assert_eq!(fan(SCRIPT, None), "script says: the build is red");
+        let said = fan("seat:wsp-9", Some("seat:wsp-9"));
+        assert!(said.starts_with("seat:wsp-9 says: the build is red [from seat:wsp-9 · reply: wsp tell seat:wsp-9 --re "), "{said}");
     }
 
     /// `wsp-1107`: wsp's own sentence run by a person logged in, with no seat,
