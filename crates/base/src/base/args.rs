@@ -115,6 +115,13 @@ pub const BOOL_FLAGS: &[&str] = &[
 /// `--note -` on `wsp artefact put`, whose note is prose like the rest (`wsp-376`).
 pub const STREAM_VALUED: &[&str] = &["choices", "choice", "note"];
 
+/// `(verb, flag)` pairs where the flag's value may be a lone `-` on that verb
+/// only. `wsp check <id> --set --from -` reads the plan from the stream; the
+/// dash was taken for the next flag and `--from` left a bare `true`, which
+/// the verb then tried to open as a file ("cannot read true"). Elsewhere
+/// `--from -` still means what the note on [`STREAM_VALUED`] says.
+pub const STREAM_VALUED_ON: &[(&str, &str)] = &[("check", "from")];
+
 /// Flags that keep their meaning inside a command's payload.
 ///
 /// Everything here is either a question about the invocation itself
@@ -357,18 +364,20 @@ impl Args {
         // pass hands back as a positional, but neither pass can turn a
         // different token into the verb — the verb is the first bare word
         // either way.
-        let cmd = Args::scan(&argv, None, &[], &[]).cmd;
+        let cmd = Args::scan(&argv, None, &[], &[], &[]).cmd;
         let literal_after = literal(&cmd).map(|l| l.subject);
         let owned: Vec<&str> =
             OWNED_AFTER.iter().filter(|(c, _)| *c == cmd).map(|(_, f)| *f).collect();
         let valued_on: Vec<&str> =
             VALUED_ON.iter().filter(|(c, _)| *c == cmd).map(|(_, f)| *f).collect();
-        Args::scan(&argv, literal_after, &owned, &valued_on)
+        let stream_on: Vec<&str> =
+            STREAM_VALUED_ON.iter().filter(|(c, _)| *c == cmd).map(|(_, f)| *f).collect();
+        Args::scan(&argv, literal_after, &owned, &valued_on, &stream_on)
     }
 
     /// One pass over argv. `literal_after`, when set, is how many positionals
     /// this command parses normally before the rest of the line is its payload.
-    pub fn scan(argv: &[String], literal_after: Option<usize>, owned: &[&str], valued_on: &[&str]) -> Args {
+    pub fn scan(argv: &[String], literal_after: Option<usize>, owned: &[&str], valued_on: &[&str], stream_on: &[&str]) -> Args {
         let mut positional: Vec<String> = Vec::new();
         let mut flags: HashMap<String, Vec<String>> = HashMap::new();
         // Which of them ate a word. See [`Args::dropped`]: a flag that stands
@@ -419,7 +428,7 @@ impl Args {
                 } else if bool_flag(&name, valued_on) {
                     entry.push("true".into());
                 } else if i + 1 < argv.len()
-                    && (!argv[i + 1].starts_with('-') || (argv[i + 1] == "-" && STREAM_VALUED.contains(&name.as_str())))
+                    && (!argv[i + 1].starts_with('-') || (argv[i + 1] == "-" && (STREAM_VALUED.contains(&name.as_str()) || stream_on.contains(&name.as_str()))))
                 {
                     entry.push(argv[i + 1].clone());
                     valued.insert(name.clone());
@@ -635,5 +644,35 @@ pub fn expand_short(s: &str) -> String {
         "n" => "dry-run".into(),
         "w" => "workspace".into(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(words: &[&str]) -> Args {
+        Args::parse(words.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// `wsp check <id> --set --from -` reads the plan from stdin: `from` is the
+    /// dash, not a bare `true`, and the dash does not stay behind as a positional.
+    #[test]
+    fn check_set_from_a_lone_dash_carries_the_dash() {
+        let a = parse(&["check", "wsp-1", "--set", "--from", "-"]);
+        assert_eq!(a.get("from").as_deref(), Some("-"));
+        assert_eq!(a.get("set").as_deref(), Some("true"));
+        assert_eq!(a.rest, vec!["wsp-1".to_string()]);
+        let b = parse(&["check", "--set", "--from", "-", "wsp-1"]);
+        assert_eq!(b.get("from").as_deref(), Some("-"));
+        let c = parse(&["check", "wsp-1", "--set", "--from", "plan.md"]);
+        assert_eq!(c.get("from").as_deref(), Some("plan.md"));
+    }
+
+    /// Other verbs keep reading `--from -` as before.
+    #[test]
+    fn another_verbs_from_dash_is_unchanged() {
+        let a = parse(&["flag", "wsp-1", "--from", "-"]);
+        assert_eq!(a.get("from").as_deref(), Some("true"));
     }
 }
