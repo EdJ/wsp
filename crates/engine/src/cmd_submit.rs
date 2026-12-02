@@ -1841,6 +1841,25 @@ mod tests {
         assert_eq!(store.task("wsp-101").unwrap().status(), Status::Doing, "nothing moved");
     }
 
+    /// `wsp-892`: `wsp submit <id> --anyway "why"` at a commit whose last review a red
+    /// rule step refused goes through the rule gate's unchanged-commit branch with its
+    /// reason: the row moves to review and the log says so; without it, it is refused.
+    #[test]
+    fn submit_anyway_carries_its_reason_through_the_rule_gate_at_an_unchanged_red_commit() {
+        let (env, store, tree) = member("submit-anyway", ARTEFACTS);
+        let tip = git_at(&tree, &["rev-parse", "HEAD"]);
+        let mut t = store.task("wsp-101").unwrap();
+        t.log(&format!("{} {tip} (layering) — red", crate::cmd_task::RULE_RED));
+        store.save_task(&t).unwrap();
+        let text = exit_with("- unit (2m): true\n", "- note: nothing to decide\n");
+        assert_eq!(run(&env, &store, &text, &[]), 1, "without --anyway: refused");
+        assert_eq!(store.task("wsp-101").unwrap().status(), Status::Doing);
+        assert_eq!(run(&env, &store, &text, &["--anyway", "the red is the tree's"]), 0, "{}", log(&store));
+        assert_eq!(store.task("wsp-101").unwrap().status_raw, "review");
+        let l = log(&store);
+        assert!(l.contains("anyway: reviewed at") && l.contains("over a red rule step: the red is the tree's") && l.contains(&tip[..12]), "{l}");
+    }
+
     #[test]
     fn a_tree_dirty_only_with_the_projects_artefacts_is_restored_and_accepted_with_the_paths_logged() {
         let (env, store, tree) = member("submit-artefacts", ARTEFACTS);
