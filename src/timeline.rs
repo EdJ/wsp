@@ -2461,15 +2461,13 @@ const TOOL_KINDS: [&str; 4] = ["Bash", "Read", "Edit", "Write"];
 /// one transcript line per content block repeats its usage, so the figures are
 /// kept once (the largest seen). A call's model seconds run from the
 /// `api-request` line that sent it to its last line; a tool's from its call to
-/// its result. A transcript that writes no `api-request` lines times a call
+/// its result (a background run's to its task-notification, [`tool_intervals`]). A transcript that writes no `api-request` lines times a call
 /// from the line before it: there an `attachment` or `file-history-delta` line
 /// stamped when the reply came back would make a long call read as 0 s
 /// (`wsp-313`), which is why the request's own line is taken where it is.
 fn read_transcript(text: &str) -> (Vec<Call>, Vec<(i64, String, i64)>) {
     let mut calls: Vec<Call> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = Default::default();
-    let mut pending: std::collections::HashMap<String, (i64, String)> = Default::default();
-    let mut tools: Vec<(i64, String, i64)> = Vec::new();
     let mut prev: Option<i64> = None;
     // The last request sent since the last user line, not yet answered.
     let mut sent: Option<i64> = None;
@@ -2503,26 +2501,18 @@ fn read_transcript(text: &str) -> (Vec<Call>, Vec<(i64, String, i64)>) {
                     if b["type"] == "tool_use" {
                         let ran = b["input"]["command"].as_str().or_else(|| b["name"].as_str()).unwrap_or("");
                         c.cmds.push(ran.trim().to_string());
-                        if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
-                            pending.entry(id.to_string()).or_insert((t, name.to_string()));
-                        }
                     }
                 }
             }
-            Some("user") => {
-                sent = None;
-                for b in v["message"]["content"].as_array().into_iter().flatten() {
-                    if b["type"] == "tool_result" {
-                        if let Some((at, name)) = b["tool_use_id"].as_str().and_then(|id| pending.remove(id)) {
-                            tools.push((at, name, (t - at).max(0)));
-                        }
-                    }
-                }
-            }
+            Some("user") => sent = None,
             _ => {}
         }
         prev = Some(t);
     }
+    // A tool runs from its call to its result, a background run to its
+    // task-notification (`wsp-1175`): [`tool_intervals`] times both.
+    let mut tools: Vec<(i64, String, i64)> = tool_intervals(text).into_iter().map(|(a, b, name)| (a, name, b - a)).collect();
+    tools.sort_by_key(|t| t.0);
     (calls, tools)
 }
 
@@ -2739,7 +2729,8 @@ fn governor_window_of(texts: &[(String, Vec<(i64, i64)>)], from: i64, to: i64) -
                 w.looking_secs += secs;
             }
         }
-        w.tool_secs += tools.iter().filter(|(at, _, _)| *at >= from && *at < to && held(spans, *at)).map(|(_, _, s)| *s).sum::<i64>();
+        // The union, so a background run and a call inside it count once.
+        w.tool_secs += union_seconds(tools.iter().filter(|(at, _, _)| *at >= from && *at < to && held(spans, *at)).map(|(at, _, s)| (*at, at + s)).collect());
     }
     w.idle_secs = (w.seconds - w.model_secs - w.tool_secs).max(0);
     Some(w)
@@ -3690,6 +3681,26 @@ mod tests {
         // none for it, the run ends at the session's last stamp.
         let text = [call("10:00:00", "a"), result("10:00:01", "a", started), line("user", "10:05:00", "other"), json!({ "type": "user", "timestamp": stamp("10:07:30") }).to_string()].join("\n");
         assert_eq!(tools_of(&text).seconds, 450, "ends at the session's last stamp (10:07:30)");
+    }
+
+    /// `wsp-1175`: a member's and a verifier's tool time (`read_transcript`, which
+    /// `session_secs`, the seat's phases and the governor's window read) runs a
+    /// background Bash call to its task-notification, not to the result a second
+    /// after it.
+    #[test]
+    fn read_transcript_times_a_background_call_to_its_notification() {
+        let stamp = |t: &str| format!("2026-12-02T{t}.000Z");
+        let call = |at: &str, id: &str, name: &str| json!({ "type": "assistant", "timestamp": stamp(at), "requestId": id, "message": { "id": id, "content": [{ "type": "tool_use", "id": id, "name": name, "input": {} }] } }).to_string();
+        let result = |at: &str, id: &str, text: &str| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": text }] } }).to_string();
+        let note = json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": stamp("10:09:00"), "content": "<task-notification>\n<tool-use-id>a</tool-use-id>\n</task-notification>" }).to_string();
+        let text = [call("10:00:00", "a", "Bash"), result("10:00:01", "a", "Command running in background with ID: b1"), call("10:01:00", "b", "Read"), result("10:01:05", "b", "ok"), note].join("\n");
+        let (_, tools) = read_transcript(&text);
+        assert_eq!(tools, [(parse("10:00:00"), "Bash".to_string(), 540), (parse("10:01:00"), "Read".to_string(), 5)].to_vec());
+        fn parse(t: &str) -> i64 {
+            util::epoch_of(&format!("2026-12-02T{t}.000Z"))
+        }
+        let w = governor_window_of(&[(text, vec![])], parse("10:00:00"), parse("10:10:00")).unwrap();
+        assert_eq!(w.tool_secs, 540, "the governor's window counts the background run and the call inside it once");
     }
 
     /// `wsp-1164`: a session's tool seconds are the union of its tools'
