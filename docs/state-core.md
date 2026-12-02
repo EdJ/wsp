@@ -833,6 +833,16 @@ with old seats shows the gap.
   "runs host-core's poll as before and never dials"), but that is the code, not a call. Follow-up: one call on the
   Mac, below.
 
+#### Re-measure of the `wip --json` line (wsp-746, 2026-12-02)
+
+**Held on the trunk at `fbf28add`.** The cut the packet asked for is the `wip` read (wsp-695, in parts by wsp-783):
+`Client::wip` takes open rows whole and every other row, and every finished list no seat sits on, without its bodies, so
+`Wip::from_api` no longer decodes the 5.94 MB of prose of the 366 task rows. Release build, the same store, alternating,
+`WSP_NO_CALLS=1`, CPU by `wait4`, load 1.8–3.3 (32 CPUs): API wall p50 **78 ms**, CPU p50 **0.063 s** (n=20; an
+earlier n=16 run, 80 ms and 0.067 s). The files path in the same A/B was 1.59 s and 1.51 CPU-s on this tree, so the
+11× gap of the first measure has turned round. `tests/wip_api.rs` (12) and `tests/view_golden.rs` pass; the two paths'
+`wip --json` are 75 and 74 KB. No code was cut for this row.
+
 #### Follow-ups
 
 Filed as rows in project wsp (not sub-tasks of wsp-077, which is a member and has none), each with a Done-when line. wsp-316 and wsp-317 are the API read, wsp-318 the `--json` reads' children, wsp-319 and wsp-321 wait on the person (the install, the Mac), and wsp-320 is a day on each side of `WSP_API=off`.
