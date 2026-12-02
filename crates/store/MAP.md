@@ -28,6 +28,7 @@ guard that refuses a test opening the live store (`Store::open`, `log_line`'s ec
 - `scratch`, `cmd_migrate` — still in `wsp`: each reaches up (`disk`, `verification::migrate`, `barrier::migrate`)
 - `artefact` (wire), `kind_data`, `cmd_project` (seats), `cmd_mandate` (wire) — assigned to those components in the layering table
 - the git repo fixture — `crates/testkit`. The store-backed fixture is here, not there: a `wsp-testkit` that depends on `wsp-store` would hand `wsp-store`'s own unit tests a second copy of `Store`
+- `measure` — a measure over a span of time (wsp-778): its declaration, ledger and cursors in the store's `measures/`, sampled by `start`/`beat`/`stop` with a clock and `Sources`; no daemon or verb here
 
 ## Tests
 
