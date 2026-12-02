@@ -568,16 +568,7 @@ fn refuse_order(shared: &Shared, t: &mut Table, asker: Asker, o: &OrderDeliver, 
 pub(crate) fn deliver(shared: &Arc<Shared>, asker: Asker, o: OrderDeliver) {
     {
         let mut t = table(shared);
-        match t.orders.get_mut(&o.order) {
-            Some(Order::Answered(said)) => {
-                for msg in said.iter() {
-                    asker.send(msg.clone());
-                }
-                return;
-            }
-            Some(Order::InFlight { waiters, asked }) => return joined(waiters, asked, asker, Instant::now()),
-            None => {}
-        }
+        let Some(asker) = known(&mut t, &o.order, asker, Instant::now()) else { return };
         let Some(run) = t.seats.get(&o.seat) else {
             let why = if t.epochs.get(&o.seat).is_some_and(|e| o.epoch < *e) { OrderFail::StaleEpoch } else { OrderFail::NoSeat };
             return refuse_order(shared, &mut t, asker, &o, why);
@@ -595,10 +586,34 @@ pub(crate) fn deliver(shared: &Arc<Shared>, asker: Asker, o: OrderDeliver) {
             shared.log.line(&format!("order {}: not asked, its record could not be written: {e}", o.order.0));
             return asker.refuse(Refusal::Failed, format!("the order's record could not be written: {e}"));
         }
-        t.orders.insert(o.order.clone(), Order::InFlight { waiters: vec![asker], asked: Instant::now() });
+        begin(&mut t, &o.order, asker, Instant::now());
     }
     let shared = shared.clone();
     std::thread::spawn(move || ask(&shared, o));
+}
+
+/// An ask for `order` that is already in the table: an answered one is told
+/// its answer again, one in flight is joined and counts as asked about at `at`.
+/// Gives `asker` back when the order is not in the table, for [`begin`].
+fn known(t: &mut Table, order: &OrderId, asker: Asker, at: Instant) -> Option<Asker> {
+    match t.orders.get_mut(order) {
+        Some(Order::Answered(said)) => {
+            for msg in said.iter() {
+                asker.send(msg.clone());
+            }
+            None
+        }
+        Some(Order::InFlight { waiters, asked }) => {
+            joined(waiters, asked, asker, at);
+            None
+        }
+        None => Some(asker),
+    }
+}
+
+/// A new order in flight, first asked about at `at`, with `asker` its only waiter.
+fn begin(t: &mut Table, order: &OrderId, asker: Asker, at: Instant) {
+    t.orders.insert(order.clone(), Order::InFlight { waiters: vec![asker], asked: at });
 }
 
 /// One run of `compound-sup deliver`, as [`ask_until`] reads it.
@@ -1324,6 +1339,56 @@ mod tests {
         );
         assert_eq!(stopped, Asked::Stopping);
         assert_eq!(runs.get(), 3);
+    }
+
+    /// wsp-697: a re-ask after the drop starts fresh. `deliver`'s table steps
+    /// (`known`, then `begin`) are driven on the wound clock; `deliver` itself
+    /// is not, as it needs a whole `Shared` and a running seat, and spawns
+    /// `ask` on the wall clock with a real supervisor.
+    #[test]
+    fn a_re_ask_after_the_drop_starts_a_new_order_with_a_fresh_run_and_stamp() {
+        let began = Instant::now();
+        let clock = Wound(std::cell::Cell::new(began));
+        let id = OrderId("o-1".into());
+        let table = std::cell::RefCell::new(Table::default());
+        assert!(known(&mut table.borrow_mut(), &id, Asker::nobody(), clock.now()).is_some(), "not in the table: new");
+        begin(&mut table.borrow_mut(), &id, Asker::nobody(), clock.now());
+
+        let run_to_drop = |from: Instant| {
+            let runs = std::cell::Cell::new(0u32);
+            let asked = ask_until(
+                &clock,
+                &|| false,
+                &mut |at| forget_unasked(&mut table.borrow_mut(), &id, at),
+                &mut || {
+                    runs.set(runs.get() + 1);
+                    Try::NoAnswer("compound-sup deliver: sup: internal error".into())
+                },
+                &mut |_, _| {},
+            );
+            assert_eq!(asked, Asked::Unasked);
+            assert_eq!(clock.now() - from, s(903));
+            runs.get()
+        };
+        assert_eq!(run_to_drop(began), 20);
+        assert!(!table.borrow().orders.contains_key(&id), "dropped: out of the table");
+
+        // Later, an ask under the same id finds nothing and starts afresh.
+        clock.rest(s(100));
+        let second = clock.now();
+        let asker = known(&mut table.borrow_mut(), &id, Asker::nobody(), second).expect("gone: the ask is new, not joined");
+        begin(&mut table.borrow_mut(), &id, asker, second);
+        match table.borrow().orders.get(&id) {
+            Some(Order::InFlight { waiters, asked }) => {
+                assert_eq!(waiters.len(), 1, "a new order: no waiter of the dropped one");
+                assert_eq!(*asked, second, "its own stamp, not the dropped order's");
+                assert!(second.saturating_duration_since(began) > UNASKED, "the old stamp is older than UNASKED");
+            }
+            _ => panic!("the re-ask is in flight"),
+        }
+        assert!(!forget_unasked(&mut table.borrow_mut(), &id, second + s(899)), "the fresh stamp is not yet unasked");
+        assert_eq!(run_to_drop(second), 20, "a fresh run: 20 runs and dropped 903 s on, as the first");
+        assert!(!table.borrow().orders.contains_key(&id));
     }
 
     /// wsp-109 R3 and R5: only an order in flight and unasked for 900 s is
