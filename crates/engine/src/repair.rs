@@ -2800,7 +2800,7 @@ fn sha_after(line: &str, marker: &str) -> Option<String> {
 /// is not told at all: the seat hears what is owed instead.
 fn skipped(store: &Store, w: &Worklist, at: usize, pos: &Position) {
     let tasks = store.tasks_shared();
-    for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
+    for s in pos.members.iter().filter(|s| s.without_a_verifier()) {
         if let Some(by) = crate::lands::said(store, &s.id) {
             waiting_for_merge(store, w, s, &by, crate::cycle::verified(&tasks, &s.id));
             continue;
@@ -3194,7 +3194,7 @@ const LAND_TAKEN: &str = "wsp: the run is landing this member itself, after the 
 fn landed_for_an_idle_seat(store: &Store, seats: &dyn Seats, w: &Worklist, at: usize, pos: &Position) {
     let now = util::epoch_secs();
     let mut asks = None;
-    for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
+    for s in pos.members.iter().filter(|s| s.without_a_verifier()) {
         // `wsp-350`: a row that lands by merge is the reviewer's to land, idle
         // seat or not.
         if crate::lands::by_merge(store, &s.id) {

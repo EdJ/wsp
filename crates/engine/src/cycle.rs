@@ -1270,7 +1270,9 @@ fn told_unlanded(store: &Store, w: &Worklist, t: &Task) {
         return;
     }
     let Some(s) = pos.members.iter().find(|s| s.id == t.id) else { return };
-    if s.owes_a_verifier() || !s.settlement.settled() {
+    // A verifier already started is the one that lands it: nothing is owed
+    // by the member, and the sentence would send it to submit again (`wsp-1169`).
+    if !s.without_a_verifier() {
         return;
     }
     tell(store, w, &format!("In the {} run, {}", w.id, unlanded(store, &s.id, &s.settlement, &s.note())));
@@ -1545,7 +1547,7 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
     // to commit and review again once a minute until a person stepped in. A
     // changed reason — fewer commits, a new status, a new wait — is said again.
     if all && !barrier_only {
-        for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
+        for s in pos.members.iter().filter(|s| s.without_a_verifier()) {
             let line = unlanded(store, &s.id, &s.settlement, &s.note());
             let kind = format!("{} {} is at ", crate::repair::LOGGED_WHY, s.id);
             if crate::repair::said_once_per_reason(store, &s.id, &kind, &format!("{} {line}", crate::repair::LOGGED_WHY)) {
@@ -12173,6 +12175,95 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(reading(&store), vec!["m-1".to_string()], "landed: the verifier starts");
         assert!(drained(&TOLD).is_empty(), "and a landed review is the next step, not news");
         let _ = spawned();
+    }
+
+    /// `wsp-1169`: a verifier's hold rebases the member's tree and reruns the
+    /// checks, and for that time the branch tip is not the commit the ready line
+    /// names, so the member read as one with no verifier and was told — row log,
+    /// cycle.log and the governor's order — to submit again, while the verifier
+    /// that was moving it landed it seconds later (wsp-835, wsp-826, wsp-1005).
+    /// The verifier's own pass is what says it has one.
+    #[test]
+    fn a_member_whose_verifier_is_running_is_told_nothing_while_its_tree_is_rebased() {
+        let (env, store) = scratch("verifying");
+        let repo = env.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        crate::testkit::repo(&repo);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        git(&["checkout", "--quiet", "-b", "m-1"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "the member's work"]);
+        let ready = git(&["rev-parse", "HEAD"]);
+        // The trunk moves and the hold rebases the member's branch onto it: the
+        // tip is now a commit the ready line does not name.
+        git(&["checkout", "--quiet", "master"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "the trunk moved"]);
+        git(&["checkout", "--quiet", "m-1"]);
+        git(&["rebase", "--quiet", "master"]);
+        assert_ne!(git(&["rev-parse", "HEAD"]), ready);
+        git(&["checkout", "--quiet", "master"]);
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        let mut t = Task::new("m-1", "m-1");
+        t.project = Some("p".into());
+        t.status_raw = Status::Review.as_str().into();
+        store.save_task(&t).unwrap();
+        crate::log::note(&store, &mut t, &format!("{} {ready} on m-1", crate::repair::READY)).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+
+        // No verifier started: today's sentence, to the seat and to the log.
+        told_about_task(&store, "m-1", "review");
+        step(&store, &w, &Blind);
+        let told = drained(&TOLD);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("so it has no verifier yet"), "{}", told[0]);
+        let _ = spawned();
+
+        // Its verifier started, standing in a seat: the verifier is the one
+        // landing it, so nothing says otherwise, in any of the three places.
+        let mut t = store.find_task("m-1").unwrap();
+        let mut pass = crate::verification::Pass::opened(Some(ready.clone()), None);
+        pass.pane = Some("cpd-9".into());
+        crate::verification::write(&mut t, &[pass]);
+        crate::log::note(&store, &mut t, "the pass is open").unwrap();
+        let before = store.find_task("m-1").unwrap().section("Log").unwrap_or_default().lines().count();
+        let logged = |store: &Store| std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default().matches("m-1 is at review").count();
+        let said = logged(&store);
+        told_about_task(&store, "m-1", "review");
+        step(&store, &w, &Blind);
+        crate::repair::tick(&store, &Blind, &mut crate::repair::Pass::new());
+        assert!(drained(&TOLD).is_empty(), "the governor is sent no order");
+        assert_eq!(logged(&store), said, "and cycle.log says nothing new");
+        let after = store.find_task("m-1").unwrap().section("Log").unwrap_or_default();
+        assert_eq!(after.lines().count(), before, "and neither does the row's log: {after}");
+        let _ = spawned();
+
+        // Its verifier gone with no verdict (the pass ended): a member with no
+        // verifier and none owed is told again.
+        let mut t = store.find_task("m-1").unwrap();
+        let mut pass = crate::verification::passes(&t).pop().unwrap();
+        pass.ending = crate::verification::Ending::Ended;
+        crate::verification::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+        told_about_task(&store, "m-1", "review");
+        let told = drained(&TOLD);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("so it has no verifier yet"), "{}", told[0]);
     }
 
     /// **One call is one line in `cycle.log`** (`wsp-217`). It was two for any
