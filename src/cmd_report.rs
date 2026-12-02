@@ -2075,6 +2075,28 @@ mod tests {
         assert_eq!(v["groups"][0]["members"][0]["tool_seconds"]["Bash"], 1224, "a member's own sum is as it was");
     }
 
+    /// `wsp-1175`: a member's background Bash run and a Read inside it count once
+    /// in the group's figure, the idle and the total; the member's own figure and
+    /// the by-kind totals keep each kind's own sum.
+    #[test]
+    fn a_members_tool_overlap_is_counted_once_in_the_group_the_idle_and_the_total() {
+        use crate::timeline::RowFigures;
+        let (_e, store, w) = list("overlap", &["r-1", "r-2"]);
+        let fig = |id: &str| match id {
+            "r-1" => RowFigures { start: 100, end: 400, wall: 300, model_secs: 100, tools: [("Bash".to_string(), 120), ("Read".to_string(), 30)].into(), tool_overlap: 30, ..Default::default() },
+            _ => RowFigures { start: 100, end: 300, wall: 200, model_secs: 50, tools: [("Bash".to_string(), 10)].into(), ..Default::default() },
+        };
+        let v = effort_with(&store, &w, None, &fig);
+        let t = &v["totals"];
+        assert_eq!(t["tool_seconds"]["Bash"], 130, "by kind, each kind's own sum");
+        assert_eq!(t["tool_seconds"]["Read"], 30);
+        assert_eq!(t["tool_seconds_total"], 120 + 30 - 30 + 10, "the total takes the union: the overlap is counted once");
+        assert_eq!(v["groups"][0]["tool_seconds"], 120 + 30 - 30 + 10, "the group's figure is the union");
+        assert_eq!(t["idle_seconds"], (300 - 100 - (120 + 30 - 30)) + (200 - 50 - 10), "the idle is what the union leaves");
+        let first = v["groups"][0]["members"].as_array().unwrap().iter().find(|m| m["task"] == "r-1").unwrap();
+        assert_eq!((first["tool_seconds"]["Bash"].as_i64(), first["tool_seconds"]["Read"].as_i64()), (Some(120), Some(30)), "a member's own figure is by kind");
+    }
+
     #[test]
     fn the_totals_are_the_sum_of_the_members_figures_the_timeline_gives() {
         use crate::timeline::RowFigures;
