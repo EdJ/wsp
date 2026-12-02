@@ -3808,9 +3808,11 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // the value is cheapest: the backend has just been asked whether the agent
     // is ready, so it plainly has an opinion about what is in the seat.
     //
-    // Best-effort, and silent. A backend that cannot say yet — backend's detection
-    // lags a launch by a second or so — leaves the field empty and the daemon's
-    // next `sync` fills it, which is why nothing here waits or complains.
+    // Best-effort, and silent. A backend that cannot say yet leaves the field
+    // empty. Under a manager it always does here (wsp-1171): the census reads
+    // `said.json`, which holds no session, and the session arrives in the
+    // `seat.spent` the fold learns it from (`fold::learn_sessions`), which is
+    // why nothing here waits or complains.
     if started.is_some() {
         if let Ok(rows) = place.census() {
             cmd_agent::learn_sessions(

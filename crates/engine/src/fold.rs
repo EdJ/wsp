@@ -610,6 +610,157 @@ fn order_entity(db: &SharedStore, host: &str, order: &str, seat: &str, state: Or
     })
 }
 
+/// What a backend reading teaches about the agents in seats already bound.
+///
+/// **A session id cannot be recorded when the claim is made, and that is the
+/// whole reason this exists rather than one line in `cmd_agent::claim`.** `spawn`'s order
+/// is workspace, claim, agent, and the claim has to land first because the agent
+/// reads it in the `SessionStart` brief on its way in. So at the instant the
+/// binding is written the seat is still a shell, there is no session, and every
+/// binding written by a spawn is written inside that window. Fixing where
+/// `claim` reads from is necessary — it was reading the *caller's* environment —
+/// and on its own it would have left the field empty for every spawned agent,
+/// which is all of them.
+///
+/// The two rules, and both are the point.
+///
+/// **Silence is not a correction.** A row carrying no session leaves the
+/// recorded one alone. A pane whose agent has died reports no `agent_session`,
+/// and that is the moment the id is worth the most: it is what `claude --resume`
+/// needs to bring the same session back, which is what `wsp-073` buys a remote
+/// agent for the price of a dropped ssh. Writing `""` over it would delete the
+/// fact at the instant it became useful. Same judgement `sync` already makes
+/// about a machine that did not answer, one field further in.
+///
+/// **A different session is a correction, and is taken.** `/clear`, a restart by
+/// hand and a resume that mints a fresh id all leave a seat holding a session
+/// that is not the recorded one, and the backend is the party that knows. A
+/// recorded id that no longer names the agent in the seat is worse than none:
+/// it resumes the wrong conversation.
+///
+/// # And the kind, on the same rows and under the same two rules
+///
+/// `core-031`. `--kind` was read by `spawn` and never written down, so every
+/// reader that later asked what is in this seat was answered `claude` whatever
+/// had been started — `wsp resume` on a live opencode printed
+/// `claude --resume ses_…`, and `cmd_attempts::live` would have asked
+/// `Claude::ran` to read an opencode's transcript.
+///
+/// **Observed rather than declared, which is the choice worth arguing.** The
+/// obvious fix is to carry `--kind` down into the claim beside `--model`, and
+/// it is worse in two ways: it cannot answer for an agent wsp did not start —
+/// a person's own claude claiming at its own shell — and it records what wsp
+/// *asked for* rather than what is there. The backend reports the kind on
+/// every census row, so the fact is free and it is first-hand. That is also what makes
+/// `cmd_spawn::kind_or_default`'s fallback safe: an absence lasts one
+/// tick on any record whose agent is still alive.
+///
+/// **Where it lands is both, for the session's reason.** A binding dies with
+/// the pane and the claim outlives it, and the one moment anybody asks what was
+/// running is the end of the attempt — after `release_pane` has dropped the
+/// binding. A kind on the binding alone would be gone exactly when `ran_at`
+/// reaches for it.
+pub fn sessions_learned<'a>(
+    bindings: &BTreeMap<String, Value>,
+    seen: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Vec<(String, String, String)> {
+    seen.filter(|(_, session, _)| !session.trim().is_empty())
+        .filter_map(|(seat, session, kind)| {
+            // An unbound pane is not this function's business — a session in a
+            // seat nobody has claimed anything in is `reconcile`'s to notice, if
+            // it is anybody's. A binding with no such key at all reads as empty
+            // and is therefore learned rather than skipped: `adopt` writes one
+            // of those every time, so that is a live shape and not a defence
+            // against an imagined store.
+            let b = bindings.get(seat)?;
+            let had = b.get("agent_session_id").and_then(|v| v.as_str()).unwrap_or("");
+            let was = b.get("agent_kind").and_then(|v| v.as_str()).unwrap_or("");
+            // Either field disagreeing is worth a write, and the `||` is what
+            // carries the records that already existed: their session was
+            // learned long ago and will never change again, so a check on the
+            // session alone would leave every one of them with no kind for as
+            // long as it lives.
+            let moved = had != session || (!kind.trim().is_empty() && was != kind);
+            moved.then(|| (seat.to_string(), session.to_string(), kind.to_string()))
+        })
+        .collect()
+}
+
+/// Record against each bound seat what the backend says is sitting in it: the
+/// session it is running under, and what kind of agent it is.
+///
+/// Called from wherever a backend reading is already in hand — `sync`, which has
+/// the pane list every tick, and `spawn`, which asks once the moment its agent
+/// is ready. Neither pays a round-trip for it. Returns how many bindings
+/// changed, which is zero on every tick after the one where an agent started.
+///
+/// The event is logged because it is the only place a *history* of sessions
+/// against a task can come from: a binding holds one at a time, and an agent
+/// that is cleared and resumed twice leaves three. `render-061` wants exactly
+/// that list, and this is where it accrues without being built.
+pub fn learn_sessions<'a>(
+    store: &Store,
+    seen: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> usize {
+    // Read unlocked, because the expensive half is the caller's backend reading
+    // and this is only deciding whether there is anything to write at all.
+    let learned = sessions_learned(&store.bindings(), seen);
+    if learned.is_empty() {
+        return 0;
+    }
+    store.locked(|| {
+        // Re-read inside the lock: a claim landing between the two readings has
+        // rebound this pane to another task, and the session belongs to the
+        // agent in the seat either way — but the rest of the record is now
+        // somebody else's and must not be written back from the stale copy.
+        let bindings = store.bindings();
+        for (seat, session, kind) in &learned {
+            let Some(mut b) = bindings.get(seat).cloned() else { continue };
+            let task = b.get("task_id").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let Some(o) = b.as_object_mut() else { continue };
+            o.insert("agent_session_id".to_string(), json!(session));
+            // Silence is not a correction here either: a pane whose agent has
+            // died reports no kind and the recorded one is still the truth
+            // about what was in that seat — which is precisely when it is read,
+            // because `ran_at` asks at the end of an attempt.
+            if !kind.trim().is_empty() {
+                o.insert("agent_kind".to_string(), json!(kind));
+            }
+            store.set_binding(seat, b);
+            // And on the claim, which is the copy that is still there when the
+            // attempt ends. Only where there is one: a session learned for a
+            // seat holding nothing has no task to be recorded against.
+            if let Some(mut c) = store.claims().get(&task).cloned() {
+                if let Some(o) = c.as_object_mut() {
+                    o.insert("agent_session_id".to_string(), json!(session));
+                    if !kind.trim().is_empty() {
+                        o.insert("agent_kind".to_string(), json!(kind));
+                    }
+                    store.set_claim(&task, c);
+                }
+            }
+            store.log_event(
+                "session-learned",
+                json!({ "id": task, "pane": seat, "session": session, "kind": kind }),
+            );
+        }
+    });
+    learned.len()
+}
+
+/// The session a manager's `seat.spent` names, recorded against the seat's
+/// binding and claim, and logged as `session-learned` (wsp-1171).
+///
+/// Under a manager the census has no session to read: `said.json` is the
+/// manager's and carries a state, never a `session_id`, and the session arrives
+/// only in the `seat.spent` that follows the first turn, into `burn.json`. So
+/// the one census read `spawn` makes right after its start found `""` and
+/// logged nothing, and nothing asked again, which left every member seat
+/// without the event `effort.json`'s `spawn_to_first_line_seconds` is read from.
+fn learn_spent(store: &Store, seat: &str, session: &str) {
+    learn_sessions(store, std::iter::once((seat, session, "")));
+}
+
 fn apply(store: &Store, host: &str, msg: &Message) {
     let state = &store.state;
     match msg {
@@ -708,22 +859,25 @@ fn apply(store: &Store, host: &str, msg: &Message) {
             m.insert("said".into(), json!(s.text));
             m.insert("said_at".into(), json!(util::iso_at((s.at.0 / 1000) as i64)));
         }),
-        Message::SeatSpent(s) => burn(store, &s.seat.0, |m| {
-            // Totals so far for this start: each one replaces the last.
-            m.insert("input".into(), json!(s.tokens.input));
-            m.insert("output".into(), json!(s.tokens.output));
-            m.insert("cache_read".into(), json!(s.tokens.cache_read));
-            m.insert("cache_write".into(), json!(s.tokens.cache_write));
-            m.insert("cost".into(), json!(s.cost_micros));
-            m.insert("epoch".into(), json!(s.epoch.0));
-            // Which session and model, for the line the stop banks. A manager
-            // from before sends none, and what is held stands.
-            for (k, v) in [("session_id", &s.session_id), ("transcript", &s.transcript), ("model", &s.model)] {
-                if !v.is_empty() {
-                    m.insert(k.into(), json!(v));
+        Message::SeatSpent(s) => {
+            burn(store, &s.seat.0, |m| {
+                // Totals so far for this start: each one replaces the last.
+                m.insert("input".into(), json!(s.tokens.input));
+                m.insert("output".into(), json!(s.tokens.output));
+                m.insert("cache_read".into(), json!(s.tokens.cache_read));
+                m.insert("cache_write".into(), json!(s.tokens.cache_write));
+                m.insert("cost".into(), json!(s.cost_micros));
+                m.insert("epoch".into(), json!(s.epoch.0));
+                // Which session and model, for the line the stop banks. A manager
+                // from before sends none, and what is held stands.
+                for (k, v) in [("session_id", &s.session_id), ("transcript", &s.transcript), ("model", &s.model)] {
+                    if !v.is_empty() {
+                        m.insert(k.into(), json!(v));
+                    }
                 }
-            }
-        }),
+            });
+            learn_spent(store, &s.seat.0, s.session_id.trim());
+        }
         Message::SeatStopped(s) => {
             let seat = s.seat.0.as_str();
             if let Some(dir) = seat_dir(store, seat) {
@@ -1242,6 +1396,58 @@ pub mod tests {
         let claims = store.claims();
         assert!(!claims.contains_key("wsp-200") && !claims.contains_key("wsp-202"), "{claims:?}");
         assert_eq!(claims["wsp-201"]["workspace_id"], "cpd-m1", "a member's seat is claimed as before");
+    }
+
+    /// wsp-1171: a member seat the manager started carries no session in
+    /// `said.json` (the census reads none), so the session `seat.spent` names
+    /// is the first the store can learn: it lands on the binding and the
+    /// claim and is logged once as `session-learned`, which is what
+    /// `effort.json`'s `spawn_to_first_line_seconds` is read from.
+    #[test]
+    fn a_manager_started_member_seat_logs_session_learned_from_its_first_spend() {
+        let _env = util::isolated("fold-learn-spent");
+        let store = Store::open();
+        let mut t = crate::model::Task::new("wsp-310", "wsp-310");
+        t.status_raw = "doing".into();
+        store.save_task(&t).unwrap();
+        let mut id = 0;
+        let mut send = |msg: Message| {
+            id += 1;
+            assert!(fold(&store, HOST, &Frame { id: Some(EventId(id)), req: None, msg }));
+        };
+        send(Message::SeatStarted(SeatStarted {
+            key: Key { row: RowId("wsp-310".into()), attempt: 1 },
+            seat: seat(),
+            epoch: Epoch(1),
+            pid: 1,
+            sockets: vec![],
+        }));
+        // What the census reads under a manager: no session in `said.json`.
+        assert_eq!(LOCAL.said(&seat_dir(&store, "cpd-f1").unwrap()).get("session_id"), None);
+        assert!(store.events_of("session-learned").is_empty());
+        let spent = |session: &str| {
+            Message::SeatSpent(SeatSpent {
+                seat: seat(),
+                epoch: Epoch(1),
+                tokens: Tokens { input: 1, output: 1, cache_read: 0, cache_write: 0 },
+                cost_micros: 5,
+                session_id: session.into(),
+                transcript: String::new(),
+                model: String::new(),
+            })
+        };
+        // A spend that names no session (a manager from before) learns nothing.
+        send(spent(""));
+        assert!(store.events_of("session-learned").is_empty());
+        send(spent("5d0c7a52"));
+        let learned = store.events_of("session-learned");
+        assert_eq!(learned.len(), 1, "{learned:?}");
+        assert_eq!((learned[0]["id"].as_str(), learned[0]["pane"].as_str(), learned[0]["session"].as_str()), (Some("wsp-310"), Some("cpd-f1"), Some("5d0c7a52")));
+        assert_eq!(store.bindings()["cpd-f1"]["agent_session_id"], "5d0c7a52");
+        assert_eq!(store.claims()["wsp-310"]["agent_session_id"], "5d0c7a52");
+        // Every later spend names the same session and logs nothing more.
+        send(spent("5d0c7a52"));
+        assert_eq!(store.events_of("session-learned").len(), 1);
     }
 
     /// `wsp-477`: the claim a `seat.started` writes for a row holding none

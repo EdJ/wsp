@@ -2411,6 +2411,59 @@ mod tests {
         assert_eq!(after.1, before.1);
     }
 
+    /// `wsp-1171`: a member seat a manager started has no session in its
+    /// `said.json`, so `spawn`'s one census read learned none and logged no
+    /// `session-learned`; `effort.json` then had no `spawn_to_first_line_seconds`
+    /// for it. The session the manager's `seat.spent` names is learned when it
+    /// is folded, and the figure is read from the transcript it names.
+    #[test]
+    fn a_manager_started_member_has_a_spawn_to_first_line_figure_from_its_spend() {
+        use wsp_host_api::{Epoch, EventId, Frame, Key, Message, RowId, SeatId, SeatSpent, SeatStarted, Tokens};
+        let (env, store, w) = list("learned", &["r-1"]);
+        let now = util::epoch_secs();
+        let at = |t: i64| util::iso_at(now - 1000 + t);
+        let events = [(100, "task-claimed")].map(|(t, kind)| json!({"ts": at(t), "kind": kind, "data": {"id": "r-1", "pane": "cpd-7"}}).to_string());
+        std::fs::write(store.state_file("events.jsonl"), events.join("\n") + "\n").unwrap();
+        std::fs::write(store.state_file("cycle.log"), format!("{} spawn r-1 --agent --kind claude\n", at(80))).unwrap();
+        let session = "5d0c7a52-1111-2222-3333-444455556666";
+        let user = env.home().join("user");
+        let project = user.join(".claude/projects/-src-p--worktrees-r-1");
+        std::fs::create_dir_all(&project).unwrap();
+        let first = json!({"type": "user", "timestamp": at(130), "message": {"content": "go"}}).to_string();
+        std::fs::write(project.join(format!("{session}.jsonl")), first).unwrap();
+
+        // The manager starts the seat on the row and reports its spend.
+        let seat = SeatId("cpd-7".into());
+        let mut id = 0;
+        let mut send = |msg: Message| {
+            id += 1;
+            assert!(crate::fold::fold(&store, "manager", &Frame { id: Some(EventId(id)), req: None, msg }));
+        };
+        send(Message::SeatStarted(SeatStarted { key: Key { row: RowId("r-1".into()), attempt: 1 }, seat: seat.clone(), epoch: Epoch(1), pid: 1, sockets: vec![] }));
+        assert!(store.events_of("session-learned").is_empty(), "nothing is learned at the start: the census holds no session");
+        send(Message::SeatSpent(SeatSpent {
+            seat,
+            epoch: Epoch(1),
+            tokens: Tokens { input: 1, output: 1, cache_read: 0, cache_write: 0 },
+            cost_micros: 1,
+            session_id: session.into(),
+            transcript: String::new(),
+            model: String::new(),
+        }));
+        let learned = store.events_of("session-learned");
+        assert_eq!((learned.len(), learned[0]["id"].as_str(), learned[0]["session"].as_str()), (1, Some("r-1"), Some(session)), "{learned:?}");
+
+        let was_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &user);
+        let v = effort_with(&store, &w, None, &|id| crate::timeline::row_figures(&store, id));
+        match was_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let m = &v["groups"][0]["members"][0];
+        assert_eq!((m["task"].as_str(), m["spawn_to_first_line_seconds"].as_i64()), (Some("r-1"), Some(50)), "{m}");
+    }
+
     /// `wsp-919`: `cycle.log` is not rewritten by a rename, so its lines name
     /// a leg row by the id it had.
     #[test]
