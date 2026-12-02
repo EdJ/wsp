@@ -98,6 +98,11 @@ pub(crate) fn with_state<T>(c: &Connection, cache: &Cache, f: impl FnOnce(&State
     let at = folded_at(c)?;
     let mut g = cache.lock();
     if g.as_ref().is_none_or(|h| h.at != at) {
+        // The old state goes first (wsp-886): the whole state is tens of MB of JSON and
+        // millions of small allocations once parsed, and every write by any process is a
+        // new `at`. Loading the new one beside the old kept two alive at the peak and left
+        // the allocator's pages fragmented, which is what the daemon's RSS climbed on.
+        *g = None;
         *g = Some(Folded { at, state: load(c)? });
     }
     Ok(f(&g.as_ref().expect("just filled").state))
@@ -140,6 +145,11 @@ pub(crate) fn fold(c: &Connection, cache: &Cache, domain: &dyn Domain, events: &
     let at = folded_at(c)?;
     let mut g = cache.lock();
     if g.as_ref().is_none_or(|h| h.at != at) {
+        // The old state goes first (wsp-886): the whole state is tens of MB of JSON and
+        // millions of small allocations once parsed, and every write by any process is a
+        // new `at`. Loading the new one beside the old kept two alive at the peak and left
+        // the allocator's pages fragmented, which is what the daemon's RSS climbed on.
+        *g = None;
         *g = Some(Folded { at, state: load(c)? });
     }
     let old = &g.as_ref().expect("just filled").state;
@@ -158,4 +168,28 @@ pub(crate) fn one<T>(c: &Connection, map: &str, key: &str, decode: impl FnOnce(&
         .and_then(|mut s| s.query_row(params![map, key], |r| r.get(0)).optional())
         .map_err(be)?;
     json.map(|j| decode(&j)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// wsp-886: a new `at` drops the old state before it loads the next, so two are never
+    /// alive at once; the visible edge of that is that a load which fails leaves nothing.
+    #[test]
+    fn a_new_at_drops_the_old_state_before_loading_the_next() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE fold (id INTEGER PRIMARY KEY, at INTEGER);
+             CREATE TABLE entity (map TEXT, key TEXT, json TEXT);
+             INSERT INTO fold VALUES (1, 1);",
+        )
+        .unwrap();
+        let cache = Cache::default();
+        with_state(&c, &cache, |_| ()).unwrap();
+        assert_eq!(cache.lock().as_ref().map(|h| h.at), Some(1));
+        c.execute_batch("UPDATE fold SET at = 2; INSERT INTO entity VALUES ('nope', 'k', '{}');").unwrap();
+        assert!(with_state(&c, &cache, |_| ()).is_err());
+        assert!(cache.lock().is_none(), "the old state is not kept beside a load");
+    }
 }
