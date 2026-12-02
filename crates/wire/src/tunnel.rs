@@ -1661,7 +1661,10 @@ esac
         sup.tick(&store);
         said_until(&root, "master", 1);
 
-        // Inside its deadline it is left alone, and reads as starting.
+        // Inside its deadline it is left alone, and reads as starting. On a loaded
+        // machine the wait for the master's line can eat the 15 s itself, so the
+        // clock is restarted here (wsp-888).
+        sup.tunnels.get_mut("mb2").unwrap().started_at = Some(Instant::now());
         sup.recover(&store);
         let t = &sup.tunnels["mb2"];
         assert!(t.child.is_some() && t.live.tunnel == "starting" && !t.live.reachable, "{:?}", t.live);
