@@ -4454,6 +4454,20 @@ fn rotate_as(
     end: &dyn Fn(&str) -> Result<(), String>,
     turn: Hand,
 ) -> i32 {
+    rotate_through(place, store, args, wait, end, turn, &Stored::new(store))
+}
+
+/// [`rotate_as`] with the orders door the handover goes through under
+/// `WSP_ORDERS=store` handed in, as [`start_stored`] takes one.
+fn rotate_through(
+    place: &dyn Place,
+    store: &Store,
+    args: &Args,
+    wait: &Patience,
+    end: &dyn Fn(&str) -> Result<(), String>,
+    turn: Hand,
+    door: &dyn FirstOrders,
+) -> i32 {
     let p = Paint::new();
     let Some(needle) = args.rest.first().cloned() else {
         eprintln!("usage: wsp govern <project|worklist> --rotate");
@@ -4763,7 +4777,19 @@ fn rotate_as(
     // that the handover was taken, and everything after this point depends on
     // it having been. Under a host with events the order goes in the
     // `seat.spawn` and both are heard rather than polled for (4.3).
+    //
+    // Under `WSP_ORDERS=store` the handover is an order in the store, as the
+    // spawn's first order is (wsp-762, [`start_stored`]): the seat is started,
+    // `order.send { first: true }` goes once the store holds it, and the answer
+    // is the order's. `acknowledged` is taken; `failed` is the handover not
+    // taken, and the unanswered is the delivery worker's.
+    let stored = !in_args && crate::orders::mode() == crate::orders::Mode::Store;
     let (started, handed) = match in_args {
+        false if stored => match start_stored(place, how, &spawn, &agent, &kind, &text, wait, door) {
+            Ok(()) => (Ok(()), Some(Ok(()))),
+            Err(Unordered::Start(e) | Unordered::Denied(e)) => (Err(e), None),
+            Err(Unordered::Refused(e) | Unordered::Unanswered(e)) => (Ok(()), Some(Err(e))),
+        },
         false => match start_ordered(place, &spawn, &agent, &kind, &text, wait) {
             Some(Ok(())) => (Ok(()), Some(Ok(()))),
             Some(Err(Unordered::Start(e) | Unordered::Denied(e))) => (Err(e), None),
@@ -9055,6 +9081,88 @@ mod tests {
         }
         let failed = crate::orders::orders_of_in(&db, &SeatId("cpd-83".into()), &[OrderState::Failed]).unwrap();
         assert_eq!(failed.len(), 1, "failed at the cap");
+    }
+
+    /// A reseat under `WSP_ORDERS=store`, its handover going through `db`: the
+    /// seat the successor opens (`w9:p2`) is in the store when the order goes
+    /// (`ask` answers for the delivery worker), and the rotation's own path
+    /// runs ([`rotate_through`], as [`reseat_on`] does).
+    fn reseated_under_store(
+        tag: &str,
+        ask: Box<crate::deliver::Ask>,
+    ) -> (i32, wsp_server::SharedStore, Seats, Store, Vec<u8>, util::Isolated) {
+        crate::install_db();
+        let (env, store) = vacated_seat(tag, "opus", "high");
+        let sock = env.path("backend.sock");
+        backend_stand_in(&sock, 24, successor_pane());
+        std::env::set_var("WSP_BACKEND_SOCKET_PATH", &sock);
+        std::env::set_var("WSP_HOST", "manager");
+        std::env::set_var("WSP_ORDERS", "store");
+        let db = crate::orders::tests::db(&env.state().join("db"), wsp_server::Mode::Owned);
+        crate::orders::tests::seat(&db, "w9:p2", wsp_store_contract::SeatState::Started);
+        let (worker, stop) = delivering(&db, ask);
+        let place = Seats::of(vec![Ok(State::Idle)]);
+        // A kind that is told its order: one that takes it in argv (claude)
+        // never reaches the orders door, here or in a spawn.
+        let mut rec = store.governors()["core"].clone();
+        rec["last"]["kind"] = json!("codex");
+        store.set_governor("core", rec);
+        let before = governors_bytes(&store);
+        let args = reseat_args(&store.governors(), "core");
+        let code = rotate_through(&place, &store, &args, &stored_wait(), &|_| Ok(()), Hand::Vacant, &OpenDoor(db.clone()));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::orders::tests::seat(&db, "w9:p2", wsp_store_contract::SeatState::Working);
+        worker.join().unwrap();
+        std::env::remove_var("WSP_ORDERS");
+        stop_being_a_seat();
+        (code, db, place, store, before, env)
+    }
+
+    /// **Under `WSP_ORDERS=store` a rotation's handover is one order in the
+    /// store, acknowledged, under the id the seat was asked under** (wsp-762):
+    /// not the manager's `seat.spawn` carrying it, and not a `confirm_turn`.
+    #[test]
+    fn under_store_a_rotations_acked_handover_is_one_acknowledged_order_under_the_id_the_seat_was_asked() {
+        use wsp_store_contract::{OrderState, SeatId};
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let heard = asked.clone();
+        let (code, db, place, _store, _before, _env) = reseated_under_store(
+            "rotate-stored-acked",
+            Box::new(move |seat, id, _text| {
+                heard.lock().unwrap().push((seat.0.clone(), id.0.clone()));
+                Ok(Delivery::Acked)
+            }),
+        );
+        assert_eq!(code, 0, "the handover was taken");
+        assert_eq!(place.started.get(), 1, "one successor, started with no order in the start");
+        assert!(place.told.borrow().is_empty(), "nothing typed by the rotation itself: {:?}", place.told.borrow());
+        let orders = crate::orders::orders_of_in(&db, &SeatId("w9:p2".into()), &[]).unwrap();
+        assert_eq!(orders.len(), 1, "one order: {orders:?}");
+        assert_eq!((orders[0].state, orders[0].first), (OrderState::Acknowledged, true));
+        assert_eq!(*asked.lock().unwrap(), [("w9:p2".to_string(), orders[0].id.0.clone())], "asked once, under the store's id");
+    }
+
+    /// **A handover order that fails is said as not taken, and the seat is put
+    /// back as a rotation does** (wsp-762): the order is `failed` at the cap,
+    /// the pane the successor was in is closed, and the record is as it was.
+    #[test]
+    fn under_store_a_rotations_failed_handover_is_not_taken_and_the_seat_is_put_back() {
+        use crate::place::Refusal as Said;
+        use wsp_store_contract::{OrderState, SeatId};
+        let (code, db, place, store, before, _env) =
+            reseated_under_store("rotate-stored-failed", Box::new(|_, _, _| Err(Said::Failed("no".into()))));
+        assert_eq!(code, 1, "the handover was not taken");
+        let failed = crate::orders::orders_of_in(&db, &SeatId("w9:p2".into()), &[OrderState::Failed]).unwrap();
+        assert_eq!(failed.len(), 1, "failed at the cap");
+        assert_eq!(place.stopped.get(), 1, "the pane it opened is closed again");
+        let mut rec = store.governors()["core"].clone();
+        let why = rec.as_object_mut().and_then(|o| {
+            o.remove("reseating_failed");
+            o.remove("reseat_why")
+        });
+        assert!(why.as_ref().and_then(Value::as_str).is_some_and(|w| w.contains("order not received") && w.contains("failed after 3 attempts")), "{why:?}");
+        let was: Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(rec, was["core"], "and nothing else on the seat moved");
     }
 
     /// **Where the order is, said where it can be read** (`wsp-252`). Ten
