@@ -108,8 +108,8 @@ pub fn definition_path() -> PathBuf {
 }
 
 /// [`plist`] under the shared name.
-pub fn definition(bin: &Path, state: &Path, path_var: &str) -> String {
-    plist(bin, state, path_var)
+pub fn definition(bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> String {
+    plist(bin, state, path_var, run_dir)
 }
 
 /// Is this instance a sandbox, where a launchd job would reach out of it?
@@ -162,15 +162,20 @@ pub fn path_for(installer: Option<&OsStr>) -> String {
 /// codebase builds things: the paths in it are facts about *this* machine, and
 /// a template would leave three of them to be filled in by a caller with no way
 /// to forget one.
-pub fn plist(bin: &Path, state: &Path, path_var: &str) -> String {
-    plist_as(LABEL, bin, state, path_var)
+///
+/// `run_dir` is compound-sup's run directory as the manager keeps it
+/// ([`crate::manager::run_dir`]): the daemon ends the manager's seats through
+/// their sockets there, and without `COMPOUND_RUN_DIR` it looks in
+/// `~/.compound/run` and every end fails (wsp-704).
+pub fn plist(bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> String {
+    plist_as(LABEL, bin, state, path_var, run_dir)
 }
 
 /// The same, for a named job. Split so a test can hand this module a label and
 /// a directory of its own and drive the real launchd with them — which is the
 /// only way the three `launchctl` calls below are ever going to be checked
 /// against something that is not this machine's own daemon.
-fn plist_as(label: &str, bin: &Path, state: &Path, path_var: &str) -> String {
+fn plist_as(label: &str, bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> String {
     let log = state.join("daemon.log");
     let arg = |s: &str| format!("    <string>{}</string>", escape(s));
     format!(
@@ -206,6 +211,8 @@ fn plist_as(label: &str, bin: &Path, state: &Path, path_var: &str) -> String {
   <dict>
     <key>PATH</key>
 {path}
+    <key>COMPOUND_RUN_DIR</key>
+{run}
   </dict>
 
   <key>StandardOutPath</key>
@@ -219,6 +226,7 @@ fn plist_as(label: &str, bin: &Path, state: &Path, path_var: &str) -> String {
         bin = arg(&bin.display().to_string()),
         throttle = THROTTLE,
         path = arg(path_var),
+        run = arg(&run_dir.display().to_string()),
         log = arg(&log.display().to_string()),
     )
 }
@@ -358,11 +366,11 @@ impl Done {
 /// does, but a daemon that is not running afterwards is **not** quiet any more
 /// (wsp-449): this returns the error, the install prints it and exits non-zero,
 /// and a note is kept for `wsp wip` until a daemon runs.
-pub fn ensure(bin: &Path, state: &Path, path_var: &str) -> Result<Done, String> {
+pub fn ensure(bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> Result<Done, String> {
     if !cfg!(target_os = "macos") {
         return Err("launchd is macOS only; this platform's launcher is systemd".into());
     }
-    ensure_as(LABEL, &plist_path(), bin, state, path_var)
+    ensure_as(LABEL, &plist_path(), bin, state, path_var, run_dir)
 }
 
 /// [`ensure`], for a named job in a named place.
@@ -372,8 +380,9 @@ fn ensure_as(
     bin: &Path,
     state: &Path,
     path_var: &str,
+    run_dir: &Path,
 ) -> Result<Done, String> {
-    ensure_text(label, path, &plist_as(label, bin, state, path_var), false)
+    ensure_text(label, path, &plist_as(label, bin, state, path_var, run_dir), false)
 }
 
 /// Write `want` at `path` if it is not already there, and make sure `label` is
@@ -924,7 +933,7 @@ mod tests {
         let bin = dir.join("fake-wsp");
         wsp_testkit::script(&bin, &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n", ran.display()));
 
-        let first = ensure_as(&label, &path, &bin, &dir, "/usr/bin:/bin").expect("the first install");
+        let first = ensure_as(&label, &path, &bin, &dir, "/usr/bin:/bin", &dir.join("run")).expect("the first install");
         assert!(first.wrote, "nothing was written on the first run");
         assert!(first.loaded, "a job that was not loaded was not bootstrapped");
         assert!(loaded(&format!("{domain}/{label}")), "the job did not survive being written");
@@ -956,7 +965,7 @@ mod tests {
         // `kickstart -k` on a running job waits out `ThrottleInterval` first —
         // measured at 28 seconds of an install standing still — and there is no
         // restart to do, the daemon re-execs what was just installed by itself.
-        let second = ensure_as(&label, &path, &bin, &dir, "/usr/bin:/bin").expect("the second install");
+        let second = ensure_as(&label, &path, &bin, &dir, "/usr/bin:/bin", &dir.join("run")).expect("the second install");
         assert!(!second.wrote, "an identical plist was rewritten");
         assert!(!second.loaded, "a job that was already loaded was booted out for nothing");
         assert!(loaded(&format!("{domain}/{label}")), "and the job did not survive that either");
@@ -965,7 +974,7 @@ mod tests {
         // loaded label fails outright and nothing else would ever read the new
         // file.
         std::fs::write(&path, "<!-- edited by hand -->").unwrap();
-        let third = ensure_as(&label, &path, &bin, &dir, "/usr/bin:/bin").expect("the third install");
+        let third = ensure_as(&label, &path, &bin, &dir, "/usr/bin:/bin", &dir.join("run")).expect("the third install");
         assert!(third.wrote, "a hand-edited plist was left alone");
         assert!(third.loaded, "and the job was never told about it");
 
@@ -1026,6 +1035,12 @@ mod tests {
             Path::new("/Users/x/.local/bin/wsp"),
             Path::new("/Users/x/.local/state/wsp"),
             "/Users/x/.local/bin:/usr/bin:/bin",
+            Path::new("/Users/x/.local/state/wsp-manager/run"),
+        );
+        // wsp-704: the manager's run dir, so the daemon can end its seats.
+        assert!(
+            got.contains("<key>COMPOUND_RUN_DIR</key>\n    <string>/Users/x/.local/state/wsp-manager/run</string>"),
+            "the daemon would look in ~/.compound/run: {got}"
         );
         assert!(got.contains("<key>RunAtLoad</key>\n  <true/>"), "{got}");
         assert!(
@@ -1057,6 +1072,7 @@ mod tests {
             Path::new("/Users/a&b/.local/bin/wsp"),
             Path::new("/Users/a&b/<state>"),
             "/usr/bin",
+            Path::new("/Users/a&b/run"),
         );
         assert!(got.contains("/Users/a&amp;b/.local/bin/wsp"), "{got}");
         assert!(!got.contains("/Users/a&b/"), "an unescaped ampersand reached the plist: {got}");
@@ -1070,7 +1086,7 @@ mod tests {
     fn writing_it_twice_writes_it_once() {
         let dir = scratch("plan");
         let path = dir.join("com.wsp.daemon.plist");
-        let want = plist(Path::new("/wsp"), &dir, "/usr/bin");
+        let want = plist(Path::new("/wsp"), &dir, "/usr/bin", &dir.join("run"));
 
         assert_eq!(plan(&want, &path), Plan::Write, "nothing there and it said otherwise");
         std::fs::write(&path, &want).unwrap();
@@ -1125,7 +1141,7 @@ mod tests {
     #[test]
     fn the_log_goes_where_this_stores_its_machine_state() {
         let dir = scratch("log");
-        let got = plist(Path::new("/wsp"), &dir, "/usr/bin");
+        let got = plist(Path::new("/wsp"), &dir, "/usr/bin", &dir.join("run"));
         assert!(got.contains(&dir.join("daemon.log").display().to_string()), "{got}");
         let _ = std::fs::remove_dir_all(&dir);
     }

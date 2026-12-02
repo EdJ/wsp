@@ -66,8 +66,8 @@ pub fn definition_path() -> PathBuf {
 }
 
 /// The same as [`crate::launchd::definition`]: the launcher's file text.
-pub fn definition(bin: &Path, state: &Path, path_var: &str) -> String {
-    unit(bin, state, path_var)
+pub fn definition(bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> String {
+    unit(bin, state, path_var, run_dir)
 }
 
 /// Quote one word for a unit file's `ExecStart=`/`Environment=`: double quotes,
@@ -111,7 +111,12 @@ fn bare(s: &str) -> String {
 }
 
 /// The unit `wsp install` writes, as text.
-pub fn unit(bin: &Path, state: &Path, path_var: &str) -> String {
+///
+/// `run_dir` is compound-sup's run directory as the manager keeps it
+/// ([`crate::manager::run_dir`]): the daemon ends and despawns the manager's
+/// seats through their sockets there, and without `COMPOUND_RUN_DIR` its
+/// client looks in `~/.compound/run` and every end fails (wsp-704).
+pub fn unit(bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> String {
     let log = state.join("daemon.log").display().to_string();
     format!(
         "[Unit]\n\
@@ -122,6 +127,7 @@ pub fn unit(bin: &Path, state: &Path, path_var: &str) -> String {
          KillMode=process\n\
          ExecStart={bin} daemon\n\
          Environment={path}\n\
+         Environment={run}\n\
          Restart=on-failure\n\
          RestartSec={sec}\n\
          StandardOutput=append:{log}\n\
@@ -131,6 +137,7 @@ pub fn unit(bin: &Path, state: &Path, path_var: &str) -> String {
          WantedBy=default.target\n",
         bin = quote(&bin.display().to_string()),
         path = quote_env(&format!("PATH={path_var}")),
+        run = quote_env(&format!("COMPOUND_RUN_DIR={}", run_dir.display())),
         sec = RESTART_SEC,
         log = bare(&log),
     )
@@ -309,9 +316,9 @@ pub fn unit_state() -> (String, String) {
 
 /// Write the unit if it is not already right, and make sure the service is
 /// enabled and running; restart only when the unit text changed.
-pub fn ensure(bin: &Path, state: &Path, path_var: &str) -> Result<Done, String> {
+pub fn ensure(bin: &Path, state: &Path, path_var: &str, run_dir: &Path) -> Result<Done, String> {
     let path = unit_path();
-    let want = unit(bin, state, path_var);
+    let want = unit(bin, state, path_var, run_dir);
     let change = plan(&want, &path);
     if !crate::launchd::sandboxed() {
         let v = Command::new("systemctl")
@@ -748,9 +755,11 @@ mod tests {
 
     #[test]
     fn unit_text_has_what_systemd_needs() {
-        let u = unit(Path::new("/home/u/.local/bin/wsp"), Path::new("/home/u/.local/state/wsp"), "/home/u/.local/bin:/usr/bin");
+        let u = unit(Path::new("/home/u/.local/bin/wsp"), Path::new("/home/u/.local/state/wsp"), "/home/u/.local/bin:/usr/bin", Path::new("/home/u/.local/state/wsp-manager/run"));
         assert!(u.contains("ExecStart=\"/home/u/.local/bin/wsp\" daemon\n"), "{u}");
         assert!(u.contains("Environment=\"PATH=/home/u/.local/bin:/usr/bin\"\n"));
+        // wsp-704: the manager's run dir, so the daemon can end its seats.
+        assert!(u.contains("Environment=\"COMPOUND_RUN_DIR=/home/u/.local/state/wsp-manager/run\"\n"), "{u}");
         assert!(u.contains("Restart=on-failure\n"));
         assert!(u.contains("StandardOutput=append:/home/u/.local/state/wsp/daemon.log\n"));
         assert!(u.contains("StandardError=append:/home/u/.local/state/wsp/daemon.log\n"));
@@ -759,7 +768,7 @@ mod tests {
 
     #[test]
     fn unit_keeps_agents_alive_and_waits_for_exec() {
-        let u = unit(Path::new("/b/wsp"), Path::new("/s"), "/p");
+        let u = unit(Path::new("/b/wsp"), Path::new("/s"), "/p", Path::new("/r"));
         assert!(u.contains("KillMode=process\n"), "{u}");
         assert!(u.contains("Type=exec\n"));
         assert!(u.contains("Restart=on-failure\n"));
@@ -767,7 +776,7 @@ mod tests {
 
     #[test]
     fn environment_keeps_dollar_but_escapes_percent_and_quotes() {
-        let u = unit(Path::new("/b/wsp"), Path::new("/s"), "/a$b:/c%d\"e");
+        let u = unit(Path::new("/b/wsp"), Path::new("/s"), "/a$b:/c%d\"e", Path::new("/r"));
         assert!(u.contains("Environment=\"PATH=/a$b:/c%%d\\\"e\"\n"), "{u}");
     }
 
@@ -823,14 +832,14 @@ mod tests {
 
     #[test]
     fn unit_text_escapes_specifiers_and_variables() {
-        let u = unit(Path::new("/h/a b/100%/$x/wsp"), Path::new("/s"), "/p");
+        let u = unit(Path::new("/h/a b/100%/$x/wsp"), Path::new("/s"), "/p", Path::new("/r"));
         assert!(u.contains("ExecStart=\"/h/a b/100%%/$$x/wsp\" daemon"), "{u}");
     }
 
     #[test]
     fn unit_is_deterministic() {
-        let a = unit(Path::new("/b/wsp"), Path::new("/s"), "/p");
-        assert_eq!(a, unit(Path::new("/b/wsp"), Path::new("/s"), "/p"));
+        let a = unit(Path::new("/b/wsp"), Path::new("/s"), "/p", Path::new("/r"));
+        assert_eq!(a, unit(Path::new("/b/wsp"), Path::new("/s"), "/p", Path::new("/r")));
     }
 
     #[test]

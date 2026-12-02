@@ -6701,6 +6701,9 @@ pub fn doctor(store: &Store, args: &Args) -> i32 {
     ) {
         crate::place_compound::wire_health(&mut problems, &mut notes);
     }
+    // And the daemon's run dir against the manager's: a daemon that looks in
+    // another one cannot end the manager's seats (wsp-704).
+    crate::manager::daemon_health(&store.state, &mut problems);
     // And the same wire, asked of every machine the seat drives: one line each
     // (`docs/remote-agents.md` section 2), so a far compound-sup that is behind
     // is said before a spawn is refused on it.

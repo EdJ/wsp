@@ -1648,7 +1648,9 @@ fn daemon_agent(store: &Store, dst: &Path, dry: bool, json_out: bool, p: &crate:
     }
     let path = backend::definition_path();
     let var = crate::launchd::path_for(std::env::var_os("PATH").as_deref());
-    let change = match backend::plan(&backend::definition(dst, &store.state, &var), &path) {
+    // wsp-704: the manager's run dir, so the daemon can end the manager's seats.
+    let run_dir = crate::manager::run_dir(&crate::manager::default_exec_dir());
+    let change = match backend::plan(&backend::definition(dst, &store.state, &var, &run_dir), &path) {
         crate::launchd::Plan::Unchanged => "unchanged",
         crate::launchd::Plan::Write => "would write",
     };
@@ -1673,7 +1675,7 @@ fn daemon_agent(store: &Store, dst: &Path, dry: bool, json_out: bool, p: &crate:
             p.green("✓")
         );
     }
-    let done = backend::ensure(dst, &store.state, &var);
+    let done = backend::ensure(dst, &store.state, &var, &run_dir);
     // The line `wsp wip` and the brief show until a daemon is running again.
     match &done {
         Ok(_) => crate::launchd::clear_unloaded(&store.state),
