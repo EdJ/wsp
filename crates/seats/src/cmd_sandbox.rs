@@ -192,6 +192,19 @@ impl Sandbox {
 /// fact about the caller's session, and false in here.
 const KEEP: &[&str] = &["WSP_BACKEND_SOCKET_PATH", "WSP_BACKEND_BIN"];
 
+/// The live manager's locators (wsp-754), which a seat's environment carries and
+/// which are false in a sandbox. `COMPOUND_RUN_DIR` is where a `wsp-manager`
+/// started in here looks for seats "started in-process" when it is given no
+/// `--inproc-run`, so a sandbox that kept it adopted every live seat, and its
+/// seat ids, counted from `cpd-1`, collided with live ones. The other three say
+/// where the manager's hooks post, and under which epoch.
+const MANAGER_LOCATORS: &[&str] = &["COMPOUND_RUN_DIR", "WSP_MANAGER_ADDR", "WSP_MANAGER_DIR", "WSP_SEAT_EPOCH"];
+
+/// The variables a process of a sandbox carries that name a directory the
+/// sandbox owns: the store and state, and, for a seat a manager in the sandbox
+/// forked, the manager's exec dir and its run dir.
+const DIR_KEYS: [&str; 4] = ["WSP_HOME=", "WSP_STATE=", "WSP_MANAGER_DIR=", "COMPOUND_RUN_DIR="];
+
 /// What a sandbox has to forget.
 ///
 /// The caller's environment is full of things its backend told it — pane id,
@@ -216,6 +229,7 @@ const KEEP: &[&str] = &["WSP_BACKEND_SOCKET_PATH", "WSP_BACKEND_BIN"];
 fn forgettable(key: &str) -> bool {
     key == "GIT_INDEX_FILE"
         || key == crate::base::seat::SEAT_ENV
+        || MANAGER_LOCATORS.contains(&key)
         || (key.starts_with("WSP_BACKEND_") && !KEEP.contains(&key))
 }
 
@@ -251,6 +265,11 @@ fn forget_keys() -> Vec<String> {
 /// robustness-037 lost its transcript.
 fn forget(c: &mut Command) {
     for k in forget_keys() {
+        c.env_remove(k);
+    }
+    // Named whether or not this process holds them: a command that is handed
+    // one by something else still must not carry the live manager's (wsp-754).
+    for k in MANAGER_LOCATORS {
         c.env_remove(k);
     }
     for k in crate::place::shed_keys() {
@@ -389,7 +408,7 @@ fn holds_session(rest: &str, name: &str) -> bool {
 /// after the name so `wsp-tla` does not match `wsp-tla2`.
 fn holds_dir(rest: &str, root: &Path, name: &str) -> bool {
     let base = root.join(name).display().to_string();
-    ["WSP_HOME=", "WSP_STATE="].iter().any(|key| {
+    DIR_KEYS.iter().any(|key| {
         let needle = format!("{key}{base}");
         rest.match_indices(&needle).any(|(i, _)| {
             let before = if i == 0 { None } else { rest.as_bytes().get(i - 1) };
@@ -428,7 +447,7 @@ fn sandboxes_named_in(rest: &str, root: &Path) -> Vec<String> {
         add(rest[i + "WSP_BACKEND_SESSION=".len()..].chars().take_while(|c| !c.is_whitespace()).collect());
     }
     let base = format!("{}/", root.display());
-    for key in ["WSP_HOME=", "WSP_STATE="] {
+    for key in DIR_KEYS {
         let needle = format!("{key}{base}");
         for (i, _) in rest.match_indices(&needle) {
             if i > 0 && !matches!(rest.as_bytes()[i - 1], b' ' | b'\t') {
@@ -1538,6 +1557,64 @@ mod tests {
         found.sort();
         found.dedup();
         assert_eq!(found, vec!["wsp-tla".to_string(), "wsp-tla2".to_string()]);
+    }
+
+    /// wsp-754: a seat's environment carries the live manager's locators, and a
+    /// `wsp-manager` started in a sandbox from one adopted every live seat. None
+    /// of the four reaches a process the sandbox starts, whichever way it starts.
+    #[test]
+    fn nothing_a_sandbox_starts_carries_the_live_managers_locators() {
+        let dir = scratch("locators");
+        let mut sb = sandbox_at(&dir, "wsp-w1");
+        sb.socket = sb.dir.join("backend.sock");
+        for key in ["COMPOUND_RUN_DIR", "WSP_MANAGER_ADDR", "WSP_MANAGER_DIR", "WSP_SEAT_EPOCH"] {
+            assert!(forgettable(key), "{key} would have been inherited");
+        }
+        let stage = stage_file(&sb.dir);
+        for (what, c) in [
+            ("--run", child(&sb, "wsp wip")),
+            ("the fake", fake_command(&sb, &stage)),
+        ] {
+            let envs: std::collections::HashMap<String, Option<String>> = c
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect();
+            for key in ["COMPOUND_RUN_DIR", "WSP_MANAGER_ADDR", "WSP_MANAGER_DIR", "WSP_SEAT_EPOCH"] {
+                assert_eq!(envs.get(key), Some(&None), "{what}: {key} was not taken out of the environment");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// wsp-754: a seat a manager in the sandbox forked has no `WSP_STATE` in its
+    /// arguments or environment of its own — the manager gives it `WSP_MANAGER_DIR`
+    /// (its exec dir) and `COMPOUND_RUN_DIR` (its run dir) — and it outlived `rm`.
+    #[test]
+    fn a_seat_a_manager_in_the_sandbox_forked_is_reaped_by_its_exec_dir_or_run_dir() {
+        let root = Path::new("/state/sandbox");
+        let me = std::process::id();
+        let all = vec![
+            (1u32, 0u32, "launchd".to_string()),
+            (me, 900, "wsp sandbox rm wsp-tla".to_string()),
+            (900, 1, "zsh".to_string()),
+            (940, 1, "compound-sup spawn WSP_MANAGER_DIR=/state/sandbox/wsp-tla/mgr WSP_SEAT_EPOCH=1".to_string()),
+            (941, 1, "compound-sup spawn COMPOUND_RUN_DIR=/state/sandbox/wsp-tla/mgr/run PATH=/usr/bin".to_string()),
+            (942, 1, "claude PATH=/usr/bin COMPOUND_RUN_DIR=/state/sandbox/wsp-tla".to_string()),
+            // a neighbour's, a prefix of the name, and the live manager's own
+            (950, 1, "compound-sup spawn COMPOUND_RUN_DIR=/state/sandbox/wsp-tla2/mgr/run".to_string()),
+            (951, 1, "compound-sup spawn WSP_MANAGER_DIR=/state/sandbox/wsp-tlax".to_string()),
+            (952, 1, "compound-sup spawn COMPOUND_RUN_DIR=/home/u/.local/state/wsp-manager/run".to_string()),
+            (953, 1, "compound-sup XCOMPOUND_RUN_DIR=/state/sandbox/wsp-tla/run".to_string()),
+        ];
+        assert_eq!(children_of(&all, root, "wsp-tla"), vec![940, 941, 942]);
+        assert_eq!(children_of(&all, root, "wsp-tla2"), vec![950]);
+        let mut found = Vec::new();
+        for (_, _, rest) in &all {
+            found.extend(sandboxes_named_in(rest, root));
+        }
+        found.sort();
+        found.dedup();
+        assert_eq!(found, vec!["wsp-tla".to_string(), "wsp-tla2".to_string(), "wsp-tlax".to_string()]);
     }
 
     /// A fake is a *process this sandbox started*, and everything that has ever
