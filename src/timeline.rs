@@ -2528,23 +2528,129 @@ pub(crate) fn session_secs(session: &str, since: i64) -> Option<(i64, i64)> {
     Some((model, tool))
 }
 
-/// The tool seconds of a whole session by kind (`Bash`, `Read`, `Edit`, `Write`,
-/// `other`, as a member's are), read off its transcript: from each call to its
-/// result. `transcript_or_session` is named as [`first_act`] takes it. `None`
-/// where no transcript is found; an empty map is a session that ran no tool
-/// (`wsp-1164`: a barrier check seat's background test run).
-pub(crate) fn session_tools(transcript_or_session: &str) -> Option<std::collections::BTreeMap<String, i64>> {
+/// A session's tool time (`wsp-1164`): `by_kind` holds each kind's own sum
+/// (`Bash`, `Read`, `Edit`, `Write`, `other`, as a member's are), and `seconds`
+/// the union of every tool's interval, so a background run and a foreground call
+/// inside it count once there: `seconds` is the session's tool time and can be
+/// less than the kinds' sum.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct SessionTools {
+    pub by_kind: std::collections::BTreeMap<String, i64>,
+    pub seconds: i64,
+}
+
+/// The text a tool result carries, whether it is a string or text blocks.
+fn result_text(b: &Value) -> String {
+    match &b["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The tool-use id a `<task-notification>` names, where the text is one.
+fn notified_tool(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("<task-notification>")?;
+    let (_, rest) = rest.split_once("<tool-use-id>")?;
+    rest.split_once("</tool-use-id>").map(|(id, _)| id.trim())
+}
+
+/// Each tool's interval in a transcript, `(start, end, name)`, epoch seconds.
+/// A call runs from its line to its result's, as [`read_transcript`] times it,
+/// except a call whose result says it is "running in background": that result
+/// comes a second after the call, and the run ends at the `task-notification`
+/// that names the call's tool-use id (on the `queue-operation` line that
+/// enqueues it and on the `user` line after it; the first stamp is taken). A
+/// background call with no notification found ends at the session's last stamp.
+fn tool_intervals(text: &str) -> Vec<(i64, i64, String)> {
+    use std::collections::HashMap;
+    let mut pending: HashMap<String, (i64, String)> = HashMap::new();
+    let mut background: Vec<(String, i64, String)> = Vec::new();
+    let mut notified: HashMap<String, i64> = HashMap::new();
+    let mut out: Vec<(i64, i64, String)> = Vec::new();
+    let mut last = 0;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(t) = v["timestamp"].as_str().map(util::epoch_of).filter(|t| *t > 0) else { continue };
+        last = last.max(t);
+        let mut texts: Vec<String> = Vec::new();
+        match v["type"].as_str() {
+            Some("assistant") => {
+                for b in v["message"]["content"].as_array().into_iter().flatten() {
+                    if let ("tool_use", Some(id), Some(name)) = (b["type"].as_str().unwrap_or(""), b["id"].as_str(), b["name"].as_str()) {
+                        pending.entry(id.to_string()).or_insert((t, name.to_string()));
+                    }
+                }
+            }
+            Some("queue-operation") => texts.extend(v["content"].as_str().map(String::from)),
+            Some("user") => match &v["message"]["content"] {
+                Value::String(s) => texts.push(s.clone()),
+                Value::Array(blocks) => {
+                    for b in blocks {
+                        if b["type"] == "text" {
+                            texts.extend(b["text"].as_str().map(String::from));
+                        } else if b["type"] == "tool_result" {
+                            let Some(id) = b["tool_use_id"].as_str() else { continue };
+                            let Some((at, name)) = pending.remove(id) else { continue };
+                            if result_text(b).trim_start().starts_with("Command running in background") {
+                                background.push((id.to_string(), at, name));
+                            } else {
+                                out.push((at, t.max(at), name));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        for x in &texts {
+            if let Some(id) = notified_tool(x) {
+                notified.entry(id.to_string()).or_insert(t);
+            }
+        }
+    }
+    for (id, at, name) in background {
+        out.push((at, notified.get(&id).copied().unwrap_or(last).max(at), name));
+    }
+    out
+}
+
+/// The seconds that the intervals cover, each second once.
+fn union_seconds(mut spans: Vec<(i64, i64)>) -> i64 {
+    spans.sort_unstable();
+    let (mut total, mut reach) = (0, i64::MIN);
+    for (a, b) in spans {
+        let a = a.max(reach);
+        if b > a {
+            total += b - a;
+        }
+        reach = reach.max(b);
+    }
+    total
+}
+
+/// A whole session's tool time (`wsp-1164`: a barrier check seat's, where its
+/// tests ran in the background), read off its transcript by [`tool_intervals`].
+/// `transcript_or_session` is named as [`first_act`] takes it. `None` where no
+/// transcript is found; a session that ran no tool reads 0.
+pub(crate) fn session_tools(transcript_or_session: &str) -> Option<SessionTools> {
     let text = match transcript_or_session {
         "" => return None,
         t if t.starts_with('/') => transcript_at(std::path::Path::new(t))?,
         s => transcript(s)?,
     };
-    let mut out = std::collections::BTreeMap::new();
-    for (_, name, secs) in read_transcript(&text).1 {
-        let kind = if TOOL_KINDS.contains(&name.as_str()) { name } else { "other".to_string() };
-        *out.entry(kind).or_insert(0) += secs;
+    Some(tools_of(&text))
+}
+
+fn tools_of(text: &str) -> SessionTools {
+    let spans = tool_intervals(text);
+    let mut by_kind = std::collections::BTreeMap::new();
+    for (a, b, name) in &spans {
+        let kind = if TOOL_KINDS.contains(&name.as_str()) { name.clone() } else { "other".to_string() };
+        *by_kind.entry(kind).or_insert(0) += b - a;
     }
-    Some(out)
+    SessionTools { by_kind, seconds: union_seconds(spans.iter().map(|(a, b, _)| (*a, *b)).collect()) }
 }
 
 /// The governor's turns inside one window of the run: from a group's barrier
@@ -3549,6 +3655,44 @@ pub(crate) mod shapes {
 
 #[cfg(test)]
 mod tests {
+    /// `wsp-1164`: a background tool runs from its call to the task-notification
+    /// that names its tool-use id, not to the 1 s result that says it started.
+    #[test]
+    fn a_background_tool_runs_to_its_task_notification() {
+        let stamp = |t: &str| format!("2026-12-02T{t}.000Z");
+        let call = |at: &str, id: &str| json!({ "type": "assistant", "timestamp": stamp(at), "requestId": id, "message": { "id": id, "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "run_in_background": true } }] } }).to_string();
+        let result = |at: &str, id: &str, text: &str| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": text }] } }).to_string();
+        let note = |id: &str| format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n</task-notification>");
+        let started = "Command running in background with ID: b1";
+        let line = |kind: &str, at: &str, id: &str| match kind {
+            "queue" => json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": stamp(at), "content": note(id) }).to_string(),
+            _ => json!({ "type": "user", "timestamp": stamp(at), "message": { "content": note(id) } }).to_string(),
+        };
+        let text = [call("10:00:00", "a"), result("10:00:01", "a", started), line("queue", "10:09:00", "a"), line("user", "10:09:01", "a")].join("\n");
+        let t = tools_of(&text);
+        assert_eq!(t.seconds, 540, "to the first stamp that names the call, the queue line's");
+        assert_eq!(t.by_kind["Bash"], 540);
+        // A notification that names another call does not end this one; with
+        // none for it, the run ends at the session's last stamp.
+        let text = [call("10:00:00", "a"), result("10:00:01", "a", started), line("user", "10:05:00", "other"), json!({ "type": "user", "timestamp": stamp("10:07:30") }).to_string()].join("\n");
+        assert_eq!(tools_of(&text).seconds, 450, "ends at the session's last stamp (10:07:30)");
+    }
+
+    /// `wsp-1164`: a session's tool seconds are the union of its tools'
+    /// intervals; each kind keeps its own sum.
+    #[test]
+    fn overlapping_tool_intervals_count_once_in_a_sessions_tool_seconds() {
+        assert_eq!(union_seconds(vec![(0, 100), (10, 30), (90, 120), (200, 210)]), 130);
+        assert_eq!(union_seconds(vec![]), 0);
+        let stamp = |t: &str| format!("2026-12-02T{t}.000Z");
+        let call = |at: &str, id: &str, name: &str| json!({ "type": "assistant", "timestamp": stamp(at), "requestId": id, "message": { "id": id, "content": [{ "type": "tool_use", "id": id, "name": name, "input": {} }] } }).to_string();
+        let result = |at: &str, id: &str| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } }).to_string();
+        let text = [call("10:00:00", "a", "Bash"), call("10:00:10", "b", "Read"), result("10:00:20", "b"), result("10:01:00", "a")].join("\n");
+        let t = tools_of(&text);
+        assert_eq!(t.seconds, 60, "the Read is inside the Bash: counted once");
+        assert_eq!((t.by_kind["Bash"], t.by_kind["Read"]), (60, 10));
+    }
+
     use super::*;
 
     fn ev(t: i64, kind: &str, d: Value) -> (i64, String, Value) {

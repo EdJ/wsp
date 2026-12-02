@@ -52,10 +52,12 @@ pub struct Fig {
     /// The seconds the seat was seated; `None` where they were not read (a
     /// barrier seat with no reading: not measured, which is not zero).
     pub seconds: Option<i64>,
-    /// The seat's tool seconds by kind, read off its own transcript (`wsp-1164`):
-    /// kept for a barrier check seat, whose time no row's figures hold. `None`
+    /// The seat's tool time, read off its own transcript (`wsp-1164`): by kind,
+    /// and the union of its tools' intervals (a background run and the calls
+    /// inside it count once). Kept for a barrier check seat, whose time no row's
+    /// figures hold. `None`
     /// where not read: not 0, which is a seat that ran no tool.
-    pub tools: Option<BTreeMap<String, i64>>,
+    pub tools: Option<crate::timeline::SessionTools>,
     pub exact: bool,
     pub measured: bool,
 }
@@ -429,10 +431,10 @@ fn check_seconds(r: &Value, opened: i64) -> Option<i64> {
     (start > 0 && end >= start).then_some(end - start)
 }
 
-/// A barrier check seat's tool seconds by kind (`wsp-1164`), off the transcript
+/// A barrier check seat's tool time (`wsp-1164`), off the transcript
 /// its reading names (by path, else session id): no row's figures hold them.
 /// `None` where no transcript is found.
-fn check_tools(r: &Value) -> Option<BTreeMap<String, i64>> {
+fn check_tools(r: &Value) -> Option<crate::timeline::SessionTools> {
     let s = |k: &str| r.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     crate::timeline::session_tools(s("transcript").or(s("session_id"))?)
 }
@@ -728,8 +730,8 @@ fn entry_json(e: &Entry) -> Value {
     // figures hold it. 0 is a check that ran no tool; null, one whose
     // transcript was not read.
     if e.role == "barrier" {
-        v["tool_seconds"] = json!(f.tools.as_ref().map(|t| t.values().sum::<i64>()));
-        v["tool_seconds_by_kind"] = json!(f.tools);
+        v["tool_seconds"] = json!(f.tools.as_ref().map(|t| t.seconds));
+        v["tool_seconds_by_kind"] = json!(f.tools.as_ref().map(|t| &t.by_kind));
     }
     v
 }
