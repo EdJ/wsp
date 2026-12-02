@@ -46,6 +46,10 @@
 //! counted against the group's `parallel`; and cycles are refused when the
 //! edge is set, so a hold always ends.
 //!
+//! **A collecting measure holds its reader the same way** (`wsp-778`,
+//! [`crate::measuring`]): no edge is written, [`open_on`] and [`waiting`] name
+//! `measure <name>`, and the hold ends when the ledger covers the span.
+//!
 //! Sent back after it landed, the member waited on changes nothing further
 //! here: whatever started on it has started, and the barrier reads both.
 
@@ -143,7 +147,9 @@ pub fn run(store: &Store, args: &Args) -> i32 {
 /// run starts no leg of `t` (`wsp-835`) and opens no piece (`wsp-1127`).
 pub fn open_on(store: &Store, t: &Task) -> Vec<String> {
     let mut repos = None;
-    t.after.iter().filter(|o| !landed(store, &mut repos, o)).cloned().collect()
+    let mut open: Vec<String> = t.after.iter().filter(|o| !landed(store, &mut repos, o)).cloned().collect();
+    open.extend(crate::measuring::collecting_for(store, &t.id).into_iter().map(|m| format!("measure {m}")));
+    open
 }
 
 /// What the edges just written do to a row run as legs: to each leg running,
@@ -629,6 +635,7 @@ pub fn waiting(store: &Store, g: &Group) -> BTreeMap<String, Vec<String>> {
             .filter(|o| g.members.contains(o))
             .filter(|o| !landed(store, &mut repos, o))
             .cloned()
+            .chain(crate::measuring::collecting_for(store, &t.id).into_iter().map(|m| format!("measure {m}")))
             .collect();
         if !on.is_empty() {
             out.insert(t.id.clone(), on);

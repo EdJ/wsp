@@ -367,6 +367,8 @@ pub struct Briefing {
     /// first. Read here because `compose` reads nothing outside this struct;
     /// it is one small state file, and empty on most nights.
     pub yours: Vec<(Option<String>, String)>,
+    /// A line per measure collecting (`wsp-778`): name, coverage of its span.
+    pub measures: Vec<String>,
     /// The Layer 1 blocks a session brief prints (wsp-666), read through the
     /// API's `knowledge.load` because `compose` reads nothing outside this
     /// struct. Read only for a session ([`Briefing::at`], and
@@ -464,6 +466,7 @@ impl Briefing {
             cwd: seat.cwd.map(|c| util::contract(&util::expand(c))),
             daemon: seat_faults(&store),
             yours: crate::cmd_message::census(store),
+            measures: wsp_engine::measuring::census(store),
             layer1: layer1_for(store, &world, seat.pane, seat.workspace),
             world,
         }
@@ -528,6 +531,7 @@ impl Briefing {
             cwd: std::env::current_dir().ok().map(|c| util::contract(&c)),
             daemon: seat_faults(&store),
             yours: crate::cmd_message::census(store),
+            measures: wsp_engine::measuring::census(store),
             layer1,
             world,
         }
@@ -598,6 +602,8 @@ pub struct Brief {
     /// everywhere when the brief has no project. Drawn as one line, and only
     /// when there is any: the brief is paid for on every spawn.
     pub yours: Vec<String>,
+    /// Measures collecting, one line each (`wsp-778`).
+    pub measures: Vec<String>,
     /// Panes that can reach the files under your hands, and everyone else.
     pub near: Vec<overlap::Standing>,
     pub far: Vec<overlap::Standing>,
@@ -909,6 +915,7 @@ pub fn compose(b: &Briefing) -> Brief {
         .collect();
     Brief {
         yours,
+        measures: b.measures.clone(),
         verifying,
         leg: b.pane.as_deref().and_then(|pane| crate::leg_seat::brief_lines(tasks, pane).or_else(|| crate::piece_seat::brief_lines(tasks, pane))),
         part: b.pane.as_deref().is_some_and(|pane| match crate::leg_seat::runs_last(tasks, pane) {
@@ -2163,6 +2170,7 @@ mod tests {
             checking: None,
             daemon: None,
             yours: Vec::new(),
+            measures: Vec::new(),
             // Nobody coordinating. The ordinary state, and the baseline the
             // seat tests below add a seat to: the brief has to be identical
             // without one.
@@ -2747,6 +2755,7 @@ mod tests {
             lists: crate::worklist::Running::default(),
             daemon: None,
             yours: Vec::new(),
+            measures: Vec::new(),
             seat_at: None,
             checking: None,
             governors: std::collections::BTreeMap::new(),

@@ -17,7 +17,7 @@ use crate::base::args::Args;
 use crate::store::Store;
 use crate::util;
 
-const USAGE: &str = "wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader ROW]\n       wsp measure ls [--json]\n       wsp measure status [<name>] [--json]\n       wsp measure report <name> [--json]\n       wsp measure mark <name> <event>\n       wsp measure sample [<name>]\n       wsp measure rm <name>";
+const USAGE: &str = "wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader|--reads ROW]\n       wsp measure ls [--json]\n       wsp measure status [<name>] [--json]\n       wsp measure report <name> [--json]\n       wsp measure mark <name> <event>\n       wsp measure sample [<name>]\n       wsp measure rm <name>";
 
 /// The orders by state the daemon last counted, for a stop that has no store to count from.
 static LAST_ORDERS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
@@ -163,6 +163,9 @@ fn add(store: &Store, args: &Args, rest: &[String]) -> i32 {
         if let Some(v) = args.get(k) {
             decl[k] = json!(v);
         }
+    }
+    if let Some(v) = args.get("reads") {
+        decl["reader"] = json!(v);
     }
     if decl.get("reader").is_none() {
         if let Some(f) = decl.get("from").and_then(Value::as_str).filter(|f| store.task(f).is_some()) {
@@ -467,7 +470,7 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
         crate::verbs::Help {
             section: crate::verbs::Section::Tasks,
             order: 200,
-            text: r##"  wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader ROW]
+            text: r##"  wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader|--reads ROW]
                                     declare a measure over a span of time (1h, 24h,
                                     7d, 14d): the daemon samples it into a ledger in
                                     the store as it runs, and no seat is held while

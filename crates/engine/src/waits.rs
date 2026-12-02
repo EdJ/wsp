@@ -397,7 +397,7 @@ fn idle_lists(store: &Store, listed: &[Listed], working: &dyn Fn() -> Vec<crate:
         .iter()
         .filter(|l| {
             let p = l.phase(store);
-            p.status == ListStatus::Executing && (p.flags.waiting_on_ed || p.flags.held || p.flags.parked)
+            p.status == ListStatus::Executing && (p.flags.waiting_on_ed || p.flags.held || p.flags.parked || p.flags.collecting)
         })
         .collect();
     if waiting.is_empty() {
@@ -796,6 +796,58 @@ mod tests {
         row("m-3", Status::Todo, &["m-2"], &[]);
         row("m-1", Status::Doing, &[], &["started by wsp: run group 1"]);
         assert_eq!(fixes(), "alone: run executing", "m-1 works, whatever is held behind it");
+    }
+
+    /// A declared measure whose reader is `row`, and a sample of `secs` into its ledger.
+    fn measure(store: &Store, name: &str, row: &str, span: &str) {
+        use wsp_store::measure as m;
+        let v = serde_json::json!({"name": name, "for": span, "reader": row, "from": row,
+            "metrics": [{"name": "c", "source": "cycle", "contains": "x"}]});
+        let x = m::Measure::from_json(&v, 0).unwrap();
+        m::save(&m::dir_of(&store.root), &x, &v["metrics"]).unwrap();
+    }
+
+    fn sampled(store: &Store, name: &str, secs: i64) {
+        use wsp_store::measure as m;
+        let path = m::ledger_path(&m::dir_of(&store.root), name);
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&format!("{}\n", serde_json::json!({"k": "sample", "from": 0, "to": secs, "secs": secs})));
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// wsp-778: a list whose only open member is the row a collecting measure
+    /// holds is not in another list's way, holds no governor, and shows as
+    /// collecting; a gap adds no coverage, so it stays so; once the span is
+    /// covered the row is startable and the list holds `alone` again.
+    #[test]
+    fn a_list_standing_on_a_collecting_measure_does_not_hold_the_queue_until_it_is_met() {
+        let env = util::isolated("waits-collecting");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        save_row(&store, "m-1", Status::Todo, &[], &[]);
+        save_row(&store, "f-1", Status::Todo, &[], &[]);
+        save_list(&store, "run", &["m-1"], None);
+        save_list(&store, "fixes", &["f-1"], Some("2026-12-01T10:00:00Z"));
+        let fixes = || read_lines(&store)[0].1.clone();
+        assert_eq!(fixes(), "alone: run executing", "no measure: the list is executing");
+
+        measure(&store, "mm", "m-1", "2h");
+        let g = store.worklist("run").unwrap().groups().remove(0);
+        for _ in 0..3 {
+            let held = crate::after::waiting(&store, &g);
+            assert_eq!(held["m-1"], vec!["measure mm".to_string()], "the row is held across steps");
+            assert_eq!(fixes(), "may start", "and the list is out of the queue's way");
+        }
+        let listed = worklist::listing(&store, store.worklists());
+        let run = listed.iter().find(|l| l.list.id == "run").unwrap();
+        assert!(run.phase(&store).text().contains("collecting"), "{}", run.phase(&store).text());
+        assert!(crate::measuring::standing_on(&store, &run.list));
+
+        sampled(&store, "mm", 3600);
+        assert_eq!(fixes(), "may start", "half the span: still collecting");
+        sampled(&store, "mm", 3600);
+        assert!(crate::after::waiting(&store, &g).is_empty(), "covered: the row is released, once");
+        assert_eq!(fixes(), "alone: run executing");
     }
 
     #[test]

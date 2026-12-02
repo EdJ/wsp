@@ -826,6 +826,9 @@ pub struct Flags {
     pub waiting_on_ed: bool,
     /// A person paused it; only `resume` moves it.
     pub parked: bool,
+    /// Every unfinished member is a row a collecting measure holds
+    /// (`wsp-778`): the list stands on data, not on a seat.
+    pub collecting: bool,
 }
 
 impl Flags {
@@ -840,6 +843,9 @@ impl Flags {
         }
         if self.parked {
             out.push("parked");
+        }
+        if self.collecting {
+            out.push("collecting");
         }
         out
     }
@@ -898,6 +904,7 @@ pub fn phase_of(store: &Store, w: &Worklist, segment: Segment, at: Option<usize>
         flags.held = w.status() == WorklistStatus::Held;
         flags.parked = w.status() == WorklistStatus::Parked;
         flags.waiting_on_ed = waiting_on_ed(store, w, at);
+        flags.collecting = !flags.held && !flags.parked && crate::measuring::standing_on(store, w);
     }
     Phase { status, flags }
 }

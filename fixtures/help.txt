@@ -137,7 +137,7 @@ TASKS
   wsp verifications --transcript FILE
                                     the ran/drove/read lines that session's
                                     transcript would give a verdict
-  wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader ROW]
+  wsp measure add <name> --for SPAN|--spans a=SPAN,b=SPAN [--split install|EVENT] --metrics FILE [--from ROW|DATE] [--reader|--reads ROW]
                                     declare a measure over a span of time (1h, 24h,
                                     7d, 14d): the daemon samples it into a ledger in
                                     the store as it runs, and no seat is held while

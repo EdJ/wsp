@@ -555,6 +555,13 @@ fn seat_scopes_owing(store: &Store, owed: Vec<(String, usize)>) -> Vec<(String, 
         (out, paused)
     });
     let (mut out, paused) = (lists_half.0.clone(), &lists_half.1);
+    // A running list standing only on collecting measures (`wsp-778`) has no
+    // next step for a governor: its post is not seated for it. Outside the
+    // remembered half, because the ledger is a file and not the store; the post
+    // is seated again once the measure is met and the row is startable.
+    for w in store.worklists().iter().filter(|w| w.status().is_running() && crate::measuring::standing_on(store, w)) {
+        out.retain(|(scope, why)| !(*scope == w.id && why == RUNNING));
+    }
     // A held list is in neither half, so one whose seat was ended for the hold
     // is added here once the hold expires (`wsp-618`). Outside the remembered
     // half: the clock moves it, not the store.
