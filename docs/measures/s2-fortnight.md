@@ -20,8 +20,21 @@ The four counts wsp-611 lists, and the metric each reads:
 | screen renders per tick | screen-renders ÷ ticks |
 | wsp calls, a day before and after the install | wsp-calls, wsp-wall-ms, in spans `before` and `after` |
 
-Limits: a metric's `contains` is a substring of a cycle.log line, and the two wait-loop
-patterns and `compound-render` are as the live logs name them today; `compound-render` is
-counted only where calls.jsonl has it as a verb, not as a child under another verb.
+Sources, as pinned against the code and the live files (wsp-778 rework):
+
+- A `.jsonl` metric reads one record kind: `kind` is `call` (the default; a record with no `k` is a
+  call) or `tick`. calls.jsonl holds both, so `wsp-calls` and `wsp-wall-ms` count calls only, and
+  `ticks` is `kind: tick`.
+- `screen-renders` is `kind: tick` with `child: compound-reader`: the sum of `children.compound-reader.n`
+  over the ticks. compound-reader is the renderer on Linux (crates/host/src/inproc.rs; on macOS it is
+  `compound-render`, which this machine's ticks never show). The live calls.jsonl has no call with
+  either as its verb, so a verb count was always 0.
+- cycle.log patterns: `pressed submit in` (the press of a typed-and-unsent order, crates/engine/src/cycle.rs,
+  tested there) and `ticks running` (wake.rs: "refused N ticks running") are lines the code writes.
+  **Not pinned:** `order not received` is the word a pane is drawn with, not a logged line;
+  `unconfirmed` and `left typed` are not text any code writes to cycle.log today. Those three read 0 whatever
+  happens until a line exists to match, so a 0 from them is not evidence of no stall: wsp-611 must say
+  so, or the stalls be read from the order and wait records instead.
+
 Check `wsp measure status s2-fortnight` after the first sample and fix the metrics file
 (`wsp measure rm`, add again) before the fortnight is far along.

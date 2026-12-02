@@ -274,3 +274,28 @@ fn a_declaration_is_refused_when_it_cannot_be_read_and_survives_a_save() {
     assert_eq!(load(&dir, "m1").unwrap(), Measure { since: 77, ..m });
     assert_eq!(names(&dir), vec!["m1".to_string()]);
 }
+
+#[test]
+fn a_tick_record_is_not_a_call_and_ticks_and_their_children_are_counted_by_kind() {
+    let v = json!({
+        "name": "k", "spans": [{"name": "w", "for": "1d"}], "from": T0, "reader": "r",
+        "metrics": [
+            {"name": "calls", "source": "calls.jsonl"},
+            {"name": "wall", "source": "calls.jsonl", "stat": "dist"},
+            {"name": "ticks", "source": "calls.jsonl", "kind": "tick"},
+            {"name": "renders", "source": "calls.jsonl", "kind": "tick", "child": "compound-reader"},
+        ]
+    });
+    let m = Measure::from_json(&v, t0()).unwrap();
+    let t = iso_at(at(1));
+    let call = json!({"k": "call", "t": t, "verb": "tell", "wall_ms": 10.0}).to_string();
+    let bare = json!({"t": t, "verb": "tell", "wall_ms": 20.0}).to_string(); // an old record has no k: a call
+    let tick = |n: u64| {
+        json!({"k": "tick", "t": t, "wall_ms": 500.0, "children": {"compound-reader": {"ms": 1.0, "n": n}, "df": {"ms": 1.0, "n": 9}}})
+            .to_string()
+    };
+    let lines = vec![call, tick(2), bare, tick(3), tick(0)];
+    let got = fold(&m, &BTreeMap::from([("calls.jsonl".to_string(), lines)]), t0());
+    let n = |name: &str| got[name].n;
+    assert_eq!((n("calls"), n("wall"), n("ticks"), n("renders")), (2, 2, 3, 5));
+}

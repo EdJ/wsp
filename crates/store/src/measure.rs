@@ -20,7 +20,9 @@
 //! `source` is `cycle.log`, `calls.jsonl`, `polls.jsonl` (a file and its
 //! rotated `x.1.ext`) or `orders` (a snapshot, a gauge: `state`). A text source
 //! takes `contains` (a substring; none matches every line); a `.jsonl` source
-//! takes `verb`, `role`, and `value` (`wall_ms` | `cpu_ms`). `stat` is `count`,
+//! takes `kind` (the record's `k`: `call`, the default, or `tick`), `verb`, `role`
+//! (calls), `child` (a sum of `children.<child>.n`, in the records of that kind)
+//! and `value` (`wall_ms` | `cpu_ms`). `stat` is `count`,
 //! `sum` or `dist` (count, sum, min, max and fixed buckets). `examples` (default
 //! 3) is how many lines per sample are kept on the ledger line.
 //!
@@ -92,6 +94,10 @@ pub struct Metric {
     pub stat: Stat,
     pub contains: Option<String>,
     pub verb: Option<String>,
+    /// The record kind a `.jsonl` metric reads: `call` (default) or `tick`.
+    pub kind: String,
+    /// Sum `children.<child>.n` of each record instead of counting records.
+    pub child: Option<String>,
     pub role: Option<String>,
     /// `wall_ms` or `cpu_ms`, for a sum or a distribution over calls.
     pub value: String,
@@ -144,6 +150,8 @@ impl Metric {
             stat,
             contains: own("contains"),
             verb: own("verb"),
+            kind: sget(v, "kind").unwrap_or("call").to_string(),
+            child: own("child"),
             role: own("role"),
             value,
             state: own("state"),
@@ -529,6 +537,13 @@ fn parse(source: &str, line: &str) -> Option<Rec> {
     }
 }
 
+fn v_child(r: &Rec, child: &str) -> u64 {
+    match r {
+        Rec::Call(_, v) => v.get("children").and_then(|c| c.get(child)).and_then(|c| c.get("n")).and_then(Value::as_u64).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn cpu(v: &Value) -> f64 {
     ["user_ms", "sys_ms", "kids_user_ms", "kids_sys_ms"]
         .iter()
@@ -541,13 +556,22 @@ fn apply(m: &Metric, r: &Rec, d: &mut Delta, ex: &mut Vec<Value>) {
     let (hit, x) = match r {
         Rec::Text(_, line) => (m.contains.as_deref().map_or(true, |s| line.contains(s)), 1.0),
         Rec::Call(_, v) => {
-            let hit = m.verb.as_deref().map_or(true, |s| sget(v, "verb") == Some(s))
+            let hit = sget(v, "k").unwrap_or("call") == m.kind
+                && m.verb.as_deref().map_or(true, |s| sget(v, "verb") == Some(s))
                 && m.role.as_deref().map_or(true, |s| sget(v, "role") == Some(s));
             let x = if m.value == "cpu_ms" { cpu(v) } else { v.get("wall_ms").and_then(Value::as_f64).unwrap_or(0.0) };
             (hit, x)
         }
     };
     if !hit {
+        return;
+    }
+    if let Some(c) = &m.child {
+        let n = v_child(r, c);
+        if n == 0 {
+            return;
+        }
+        d.n += n;
         return;
     }
     match m.stat {
