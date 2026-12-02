@@ -20,8 +20,9 @@ compare every row joining the group with every member already in it, and with
 each other. A pair that names a file in common gets:
 
 - a warning on stderr, naming the group, both rows and the file, with the
-  `wsp worklist mv <list> <row> --after N` that puts the second row in the
-  group after;
+  `wsp after <second> <first>` that chains the pair inside the group (wsp-1165,
+  below) and the `wsp worklist mv <list> <row> --after N` that puts the second
+  row in the group after;
 - a line in the list's log, `same file in group N: <a> ~ <b> both name <file>`,
   where the barrier and the governor read it.
 
@@ -45,6 +46,25 @@ trunk before the second starts.
 The check runs only when rows are put into a group. Rows that a running
 group's barrier attaches (`followup`) are checked by wsp-565's duplicate check
 instead.
+
+## Group caps: chain only the pairs (wsp-1165)
+
+Where the rows of a group overlap in files only in pairs, the group is not run
+`x1`. The rows that share nothing run beside each other, and each overlapping
+pair is ordered with `wsp after <second> <first>`: inside one group that holds
+only the second row, at `todo` and outside the cap, until the first has
+landed. The person's decision of 2026-12-02, from wsp-fixes-3's group 3: six
+rows planned `x1` ran one after another and the group took 1189 s against
+448 s for its longest row, about 12 min (4.6 % of the list's wall) for two
+pairs that shared a file (923/949 on `cmd_report.rs`, 924/927 on
+`timeline.rs`).
+
+- `x1` stays for a group whose rows really share a seam, or that loads the
+  machine (wsp-086).
+- The cost of the split is a rebase where a pair was mis-judged. A pair the
+  planner did not see (the check reads what a row names, not what it edits)
+  still lands with a rebase on the second row, as in any group.
+- A row after two others waits for both: `wsp after <row> <a> <b>`.
 
 ## Merge and hand-off rows: decisions first (wsp-866)
 

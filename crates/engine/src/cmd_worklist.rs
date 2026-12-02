@@ -835,18 +835,31 @@ fn same_file_lines(pairs: &[(String, String, Vec<String>)]) -> Vec<String> {
     pairs.iter().map(|(a, b, files)| format!("{a} ~ {b} both name {}", files.join(", "))).collect()
 }
 
-/// The warning, on stderr, once the edit is saved: which pair and which file,
-/// and the move that keeps the rule.
-fn warn_same_file(list: &str, ordinal: usize, pairs: &[(String, String, Vec<String>)]) {
+/// The warning's lines: which pair and which file, and the two moves that keep
+/// the rule. Chaining the pair comes first (`wsp-1165`): `wsp after <b> <a>`
+/// holds only `b` until `a` has landed, so the rest of the group still runs
+/// side by side and the group's wall is not the sum of its rows. Moving `b` to
+/// a group after holds everything behind the barrier.
+fn same_file_warning(list: &str, ordinal: usize, pairs: &[(String, String, Vec<String>)]) -> Vec<String> {
     if pairs.is_empty() {
-        return;
+        return Vec::new();
     }
-    eprintln!("wsp: warning — group {ordinal} of `{list}` has rows naming one file; members of one group touch disjoint files (wsp-068):");
-    for line in same_file_lines(pairs) {
-        eprintln!("     {line}");
+    let mut out = vec![format!("wsp: warning — group {ordinal} of `{list}` has rows naming one file; members of one group touch disjoint files (wsp-068):")];
+    out.extend(same_file_lines(pairs).into_iter().map(|l| format!("     {l}")));
+    out.push("     the second to land is sent back on a rebase conflict — order only the pair, and the rest of the group still runs together:".into());
+    for (a, b, _) in pairs {
+        out.push(format!("       `wsp after {b} {a}`   {b} starts once {a} has landed"));
     }
     let (_, second, _) = &pairs[0];
-    eprintln!("     the second to land is sent back on a rebase conflict — `wsp worklist mv {list} {second} --after {ordinal}` runs it in the group after");
+    out.push(format!("     or `wsp worklist mv {list} {second} --after {ordinal}` runs it in the group after (everything in the group waits for the barrier)"));
+    out
+}
+
+/// The warning, on stderr, once the edit is saved.
+fn warn_same_file(list: &str, ordinal: usize, pairs: &[(String, String, Vec<String>)]) {
+    for line in same_file_warning(list, ordinal, pairs) {
+        eprintln!("{line}");
+    }
 }
 
 /// Refuse a member the list already holds, naming where it is.
@@ -8801,6 +8814,21 @@ mod tests {
         row_with(&store, "o-5", HOST_TCP);
         assert_eq!(run(&store, &["add", "sf", "o-4", "o-5"]), 0);
         assert!(list_log(&store, "sf").contains("same file in group 2: o-4 ~ o-5"), "{}", list_log(&store, "sf"));
+    }
+
+    /// `wsp-1165`: the warning offers to chain only the pair, one `wsp after`
+    /// a pair, before the move to a later group.
+    #[test]
+    fn the_same_file_warning_offers_to_chain_only_the_pair() {
+        let pairs = vec![
+            ("o-1".to_string(), "o-2".to_string(), vec!["src/a.rs".to_string()]),
+            ("o-3".to_string(), "o-4".to_string(), vec!["src/b.rs".to_string()]),
+        ];
+        let said = same_file_warning("sf", 2, &pairs).join("\n");
+        assert!(said.contains("`wsp after o-2 o-1`") && said.contains("`wsp after o-4 o-3`"), "{said}");
+        assert!(said.find("wsp after").unwrap() < said.find("wsp worklist mv sf o-2 --after 2").unwrap(), "the chain comes first: {said}");
+        assert!(said.contains("o-1 ~ o-2 both name src/a.rs"), "{said}");
+        assert!(same_file_warning("sf", 2, &[]).is_empty());
     }
 
     /// `wsp-859`: rows with disjoint files join one group as before, and the
