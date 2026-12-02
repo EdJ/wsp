@@ -1368,8 +1368,15 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
     // after it is the seat's end, long after its verdict: it is not where the
     // seat's work stopped (`wsp-429`: compounding-114 and 117 read as one seat
     // phase to the release, with the verifier and the barrier inside it).
-    let released = i.kind("task-released", id).first().map(|(t, _)| *t).filter(|t| reviews.first().is_none_or(|r| t <= r));
-    let released_last = i.kind("task-released", id).last().map(|(t, _)| *t);
+    //
+    // A release before the row's first claim is no seat's: a governor vacating
+    // a row it held for the run, which no member had started (`wsp-1167`:
+    // wsp-1096's at 04:45:16, an hour before the seat at 05:44:33, read as the
+    // row's own seat ending and its first start). It is the row's start that
+    // counts for the group's first start, so it is skipped.
+    let own_release = |t: &i64| claimed.is_none_or(|c| *t >= c);
+    let released = i.kind("task-released", id).into_iter().map(|(t, _)| t).filter(own_release).next().filter(|t| reviews.first().is_none_or(|r| t <= r));
+    let released_last = i.kind("task-released", id).into_iter().map(|(t, _)| t).filter(own_release).last();
     let learned = i.kind("session-learned", id).first().map(|(t, _)| *t);
     let verdicts: Vec<i64> = i.kind("task-verified", id).into_iter().map(|(t, _)| t).collect();
     let passes = verifier_passes(i, &reviews);
@@ -3873,6 +3880,29 @@ mod tests {
         let f = shapes::figures(&shapes::spawned_ahead("r-2", t0, Some(w)));
         assert_eq!((f.start, f.wall, f.gap, f.between_attempts), (w, 1000, 90, 90));
         assert_eq!(f.waits.values().sum::<i64>(), 90);
+    }
+
+    /// `wsp-1167`, kl1-files' wsp-1096: a governor vacated a row it held for the
+    /// run, a `task-released` an hour before the row's first claim. It is no
+    /// seat's end, so the row starts at its own spawn, not at the vacate.
+    #[test]
+    fn a_release_before_the_rows_first_claim_is_not_its_seat_and_not_its_start() {
+        let id = "r-9";
+        let i = Inputs {
+            id: id.into(),
+            events: vec![
+                ev(100, "task-released", json!({"id": id, "reason": "release", "to": null})),
+                ev(3710, "task-claimed", json!({"id": id, "pane": "p1"})),
+                ev(3712, "session-learned", json!({"id": id, "pane": "p1", "session": "s1"})),
+                ev(4500, "task-review", json!({"id": id})),
+                ev(4600, "task-verified", json!({"id": id, "verdict": "holds"})),
+            ],
+            cycle: vec![(3700, format!("starting {id} on claude (new)"))],
+            ..Default::default()
+        };
+        let ph = build(&i);
+        assert!(ph.iter().all(|p| p.start >= 3700), "nothing from the vacate on: {ph:#?}");
+        assert_eq!(ph.first().map(|p| p.start), Some(3700), "{ph:#?}");
     }
 
     /// `wsp-857`, turnaround's wsp-802: a row never seated itself, whose legs
