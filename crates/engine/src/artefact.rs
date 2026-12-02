@@ -739,6 +739,10 @@ mod tests {
         let f = src(&t, "showcase-I1-shot.md", "evidence");
         cmd_put(&store, &root, &Args::synth("artefact", &["put", "init-1", f.to_str().unwrap()], &[])).unwrap();
         assert_eq!(rows(), 0, "showcase evidence starts none");
+        let item = crate::cmd_showcase::add(&root.join("init-1"), &["C1".to_string()], "I1", "summary", "C1", "wsp-1", 1, "showcase-I1-shot.md");
+        assert!(item.is_ok(), "showcase add takes the put evidence: {item:?}");
+        assert_eq!(rows(), 0, "and starts no replan");
+        assert!(crate::cmd_showcase::add(&root.join("init-1"), &["C1".to_string()], "I1", "summary", "C1", "wsp-1", 1, "spec.md").is_err(), "a source artefact is not evidence");
         put("three", &[]);
         assert_eq!(rows(), 1);
         let task = crate::cmd_initiative::find(&store, "init-1").unwrap().tasks[0].clone();

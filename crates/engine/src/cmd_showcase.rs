@@ -21,7 +21,7 @@ use crate::base::args::Args;
 use crate::store::Store;
 
 pub const KINDS: [&str; 5] = ["screenshot", "recording", "walkthrough", "script", "summary"];
-const USAGE: &str = "wsp initiative showcase <id> [I<n>] [--json] | add <id> I<n> --kind screenshot|recording|walkthrough|script|summary --criterion C<n> --row <id> --minutes N --file F | seen <id> <item> [--clear] | run <id> <item> [--confirm]";
+const USAGE: &str = "wsp initiative showcase <id> [I<n>] [--json] | add <id> I<n> --kind screenshot|recording|walkthrough|script|summary --criterion C<n> --row <id> --minutes N --file showcase-<name> | seen <id> <item> [--clear] | run <id> <item> [--confirm]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -137,7 +137,14 @@ pub fn add(dir: &Path, criteria: &[String], inc: &str, kind: &str, criterion: &s
         return Err("wsp: --row <id> is needed".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("wsp: {}: {e}", dir.display()))?;
+    let asked = file;
     let file = inside(dir, &inc_dir(dir, &inc), file)?;
+    // Evidence not named `showcase-…` would start a replan of the initiative it shows
+    // when it was put (see `cmd_initiative::artefact_put`), so it is refused here.
+    let base = file.rsplit('/').next().unwrap_or(&file);
+    if !file.starts_with("showcase-") && !base.starts_with("showcase-") {
+        return Err(format!("wsp: `{asked}` is not named `showcase-…`: put the evidence as `showcase-<name>` (wsp artefact put), or a file in showcase-I<n>/, so it starts no replan"));
+    }
     let mut items = read_index(dir, &inc);
     let n = items.iter().filter_map(|i| i.id.strip_prefix('s').and_then(|x| x.parse::<u64>().ok())).max().unwrap_or(0) + 1;
     let item = Item { id: format!("s{n}"), increment: inc.clone(), kind: kind.into(), criterion, row: row.into(), minutes, file, seen: false, ran_by: String::new(), ran_at: String::new() };
@@ -397,13 +404,16 @@ mod tests {
         let crit: Vec<String> = vec!["C1".into(), "C2".into()];
         std::fs::create_dir_all(dir.join("showcase-I1")).unwrap();
         std::fs::write(dir.join("showcase-I1/a.png"), "x").unwrap();
+        std::fs::write(dir.join("showcase-notes.md"), "y").unwrap();
         std::fs::write(dir.join("notes.md"), "y").unwrap();
         let outside = tmp("out");
         std::fs::write(outside.join("evil.txt"), "z").unwrap();
 
         let a = add(&dir, &crit, "i1", "screenshot", "c1", "wsp-1", 3, "a.png").unwrap();
         assert_eq!((a.id.as_str(), a.criterion.as_str(), a.file.as_str()), ("s1", "C1", "showcase-I1/a.png"));
-        add(&dir, &crit, "I1", "summary", "C1", "wsp-2", 4, "notes.md").unwrap();
+        add(&dir, &crit, "I1", "summary", "C1", "wsp-2", 4, "showcase-notes.md").unwrap();
+        let e = add(&dir, &crit, "I1", "summary", "C1", "wsp-2", 4, "notes.md").unwrap_err();
+        assert!(e.contains("showcase-"), "{e}");
 
         let v = summary(&dir, &crit, Some("I1"));
         assert_eq!(v["count"], 2);

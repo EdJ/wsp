@@ -14,6 +14,11 @@ Every criterion needs an item. Add each missing one with
 
 ### 2. The summary
 
+Evidence files are put into the initiative's artefacts folder named
+`showcase-<name>` (`wsp artefact put <init> showcase-shot.png …`). Any other name
+is a source artefact: putting it starts a replan of the initiative you are
+showing, and `showcase add --file` refuses it.
+
 Write the summary item (`--kind summary`) with the gaps first: a criterion with
 no item, a design difference, a decision that is only provisional. Then what was
 built.
