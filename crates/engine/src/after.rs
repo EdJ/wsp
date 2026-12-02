@@ -37,12 +37,13 @@
 //! run as pieces** (`wsp-1127`): the run opens no piece of it, and a piece
 //! already running runs on.
 //!
-//! For a whole member only a **same-group** edge holds anything: the run starts it once
+//! For a whole member a **same-group** edge holds it, and so does an edge to a row
+//! another unfinished list holds, planned or held (`wsp-885`): the run starts it once
 //! each member of its own group it rests on has **landed** ([`landed`]). Not
 //! once it *holds* — that adds a verifier's whole turn to every wait — and
 //! not once it is `done`, which is the person's. A cross-group edge is
-//! already held by the barrier between, and an off-list edge by nothing the
-//! list can see. A held member is at `todo` and unclaimed, so it is never
+//! already held by the barrier between, and an edge to a row no list holds by
+//! nothing the list can see. A held member is at `todo` and unclaimed, so it is never
 //! counted against the group's `parallel`; and cycles are refused when the
 //! edge is set, so a hold always ends.
 //!
@@ -618,15 +619,21 @@ pub fn waiting(store: &Store, g: &Group) -> BTreeMap<String, Vec<String>> {
     let claims = store.claims();
     let mut repos: Option<Repos> = None;
     let mut out = BTreeMap::new();
+    let lists = store.worklists();
     for m in &g.members {
         let Some(t) = store.find_task(m) else { continue };
         if t.status() != Status::Todo || claims.contains_key(&t.id) {
             continue;
         }
+        // A row another, unfinished list holds — planned or held as it may be —
+        // is waited on too: the member is not seated while it sits unlanded.
+        let elsewhere = |o: &String| {
+            lists.iter().any(|w| w.status() != WorklistStatus::Done && ordinal_of(&w.groups(), o).is_some() && ordinal_of(&w.groups(), m).is_none())
+        };
         let on: Vec<String> = t
             .after
             .iter()
-            .filter(|o| g.members.contains(o))
+            .filter(|o| g.members.contains(o) || elsewhere(o))
             .filter(|o| !landed(store, &mut repos, o))
             .cloned()
             .collect();
@@ -1085,5 +1092,16 @@ mod tests {
         assert!(waiting(&s, &g).contains_key("t-2"));
         crate::log::note(&s, &mut t1, &format!("{} 1234567abc on master", crate::repair::LANDED)).unwrap();
         assert!(waiting(&s, &g).is_empty(), "landed is the whole test");
+    }
+
+    #[test]
+    fn a_member_waits_on_a_row_a_held_list_holds() {
+        let s = store_named("12");
+        task(&s, "t-1", &[]);
+        task(&s, "t-2", &["t-1"]);
+        list(&s, "other", &[&["t-1"]], WorklistStatus::Held);
+        list(&s, "run", &[&["t-2"]], WorklistStatus::Running);
+        let g = s.worklist("run").unwrap().groups().remove(0);
+        assert_eq!(waiting(&s, &g).get("t-2"), Some(&vec!["t-1".to_string()]));
     }
 }
