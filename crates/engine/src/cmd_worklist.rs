@@ -3299,13 +3299,15 @@ pub const VERBS: &[crate::verbs::Verb] = &[
             crate::verbs::Help {
                 section: crate::verbs::Section::Worklists,
                 order: 150,
-                text: r##"  wsp worklist followup <slug> <task>… --blocking|--next --from FILE
+                text: r##"  wsp worklist followup <slug> <task>… --blocking|--next|--after-plan --from FILE
                                     the barrier check's verdict with up to four
                                     rows attached: --blocking holds, and they
                                     join the group, started at once with
                                     --start-now, else at the next `go` of the
-                                    held list; --next passes, and they are
-                                    the next group. One round, and only the
+                                    held list; --next passes, and they join
+                                    the next planned group; --after-plan
+                                    passes, and they are a group after the
+                                    plan (not the group's work). One round, and only the
                                     check's own seat may run it. A row an open
                                     one, or one landed since the check's tree
                                     was cut, already covers is refused and the
@@ -6440,11 +6442,18 @@ const FOLLOWUP_MAX: usize = 4;
 ///   member. The check reviews its row, and a fresh check opens once they land.
 ///   The list stays `running`: a `hold` would stop the spawns the follow-ups
 ///   need.
-/// - **`--next`: "passes, with follow-ups".** The rows become a group placed
-///   straight after this one, ahead of anything planned. It inherits this
-///   group's agent line, and its stop is built from the rows' done-whens. The
-///   barrier is then passed through [`go_with`], so the pass is the ordinary
-///   one: the sweep, the rotation, the next group started by the run.
+/// - **`--next`: "passes, with follow-ups".** The rows join the head of the
+///   next planned group (`wsp-1172`), or are a group straight after this one
+///   at the last barrier or with `--own-group`. The barrier is then passed
+///   through [`go_with`], so the pass is the ordinary one: the sweep, the
+///   rotation, the next group started by the run.
+/// - **`--after-plan`: "passes, and the tail is not this group's work"**
+///   (`wsp-1173`). A red step that is not the group's own work, such as a test's
+///   port race, is queued as a group at the end of the plan, after every
+///   planned group, on this group's agent line with a stop built from the
+///   rows' done-whens. The barrier is passed as `--next` passes it. Where no
+///   group is planned it is the group `--next` makes. A call gives one of the
+///   three.
 ///
 /// **The limits keep it a tail and not a second plan.**
 ///
@@ -6501,22 +6510,24 @@ fn rows_of(store: &Store, pane: &str) -> Vec<String> {
 /// [`followup`] with the caller's rows given, which is what makes the "only
 /// the barrier check" rule testable without a seat.
 pub fn followup_by(store: &Store, args: &Args, here: &[String]) -> i32 {
-    const USAGE: &str = "usage: wsp worklist followup <slug> <task>… --blocking [--start-now]|--next [--own-group] --from FILE [--anyway \"why\"]   (`--from -` reads stdin)";
+    const USAGE: &str = "usage: wsp worklist followup <slug> <task>… --blocking [--start-now]|--next [--own-group]|--after-plan --from FILE [--anyway \"why\"]   (`--from -` reads stdin)";
     let Some(needle) = args.rest.get(1).cloned() else {
         eprintln!("{USAGE}");
         return 2;
     };
-    let blocking = match (args.has("blocking"), args.has("next")) {
-        (true, false) => true,
-        (false, true) => false,
+    // Three placements, and a call gives one: `--next` and `--after-plan` are
+    // both a pass, `--blocking` is a hold.
+    let blocking = match (args.has("blocking"), args.has("next"), args.has("after-plan")) {
+        (true, false, false) => true,
+        (false, true, false) | (false, false, true) => false,
         _ => {
             eprintln!("{USAGE}");
-            eprintln!("       --blocking: the group holds until they land · --next: it passes, and they join the next planned group (--own-group: a group of their own)");
+            eprintln!("       --blocking: the group holds until they land · --next: it passes, and they join the next planned group (--own-group: a group of their own) · --after-plan: it passes, and they are a group at the end of the plan (a red step that is not this group's work)");
             return 2;
         }
     };
-    if args.has("own-group") && blocking {
-        eprintln!("wsp: --own-group goes with --next: --blocking joins the group being run");
+    if args.has("own-group") && (blocking || args.has("after-plan")) {
+        eprintln!("wsp: --own-group goes with --next: --blocking joins the group being run, and --after-plan is a group at the end of the plan already");
         return 2;
     }
     let w = match worklist_or_why(store, &needle) {
@@ -6892,8 +6903,9 @@ fn ending_line(ids: &[String]) -> String {
 fn followup_next(store: &Store, args: &Args, id: &str, at: usize, row: &str, members: &[String], said: Said) -> i32 {
     let verdict = said.verdict;
     let own_group = args.has("own-group");
+    let after_plan = args.has("after-plan");
     let stop = followup_stop(store, row, at, members);
-    let outcome = store.locked(|| -> Result<(Worklist, bool), i32> {
+    let outcome = store.locked(|| -> Result<(Worklist, bool, usize), i32> {
         let mut w = store.worklist(id).ok_or(1)?;
         let mut groups = w.groups();
         if let Some(code) = still_this_barrier(store, &w, &groups, at, row) {
@@ -6905,7 +6917,8 @@ fn followup_next(store: &Store, args: &Args, id: &str, at: usize, row: &str, mem
         // Straight after, never at the end: a tail found at barrier 2 is
         // about group 2's work, and a planned group 3 may depend on it.
         let planned = groups.len() - at;
-        let joins = planned > 0 && !own_group;
+        let joins = planned > 0 && !own_group && !after_plan;
+        let mut number = at + 1;
         let line = if joins {
             // At the head, so they start first among the group's members. The
             // group keeps its agent line and its barrier; where it has a stop,
@@ -6920,12 +6933,20 @@ fn followup_next(store: &Store, args: &Args, id: &str, at: usize, row: &str, mem
             format!("{FOLLOWUP} {row} passes: {} · join group {}, the head of {planned} planned", members.join(" "), at + 1)
         } else {
             let agent = groups[at - 1].agent.clone();
-            groups.insert(at, Group { members: members.to_vec(), agent, stop: stop.clone(), ..Group::default() });
-            let why = match planned {
-                0 => "the last barrier".to_string(),
-                n => format!("--own-group, ahead of {n} planned"),
-            };
-            format!("{FOLLOWUP} {row} passes: {} · group {} (new), {why}", members.join(" "), at + 1)
+            // After the plan, past every planned group; otherwise straight
+            // after this one. With none planned the two are the same place.
+            let place = if after_plan { groups.len() } else { at };
+            groups.insert(place, Group { members: members.to_vec(), agent, stop: stop.clone(), ..Group::default() });
+            number = place + 1;
+            if after_plan && planned > 0 {
+                format!("{FOLLOWUP} {row} passes: {} · queued after the plan, group {} (new)", members.join(" "), place + 1)
+            } else {
+                let why = match planned {
+                    0 => "the last barrier".to_string(),
+                    n => format!("--own-group, ahead of {n} planned"),
+                };
+                format!("{FOLLOWUP} {row} passes: {} · group {} (new), {why}", members.join(" "), place + 1)
+            }
         };
         if let Some(code) = refuse_edges(store, &w, &groups) {
             return Err(code);
@@ -6936,9 +6957,9 @@ fn followup_next(store: &Store, args: &Args, id: &str, at: usize, row: &str, mem
             eprintln!("wsp: write failed: {e}");
             return Err(1);
         }
-        Ok((w, joins))
+        Ok((w, joins, number))
     });
-    let (w, joined) = match outcome {
+    let (w, joined, number) = match outcome {
         Ok(o) => o,
         Err(code) => return code,
     };
@@ -6947,18 +6968,18 @@ fn followup_next(store: &Store, args: &Args, id: &str, at: usize, row: &str, mem
         json!({ "id": w.id, "by": row, "blocking": false, "members": members, "verdict": verdict, "caption": said.caption, "joined": joined }),
     );
     let place = if joined { "join" } else { "are" };
-    store.git_commit(&format!("wsp: worklist {} follow-ups {} {place} group {}", w.id, members.join(" "), at + 1));
+    store.git_commit(&format!("wsp: worklist {} follow-ups {} {place} group {}", w.id, members.join(" "), number));
 
     // The pass is `go`'s own, so it is the ordinary one in every respect, and
     // the verdict on the group says the follow-ups were part of it.
     let as_group = if joined { "joining group" } else { "as group" };
-    let passed = format!("passes, with follow-ups {} {as_group} {} — {verdict}", members.join(" "), at + 1);
+    let passed = format!("passes, with follow-ups {} {as_group} {} — {verdict}", members.join(" "), number);
     let code = go_with(store, args, w.clone(), passed, false, crate::barrier::State::Next, Some(said.caption.to_string()));
     if code != 0 {
         eprintln!(
             "wsp: {} {place} group {} of `{}`, but its barrier was not passed — `wsp worklist go {} --from FILE` passes it",
             members.join(" "),
-            at + 1,
+            number,
             w.id,
             w.id
         );
@@ -10174,6 +10195,125 @@ mod tests {
         let log = store.worklist("run").unwrap().section("Log").unwrap_or_default();
         assert!(log.contains("follow-ups refused to wl-901: wl-004"), "{log}");
         assert_eq!(followups(&store.worklist("run").unwrap()).len(), 1, "and a refused round is not read as a round taken");
+    }
+
+    /// `--after-plan` (`wsp-1173`, the person's pick on `wsp-1170`): a red step
+    /// that is not the group's work is queued after every planned group, as a
+    /// group of its own on the line of the group that found it. The barrier is
+    /// passed, so the run stands at the next planned group, not at the tail.
+    #[test]
+    fn an_after_plan_follow_up_is_a_new_last_group_and_passes_the_barrier() {
+        let _env = util::isolated("followup-after-plan");
+        let store = scratch("followup-after-plan");
+        task(&store, "wl-001", "review");
+        task(&store, "wl-003", "todo");
+        task(&store, "wl-004", "todo");
+        row_with(&store, "wl-002", "Fix the race.\n\n**Done when:** the port test is green\n\nLater prose.");
+        run(&store, &["new", "run", "r"]);
+        flagged(&store, &["add", "run", "wl-001"], &[("agent", "claude opus high")]);
+        flagged(&store, &["add", "run", "wl-003"], &[("agent", "opencode m/x")]);
+        flagged(&store, &["add", "run", "wl-004"], &[("group", "3"), ("agent", "opencode m/y")]);
+        started(&store, "run");
+        checking(&store, "run", 1, "wl-900");
+
+        let from = verdict("after-plan", "group 1 is clean; a test port race failed the suite");
+        assert_eq!(follow(&store, &["followup", "run", "wl-002"], &[("after-plan", "true"), ("from", &from)], &["wl-900"]), 0);
+
+        let g = groups_of(&store, "run");
+        assert_eq!(g.len(), 4, "a new group");
+        assert_eq!(g[1].members, vec!["wl-003"], "the planned groups keep their place");
+        assert_eq!(g[2].members, vec!["wl-004"]);
+        assert_eq!(g[3].members, vec!["wl-002"], "after every planned group");
+        assert_eq!(g[3].agent, "claude opus high", "on the line of the group that found it");
+        assert!(g[3].stop.contains("wl-002: the port test is green"), "{}", g[3].stop);
+        assert!(!g[3].stop.contains("Later prose"), "{}", g[3].stop);
+        assert!(
+            g[0].verdict.contains("passes, with follow-ups wl-002 as group 4") && g[0].verdict.contains("port race"),
+            "the barrier is passed: {}",
+            g[0].verdict
+        );
+        let log = store.worklist("run").unwrap().section("Log").unwrap_or_default();
+        assert!(log.contains("follow-up by wl-900 passes: wl-002 · queued after the plan, group 4 (new)"), "{log}");
+        let pos = worklist::position(&store, &store.worklist("run").unwrap(), Reading::Settled);
+        assert_eq!(pos.at, Some(2), "and the run stands at the next planned group");
+    }
+
+    /// `wsp-1173`: with no group planned after the barrier, `--after-plan` makes
+    /// the group `--next` would: straight after it, at the last barrier.
+    #[test]
+    fn an_after_plan_follow_up_with_no_group_planned_is_the_group_next_makes() {
+        let _env = util::isolated("followup-after-plan-last");
+        let store = scratch("followup-after-plan-last");
+        task(&store, "wl-001", "review");
+        task(&store, "wl-002", "todo");
+        run(&store, &["new", "run", "r"]);
+        run(&store, &["add", "run", "wl-001"]);
+        started(&store, "run");
+        checking(&store, "run", 1, "wl-900");
+        let from = verdict("after-plan-last", "a red step that is not the group's work");
+        assert_eq!(follow(&store, &["followup", "run", "wl-002"], &[("after-plan", "true"), ("from", &from)], &["wl-900"]), 0);
+        let g = groups_of(&store, "run");
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[1].members, vec!["wl-002"]);
+        assert!(g[0].verdict.contains("passes, with follow-ups wl-002 as group 2"), "{}", g[0].verdict);
+        let log = store.worklist("run").unwrap().section("Log").unwrap_or_default();
+        assert!(log.contains("passes: wl-002 · group 2 (new), the last barrier"), "{log}");
+        let pos = worklist::position(&store, &store.worklist("run").unwrap(), Reading::Settled);
+        assert_eq!(pos.at, Some(2));
+    }
+
+    /// `wsp-1173`: a group of `--after-plan` rows is a follow-up group, so its
+    /// own barrier has no second round, and a call gives one placement.
+    #[test]
+    fn an_after_plan_group_has_spent_its_one_round_and_a_call_gives_one_placement() {
+        let _env = util::isolated("followup-after-plan-round");
+        let store = scratch("followup-after-plan-round");
+        task(&store, "wl-001", "review");
+        task(&store, "wl-002", "todo");
+        task(&store, "wl-003", "todo");
+        task(&store, "wl-004", "todo");
+        run(&store, &["new", "run", "r"]);
+        run(&store, &["add", "run", "wl-001"]);
+        flagged(&store, &["add", "run", "wl-003"], &[("group", "2")]);
+        started(&store, "run");
+        checking(&store, "run", 1, "wl-900");
+        let from = verdict("after-plan-round", "holds, with a tail");
+        for both in [("next", "true"), ("blocking", "true"), ("own-group", "true")] {
+            assert_eq!(
+                follow(&store, &["followup", "run", "wl-002"], &[("after-plan", "true"), both, ("from", &from)], &["wl-900"]),
+                2,
+                "--after-plan with --{}: one placement",
+                both.0
+            );
+        }
+        assert_eq!(groups_of(&store, "run").len(), 2, "none of those attached anything");
+        assert_eq!(follow(&store, &["followup", "run", "wl-002"], &[("after-plan", "true"), ("from", &from)], &["wl-900"]), 0);
+        assert_eq!(groups_of(&store, "run")[2].members, vec!["wl-002"]);
+
+        // The run stands at group 2; its check passes, then the tail's check finds more.
+        for id in ["wl-003", "wl-002"] {
+            let mut t = store.find_task(id).unwrap();
+            t.status_raw = "review".into();
+            store.save_task(&t).unwrap();
+        }
+        let mut w = store.worklist("run").unwrap();
+        let mut gs = w.groups();
+        gs[1].verdict = "passes — clean".into();
+        w.set_groups(&gs);
+        store.save_worklist(&w).unwrap();
+        checking(&store, "run", 3, "wl-901");
+        let from = verdict("after-plan-round-2", "the tail holds, and found one more");
+        for mode in ["next", "blocking", "after-plan"] {
+            assert_eq!(
+                follow(&store, &["followup", "run", "wl-004"], &[(mode, "true"), ("from", &from)], &["wl-901"]),
+                1,
+                "--{mode}: an after-plan group adds none of its own"
+            );
+        }
+        assert!(groups_of(&store, "run").iter().all(|g| !g.members.contains(&"wl-004".to_string())));
+        assert!(told().iter().any(|s| s.contains("A decision for you") && s.contains("wl-004")));
+        let w = store.worklist("run").unwrap();
+        assert_eq!(spent_by(&w, &["wl-002".to_string()]).as_deref(), Some("wl-900"), "read by member id");
     }
 
     #[test]

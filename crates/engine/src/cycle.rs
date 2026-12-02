@@ -5161,10 +5161,16 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str, live: bool) -
              `wsp add \"…\" --from <member>` (a follow-up: it records the member it was found on and never \
              holds it open), with a **Done when:** line in its overview, then run one of \
              these in place of `go` or `hold`:\n\
-             - it passes, with follow-ups: `wsp worklist followup {list} <id>… --next --from FILE --caption \"…\"`. The rows \
+             - it passes, with follow-ups, and the rows are **this group's own work** (its done-when, or something \
+             it left half done): `wsp worklist followup {list} <id>… --next --from FILE --caption \"…\"`. The rows \
              join the head of the next planned group and share its work, verifier and barrier; after the last \
              barrier they are a group of their own. Add `--own-group` when a planned group depends on the tail, \
              so the rows run and are read first as a group of their own, on this group's agent line;\n\
+             - it passes, with a red step that is **not this group's work** (a flaky test, a race in a harness, \
+             something that was red before the group began): `wsp worklist followup {list} <id>… --after-plan --from FILE \
+             --caption \"…\"`. The rows are queued as a group at the end of the plan, after every planned group, and \
+             nothing planned waits on them; with no group planned it is a group straight after this one. A call \
+             gives one of `--next` and `--after-plan`;\n\
              - it holds, pending follow-ups: `wsp worklist followup {list} <id>… --blocking --start-now --from FILE --caption \"…\"`. The \
              rows join this group, wsp starts them, and a fresh check reads it again once they land. Leave out \
              `--start-now` for a row somebody should read before it runs, such as a design question: the list is held until a `go`.\n\
@@ -7663,6 +7669,10 @@ pub mod tests {
         assert!(
             order.contains("join the head of the next planned group") && order.contains("`--own-group`") && order.contains("after the last barrier"),
             "and where `--next` puts the rows: {order}"
+        );
+        assert!(
+            order.contains("**this group's own work**") && order.contains("--after-plan") && order.contains("**not this group's work**") && order.contains("after every planned group"),
+            "and where `--after-plan` puts a red step that is not the group's work, and when each applies: {order}"
         );
         assert!(
             order.contains("A hold that owes work attaches it with `wsp worklist followup run <id>… --blocking --start-now`, and never leaves it in prose"),

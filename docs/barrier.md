@@ -185,6 +185,18 @@ in group 4 it would have cost about 140 s.
 - **`--next --own-group`**: the same placement, for a check that knows a planned
   group depends on the tail and must not start before it. Not valid with
   `--blocking`, which joins the group being run.
+- **`--after-plan`** (`wsp-1173`, the person's pick on `wsp-1170`): for a red
+  step that is **not the group's work**, such as a test's port race
+  (`wsp-1131`). The rows are queued as a new group at the end of the plan, after
+  every planned group, on the line of the group that found them, with a stop
+  built from their done-whens, and the barrier passes as `--next` passes it.
+  Nothing planned waits on them. The log line says `queued after the plan,
+  group N (new)`. Where no group is planned after the barrier it makes the
+  group `--next` would. A call gives one placement: `--next`, `--after-plan` or
+  `--blocking`, and `--own-group` goes with `--next` only.
+- **Which one**: the barrier's work order names both. The group's own work
+  joins the next group (`--next`); a red step that is not the group's work is
+  queued after the plan (`--after-plan`).
 - **One round**: read off the list's log by member id, as before. The log line
   names the group joined (`follow-up by <row> passes: <ids> · join group N, the
   head of M planned`, or `group N (new), …` for a group of their own), so a group
