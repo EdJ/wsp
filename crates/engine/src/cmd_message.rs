@@ -209,15 +209,25 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
 
     // A task, or — for a barrier check, which holds none (`wsp-230`) — the
     // worklist it is checking, whose log is then where the answer lives.
-    let subject = match store.task_or_why(&needle) {
-        Ok(t) => Ok(t),
-        Err(why) => match store.worklist(&needle) {
+    //
+    // **A whole id is read as what it is before any title search** (`wsp-1064`).
+    // `task_or_why` falls through to a title substring, so a list's id that one
+    // open row's title mentions resolved to that row: pa1-tell's barrier checks
+    // asked `wsp ask pa1-tell -` and both questions landed on wsp-993, for the
+    // person, and never reached the governor. A row's own id still wins over a
+    // list of the same name; a list's id wins over a title.
+    let subject = match store.task(&needle) {
+        Some(t) => Ok(t),
+        None => match store.worklist(&needle) {
             Some(w) => Err(w),
-            None => {
-                eprintln!("{why}");
-                eprintln!("     a question needs a task or a worklist to land its answer on · `wsp tell` is for prose");
-                return 1;
-            }
+            None => match store.task_or_why(&needle) {
+                Ok(t) => Ok(t),
+                Err(why) => {
+                    eprintln!("{why}");
+                    eprintln!("     a question needs a task or a worklist to land its answer on · `wsp tell` is for prose");
+                    return 1;
+                }
+            },
         },
     };
     // `--wait` (`wsp-300`): block on the answer. Read and checked first too, so
@@ -5610,6 +5620,43 @@ pub mod tests {
         let q = message::all(&store).into_iter().next().expect("raised");
         assert_eq!(q.to_json()["for"], "person", "the person's, not ux-next's: {}", q.to_json());
         assert_eq!(q.from.scope(), Some(crate::governors::PRIMARY), "and it says who asked");
+    }
+
+    /// `wsp-1064`: a list's id is the list, though one open row's title names
+    /// it. pa1-tell's barrier checks asked `wsp ask pa1-tell -` and both
+    /// questions were raised about wsp-993 ("pa1-tell's gate also proves…"),
+    /// for the person, and the governor never heard them. A row's own id still
+    /// is that row.
+    #[test]
+    fn a_list_named_in_a_rows_title_is_asked_about_as_the_list() {
+        let _env = util::isolated("ask-list-title");
+        let store = scratch("ask-list-title");
+        let mut t = Task::new("pa1-tell's gate also proves the safeguards", "wsp-993");
+        t.project = Some("worklist".into());
+        t.body = String::from("## Overview\nthe brief\n\n## Log\n- 2026-08-19 claimed\n");
+        store.save_task(&t).unwrap();
+        task(&store, "m-1");
+        let mut w = crate::model::Worklist::new("pa1-tell", "r");
+        w.set_groups(&[crate::model::Group { members: vec!["m-1".into()], ..Default::default() }]);
+        w.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        store.set_governor("pa1-tell", serde_json::json!({ "workspace": "cpd-1291", "pane": "cpd-1291" }));
+        assert!(store.find_task("pa1-tell").is_some(), "the premise: a title search finds wsp-993");
+
+        std::env::set_var(crate::base::seat::SEAT_ENV, "cpd-1310");
+        let code = ask(&store, &crate::base::args::Args::synth("ask", &["pa1-tell", "can the item be reworded?"], &[]));
+        assert_eq!(code, 0);
+
+        let q = last_question(&store);
+        assert_eq!(q.about, About::Scope("pa1-tell".into()), "about the list, not wsp-993: {}", q.to_json());
+        assert!(!q.for_person, "asked of the governor, not the person: {}", q.to_json());
+        assert_eq!(q.for_seat.as_deref(), Some("pa1-tell"), "{}", q.to_json());
+
+        // A row's own id is still that row.
+        let code = ask(&store, &crate::base::args::Args::synth("ask", &["wsp-993", "and this?"], &[]));
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(code, 0);
+        assert_eq!(last_question(&store).about, About::Task("wsp-993".into()));
     }
 
     /// `wsp-276`'s done-when: an authored caption is the question's line in

@@ -13034,6 +13034,14 @@ mod tests {
         store.ensure_dirs().unwrap();
         let _inproc = Inproc;
         rooted(&store, "p");
+        // `wsp-1064`: one open row's title names the scope, so a row lookup on
+        // it would find that row. pa1-tell's rotations were keyed `wsp-993/0..2`
+        // that way and every one after was refused `Duplicate key`; each
+        // rotation here must be a new seat, and the manager must take both.
+        let mut titled = Task::new("p's gate also proves the safeguards", "t-993");
+        titled.project = Some("p".into());
+        store.save_task(&titled).unwrap();
+        assert_eq!(store.find_task("p").map(|t| t.id), Some("t-993".to_string()), "the premise: the scope's name finds the row");
 
         let ended = std::cell::RefCell::new(Vec::<String>::new());
         let end = |scope: &str| -> Result<(), String> {
@@ -13069,6 +13077,8 @@ mod tests {
         assert_eq!(behalf.0, 0, "the run's rotation seated a successor: {}", said());
         assert_eq!(own.0, 0, "the verb's rotation seated a successor: {}", said());
         assert!(first.1 != behalf.1 && behalf.1 != own.1, "each rotation moved the seat: {first:?} {behalf:?} {own:?}");
+        let row = store.task("t-993").unwrap();
+        assert!(!row.render().contains("claimed by pane"), "no rotation seated itself on the titled row:\n{}", row.render());
         assert_eq!(*ended.borrow(), vec!["p".to_string(), "p".to_string()], "each predecessor's ending was arranged");
 
         let spawns = std::fs::read_to_string(exec.join(wsp_manager::seats::RUN_DIR).join("spawns")).unwrap_or_default();
