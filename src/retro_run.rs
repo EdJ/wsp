@@ -106,9 +106,31 @@ pub fn html(_store: &Store, w: &Worklist, s: &Value) -> String {
     b
 }
 
+/// The project a retro of `w` is filed under: the list's home, and for a list
+/// whose members share no project (rows in `wsp` and `wsp-hub`, so no home) the
+/// project most of its members stand in — the first member's on a tie. A row
+/// with no project is in the inbox, where no seat can start (`wsp-1174`).
+fn filing_project(store: &Store, w: &Worklist) -> Option<String> {
+    if let Some(h) = crate::worklist::home(store, w) {
+        return Some(h.project);
+    }
+    let archive = std::cell::OnceCell::new();
+    let mut count: Vec<(String, usize)> = Vec::new();
+    for m in w.groups().iter().flat_map(|g| g.members.clone()) {
+        let t = store.task(&m).or_else(|| archive.get_or_init(|| store.archived_tasks()).iter().rev().find(|t| t.id == m).cloned());
+        let Some(p) = t.and_then(|t| t.project) else { continue };
+        match count.iter_mut().find(|(q, _)| *q == p) {
+            Some((_, n)) => *n += 1,
+            None => count.push((p, 1)),
+        }
+    }
+    let top = count.iter().map(|(_, n)| *n).max()?;
+    count.into_iter().find(|(_, n)| *n == top).map(|(p, _)| p)
+}
+
 /// A row for the retro seat to sit on: its packet is the row's overview.
 fn seat_row(store: &Store, w: &Worklist, effort: &Value) -> Result<Task, String> {
-    let project = crate::worklist::home(store, w).map(|h| h.project).or_else(|| w.project.clone());
+    let project = filing_project(store, w);
     let id = store.alloc_task_id(project.as_deref()).map_err(|e| format!("cannot allocate id: {e}"))?;
     let mut t = Task::new(&format!("Timing retro of {}", w.id), &id);
     t.project = project.clone();
@@ -424,7 +446,7 @@ pub fn file(store: &Store, args: &Args) -> i32 {
         let p = args.get(flag).ok_or_else(|| fail(&format!("--{flag} FILE is needed")))?;
         read(&p).map_err(|e| fail(&e))
     };
-    let project = crate::worklist::home(store, &w).map(|h| h.project).or_else(|| w.project.clone());
+    let project = filing_project(store, &w);
     let made = if defect {
         let (e, f, d) = match (get("evidence"), get("fix"), get("done-when")) {
             (Ok(e), Ok(f), Ok(d)) => (e, f, d),
@@ -1027,6 +1049,35 @@ mod tests {
 mod renumbered {
     use super::*;
     use crate::cmd_report::dir;
+
+    /// wsp-1174: a list whose members stand in two unrelated projects has no
+    /// home, and its retro went to the inbox where no seat can start; it is
+    /// filed under the project most of the members are in.
+    #[test]
+    fn a_retro_of_a_list_across_two_projects_is_filed_under_the_one_most_members_are_in() {
+        let (_env, store) = crate::testkit::isolated_store("retro-two-projects");
+        for p in ["wsp", "wsp-hub"] {
+            store.save_project(&crate::model::Project::new(p)).unwrap();
+        }
+        for (id, p) in [("wsp-1", "wsp"), ("wsp-hub-1", "wsp-hub"), ("wsp-2", "wsp")] {
+            let mut t = Task::new("a row", id);
+            t.project = Some(p.into());
+            store.save_task(&t).unwrap();
+        }
+        let mut w = Worklist::new("mixed", "A list");
+        w.body = "## Groups\n\n- 1  wsp-hub-1 wsp-1 wsp-2\n".into();
+        store.save_worklist(&w).unwrap();
+        assert!(crate::worklist::home(&store, &w).is_none(), "the members share no project");
+        let id = start(&store, &w, true).unwrap();
+        assert!(id.starts_with("wsp-") && !id.starts_with("wsp-hub-"), "filed under wsp, not the inbox: {id}");
+        assert_eq!(store.task(&id).unwrap().project.as_deref(), Some("wsp"));
+        assert_eq!(store.worklist(&state("mixed")["retros"].as_str().unwrap().to_string()).unwrap().project.as_deref(), Some("wsp"));
+
+        let mut tie = Worklist::new("tied", "A list");
+        tie.body = "## Groups\n\n- 1  wsp-hub-1 wsp-1\n".into();
+        store.save_worklist(&tie).unwrap();
+        assert_eq!(filing_project(&store, &tie).as_deref(), Some("wsp-hub"), "a tie goes to the first member's");
+    }
 
     /// wsp-351: a retro row filed out of the inbox by `wsp mv` is the retro of
     /// record under its new id — the verbs accept its seat, and the list it sits
