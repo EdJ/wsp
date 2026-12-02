@@ -748,11 +748,16 @@ then drives of it in parallel, then a report) are legs, added **at planning**:
   figure in minutes, or a `release build` or `cold build`) followed by a
   drive, run or measure;
 - **(c)** the planner's own exception wording: "exception to the small-row
-  size", "mostly the build".
+  size", "mostly the build";
+- **(d)** a done-when or stop that holds, waits or stops `--until` a span of
+  hours or more (`wsp-778`): a figure over a span is a `wsp measure`, never a
+  held list or a seat left waiting. A row that names `wsp measure` or its ledger
+  does not trip it, and legs, pieces and sub-tasks do not pass it; `--whole
+  --why` does.
 
 Each hit names what tripped and points by shape: (b) is legs, (a) is pieces
 when the observations are of separate parts and legs when of one built thing,
-(c) is either. To pass, the row carries one of: `## Legs` (planner legs),
+(c) is either, (d) is a `wsp measure`. To pass, the row carries one of: `## Legs` (planner legs),
 `## Pieces`, open sub-tasks (`wsp add --parent`, `worklist add --sub`), or
 `--whole --why "…"`, which writes `## Whole` on the row and is shown to its
 verifier in the order.

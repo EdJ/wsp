@@ -353,6 +353,23 @@ Jesper's pick (2026-11-20): an interim read plus a follow-up row.
   and the earliest time it is due, and it is parked until then (`wsp park <row>
   "due <when>, a day after <the install>"`).
 
-This stands until `wsp measure` (wsp-778) is built. A measure is then declared,
-sampled while no seat is held, and `wsp measure report` is the interim read.
+**The convention (wsp-778).** Any measure over a span of time (hours, a day, a
+week, a fortnight) is a `wsp measure`: never a held list, a `--until` stop, a
+follow-up row parked until a date, or a seat left waiting. The span is a
+parameter, and a window of hours works as a window of weeks does.
 
+**At planning.**
+
+- Declare it with `wsp measure add <name> --for SPAN --metrics FILE --reads
+  <row>` (a paired window, such as a day before and a day after an install, is
+  `--spans before=24h,after=24h --split install`). The metrics file names each
+  count over wsp's own records; see `docs/measures/s2-fortnight.metrics.json`.
+- The reader row is a normal row with no stop and no hold. It stays unseated
+  while the measure is `collecting` and is made ready when the ledger covers the
+  span, and its list holds no governor seat and stands out of the queue.
+- Coverage is the sum of sampled intervals, so a restart or a day with the fleet
+  down does not count as quiet time: it is a gap line on the ledger.
+- The reader reads `wsp measure status|report <name> --json`, and calls an
+  interim read interim (`report` labels it) when it must read before the span.
+- The size check flags a done-when or stop that holds, waits or stops `--until`
+  a span of hours or more, signal (d), unless the row names `wsp measure`.

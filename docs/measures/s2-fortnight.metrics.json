@@ -1,0 +1,12 @@
+[
+  {"name": "unsent-sat", "source": "cycle.log", "stat": "count", "contains": "sat typed and unsent", "examples": 10},
+  {"name": "unsent-not-received", "source": "cycle.log", "stat": "count", "contains": "order not received", "examples": 10},
+  {"name": "unsent-refused-delivery", "source": "cycle.log", "stat": "count", "contains": "ticks running", "examples": 10},
+  {"name": "orders-failed", "source": "orders", "state": "failed"},
+  {"name": "wait-wake-unconfirmed", "source": "cycle.log", "stat": "count", "contains": "unconfirmed", "examples": 10},
+  {"name": "wait-tell-left-typed", "source": "cycle.log", "stat": "count", "contains": "left typed", "examples": 10},
+  {"name": "ticks", "source": "calls.jsonl", "stat": "count", "verb": "cycle"},
+  {"name": "screen-renders", "source": "calls.jsonl", "stat": "count", "verb": "compound-render"},
+  {"name": "wsp-calls", "source": "calls.jsonl", "stat": "count"},
+  {"name": "wsp-wall-ms", "source": "calls.jsonl", "stat": "dist", "value": "wall_ms"}
+]
