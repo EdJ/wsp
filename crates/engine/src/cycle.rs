@@ -1626,6 +1626,12 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
                         launch(store, &["worklist", "advance", &w.id, "--barrier-run", &at.to_string()]);
                         started.push(label);
                     } else {
+                        // No run was made, and the agent is asked all the same:
+                        // say why, and keep the record a run would have left
+                        // (`wsp-1179`). A retry of a start has said it once.
+                        if mech == crate::barrier::Mechanical::No && !o.retaken {
+                            crate::barrier_run::hand_over_unrun(store, &w.id, at);
+                        }
                         match start_check(store, &w.id, at, &policy) {
                             None => started.push(label),
                             Some(why) => {
@@ -7644,6 +7650,31 @@ pub mod tests {
         assert_eq!(spawned(), vec![("run · barrier 1".into(), "opencode".into())], "started on the list, as its check");
         step(&store, &w, &Blind);
         assert!(spawned().is_empty(), "the open entry is the key; nothing starts twice");
+    }
+
+    /// `wsp-1179` (wsp-fixes-7 barrier 2): a one-member last group whose member
+    /// holds and which declares no check is given to an agent with no run made.
+    /// The line says why — the rule's own reason, not a miss — and the group has
+    /// its barrier record, as a run's would be.
+    #[test]
+    fn a_barrier_given_to_an_agent_with_nothing_declared_says_why_and_leaves_its_record() {
+        let (_env, store) = scratch("unrun");
+        task(&store, "m-1", Status::Review);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        hold_all(&store);
+        let _ = drained(&SAID);
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("run · barrier 1".into(), "claude".into())], "the agent is asked");
+        let said = drained(&SAID);
+        let line = said.iter().find(|l| l.contains("run group 1: barrier run —")).unwrap_or_else(|| panic!("no barrier run line: {said:?}"));
+        assert!(line.contains("0 step(s)") && line.contains("handed to an agent: nothing was declared to check"), "{line}");
+        assert!(line.contains("every member holds") && line.contains("not a miss"), "{line}");
+        let packet = std::fs::read_to_string(crate::barrier_run::packet_file(&store, "run", 1)).expect("the group's barrier file");
+        assert!(packet.contains("Why this is yours:") && packet.contains("nothing was declared to check"), "{packet}");
+        step(&store, &w, &Blind);
+        assert!(!drained(&SAID).iter().any(|l| l.contains("barrier run —")), "said once, not each pass");
     }
 
     /// `wsp-210`, `followup --blocking`: the check finds the group's own

@@ -28,7 +28,9 @@
 //! 2026-11-27, `wsp-1011`): no two of its members touched one file, and every
 //! member's commits are ancestors of the trunk. A member whose change cannot be
 //! read off the trunk leaves both unanswered, so the agent is asked. The verdict says why, and the entry on the group
-//! says `by:wsp`. The pass is on unless a project says `auto-pass: off` under
+//! says `by:wsp`. A group with nothing declared has no run to make and is always
+//! asked; [`hand_over_unrun`] says so on a `barrier run —` line at no steps, with
+//! each reason, and leaves the group's packet file (`wsp-1179`). The pass is on unless a project says `auto-pass: off` under
 //! `## Barrier` in its body (`wsp-396`). Any
 //! other barrier gets its agent as before, with the **packet** — members,
 //! verdicts, the stop and these results, inline — in its work order, so the
@@ -267,6 +269,10 @@ pub struct Facts<'a> {
     pub unplaced: usize,
 }
 
+/// The need `decide` reads when no step is declared and nothing else is in
+/// the way ([`hand_over_unrun`] names it on its line).
+const NOTHING_DECLARED: &str = "nothing was declared to check";
+
 pub fn decide(f: &Facts) -> Decision {
     let mut needs = Vec::new();
     if let Some(last) = &f.last {
@@ -289,7 +295,7 @@ pub fn decide(f: &Facts) -> Decision {
         needs.push(format!("{} did not hold cleanly", unheld.join(", ")));
     }
     if f.ran == 0 && f.could_not.is_empty() && f.unplaced == 0 {
-        needs.push("nothing was declared to check".to_string());
+        needs.push(NOTHING_DECLARED.to_string());
     }
     for c in &f.could_not {
         needs.push(format!("could not run: {c}"));
@@ -596,6 +602,61 @@ pub fn run(store: &Store, list: &str, at: usize) -> i32 {
         return 1;
     }
     0
+}
+
+/// A barrier given to an agent with no run made (`wsp-1179`): nothing is
+/// declared for wsp to run ([`owed`] is false), so the cycle seats the check
+/// without [`run`]. That left no `barrier run —` line, no packet file and no
+/// word of why an agent was asked (wsp-fixes-7 barrier 2, a one-member last
+/// group whose member held, its check seat 213 s). This is the run that ran
+/// no step: the same facts [`run`] reads, the same [`decide`], the reasons on
+/// the cycle.log line and in the group's packet file, and the line `wsp
+/// timeline` reads, at no steps. A group that is passed with no agent never
+/// comes here: it has declared something and went through [`run`].
+pub fn hand_over_unrun(store: &Store, list: &str, at: usize) {
+    use crate::store::log_line;
+    let Some(w) = store.worklist(list) else { return };
+    let groups = w.groups();
+    let Some(g) = groups.get(at.wrapping_sub(1)) else { return };
+    let plan = plan(store, &w, at);
+    let crate::worklist::Touched { overlap, .. } = crate::worklist::touched(store, &g.members);
+    let tasks = store.tasks_shared();
+    let members: Vec<(String, bool)> = g
+        .members
+        .iter()
+        .map(|m| {
+            let clean = crate::verification::verified(&tasks, m)
+                && crate::verification::latest(&tasks, m).is_some_and(|p| p.checked.iter().all(|c| c.held));
+            (m.clone(), clean)
+        })
+        .collect();
+    let all_hold = members.iter().all(|(_, held)| *held);
+    let decision = decide(&Facts {
+        enabled: enabled(store, &plan),
+        last: (at == groups.len())
+            .then(|| OnTrunk { shared: overlap.shared, unread: overlap.unread, off: crate::worklist::off_trunk(store, &g.members) }),
+        stop: &g.stop,
+        members,
+        ran: 0,
+        failed: Vec::new(),
+        could_not: Vec::new(),
+        unplaced: plan.unplaced.len(),
+    });
+    let ranged: Vec<Ranged> = plan.units.iter().map(|_| Ranged::Ran(Vec::new())).collect();
+    let results = results_text(&plan, &ranged, &[], &decision);
+    let file = packet_file(store, list, at);
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let read = plan.units.first().map(|u| u.sha.clone()).unwrap_or_default();
+    let _ = std::fs::write(&file, format!("read: {read}\nNo step was run: nothing is declared for wsp to run at this barrier.\n{results}"));
+    // The only reason an agent is asked, for a group whose members all hold, is
+    // the rule's own: wsp has nothing it could read the pass from.
+    let why = match decision.needs.as_slice() {
+        [only] if all_hold && only == NOTHING_DECLARED => format!("{NOTHING_DECLARED}, and every member holds — the rule's own reason, not a miss"),
+        needs => needs.join("; "),
+    };
+    log_line(store, &format!("{list} group {at}: barrier run — 0 step(s), 0 reused, 0 ran, 0 failed, 0s · handed to an agent: {why}"));
 }
 
 /// Whether a live run holds the tree lock of one of group `at`'s units: a run
@@ -1462,6 +1523,38 @@ mod tests {
         w.set_groups(&gs);
         store.save_worklist(&w).unwrap();
         assert!(!owed(&store, &w, 1));
+    }
+
+    /// `wsp-1179`: a barrier handed to an agent with no run says every need, and
+    /// calls "nothing declared" the rule's own reason only when that is the only
+    /// one — a member that did not hold is named, and is not called a rule.
+    #[test]
+    fn a_barrier_handed_over_with_no_run_names_each_need_and_the_rule_only_when_it_is_alone() {
+        let (_env, store) = world("unrun", "exit 0\n", "");
+        let mut p = store.project("pj").unwrap();
+        p.body = String::new();
+        store.save_project(&p).unwrap();
+        for id in ["pj-001", "pj-002"] {
+            let mut t = store.find_task(id).unwrap();
+            t.body = String::new();
+            store.save_task(&t).unwrap();
+        }
+        let mut w = store.worklist("run").unwrap();
+        let mut gs = w.groups();
+        gs[0].stop_checks.clear();
+        w.set_groups(&gs);
+        store.save_worklist(&w).unwrap();
+        assert!(!owed(&store, &w, 1));
+        crate::verification::record(&store, "pj-001", crate::verification::State::Holds, "holds", None, None).unwrap();
+        let _ = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+
+        hand_over_unrun(&store, "run", 1);
+        let said = crate::cycle::tests::drained(&crate::cycle::tests::SAID);
+        let line = said.iter().find(|l| l.contains("barrier run —")).expect("a line");
+        assert!(line.contains("pj-002 did not hold cleanly") && line.contains("nothing was declared to check"), "{line}");
+        assert!(!line.contains("not a miss"), "{line}");
+        let packet = packet_for(&store, "run", 1, None).expect("the group's barrier file, read: line first");
+        assert!(packet.contains("pj-002 did not hold cleanly"), "{packet}");
     }
 
     #[test]
