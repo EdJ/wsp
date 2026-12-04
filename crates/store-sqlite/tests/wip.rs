@@ -354,7 +354,9 @@ fn a_reading_is_kept_beside_the_state_and_writes_no_event() {
     let s = sqlite("readings");
     seeded(&s);
     let (before, head) = s.snapshot().unwrap();
+    assert_eq!(s.readings_asked(), Some(At(0)), "no reader has asked");
     assert!(s.readings(&[]).unwrap().is_empty(), "none before the first write");
+    assert!(s.readings_asked().unwrap().0 > 0, "an asking is stamped, for the writer (wsp-815)");
 
     s.set_reading("throttle", r#"{"mode":"auto"}"#.into()).unwrap();
     s.set_reading("spend", r#"{"lines":[]}"#.into()).unwrap();

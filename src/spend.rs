@@ -109,20 +109,23 @@ impl Placer {
     /// Place each session two rows shared: the first line of the seat since the
     /// earlier row's claim, ended after the later one's, naming no transcript.
     /// The latest claim is asked first, so it holds a session more rows shared.
-    fn put_shared(&mut self, state: &Path, mut claims: Vec<Claim>) {
+    fn put_shared(&mut self, mut claims: Vec<Claim>) {
         claims.sort_by_key(|c| Reverse(c.opened));
         for (i, c) in claims.iter().enumerate() {
             if self.latest.get(&c.pane).is_none_or(|t| *t < c.opened) {
                 continue;
             }
             let Some(before) = claims[i + 1..].iter().find(|b| b.pane == c.pane && b.row != c.row && b.opened < c.opened) else { continue };
-            let first = crate::cmd_burn::ledger_lines(state, &c.pane)
-                .into_iter()
+            let first = self
+                .sessions
+                .ledger()
+                .lines(&c.pane)
+                .iter()
                 .map(|l| (l["ended"].as_str().map_or(0, util::epoch_of), l))
                 .filter(|l| l.0 >= before.opened)
                 .min_by_key(|l| l.0);
             let Some((ended, line)) = first else { continue };
-            if ended >= c.opened && !names_a_transcript(&line) {
+            if ended >= c.opened && !names_a_transcript(line) {
                 self.out.entry(session_key(&c.pane, ended)).or_insert_with(|| c.place.clone());
             }
         }
@@ -212,7 +215,7 @@ fn places(store: &Store, lines: &[Line], since: i64) -> (HashMap<String, Place>,
             claims.push(Claim { opened: util::epoch_of(&a.at), pane: a.pane, row: t.id.clone(), place: row(t) });
         }
     }
-    placer.put_shared(&store.state, claims);
+    placer.put_shared(claims);
     (placer.out, landed.len())
 }
 

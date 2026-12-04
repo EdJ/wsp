@@ -153,6 +153,8 @@ pub(crate) struct Sessions {
     claimed: Vec<(String, i64)>,
     /// `cycle.log`'s lines ending a verifier's seat, as `(pane, epoch)`.
     verifier_ends: Vec<(String, i64)>,
+    /// The stop ledger, read once for every entry asked after (`wsp-815`).
+    ledger: crate::cmd_burn::Ledger,
 }
 
 impl Sessions {
@@ -207,7 +209,8 @@ impl Sessions {
             .filter_map(|l| l.split_once(" ended "))
             .filter_map(|(at, rest)| rest.split_once(", which verified ").map(|(pane, _)| (pane.to_string(), util::epoch_of(at))))
             .collect();
-        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned, claimed, verifier_ends };
+        let ledger = crate::cmd_burn::Ledger::read(&store.state);
+        let mut s = Sessions { state: store.state.clone(), uses, seated, windowed, spawned, claimed, verifier_ends, ledger };
         // What a governor's seat claims or verifies while it lives is the
         // governor's own use of its id, not a reuse.
         let theirs: Vec<(usize, String)> = s
@@ -229,7 +232,7 @@ impl Sessions {
         let (set, _, project) = self.seated.iter().filter(|s| s.1 == pane && s.0 <= at).max_by_key(|s| s.0)?;
         let within = |t: i64| t > *set && t <= at;
         let gone = self.uses.iter().any(|u| u.pane == pane && within(u.at) && u.holder.as_deref().is_none_or(|h| h.starts_with("check:")))
-            || crate::cmd_burn::ledger_lines(&self.state, pane).iter().any(|l| within(ended_of(l).unwrap_or(0)));
+            || self.ledger.lines(pane).iter().any(|l| within(ended_of(l).unwrap_or(0)));
         (!gone).then_some(project.as_str())
     }
 
@@ -260,7 +263,7 @@ impl Sessions {
         earlier.sort_by_key(|u| std::cmp::Reverse(u.at));
         let reached = earlier.into_iter().find(|u| windowed(u.at) || spawned(u.at) || !u.holder.as_deref().is_some_and(|h| h.starts_with("row:")));
         reached.is_some_and(|u| {
-            windowed(u.at) && !crate::cmd_burn::ledger_lines(&self.state, pane).iter().any(|l| (u.at..=opened).contains(&ended_of(l).unwrap_or(0)))
+            windowed(u.at) && !self.ledger.lines(pane).iter().any(|l| (u.at..=opened).contains(&ended_of(l).unwrap_or(0)))
         })
     }
 
@@ -279,6 +282,11 @@ impl Sessions {
         } else {
             "no ledger line or live record of its session"
         }
+    }
+
+    /// The stop ledger as this was built with it.
+    pub(crate) fn ledger(&self) -> &crate::cmd_burn::Ledger {
+        &self.ledger
     }
 
     /// The reading of the entry that opened on `pane` at `opened` (epoch): its
@@ -300,10 +308,10 @@ impl Sessions {
         let next = self.next_use(pane, opened);
         let lead = if self.seated.iter().any(|s| s.1 == pane && s.0 == opened) { GOVERNOR_LEAD } else { 0 };
         let own = |r: &Value| session_start(r).is_none_or(|t| t >= opened - lead);
-        let banked = crate::cmd_burn::ledger_lines(&self.state, pane).into_iter().find(|l| {
+        let banked = self.ledger.lines(pane).iter().find(|l| {
             let ended = ended_of(l).unwrap_or(0);
             ended >= opened && next.is_none_or(|n| ended <= n) && own(l)
-        });
+        }).cloned();
         // A live record carries no `ended`; `reading_in` falls back to the ledger.
         banked.or_else(|| crate::cmd_burn::reading_in(&self.state, pane).filter(|r| next.is_none() && r.get("ended").is_none() && own(r)))
     }

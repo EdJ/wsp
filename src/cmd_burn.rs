@@ -209,6 +209,31 @@ pub(crate) fn ledger_lines(state: &std::path::Path, seat: &str) -> Vec<serde_jso
     read_ledger(state, Some(seat)).0
 }
 
+/// The ledger read once, its lines by seat: what [`ledger_lines`] answers for
+/// each seat, without reading the whole file again per seat (`wsp-815`: the
+/// daemon's `spend` reading asked it once per entry, a 1.3 MB read and scan
+/// each time). A line held twice counts once, as there: its seat is part of
+/// what makes two lines alike, so one read of all is each seat's read.
+#[derive(Default)]
+pub(crate) struct Ledger(std::collections::HashMap<String, Vec<serde_json::Value>>);
+
+impl Ledger {
+    pub(crate) fn read(state: &std::path::Path) -> Ledger {
+        let mut by: std::collections::HashMap<String, Vec<serde_json::Value>> = std::collections::HashMap::new();
+        for v in read_ledger(state, None).0 {
+            if let Some(seat) = v["seat"].as_str() {
+                by.entry(seat.to_string()).or_default().push(v);
+            }
+        }
+        Ledger(by)
+    }
+
+    /// `seat`'s lines, oldest first, as [`ledger_lines`] gives them.
+    pub(crate) fn lines(&self, seat: &str) -> &[serde_json::Value] {
+        self.0.get(seat).map_or(&[], |v| v.as_slice())
+    }
+}
+
 /// When each unreadable ledger line naming `seat` was written: one stamp a
 /// line, the first it holds. A line two banked into at once (before `wsp-864`)
 /// is no JSON, but its seat and its stamps are each written whole.

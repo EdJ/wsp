@@ -6,9 +6,13 @@
 //! draws what `ls`, `wip`, `worklist ls`, `machine ls`, `throttle`, `spend`,
 //! `flag --person` and `yours` print, with the same `wsp-view` function and no `wsp` child.
 //!
-//! One thread, beside the mirror's: each reading is taken again on its own
-//! period ([`PERIODS`]); a builder that panics is one `cycle.log` line and is
-//! tried again next period. `WSP_READINGS=off` writes none.
+//! One thread, beside the mirror's: each reading is looked at again on its own
+//! period ([`PERIODS`]) and taken again when it is [`due`]: while a reader has
+//! asked for readings within [`ASKED`], when the inputs this module can see
+//! have moved ([`Inputs`]), and at the latest every [`FLOOR`] (`wsp-815`: taken
+//! on the clock alone, the seven took about as long as their periods, and an
+//! idle daemon sat near 100% CPU for no reader). A builder that panics is one
+//! `cycle.log` line and is tried again next period. `WSP_READINGS=off` writes none.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,7 +22,7 @@ use wsp_server::SharedStore;
 use wsp_store::store::Store;
 use wsp_view::reading as r;
 
-/// How often each reading is taken again. `ls --all`'s stages and `spend`'s
+/// How often each reading is looked at again, and taken when [`due`]. `ls --all`'s stages and `spend`'s
 /// ledger walk are the dear ones.
 pub const PERIODS: [(&str, Duration); 7] = [
     (r::THROTTLE, Duration::from_secs(10)),
@@ -29,6 +33,92 @@ pub const PERIODS: [(&str, Duration); 7] = [
     (r::TASKS, Duration::from_secs(30)),
     (r::SPEND, Duration::from_secs(60)),
 ];
+
+/// While a reader has asked for readings this lately, each is taken again on its period.
+pub const ASKED: Duration = Duration::from_secs(120);
+
+/// With no reader and nothing seen to move, a reading is still taken this often:
+/// what a reading reads that [`Inputs`] does not see is never older than this.
+pub const FLOOR: Duration = Duration::from_secs(600);
+
+/// What this module sees of a reading's inputs, as a key that moves when they do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inputs {
+    /// None seen (the clock, the backends, the machines): taken again while a
+    /// reader asks, and on [`FLOOR`].
+    Unseen,
+    /// Some seen: taken again when they move, too.
+    Partly(u64),
+    /// Every one seen: taken again only when they move, asked or not, and on [`FLOOR`].
+    Wholly(u64),
+}
+
+/// One key of `parts`.
+fn key(parts: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(parts)
+}
+
+/// A file's or directory's modified time and length; `None` when it is not there.
+fn stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))
+}
+
+/// What `name`'s builder reads, as far as it is seen here. The store's own
+/// [`Store::generations`] answers for `tasks/`, `projects/` and `worklists/`
+/// (a `stat` a file, no parse); its state part is left out, as files there
+/// move every tick whatever a reading reads.
+fn inputs(store: &Store, name: &str) -> Inputs {
+    let records = || {
+        let g = store.generations();
+        (g.tasks, g.projects, g.worklists)
+    };
+    match name {
+        // `ls --all`'s stages also ask the backends.
+        r::TASKS => Inputs::Partly(key(records())),
+        // `spend`: the 30 days to today, the stop ledger, the rows live and
+        // archived and the lists. A session is placed by entries written before
+        // its line is banked, so a new line moves the ledger first.
+        r::SPEND => {
+            let archive = store.archive_dir();
+            let mut months: Vec<_> = std::fs::read_dir(&archive)
+                .map(|d| d.flatten().map(|e| (e.file_name(), stamp(&e.path()))).collect())
+                .unwrap_or_default();
+            months.sort();
+            let today = wsp_base::util::epoch_secs().div_euclid(86_400);
+            Inputs::Wholly(key((today, stamp(&store.state.join(crate::place_super::SPENT_FILE)), records(), months)))
+        }
+        _ => Inputs::Unseen,
+    }
+}
+
+/// Whether a reading taken `since` ago, from inputs `was`, is taken again now
+/// that they are `now`, a reader having `asked` within [`ASKED`] or not.
+fn due(since: Duration, was: Inputs, now: Inputs, asked: bool) -> bool {
+    if since >= FLOOR {
+        return true;
+    }
+    match now {
+        Inputs::Unseen => asked,
+        Inputs::Partly(_) => asked || now != was,
+        Inputs::Wholly(_) => now != was,
+    }
+}
+
+/// Whether a reader asked `db` for readings within [`ASKED`]; a backend that
+/// does not say is taken as asked, so its readings are taken on their periods.
+fn asked_lately(db: &SharedStore) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    db.readings_asked().is_none_or(|at| at.0 > 0 && now.saturating_sub(at.0) <= ASKED.as_millis() as u64)
+}
+
+/// A reading as last taken: when, from what, and when it was last looked at.
+#[derive(Clone, Copy)]
+struct Taken {
+    at: Instant,
+    inputs: Inputs,
+    looked: Instant,
+}
 
 /// `WSP_READINGS=off`: the daemon writes no readings.
 fn off() -> bool {
@@ -50,8 +140,9 @@ pub fn take(store: &Store, name: &str) -> Option<String> {
     })
 }
 
-/// Start the readings thread: every second it takes each reading whose period
-/// has passed (all of them at start) and writes it to `db`.
+/// Start the readings thread: every second it looks again at each reading whose
+/// period has passed, takes it when it is [`due`] (all of them at start) and
+/// writes it to `db`.
 pub fn start(store: &Store, db: SharedStore) -> Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)> {
     if off() {
         return None;
@@ -64,17 +155,30 @@ pub fn start(store: &Store, db: SharedStore) -> Option<(std::thread::JoinHandle<
         .spawn(move || {
             let store = Store::at(root, state);
             let say = |line: String| wsp_store::store::log_line(&store, &format!("readings: {line}"));
-            let mut last: [Option<Instant>; PERIODS.len()] = [None; PERIODS.len()];
+            let mut last: [Option<Taken>; PERIODS.len()] = [None; PERIODS.len()];
             while !flag.load(Ordering::SeqCst) {
+                let asked = asked_lately(&db);
                 for (i, (name, period)) in PERIODS.iter().enumerate() {
                     if flag.load(Ordering::SeqCst) {
                         return;
                     }
-                    if last[i].is_some_and(|t| t.elapsed() < *period) {
+                    if last[i].is_some_and(|t| t.looked.elapsed() < *period) {
                         continue;
                     }
-                    last[i] = Some(Instant::now());
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take(&store, name))) {
+                    let now = inputs(&store, name);
+                    if let Some(t) = &mut last[i] {
+                        if !due(t.at.elapsed(), t.inputs, now, asked) {
+                            t.looked = Instant::now();
+                            continue;
+                        }
+                    }
+                    let began = Instant::now();
+                    last[i] = Some(Taken { at: began, inputs: now, looked: began });
+                    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take(&store, name)));
+                    if began.elapsed() >= *period {
+                        say(format!("{name}: took {}s, past its {}s period", began.elapsed().as_secs(), period.as_secs()));
+                    }
+                    match taken {
                         Ok(Some(json)) => {
                             if let Err(e) = db.set_reading(name, json) {
                                 say(format!("{name}: not written: {e:?}"));
@@ -337,6 +441,61 @@ mod tests {
             all.insert(name.to_string(), one);
         }
         line("readings {} (all seven)", size(Answer::Readings(all)), Duration::ZERO);
+    }
+
+    /// wsp-815's measure: each reading's builder, timed alone on the live store (it
+    /// writes nothing), so the dear ones are named. Not run with the suite:
+    /// `WSP_HOME=~/wsp WSP_STATE=~/.local/state/wsp cargo test --bin wsp readings::tests::each_builder_timed_on_the_live_store -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the live store, to measure"]
+    fn each_builder_timed_on_the_live_store() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let store = Store::at(wsp_base::util::home().join("wsp"), Store::default_state());
+        // `spend`'s ledger, read once, is each seat's own read of it.
+        let ledger = crate::cmd_burn::Ledger::read(&store.state);
+        let seats: std::collections::BTreeSet<String> =
+            crate::cmd_burn::read_ledger(&store.state, None).0.iter().filter_map(|v| v["seat"].as_str().map(String::from)).collect();
+        for seat in &seats {
+            assert_eq!(ledger.lines(seat), crate::cmd_burn::ledger_lines(&store.state, seat).as_slice(), "{seat}");
+        }
+        eprintln!("ledger: {} seats read alike", seats.len());
+        for (name, period) in PERIODS {
+            let began = Instant::now();
+            let json = take(&store, name).expect("every name is taken");
+            eprintln!("{name:<10} {:>8} ms  {:>9} B  every {}s", began.elapsed().as_millis(), json.len(), period.as_secs());
+        }
+    }
+
+    /// wsp-815: a reading nobody asks for, whose inputs have not moved, is not
+    /// taken again until [`FLOOR`]; asked, or moved, it is.
+    #[test]
+    fn a_reading_is_taken_again_when_asked_or_moved_and_at_the_floor() {
+        let soon = Duration::from_secs(30);
+        let (un, a, b) = (Inputs::Unseen, Inputs::Partly(1), Inputs::Partly(2));
+        assert!(!due(soon, un, un, false), "unseen inputs, no reader: left");
+        assert!(due(soon, un, un, true), "a reader asked: taken");
+        assert!(!due(soon, a, a, false) && due(soon, a, b, false) && due(soon, a, a, true), "partly seen: moved or asked");
+        let (wa, wb) = (Inputs::Wholly(1), Inputs::Wholly(2));
+        assert!(!due(soon, wa, wa, true), "wholly seen and unmoved: a reader gets the same reading, so it is left");
+        assert!(due(soon, wa, wb, false), "wholly seen and moved: taken");
+        assert!(due(FLOOR, un, un, false) && due(FLOOR, wa, wa, false), "every reading at the floor");
+    }
+
+    /// `spend`'s inputs move with its ledger and its rows, and not with the
+    /// state files that move every tick.
+    #[test]
+    fn spends_inputs_move_with_the_ledger_and_the_rows_alone() {
+        let store = crate::testkit::store("readings-inputs");
+        let at_first = inputs(&store, r::SPEND);
+        assert!(matches!(at_first, Inputs::Wholly(_)));
+        std::fs::write(store.state.join("pickup.json"), "{}").unwrap();
+        assert_eq!(inputs(&store, r::SPEND), at_first, "a state file is not an input");
+        std::fs::write(store.state.join(crate::place_super::SPENT_FILE), "{\"seat\":\"cpd-1\"}\n").unwrap();
+        let banked = inputs(&store, r::SPEND);
+        assert_ne!(banked, at_first, "a banked line moves it");
+        store.save_task(&Task::new("A row", "s-1")).unwrap();
+        assert_ne!(inputs(&store, r::SPEND), banked, "a row written moves it");
+        assert_eq!(inputs(&store, r::THROTTLE), Inputs::Unseen);
     }
 
     /// Every name `wsp-view` lists is one this module takes, with a period.

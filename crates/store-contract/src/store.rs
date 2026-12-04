@@ -231,6 +231,12 @@ pub trait Readings {
         let _ = (name, json);
         Err(crate::Error::Backend { reason: "this store keeps no readings".into() })
     }
+    /// When a reader last asked this handle for readings (`wsp-815`: the writer
+    /// takes them again while someone reads them); `At(0)` when none has.
+    /// `None` for a backend that does not keep it, whose writer takes them as if asked.
+    fn readings_asked(&self) -> Option<At> {
+        None
+    }
 }
 
 /// The event log.

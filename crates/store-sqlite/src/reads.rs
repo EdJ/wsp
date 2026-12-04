@@ -167,6 +167,7 @@ impl SqliteStore {
 impl Readings for SqliteStore {
     /// From the `reading` table, beside the state row: no event, no fold.
     fn readings(&self, names: &[String]) -> Result<std::collections::BTreeMap<String, Reading>> {
+        self.asked.store(crate::now().0, std::sync::atomic::Ordering::Relaxed);
         self.with_conn(|c| {
             let mut stmt = c.prepare_cached("SELECT name, json, at FROM reading ORDER BY name").map_err(be)?;
             let rows = stmt
@@ -193,6 +194,10 @@ impl Readings for SqliteStore {
             .map_err(be)?;
             Ok(())
         })
+    }
+
+    fn readings_asked(&self) -> Option<At> {
+        Some(At(self.asked.load(std::sync::atomic::Ordering::Relaxed)))
     }
 }
 

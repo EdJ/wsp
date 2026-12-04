@@ -58,6 +58,8 @@ pub struct SqliteStore {
     wake: Arc<events::Wake>,
     /// The state this handle last read or wrote (`entities`).
     cache: entities::Cache,
+    /// When a reader last asked this handle for readings, as `At`'s milliseconds (`wsp-815`).
+    asked: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -74,7 +76,7 @@ impl SqliteStore {
         schema::pragmas(&conn)?;
         schema::init(&conn)?;
         let wake = events::wake_for(&path);
-        Ok(SqliteStore { conn: Mutex::new(Some(conn)), path, domain: Some(domain), hook: AtomicU8::new(LIVE), wake, cache: Default::default() })
+        Ok(SqliteStore { conn: Mutex::new(Some(conn)), path, domain: Some(domain), hook: AtomicU8::new(LIVE), wake, cache: Default::default(), asked: Default::default() })
     }
 
     /// Opens the store file at `path` read-only (4.6's fallback): reads, `snapshot()`,
@@ -85,7 +87,7 @@ impl SqliteStore {
             .map_err(be)?;
         conn.busy_timeout(Duration::from_secs(10)).map_err(be)?;
         let wake = events::wake_for(&path);
-        Ok(SqliteStore { conn: Mutex::new(Some(conn)), path, domain: None, hook: AtomicU8::new(LIVE), wake, cache: Default::default() })
+        Ok(SqliteStore { conn: Mutex::new(Some(conn)), path, domain: None, hook: AtomicU8::new(LIVE), wake, cache: Default::default(), asked: Default::default() })
     }
 
     /// The file this handle is on.
