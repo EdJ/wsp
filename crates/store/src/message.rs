@@ -823,6 +823,15 @@ pub struct Message {
     /// is escalated past its user's primary ([`escalate`]); `None` is the
     /// person at this keyboard, written `"for": "person"` as before.
     pub person: Option<String>,
+    /// **The asker said, when it filed this, that the answer changes nothing
+    /// in the group it names** (`wsp-1067`), with [`Message::for_person`]:
+    /// `wsp ask <id> --person --no-hold`, written `"holds": false`. The item is
+    /// still the person's and still in `wsp yours`; it holds no barrier, so the
+    /// group's check and `wsp worklist go` do not wait for it. Stored, because
+    /// only the asker knows: pa1-tell's barrier 3 waited 615 minutes overnight
+    /// on a question whose yes "would be a later row in both repos", which the
+    /// check itself said at the time. Absent is the old rule, that it holds.
+    pub lets_pass: bool,
     /// **Written for a seat, and so not the person's** (`wsp-272`), written
     /// `"for": {"seat": scope}`.
     ///
@@ -908,6 +917,7 @@ impl Message {
             reply_to: None,
             for_person: false,
             person: None,
+            lets_pass: false,
             for_seat: None,
             caption: None,
             choices: None,
@@ -974,6 +984,12 @@ impl Message {
     /// A question only the person may close — see [`Message::for_person`].
     pub fn for_the_person(mut self) -> Message {
         self.for_person = true;
+        self
+    }
+    /// A question for the person whose answer changes nothing in its group, so
+    /// the group's barrier does not wait for it — see [`Message::lets_pass`].
+    pub fn letting_the_barrier_pass(mut self) -> Message {
+        self.lets_pass = true;
         self
     }
 
@@ -1212,6 +1228,10 @@ impl Message {
         if let Some(a) = &self.awaited {
             v["awaited"] = json!({ "pid": a.pid, "at": a.at });
         }
+        // Likewise only where the asker said so (`wsp-1067`).
+        if self.lets_pass {
+            v["holds"] = Value::from(false);
+        }
         for (k, f) in [("of", &self.of), ("then", &self.then), ("answered_by", &self.answered_by), ("relayed_by", &self.relayed_by), ("step_done_at", &self.step_done_at)] {
             if let Some(x) = f {
                 v[k] = Value::from(x.as_str());
@@ -1277,6 +1297,7 @@ impl Message {
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
                 .map(str::to_string),
+            lets_pass: v.get("holds").and_then(Value::as_bool) == Some(false),
             for_seat: v
                 .get("for")
                 .and_then(|f| f.get("seat"))
@@ -2268,7 +2289,9 @@ pub fn for_the_person(store: &Store) -> Vec<Message> {
 /// `wsp yours` says it holds that group, so a gate that let it through would
 /// make the list lie. An item about the whole list holds no barrier: it says
 /// nothing about which one it is owed before, and a gate that guessed would
-/// stop a run on a question that was never about that group.
+/// stop a run on a question that was never about that group. Nor does an item
+/// its asker filed with `--no-hold` (`wsp-1067`): it stays on the person's
+/// list, and the barrier passes with it open.
 pub fn holding_group(store: &Store, list: &str, group: usize) -> Vec<Message> {
     let members: Vec<String> = store
         .worklist(list)
@@ -2276,6 +2299,7 @@ pub fn holding_group(store: &Store, list: &str, group: usize) -> Vec<Message> {
         .unwrap_or_default();
     for_the_person(store)
         .into_iter()
+        .filter(|m| !m.lets_pass)
         .filter(|m| match &m.about {
             About::Group { scope, group: g } => scope == list && *g == group,
             About::Task(t) => members.contains(t),
@@ -3136,6 +3160,27 @@ mod tests {
         assert_eq!(back.to_json()["source"], "wsp");
         let theirs = store.message(&hand.id).unwrap();
         assert!(theirs.is_the_persons() && theirs.to_json()["for"].is_null(), "unaddressed is still the person's");
+    }
+
+    /// `wsp-1067`: `--no-hold` is written `"holds": false` and read back; a
+    /// record without the key holds as it always did, and so does the same
+    /// question filed without the flag.
+    #[test]
+    fn a_question_that_lets_its_barrier_pass_round_trips_and_an_older_one_holds() {
+        let store = scratch("lets-pass");
+        let asked = |text: &str| Message::question(Party::seat("batch"), Kind::Note, text, Waiting::new("w1:p1", "")).for_the_person();
+        let free = asked("should both repos add unicode-security?").letting_the_barrier_pass();
+        let held = asked("keep the VERSION bump?");
+        raise(&store, &free).unwrap();
+        raise(&store, &held).unwrap();
+
+        let back = store.message(&free.id).unwrap();
+        assert!(back.lets_pass && back.for_person, "still the person's");
+        assert_eq!(back.to_json()["holds"], false);
+        let old = store.message(&held.id).unwrap();
+        assert!(!old.lets_pass);
+        assert!(old.to_json().get("holds").is_none(), "a record nobody marked is byte for byte what it was");
+        assert!(!Message::from_json("m-old", &serde_json::json!({ "for": "person" })).lets_pass);
     }
 
     /// **The existing hands, `wsp-272`'s last item.** The 2026-10-10 shape: a

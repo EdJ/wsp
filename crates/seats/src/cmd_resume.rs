@@ -889,6 +889,11 @@ fn ask(picker: &mut Picker, when: &str) -> Option<Step> {
 
 /// `wsp resume [<task|project>] [--print] [--yes]`
 pub fn resume(store: &Store, args: &Args) -> i32 {
+    resume_on(store, args, cmd_spawn::backend(args).as_ref())
+}
+
+/// [`resume`], on the backend it is handed.
+fn resume_on(store: &Store, args: &Args, place: &dyn Place) -> i32 {
     let p = Paint::new();
 
     let threads: Vec<Thread> = match args.rest.first() {
@@ -1029,7 +1034,14 @@ pub fn resume(store: &Store, args: &Args) -> i32 {
             Some(s) => println!("{} — {}, resuming anyway", p.bold(&t.row()), p.dim(&s.why())),
             None => {}
         }
-        match bring_back(store, cmd_spawn::backend(args).as_ref(), cmd_spawn::chosen(args), t) {
+        // A custodian comes back into its slot, so this is a move of the slot
+        // (`wsp-1136`). Asked before anything is opened.
+        if let Some(scope) = &t.seat_of {
+            if let Err(code) = crate::cmd_role::gate_slot(store, scope, crate::cmd_role::SlotMove::Resume) {
+                return code;
+            }
+        }
+        match bring_back(store, place, cmd_spawn::chosen(args), t) {
             Ok(seat) => {
                 // Off the offer, exactly. See `Store::forget_held`: the agent
                 // is known to be back because this line put it back, which is a
@@ -1671,6 +1683,45 @@ mod tests {
         assert!(cfg.contains("permission"), "the brake is what the config is for: {cfg}");
         assert!(!cfg.contains("instructions"), "the session already holds its brief: {cfg}");
         assert_eq!(env.get("WSP_TASK").map(String::as_str), Some("oc-001"));
+    }
+
+    /// `wsp-1136`: resuming the seat a verb is allowed to is refused to a seat
+    /// that does not hold it, and opens and writes nothing. A seat with no
+    /// allowance is resumed as before.
+    #[test]
+    fn resuming_the_allowed_seat_is_refused_to_a_seat_that_does_not_hold_it() {
+        let (env, store) = crate::testkit::isolated_store("grant-resume");
+        let tree = env.path("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for p in ["core", "data"] {
+            store.save_project(&crate::model::Project::new(p)).unwrap();
+            let pane = format!("seat-{p}");
+            cmd_govern::take(&store, p, &pane, &pane).unwrap();
+            let cwd = tree.display().to_string();
+            cmd_govern::learn_seats(&store, [(pane.as_str(), pane.as_str(), "s1", cwd.as_str(), "claude")].into_iter());
+        }
+        std::fs::write(store.state.join(crate::split::GRANTS_FILE), json!({ "mv": "core" }).to_string()).unwrap();
+        let before = store.governors();
+        let place = Opens(std::cell::RefCell::new(Vec::new()));
+        let resume = |scope: &str| resume_on(&store, &Args::synth("resume", &[scope], &[]), &place);
+
+        std::env::set_var(crate::base::seat::SEAT_ENV, "seat-data");
+        assert_eq!(resume("core"), 2);
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        std::env::set_var("CLAUDECODE", "1");
+        assert_eq!(resume("core"), 2, "an agent in no seat");
+        std::env::remove_var("CLAUDECODE");
+        assert!(place.0.borrow().is_empty(), "no seat was opened");
+        assert_eq!(store.governors(), before, "nothing was written");
+
+        std::env::set_var(crate::base::seat::SEAT_ENV, "seat-nobody");
+        assert_eq!(resume("data"), 0, "another seat is as before");
+        assert_eq!(place.0.borrow().len(), 1);
+
+        // The person, from a shell of their own.
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(resume("core"), 0);
+        assert_eq!(place.0.borrow().len(), 2);
     }
 
     /// The `render-077` incident, as the check that would have caught it. The

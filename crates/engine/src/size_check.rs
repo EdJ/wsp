@@ -12,7 +12,11 @@
 //!   (a figure in minutes, or a `release build` or `cold build`) followed in the
 //!   text by a drive, run or measure;
 //! - **(c) the planner's own exception**: "exception to the small-row size" or
-//!   "mostly the build".
+//!   "mostly the build";
+//! - **(d) waits out a span** (`wsp-778`): a done-when or stop that holds, waits or
+//!   stops `--until` a span of hours, a day, a week or a fortnight. Such a figure is
+//!   a `wsp measure`, sampled while no seat is held. A row that names `wsp measure`
+//!   or its ledger does not trip it.
 //!
 //! A row passes with `## Legs`, `## Pieces`, sub-tasks, or a `## Whole` the
 //! planner recorded with `--whole --why`. The verifier sees the `## Whole`.
@@ -71,6 +75,7 @@ pub enum Signal {
     Observations,
     BuildThenDrive,
     Exception,
+    WaitsOutSpan,
 }
 
 impl Signal {
@@ -79,6 +84,7 @@ impl Signal {
             Signal::Observations => "a",
             Signal::BuildThenDrive => "b",
             Signal::Exception => "c",
+            Signal::WaitsOutSpan => "d",
         }
     }
 }
@@ -97,6 +103,7 @@ impl Hit {
             Signal::Observations => ("a done-when with three or more separate observations", "pieces when the observations are of separate parts, legs when they are of one built thing"),
             Signal::BuildThenDrive => ("a build or setup step over ~5 minutes, then a drive, run or measure", "legs: the build, then the drives"),
             Signal::Exception => ("the overview calls itself an exception to the small-row size", "legs or pieces"),
+            Signal::WaitsOutSpan => ("a done-when or stop that waits out a span of hours, days or weeks", "a `wsp measure` (wsp measure add <name> --for SPAN --metrics FILE --reads <row>), never a held list, a `--until` stop or a seat left waiting"),
         };
         format!("({}) {name}: {} — {route}", self.signal.key(), self.what)
     }
@@ -111,7 +118,52 @@ const DRIVE: &[&str] = &["drive", "measure", "benchmark", "then run", "and run",
 /// Words that name a build or setup step, for signal (b).
 const BUILD: &[&str] = &["build", "setup", "set up", "install", "compile", "bootstrap"];
 
-/// The signals a row's overview shows, in order a, b, c.
+/// Words that say a row or list waits, for signal (d).
+const WAIT: &[&str] = &["--until", "held until", "hold until", "held for", "hold for", "wait for", "waits for", "waiting for", "wait out", "waits out", "waited out", "wait a", "waits a", "wait until", "waits until", "parked until", "sit idle", "stays held"];
+
+/// Words that say the span is already a measure, for signal (d).
+const MEASURED: &[&str] = &["wsp measure", "measure ledger", "the ledger"];
+
+/// A span of hours or more in a sentence: `24 h`, `3 days`, `2w`, `a day`, `a fortnight`.
+fn span_in(s: &str) -> Option<String> {
+    for p in ["a day", "a week", "a fortnight", "fortnight", "overnight", "a few days", "two weeks", "two days"] {
+        if s.contains(p) {
+            return Some(p.to_string());
+        }
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let j = (i..b.len()).find(|k| !b[*k].is_ascii_digit()).unwrap_or(b.len());
+            let unit: String = s[j..].trim_start().chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            if ["h", "hr", "hrs", "hour", "hours", "d", "day", "days", "w", "wk", "week", "weeks"].contains(&unit.as_str()) {
+                return Some(format!("{} {unit}", &s[i..j]));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Signal (d): a sentence that both waits and names a span, in an overview that
+/// does not name `wsp measure`.
+fn waits_out_span(overview: &str) -> Option<String> {
+    let low = overview.to_ascii_lowercase();
+    if MEASURED.iter().any(|m| low.contains(m)) {
+        return None;
+    }
+    for sentence in low.split(['.', ';', '\n']) {
+        if let (Some(w), Some(sp)) = (WAIT.iter().find(|w| sentence.contains(*w)), span_in(sentence)) {
+            return Some(format!("`{w}` with {sp} in `{}`", clip(sentence)));
+        }
+    }
+    None
+}
+
+/// The signals a row's overview shows, in order a, b, c, d.
 pub fn signals(overview: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     if let Some((n, text)) = observations(overview).filter(|(n, _)| *n >= 3) {
@@ -123,6 +175,9 @@ pub fn signals(overview: &str) -> Vec<Hit> {
     let low = overview.to_ascii_lowercase();
     if let Some(p) = EXCEPTION.iter().find(|p| low.contains(*p)) {
         hits.push(Hit { signal: Signal::Exception, what: format!("\"{p}\"") });
+    }
+    if let Some(what) = waits_out_span(overview) {
+        hits.push(Hit { signal: Signal::WaitsOutSpan, what });
     }
     hits
 }
@@ -251,9 +306,12 @@ pub fn passes_by(t: &Task, siblings: &[Task]) -> Option<&'static str> {
 /// The signals a row trips and does not pass: empty for a row that is one seat's
 /// work or that carries its way out.
 pub fn trips(t: &Task, siblings: &[Task]) -> Vec<Hit> {
-    let hits = signals(&t.section("Overview").unwrap_or_default());
-    if hits.is_empty() || passes_by(t, siblings).is_some() {
-        return Vec::new();
+    let mut hits = signals(&t.section("Overview").unwrap_or_default());
+    match passes_by(t, siblings) {
+        // Legs, pieces and sub-tasks divide a seat's work; none of them stops a wait.
+        Some("whole") => hits.clear(),
+        Some(_) => hits.retain(|h| h.signal == Signal::WaitsOutSpan),
+        None => {}
     }
     hits
 }
@@ -300,6 +358,23 @@ mod tests {
         assert_eq!(keys("This is an exception to the small-row size: one seat."), ["c"]);
         assert_eq!(keys("It is mostly the build."), ["c"]);
         assert_eq!(keys("A small row."), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_wait_on_a_span_trips_d_and_a_measure_does_not() {
+        assert_eq!(keys("Group 1 is held until 14 days after the install: `wsp worklist hold L --until <date>`."), ["d"]);
+        assert_eq!(keys("The stop waits a day on the trunk, then reads calls."), ["d"]);
+        assert_eq!(keys("Hold for a fortnight."), ["d"]);
+        assert_eq!(keys("Wait for 24 h of incidents."), ["d"]);
+        assert_eq!(keys("Wait for the build, 3 minutes."), Vec::<&str>::new(), "no span of hours");
+        assert_eq!(keys("A day of calls is read from the ledger."), Vec::<&str>::new(), "no wait");
+        assert_eq!(keys("Held until 14d is covered: `wsp measure add m --for 14d`."), Vec::<&str>::new());
+        let mut legs = row("m-1", "Hold until 7 days pass.");
+        crate::model::set_section_in(&mut legs.body, "Legs", "- build · claude sonnet medium · pending\n  order: build it");
+        assert_eq!(trips(&legs, &[legs.clone()]).len(), 1, "legs do not stop a wait");
+        let mut whole = row("m-1", "Hold until 7 days pass.");
+        crate::model::set_section_in(&mut whole.body, WHOLE, "one seat");
+        assert!(trips(&whole, &[whole.clone()]).is_empty());
     }
 
     #[test]

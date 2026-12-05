@@ -53,6 +53,19 @@ allow() {
   fi
 }
 
+# refuse_wait <command>: a wait loop that finds its own shell (wsp-1178). The
+# reason names the pid wait and run_in_background, not the pkill advice.
+refuse_wait() {
+  count=$((count + 1))
+  run "$1"
+  code=$?
+  if [ "$code" -ne 2 ]; then
+    fails=$((fails + 1)); printf 'FAIL refused? exit %s for: %s\n' "$code" "$1"
+  elif ! grep -qF 'kill -0' "$err" || ! grep -qF 'run_in_background' "$err" || ! grep -qF 'finds the loop' "$err"; then
+    fails=$((fails + 1)); printf 'FAIL wait reason for: %s\n  got: %s\n' "$1" "$(cat "$err")"
+  fi
+}
+
 after='Put every option before the pattern'
 
 # The 11-19 command, and the forms of it.
@@ -114,6 +127,46 @@ allow 'killall my-dev-server'
 allow 'killall -9 my-dev-server'
 allow 'pgrep -f "scripts/check.mjs" -P 0'
 allow 'while kill -0 4123; do sleep 5; done'
+
+# A wait loop whose pgrep -f pattern is on its own command line (wsp-1178).
+refuse_wait 'while pgrep -f "cargo test -p wsp-engine" >/dev/null; do sleep 5; done'
+refuse_wait 'while pgrep -f "cargo test -p wsp-engine" >/dev/null; do sleep 5; done; grep -E "^test result|FAILED|failed" out.log'
+refuse_wait 'until ! pgrep -f "x y"; do sleep 1; done'
+refuse_wait 'until pgrep -f "vite --port 5199" >/dev/null 2>&1; do sleep 1; done'
+refuse_wait 'while pgrep -f cargo-test-wsp >/dev/null; do
+  sleep 5
+done'
+refuse_wait 'while pgrep -fl "cargo.*test" >/dev/null; do sleep 5; done'
+refuse_wait 'while pgrep -u me -f "cargo test"; do sleep 5; done'
+refuse_wait 'while pgrep "cargo test" -f; do sleep 5; done'
+refuse_wait 'while pgrep --full "cargo test"; do sleep 5; done'
+refuse_wait 'while true; do pgrep -f "cargo test" >/dev/null || break; sleep 5; done'
+refuse_wait 'cargo test -p wsp-engine & sleep 1; while pgrep -f "cargo test -p wsp-engine"; do sleep 5; done'
+refuse_wait 'pat="cargo test"; while pgrep -f "$pat"; do sleep 5; done'
+refuse_wait "sh -c 'while pgrep -f \"cargo test\"; do sleep 5; done'"
+refuse_wait 'for i in 1 2; do while pgrep -f "cargo test"; do sleep 5; done; done'
+refuse_wait 'if true; then while pgrep -f "cargo test"; do sleep 5; done; fi'
+
+# What still runs next to it: the pid wait, a pgrep outside a loop, a pattern the
+# line does not spell out, one that does not match the line, plain and exact.
+allow 'while kill -0 $pid; do sleep 5; done'
+allow 'cargo test -p wsp-engine & pid=$!; while kill -0 $pid; do sleep 5; done'
+allow 'pgrep -f "vite --port 5199"'
+allow 'pgrep -f "vite --port 5199" >/dev/null && echo up'
+allow 'pid=$(pgrep -f "vite --port 5199"); while kill -0 $pid; do sleep 5; done'
+allow 'for i in 1 2 3; do pgrep -f "vite --port 5199"; done'
+allow 'while pgrep -f "$PAT" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f "${PAT}" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f "cargo $suffix" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f "[c]argo test -p wsp-engine" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f "^cargo test -p wsp-engine" >/dev/null; do sleep 5; done'
+allow 'while pgrep cargo >/dev/null; do sleep 5; done'
+allow 'while pgrep -fx "cargo test -p wsp-engine" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f "[unclosed" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f "cargo (test|build)" >/dev/null; do sleep 5; done'
+allow 'while pgrep -f ${pat}; do sleep 5; done; pat="cargo test"'
+allow 'echo "while pgrep -f x y; do sleep 1; done"'
+allow 'git commit -m "refuse while pgrep -f x y; do sleep 1; done"'
 
 # Commands that only mention a kill.
 allow 'echo killall node'

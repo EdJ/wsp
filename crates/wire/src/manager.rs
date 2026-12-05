@@ -45,6 +45,86 @@ pub fn default_exec_dir() -> PathBuf {
     }
 }
 
+/// compound-sup's run directory under the manager's `<exec_dir>`: where the
+/// seats it starts keep their sockets. The manager sets `COMPOUND_RUN_DIR` to it
+/// for its seats, and `wsp install` writes the same into the daemon's unit, since
+/// the daemon ends and despawns those seats through the same sockets (wsp-704).
+pub fn run_dir(exec_dir: &Path) -> PathBuf {
+    exec_dir.join(wsp_manager::seats::RUN_DIR)
+}
+
+/// What the daemon's `COMPOUND_RUN_DIR` is, from the launcher's text: systemd's
+/// `show -p Environment` (`A=b "COMPOUND_RUN_DIR=/x y" C=d`, drop-ins merged) or
+/// a launchd plist (`<key>COMPOUND_RUN_DIR</key>` and the `<string>` after it).
+pub fn launcher_run_dir(text: &str) -> Option<String> {
+    const KEY: &str = "COMPOUND_RUN_DIR";
+    if let Some(at) = text.find(&format!("<key>{KEY}</key>")) {
+        let rest = &text[at..];
+        let open = rest.find("<string>")? + "<string>".len();
+        let end = rest[open..].find("</string>")?;
+        return Some(rest[open..open + end].trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"));
+    }
+    // The last assignment wins, as it does in systemd.
+    let mut found = None;
+    let mut from = 0;
+    while let Some(i) = text[from..].find(&format!("{KEY}=")) {
+        let start = from + i + KEY.len() + 1;
+        let quoted = text[..from + i].ends_with('"');
+        let tail = &text[start..];
+        let end = tail.find(if quoted { '"' } else { ' ' }).unwrap_or(tail.len());
+        found = Some(tail[..end].trim().to_string());
+        from = start;
+    }
+    found
+}
+
+/// wsp-704: the daemon must run with the manager's run dir. `got` is what the
+/// daemon's launcher gives it (`None`: nothing), `want` the manager's.
+pub fn run_dir_mismatch(got: Option<&str>, want: &Path) -> Option<String> {
+    let want_s = want.display().to_string();
+    match got {
+        Some(g) if Path::new(g) == want => None,
+        Some(g) => Some(format!(
+            "the daemon runs with COMPOUND_RUN_DIR={}, the manager's seats keep their sockets in {} — the daemon cannot end them (\"could not end cpd-N … No such file or directory\"); `wsp install` writes the same run dir into both units, and a launcher drop-in that sets it must say {}",
+            util::contract(Path::new(g)),
+            util::contract(want),
+            util::contract(want)
+        )),
+        None => Some(format!(
+            "the daemon has no COMPOUND_RUN_DIR, so it looks for seats in ~/.compound/run and the manager's are in {want_s} — it cannot end them (\"could not end cpd-N … No such file or directory\"); `wsp install` writes the manager's run dir into the daemon's unit"
+        )),
+    }
+}
+
+/// The daemon's launcher text as this machine keeps it: systemd's merged
+/// `Environment` for the loaded unit, or the launchd plist. `None` where there is
+/// no daemon launcher to ask (not installed, no systemctl, a sandbox).
+fn daemon_launcher_text() -> Option<String> {
+    if crate::launchd::sandboxed() {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        return std::fs::read_to_string(crate::launchd::plist_path()).ok();
+    }
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "show", crate::systemd::LABEL, "-p", "LoadState", "-p", "Environment"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // `Environment=` is a line of its own; a unit that is not loaded has none to judge.
+    text.lines().any(|l| l == "LoadState=loaded").then_some(text)
+}
+
+/// `wsp doctor`: the daemon's run dir against the manager's. Says nothing with
+/// no local manager record or no launcher to ask.
+pub fn daemon_health(state: &Path, problems: &mut Vec<String>) {
+    let Some((local, _)) = read_record(state) else { return };
+    let Some(text) = daemon_launcher_text() else { return };
+    if let Some(p) = run_dir_mismatch(launcher_run_dir(&text).as_deref(), &run_dir(&local.exec_dir)) {
+        problems.push(p);
+    }
+}
+
 /// The local machine record: how to reach the manager on this machine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Local {
@@ -602,6 +682,35 @@ mod tests {
 
         m.stop();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// wsp-704: the daemon's `COMPOUND_RUN_DIR` is read from either launcher's
+    /// text and held to the manager's run dir.
+    #[test]
+    fn doctor_flags_a_daemon_run_dir_that_is_not_the_managers() {
+        let want = run_dir(Path::new("/home/u/.local/state/wsp-manager"));
+        assert_eq!(want, Path::new("/home/u/.local/state/wsp-manager/run"));
+
+        let ok = "LoadState=loaded\nEnvironment=PATH=/usr/bin COMPOUND_RUN_DIR=/home/u/.local/state/wsp-manager/run\n";
+        assert_eq!(launcher_run_dir(ok).as_deref(), Some("/home/u/.local/state/wsp-manager/run"));
+        assert_eq!(run_dir_mismatch(launcher_run_dir(ok).as_deref(), &want), None);
+
+        let none = "LoadState=loaded\nEnvironment=PATH=/usr/bin\n";
+        let said = run_dir_mismatch(launcher_run_dir(none).as_deref(), &want).expect("no run dir is a mismatch");
+        assert!(said.contains("~/.compound/run") && said.contains("wsp-manager/run"), "{said}");
+
+        let other = "Environment=\"COMPOUND_RUN_DIR=/x y/run\" PATH=/usr/bin\n";
+        assert_eq!(launcher_run_dir(other).as_deref(), Some("/x y/run"));
+        let said = run_dir_mismatch(launcher_run_dir(other).as_deref(), &want).expect("another dir is a mismatch");
+        assert!(said.contains("/x y/run") && said.contains("wsp-manager/run"), "{said}");
+
+        // A drop-in's later assignment is the one systemd runs with.
+        let late = "Environment=COMPOUND_RUN_DIR=/old PATH=/usr/bin COMPOUND_RUN_DIR=/home/u/.local/state/wsp-manager/run\n";
+        assert_eq!(run_dir_mismatch(launcher_run_dir(late).as_deref(), &want), None);
+
+        let plist = "<key>PATH</key>\n    <string>/usr/bin</string>\n    <key>COMPOUND_RUN_DIR</key>\n    <string>/home/u/.local/state/wsp-manager/run</string>\n";
+        assert_eq!(run_dir_mismatch(launcher_run_dir(plist).as_deref(), &want), None);
+        assert!(run_dir_mismatch(launcher_run_dir("<key>PATH</key>").as_deref(), &want).is_some());
     }
 
     #[test]

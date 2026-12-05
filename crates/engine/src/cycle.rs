@@ -1075,7 +1075,16 @@ const OWN_CODE: &str = "crates/engine/src/cycle.rs";
 /// 2026-11-24: the governor installs as soon as the fix's barrier passes, and a
 /// seat never does.
 fn install_owed(store: &Store, w: &Worklist, n: usize) -> Option<String> {
-    let (landed, build) = uninstalled(store, w, n)?;
+    let (landed, build, hold) = uninstalled(store, w, n)?;
+    if let Some(until) = hold {
+        return Some(format!(
+            "Install owed, and held: barrier {n} of {} passed changes to wsp's own code ({landed}), and the daemon runs \
+             the old build. The project holds installs until {until} (`install_hold`, wsp-1085): the standing approval of \
+             2026-11-24 is suspended, so do not install now. Acknowledge this and report the install as deferred; one \
+             install at or after {until} covers every commit owed by then ({build}).",
+            w.id,
+        ));
+    }
     Some(format!(
         "Install owed: barrier {n} of {} passed changes to wsp's own code ({landed}), and the daemon runs the old build \
          until they are installed. You, the governor, install now (standing approval, 2026-11-24): {build}, {INSTALL_STEPS}",
@@ -1097,7 +1106,16 @@ fn install_on_hold(store: &Store, w: &Worklist) -> Option<String> {
         return None;
     }
     let n = worklist::position(store, w, Reading::Landed).at?;
-    let (landed, build) = uninstalled(store, w, n)?;
+    let (landed, build, hold) = uninstalled(store, w, n)?;
+    if let Some(until) = hold {
+        return Some(format!(
+            "The hold says `cause: env`, and barrier {n}'s group changed wsp's own code ({landed}), which the daemon does \
+             not run until it is installed. The project holds installs until {until} (`install_hold`, wsp-1085), so do \
+             not install now: the hold stands until then, after one install ({build}) and a fresh check \
+             (`wsp worklist park {id} \"installed, check again\"`, `wsp worklist resume {id}`).",
+            id = w.id,
+        ));
+    }
     Some(format!(
         "The hold says `cause: env`, and barrier {n}'s group changed wsp's own code ({landed}), which the daemon does \
          not run until it is installed. If the code is verified and the install is all the hold waits on, you, the \
@@ -1113,12 +1131,15 @@ const INSTALL_STEPS: &str = "run `wsp install`, check jobs.json and the seat hoo
      and report after. A worker seat never installs, so do not hand this to one.";
 
 /// The members of group `n` that landed a commit in wsp's own repository, each
-/// with its commit, and which build holds them. `None` where there are none.
-fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)> {
+/// with its commit, which build holds them, and the stamp until which their
+/// project holds installs (`install_hold`, `wsp-1085`) where that is still in
+/// the future. `None` where there are none.
+fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String, Option<String>)> {
     let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
     let g = w.groups().into_iter().nth(n.checked_sub(1)?)?;
     let index = crate::resolve::Index::new(store.projects());
     let own = |root: &std::path::Path| root.join(OWN_CODE).is_file();
+    let mut hold: Option<String> = None;
     let landed: Vec<String> = g
         .members
         .iter()
@@ -1127,12 +1148,21 @@ fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)
             let sha = crate::repair::landed_line(&t)?;
             let project = t.project?;
             // A sub-project with no root of its own works in its parent's.
-            let roots = std::iter::once(project.clone())
+            let chain: Vec<crate::model::Project> = std::iter::once(project.clone())
                 .chain(index.ancestors(&project))
                 .filter_map(|p| store.project(&p))
-                .find(|p| !p.roots.is_empty())?
-                .roots;
-            roots.iter().any(|r| own(&util::expand(r))).then(|| format!("{m} at {sha}"))
+                .collect();
+            let roots = chain.iter().find(|p| !p.roots.is_empty())?.roots.clone();
+            let ours = roots.iter().any(|r| own(&util::expand(r)));
+            if ours && hold.is_none() {
+                hold = chain
+                    .iter()
+                    .map(|p| p.install_hold.trim())
+                    .find(|h| !h.is_empty())
+                    .filter(|h| util::epoch_of(h) > util::epoch_secs())
+                    .map(str::to_string);
+            }
+            ours.then(|| format!("{m} at {sha}"))
         })
         .collect();
     if landed.is_empty() {
@@ -1149,7 +1179,7 @@ fn uninstalled(store: &Store, w: &Worklist, n: usize) -> Option<(String, String)
         Some(sha) => format!("build {sha}, the barrier-checked commit"),
         None => "build the trunk commit that holds them".to_string(),
     };
-    Some((landed.join(", "), build))
+    Some((landed.join(", "), build, hold))
 }
 
 /// A block on anything in a run is a decision somebody owes, so the seat
@@ -1240,7 +1270,9 @@ fn told_unlanded(store: &Store, w: &Worklist, t: &Task) {
         return;
     }
     let Some(s) = pos.members.iter().find(|s| s.id == t.id) else { return };
-    if s.owes_a_verifier() || !s.settlement.settled() {
+    // A verifier already started is the one that lands it: nothing is owed
+    // by the member, and the sentence would send it to submit again (`wsp-1169`).
+    if !s.without_a_verifier() {
         return;
     }
     tell(store, w, &format!("In the {} run, {}", w.id, unlanded(store, &s.id, &s.settlement, &s.note())));
@@ -1515,7 +1547,7 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
     // to commit and review again once a minute until a person stepped in. A
     // changed reason — fewer commits, a new status, a new wait — is said again.
     if all && !barrier_only {
-        for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
+        for s in pos.members.iter().filter(|s| s.without_a_verifier()) {
             let line = unlanded(store, &s.id, &s.settlement, &s.note());
             let kind = format!("{} {} is at ", crate::repair::LOGGED_WHY, s.id);
             if crate::repair::said_once_per_reason(store, &s.id, &kind, &format!("{} {line}", crate::repair::LOGGED_WHY)) {
@@ -1594,6 +1626,12 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
                         launch(store, &["worklist", "advance", &w.id, "--barrier-run", &at.to_string()]);
                         started.push(label);
                     } else {
+                        // No run was made, and the agent is asked all the same:
+                        // say why, and keep the record a run would have left
+                        // (`wsp-1179`). A retry of a start has said it once.
+                        if mech == crate::barrier::Mechanical::No && !o.retaken {
+                            crate::barrier_run::hand_over_unrun(store, &w.id, at);
+                        }
                         match start_check(store, &w.id, at, &policy) {
                             None => started.push(label),
                             Some(why) => {
@@ -5131,8 +5169,16 @@ fn barrier_order(w: &Worklist, at: usize, g: &Group, packet: &str, live: bool) -
              `wsp add \"…\" --from <member>` (a follow-up: it records the member it was found on and never \
              holds it open), with a **Done when:** line in its overview, then run one of \
              these in place of `go` or `hold`:\n\
-             - it passes, with follow-ups: `wsp worklist followup {list} <id>… --next --from FILE --caption \"…\"`. The rows \
-             become the next group, ahead of anything planned, on this group's agent line;\n\
+             - it passes, with follow-ups, and the rows are **this group's own work** (its done-when, or something \
+             it left half done): `wsp worklist followup {list} <id>… --next --from FILE --caption \"…\"`. The rows \
+             join the head of the next planned group and share its work, verifier and barrier; after the last \
+             barrier they are a group of their own. Add `--own-group` when a planned group depends on the tail, \
+             so the rows run and are read first as a group of their own, on this group's agent line;\n\
+             - it passes, with a red step that is **not this group's work** (a flaky test, a race in a harness, \
+             something that was red before the group began): `wsp worklist followup {list} <id>… --after-plan --from FILE \
+             --caption \"…\"`. The rows are queued as a group at the end of the plan, after every planned group, and \
+             nothing planned waits on them; with no group planned it is a group straight after this one. A call \
+             gives one of `--next` and `--after-plan`;\n\
              - it holds, pending follow-ups: `wsp worklist followup {list} <id>… --blocking --start-now --from FILE --caption \"…\"`. The \
              rows join this group, wsp starts them, and a fresh check reads it again once they land. Leave out \
              `--start-now` for a row somebody should read before it runs, such as a design question: the list is held until a `go`.\n\
@@ -5379,6 +5425,19 @@ pub(crate) fn park_list_for(store: &Store, list: &str, why: &str) {
         log_line(store, &format!("{list}: parked — {why}"));
         tell(store, &w, &format!("wsp parked the {list} run without trying each row: {why}. Fix it, then `wsp worklist resume {list}`."));
     }
+}
+
+/// Park a list wsp has just started because its plan is older than a decision
+/// of its project (`wsp-1068`), log it and tell its seat. `true` when parked.
+pub(crate) fn park_list_stale(store: &Store, list: &str, why: &str) -> bool {
+    let Some(mut w) = store.worklist(list) else { return false };
+    let said = format!("stale plan, nothing is started: {why}");
+    if !crate::cmd_worklist::park_for_cause(store, &mut w, &said) {
+        return false;
+    }
+    log_line(store, &format!("{list}: parked at its start — {why}"));
+    tell(store, &w, &format!("wsp parked {list} at its start: {why}. If the plan still holds, `wsp worklist resume {list}`; if not, edit it and set it `planned` again."));
+    true
 }
 
 /// `wsp spawn <id> --agent …`, and its refusal if it refused.
@@ -6411,6 +6470,10 @@ pub fn passes_finished(store: &Store, seats: &dyn Seats) -> Vec<String> {
 
 /// End the seats of a member's passes that `which` picks, **once each**.
 ///
+/// The despawn is outside the lock, so two processes can both ask for one seat
+/// (`wsp-1132`): the first to write the pass `ended` says so, and the other
+/// writes and says nothing.
+///
 /// The outcome is written on the pass before anything else can ask again:
 /// `ended`, or `end failed: …`. A failure is said in `cycle.log` and told to
 /// the run's governor **once** — wsp-176 item 1, a verifier whose despawn
@@ -6470,10 +6533,16 @@ pub fn end_passes_keeping(
             Ok(()) => Ending::Ended,
             Err(why) => Ending::Failed(why.clone()),
         };
+        // Another process may have ended this pass while the despawn was out.
+        let mut beaten = false;
         let wrote = end_changed(&p.ending, &ending) && store.locked(|| {
             let Some(mut t) = store.find_task(member) else { return false };
             let mut ps = passes(&t);
             let Some(q) = ps.iter_mut().find(|q| q.at == p.at && q.pane == p.pane) else { return false };
+            beaten = q.ending == Ending::Ended;
+            if beaten {
+                return false;
+            }
             q.ending = ending.clone();
             q.spent = spent.clone();
             q.did = did.clone();
@@ -6482,6 +6551,13 @@ pub fn end_passes_keeping(
         });
         if wrote {
             store.git_commit(&format!("wsp: {member}'s verifier in {seat} {}", if outcome.is_ok() { "ended" } else { "would not end" }));
+        }
+        // Its ending is written and said by whoever got there first.
+        if beaten {
+            if outcome.is_ok() {
+                ended.push(seat);
+            }
+            continue;
         }
         match outcome {
             Ok(()) => {
@@ -7576,6 +7652,31 @@ pub mod tests {
         assert!(spawned().is_empty(), "the open entry is the key; nothing starts twice");
     }
 
+    /// `wsp-1179` (wsp-fixes-7 barrier 2): a one-member last group whose member
+    /// holds and which declares no check is given to an agent with no run made.
+    /// The line says why — the rule's own reason, not a miss — and the group has
+    /// its barrier record, as a run's would be.
+    #[test]
+    fn a_barrier_given_to_an_agent_with_nothing_declared_says_why_and_leaves_its_record() {
+        let (_env, store) = scratch("unrun");
+        task(&store, "m-1", Status::Review);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        hold_all(&store);
+        let _ = drained(&SAID);
+        step(&store, &w, &Blind);
+        assert_eq!(spawned(), vec![("run · barrier 1".into(), "claude".into())], "the agent is asked");
+        let said = drained(&SAID);
+        let line = said.iter().find(|l| l.contains("run group 1: barrier run —")).unwrap_or_else(|| panic!("no barrier run line: {said:?}"));
+        assert!(line.contains("0 step(s)") && line.contains("handed to an agent: nothing was declared to check"), "{line}");
+        assert!(line.contains("every member holds") && line.contains("not a miss"), "{line}");
+        let packet = std::fs::read_to_string(crate::barrier_run::packet_file(&store, "run", 1)).expect("the group's barrier file");
+        assert!(packet.contains("Why this is yours:") && packet.contains("nothing was declared to check"), "{packet}");
+        step(&store, &w, &Blind);
+        assert!(!drained(&SAID).iter().any(|l| l.contains("barrier run —")), "said once, not each pass");
+    }
+
     /// `wsp-210`, `followup --blocking`: the check finds the group's own
     /// done-when unmet, files a row and attaches it. The row joins the group
     /// being run, wsp starts and verifies it like any member, the check that
@@ -7597,6 +7698,14 @@ pub mod tests {
         assert!(
             order.contains("wsp worklist followup run <id>… --next") && order.contains("--blocking"),
             "the check is told it can attach what it finds: {order}"
+        );
+        assert!(
+            order.contains("join the head of the next planned group") && order.contains("`--own-group`") && order.contains("after the last barrier"),
+            "and where `--next` puts the rows: {order}"
+        );
+        assert!(
+            order.contains("**this group's own work**") && order.contains("--after-plan") && order.contains("**not this group's work**") && order.contains("after every planned group"),
+            "and where `--after-plan` puts a red step that is not the group's work, and when each applies: {order}"
         );
         assert!(
             order.contains("A hold that owes work attaches it with `wsp worklist followup run <id>… --blocking --start-now`, and never leaves it in prose"),
@@ -8894,6 +9003,25 @@ fn only_a_working_screen_is_ever_overruled() {
         let said = passed_sentence(&store, &w, Some(1));
         assert!(said.contains("Install owed") && said.contains("m-1 at 323faba83e4c"), "{said}");
         assert!(said.contains("build c9a5c581639b, the barrier-checked commit") && said.contains("`wsp install`"), "{said}");
+        assert!(said.contains("install now"), "{said}");
+
+        // wsp-1085: a project's `install_hold` still ahead suspends the standing
+        // approval; the notice says the install is owed and held, until when.
+        let mut p = store.project("p").unwrap();
+        p.install_hold = "2999-12-11T16:29:00Z".into();
+        store.save_project(&p).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(said.contains("Install owed, and held") && said.contains("2999-12-11T16:29:00Z"), "{said}");
+        assert!(!said.contains("install now") || said.contains("do not install now"), "{said}");
+        assert!(!said.contains("`wsp install`"), "no install order while held: {said}");
+
+        // A hold that has passed orders nothing special: the install is ordered again.
+        p.install_hold = "2020-01-01T00:00:00Z".into();
+        store.save_project(&p).unwrap();
+        let said = passed_sentence(&store, &w, Some(1));
+        assert!(said.contains("You, the governor, install now") && !said.contains("held"), "{said}");
+        p.install_hold.clear();
+        store.save_project(&p).unwrap();
 
         std::fs::remove_file(&own).unwrap();
         let said = passed_sentence(&store, &w, Some(1));
@@ -9566,6 +9694,39 @@ fn only_a_working_screen_is_ever_overruled() {
         crate::verification::name_seat(&store, "m-1", "cpd-2");
         crate::verification::record(&store, "m-1", V::Holds, "def5678 holds", Some("cpd-2"), None).unwrap();
         assert!(verified(&store.tasks(), "m-1"), "the newest pass is what the barrier reads");
+    }
+
+    /// **One ending, one line** (`wsp-1132`, cpd-465): the step that supersedes
+    /// a pass ends its seat, and the daemon's tick, a process of its own, finds
+    /// the same pass superseded and standing while that despawn is still out.
+    #[test]
+    fn a_tick_that_ends_a_superseded_verifier_during_the_steps_despawn_leaves_one_ended_line() {
+        let (_env, store) = scratch("supersedeonce");
+        task(&store, "m-1", Status::Review);
+        let mut m = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut m, &format!("{} abc1234 on master", crate::repair::LANDED)).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        crate::verification::name_seat(&store, "m-1", "cpd-1");
+        let mut m = store.find_task("m-1").unwrap();
+        crate::log::note(&store, &mut m, &format!("{} def5678 on master", crate::repair::LANDED)).unwrap();
+
+        let (root, state) = (store.root.clone(), store.state.clone());
+        let ticked = std::cell::Cell::new(false);
+        ON_END.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                if !ticked.replace(true) {
+                    passes_finished(&Store::at(root.clone(), state.clone()), &Exits);
+                }
+            }))
+        });
+        step(&store, &w, &Exits);
+        ON_END.with(|h| *h.borrow_mut() = None);
+
+        assert_eq!(drained(&ENDED).len(), 2, "both asked for the seat to be ended");
+        let lines = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        assert_eq!(lines.matches("ended cpd-1, which verified m-1 (superseded)").count(), 1, "{lines}");
+        let _ = spawned();
     }
 
     /// `wsp-136` item 2. A `hold` leaves the barrier row **settled** — the
@@ -12045,6 +12206,95 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(reading(&store), vec!["m-1".to_string()], "landed: the verifier starts");
         assert!(drained(&TOLD).is_empty(), "and a landed review is the next step, not news");
         let _ = spawned();
+    }
+
+    /// `wsp-1169`: a verifier's hold rebases the member's tree and reruns the
+    /// checks, and for that time the branch tip is not the commit the ready line
+    /// names, so the member read as one with no verifier and was told — row log,
+    /// cycle.log and the governor's order — to submit again, while the verifier
+    /// that was moving it landed it seconds later (wsp-835, wsp-826, wsp-1005).
+    /// The verifier's own pass is what says it has one.
+    #[test]
+    fn a_member_whose_verifier_is_running_is_told_nothing_while_its_tree_is_rebased() {
+        let (env, store) = scratch("verifying");
+        let repo = env.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        crate::testkit::repo(&repo);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        git(&["checkout", "--quiet", "-b", "m-1"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "the member's work"]);
+        let ready = git(&["rev-parse", "HEAD"]);
+        // The trunk moves and the hold rebases the member's branch onto it: the
+        // tip is now a commit the ready line does not name.
+        git(&["checkout", "--quiet", "master"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "the trunk moved"]);
+        git(&["checkout", "--quiet", "m-1"]);
+        git(&["rebase", "--quiet", "master"]);
+        assert_ne!(git(&["rev-parse", "HEAD"]), ready);
+        git(&["checkout", "--quiet", "master"]);
+        let mut p = crate::model::Project::new("p");
+        p.roots = vec![repo.display().to_string()];
+        store.save_project(&p).unwrap();
+        let mut t = Task::new("m-1", "m-1");
+        t.project = Some("p".into());
+        t.status_raw = Status::Review.as_str().into();
+        store.save_task(&t).unwrap();
+        crate::log::note(&store, &mut t, &format!("{} {ready} on m-1", crate::repair::READY)).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+
+        // No verifier started: today's sentence, to the seat and to the log.
+        told_about_task(&store, "m-1", "review");
+        step(&store, &w, &Blind);
+        let told = drained(&TOLD);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("so it has no verifier yet"), "{}", told[0]);
+        let _ = spawned();
+
+        // Its verifier started, standing in a seat: the verifier is the one
+        // landing it, so nothing says otherwise, in any of the three places.
+        let mut t = store.find_task("m-1").unwrap();
+        let mut pass = crate::verification::Pass::opened(Some(ready.clone()), None);
+        pass.pane = Some("cpd-9".into());
+        crate::verification::write(&mut t, &[pass]);
+        crate::log::note(&store, &mut t, "the pass is open").unwrap();
+        let before = store.find_task("m-1").unwrap().section("Log").unwrap_or_default().lines().count();
+        let logged = |store: &Store| std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default().matches("m-1 is at review").count();
+        let said = logged(&store);
+        told_about_task(&store, "m-1", "review");
+        step(&store, &w, &Blind);
+        crate::repair::tick(&store, &Blind, &mut crate::repair::Pass::new());
+        assert!(drained(&TOLD).is_empty(), "the governor is sent no order");
+        assert_eq!(logged(&store), said, "and cycle.log says nothing new");
+        let after = store.find_task("m-1").unwrap().section("Log").unwrap_or_default();
+        assert_eq!(after.lines().count(), before, "and neither does the row's log: {after}");
+        let _ = spawned();
+
+        // Its verifier gone with no verdict (the pass ended): a member with no
+        // verifier and none owed is told again.
+        let mut t = store.find_task("m-1").unwrap();
+        let mut pass = crate::verification::passes(&t).pop().unwrap();
+        pass.ending = crate::verification::Ending::Ended;
+        crate::verification::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+        told_about_task(&store, "m-1", "review");
+        let told = drained(&TOLD);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("so it has no verifier yet"), "{}", told[0]);
     }
 
     /// **One call is one line in `cycle.log`** (`wsp-217`). It was two for any

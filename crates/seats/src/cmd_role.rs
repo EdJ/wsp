@@ -18,10 +18,11 @@
 //! | `wsp granted mv …` | if the person allowed it | if the person allowed it | refused |
 //! | `wsp govern <slot> --take`, `<slot>` allowed a verb | if it holds it | if it holds it | refused |
 //! | `wsp spawn --govern`/`--primary`, `wsp govern --clear`/`--remove`, same slot | if it holds it | if it holds it | refused |
+//! | `wsp govern <other> --take` of the room holding it, `wsp resume` of it | if it holds it | if it holds it | refused |
 //!
 //! `wsp granted` runs for the one slot the person named and nowhere else
 //! (`wsp-615`), so who holds that slot is the person's too (`wsp-1028`,
-//! `wsp-1129`).
+//! `wsp-1129`, `wsp-1136`).
 //!
 //! **The role is read from the seat wsp recorded**, never from anything the
 //! caller says: the caller's seat (`WSP_SEAT_ID`, or backend's pane) is looked up
@@ -182,7 +183,41 @@ fn list_of_seat(store: &Store, seat: &str) -> Option<String> {
     crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list)
 }
 
-/// The gate `despawn` runs once it knows which seat it is about. `Err` carries
+/// The `despawn <seat> [(<row>)] by <who>` line an ending leaves in
+/// `cycle.log`, which is where `wsp timeline` ends a verifier's run
+/// (`wsp-1138`). Made here and written by the caller once the despawn has
+/// happened, so one that is refused or fails leaves none (`wsp-1144`).
+pub fn despawn_line(
+    store: &Store,
+    args: &Args,
+    caller: (Option<&str>, Option<&str>, bool),
+    seat: &str,
+    task: Option<&str>,
+) -> String {
+    let role = role_of_caller(caller.0, caller.1, caller.2);
+    // A person, the daemon or wsp's own deferred ending: nothing here tells
+    // them apart, so the line names none of them.
+    let who = if role == Role::Outside {
+        "a caller outside any seat".to_string()
+    } else if succeeds(store, caller.0, seat) {
+        "its successor".to_string()
+    } else {
+        role.name().to_string()
+    };
+    format!(
+        "despawn {seat}{} by {who}{}",
+        task.map(|t| format!(" ({t})")).unwrap_or_default(),
+        args.get("why").map(|w| format!(" — {w}")).unwrap_or_default()
+    )
+}
+
+/// Whether `caller` is the successor of `seat`, by the handover record.
+fn succeeds(store: &Store, caller: Option<&str>, seat: &str) -> bool {
+    crate::cmd_govern::incoming(&store.handovers(), caller).is_some_and(|(_, from)| from == seat)
+}
+
+/// The gate `despawn` runs once it knows which seat it is about. `Ok` carries
+/// the line to write once the seat has ended ([`despawn_line`]); `Err` carries
 /// the exit code, after the refusal has been said and logged.
 pub fn gate_despawn(
     store: &Store,
@@ -190,15 +225,16 @@ pub fn gate_despawn(
     caller: (Option<&str>, Option<&str>, bool),
     seat: &str,
     task: Option<&str>,
-) -> Result<(), i32> {
+) -> Result<String, i32> {
     let role = role_of_caller(caller.0, caller.1, caller.2);
+    let line = || despawn_line(store, args, caller, seat, task);
     if role == Role::Outside {
-        return Ok(());
+        return Ok(line());
     }
     // A successor ending the seat it is replacing is the rotation finishing, not
     // a reach into somebody's list: the handover record names both seats.
-    if crate::cmd_govern::incoming(&store.handovers(), caller.0).is_some_and(|(_, from)| from == seat) {
-        return Ok(());
+    if succeeds(store, caller.0, seat) {
+        return Ok(line());
     }
     let mut list = task.and_then(|t| list_of_row(store, t)).or_else(|| list_of_seat(store, seat));
     // A governor ends the seats of the lists it answers for, by the record as
@@ -210,20 +246,8 @@ pub fn gate_despawn(
         }
     }
     let mid_turn = role == Role::Primary && seat_mid_turn(seat);
-    let why = args.get("why");
-    match despawn_allowed(&role, why.as_deref(), list.as_deref(), mid_turn, args.has("now")) {
-        Ok(()) => {
-            crate::store::log_line(
-                store,
-                &format!(
-                    "despawn {seat}{} by {}{}",
-                    task.map(|t| format!(" ({t})")).unwrap_or_default(),
-                    role.name(),
-                    why.map(|w| format!(" — {w}")).unwrap_or_default()
-                ),
-            );
-            Ok(())
-        }
+    match despawn_allowed(&role, args.get("why").as_deref(), list.as_deref(), mid_turn, args.has("now")) {
+        Ok(()) => Ok(line()),
         Err(why) => Err(refuse(store, "despawn", &role, &why)),
     }
 }
@@ -329,9 +353,15 @@ pub enum SlotMove<'a> {
     Clear,
     /// `wsp govern --remove`.
     Remove,
+    /// `wsp govern <to> --take -w <room>` of the room holding this slot, which
+    /// [`crate::cmd_govern::take`] stands down from it.
+    HandBack { to: &'a str, room: &'a str },
+    /// `wsp resume` of the seat: a new occupant on the old one's session.
+    Resume,
 }
 
-/// The gate on what changes who holds a slot (`wsp-1028`, `wsp-1129`). An
+/// The gate on what changes who holds a slot (`wsp-1028`, `wsp-1129`,
+/// `wsp-1136`). An
 /// allowance names a slot, so taking that slot is taking the verb: whoever else
 /// could write itself into it would grant itself what [`grant`] is refused to
 /// grant it, and whoever could replace or empty it would take the verb from the
@@ -368,6 +398,8 @@ pub fn gate_slot(store: &Store, scope: &str, act: SlotMove) -> Result<(), i32> {
         SlotMove::Spawn => ("spawn --govern", "puts a new occupant in it", format!("wsp spawn {scope} --govern")),
         SlotMove::Clear => ("govern --clear", "empties it", format!("wsp govern {scope} --clear")),
         SlotMove::Remove => ("govern --remove", "empties it", format!("wsp govern {scope} --remove")),
+        SlotMove::HandBack { to, room } => ("govern --take", "empties it", format!("wsp govern {to} --take -w {room}")),
+        SlotMove::Resume => ("resume", "puts a new occupant in it", format!("wsp resume {scope}")),
     };
     let why = format!(
         "the person allowed `wsp {verb}` to the {scope} seat, so only the person, the seat holding it or a rotation's named successor {does}: the person runs `{command}` from a shell of their own. Nothing was written"
@@ -1153,6 +1185,54 @@ mod tests {
         assert_eq!(granted_slot(&store, Some("seat-lead"), "mv").as_deref(), Some("core"), "named by its room, it has the verb");
     }
 
+    /// `wsp-1136`: a room holds one seat, so `--take` of another slot with the
+    /// holder's room empties the allowed one. It is refused to a seat that does
+    /// not hold it, and writes nothing. A slot with no allowance is handed back
+    /// as before.
+    #[test]
+    fn taking_another_slot_with_the_allowed_seats_room_is_refused() {
+        let (_env, store) = crate::testkit::isolated_store("grant-hand-back");
+        for p in ["core", "data", "web"] {
+            store.save_project(&crate::model::Project::new(p)).unwrap();
+        }
+        store.set_binding("seat-member", json!({ "task_id": "g-1" }));
+        let take = |scope: &str, room: &str| {
+            crate::cmd_govern::govern(&store, &Args::synth("govern", &[scope], &[("take", "true"), ("workspace", room)]))
+        };
+        let sit = |pane: &str| std::env::set_var(crate::base::seat::SEAT_ENV, pane);
+        let holder = |scope: &str| crate::governors::seat_of_scope(scope, &store.governors()).map(|s| s.pane.to_string());
+        let fill = || {
+            crate::cmd_govern::take(&store, "core", "seat-lead", "seat-lead").unwrap();
+        };
+        fill();
+        crate::cmd_govern::take(&store, "data", "seat-data", "seat-data").unwrap();
+        assert_eq!(grant_as(&store, &Args::synth("grant", &["mv", "core"], &[]), &Role::Outside, false), 0);
+        let before = store.governors();
+
+        for seat in ["seat-member", "seat-nobody", "seat-data"] {
+            sit(seat);
+            assert_eq!(take("web", "seat-lead"), 2, "{seat}");
+        }
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        std::env::set_var("CLAUDECODE", "1");
+        assert_eq!(take("web", "seat-lead"), 2, "an agent in no seat");
+        std::env::remove_var("CLAUDECODE");
+        assert_eq!(store.governors(), before, "nothing was written");
+
+        sit("seat-member");
+        assert_eq!(take("web", "seat-data"), 0, "a slot with no allowance is as before");
+        assert_eq!(holder("data"), None);
+
+        // The holder moving itself, and the person.
+        sit("seat-lead");
+        assert_eq!(take("web", "seat-lead"), 0);
+        assert_eq!(holder("core"), None);
+        fill();
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(take("web", "seat-lead"), 0);
+        assert_eq!(holder("core"), None);
+    }
+
     /// `wsp-1129`: `--clear` and `--remove` of the slot a verb is allowed to are
     /// refused to a seat that does not hold it, and write nothing. Every other
     /// slot is cleared as before.
@@ -1472,6 +1552,14 @@ mod tests {
         let prose: Vec<&str> = v["autoMode"]["allow"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
         assert_eq!(prose[0], "$defaults");
         assert!(!prose[1].contains("<row>") && prose[1].contains("wsp-9") && prose[1].contains("Ed"), "{prose:?}");
+        // wsp-1086: read-only search in the own tree is told to the classifier only, never a
+        // permission rule (which cannot say "own tree"), and the rule names what it leaves out.
+        assert_eq!(prose.len(), 3, "{prose:?}");
+        let search = prose[2];
+        for want in ["own working tree", "`grep`", "`rg`", "`git grep`", "`.git`", "`git log`", "authorised by Ed", "does not cover", "~/.claude.json", "transcripts"] {
+            assert!(search.contains(want), "{want:?} missing from {search:?}");
+        }
+        assert!(allow.iter().all(|a| !a.contains("grep") && !a.contains("Bash(find")), "{allow:?}");
         // A retro row's member gets the retro rules in the same one file.
         let r: Value = serde_json::from_str(&member_settings("wsp-9", true)).unwrap();
         let allow: Vec<&str> = r["permissions"]["allow"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();

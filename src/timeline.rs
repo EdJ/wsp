@@ -89,10 +89,9 @@ pub(crate) struct Inputs {
     /// `worklist-resumed`), which no row's own log says.
     pub parks: Vec<Park>,
     /// The stretches the row's list stood held (`worklist-held` to the
-    /// `worklist-go` or `worklist-resumed` that took it back), `(start, end,
-    /// why)`: inside a barrier's check seat, a person's step and not the seat's
+    /// `worklist-go` or `worklist-resumed` that took it back): inside a barrier's check seat, a person's step and not the seat's
     /// work (`wsp-090`).
-    pub holds: Vec<(i64, i64, String)>,
+    pub(crate) holds: Vec<Hold>,
     /// The barriers of the row's list that were passed, `(group, when)`, off
     /// the `worklist-go` that recorded each. `go` writes it before the line
     /// telling the pass, and a report read in between has the pass (`wsp-852`).
@@ -102,6 +101,14 @@ pub(crate) struct Inputs {
     /// what `standing_seats` reads), 0 where none is read. A hold written while
     /// the seat was still open starts at that stop (`wsp-090`).
     pub check_ends: Vec<(usize, i64, i64)>,
+    /// The questions the list's barrier check seats put to a person, each with
+    /// the answer it got ([`check_asks_of`]): the stretch between them is the
+    /// check waiting on a person, not the check seat's work (`wsp-1066`).
+    pub check_asks: Vec<CheckAsk>,
+    /// The rows cut from the row's group while it ran ([`left_in`]): a barrier
+    /// that waited on one is waiting on its person's step, not on nothing
+    /// (`wsp-1161`).
+    pub(crate) left: Vec<Left>,
     /// The row's decisions still in force (none superseded them), `(instant,
     /// id, text)`, oldest first: one that says the row holds for the person
     /// names the stretch after a review as a person's step, not rework (`wsp-311`).
@@ -226,6 +233,69 @@ pub(crate) fn list_events(store: &Store, kinds: &[&str]) -> Vec<(i64, String, Va
     ev
 }
 
+/// A row cut from a group the barrier waited on (`wsp-1161`), and the stretches
+/// it stood blocked before the cut: the group's other members landed and the
+/// barrier could not start until the cut took the row out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Left {
+    pub row: String,
+    pub cut: i64,
+    /// `(from, to, cause)` of each blocked stretch up to the cut, the cause
+    /// the barrier's wait is booked under.
+    pub spans: Vec<(i64, i64, String)>,
+}
+
+/// The rows `list`'s events cut from group `at` (from 1), each with what it
+/// waited on before the cut, read from its own events (`events_of`): a row
+/// that was cut and then removed is in no group's members, so only the cut
+/// names it. A stretch ends at the cut, and one still blocked then runs to it.
+pub(crate) fn left_in(cuts: &[(i64, String, Value)], list: &str, at: usize, events_of: &dyn Fn(&str, i64) -> Vec<(i64, String, Value)>) -> Vec<Left> {
+    let mut out = Vec::new();
+    for (cut, kind, d) in cuts {
+        if kind != "worklist-edited" || d["what"] != "cut" || d["id"].as_str() != Some(list) || d["group"].as_u64() != Some(at as u64) {
+            continue;
+        }
+        let by = d["by"].as_str().filter(|b| !b.is_empty()).map(|b| format!(", by {b}")).unwrap_or_default();
+        for row in d["rows"].as_array().into_iter().flatten().filter_map(|r| r.as_str()) {
+            let sub = Inputs { id: row.to_string(), events: events_of(row, *cut), ..Default::default() };
+            let spans = blocks(&sub, *cut)
+                .into_iter()
+                .map(|(from, to, asks)| {
+                    let to = to.min(*cut);
+                    let held = block_cause(&sub, from, to, &asks);
+                    let cause = format!("{}{row} was cut from group {at} at {}{by}; the barrier waited on it until then — {held}", crate::wallbuckets::BARRIER_HOLD, clock(*cut));
+                    (from, to, cause)
+                })
+                .filter(|(from, to, _)| from < to)
+                .collect::<Vec<_>>();
+            if !spans.is_empty() {
+                out.push(Left { row: row.to_string(), cut: *cut, spans });
+            }
+        }
+    }
+    out
+}
+
+/// A row's own events up to `until`, and the questions asked about it, off the
+/// event log: what [`blocks`] and [`block_cause`] read for a row that is in no
+/// group any more.
+fn row_events(store: &Store, row: &str, until: i64) -> Vec<(i64, String, Value)> {
+    let mut ev = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(store.state_file("events.jsonl")) {
+        for line in text.lines().filter(|l| l.contains(row)) {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let (Some(ts), Some(kind)) = (v["ts"].as_str(), v["kind"].as_str()) else { continue };
+            let t = util::epoch_of(ts);
+            let d = &v["data"];
+            let asked = kind == "message-raised" && d["about"]["task"].as_str() == Some(row) && (d["shape"] == "question" || d["reply_to"].is_string());
+            if t <= until && (d["id"].as_str() == Some(row) || asked) {
+                ev.push((t, kind.to_string(), d.clone()));
+            }
+        }
+    }
+    ev
+}
+
 /// The barriers of `list` an event log says were passed, `(group, when)`.
 fn passes_in(events: &[(i64, String, Value)], list: &str) -> Vec<(usize, i64)> {
     events.iter().filter(|(_, k, d)| k == "worklist-go" && d["id"].as_str() == Some(list)).filter_map(|(t, _, d)| Some((d["passed"].as_u64()? as usize, *t))).collect()
@@ -247,26 +317,99 @@ pub(crate) fn window_open(groups: &[crate::model::Group], n: usize, passed: Opti
     passed.or(started.filter(|_| at_start))
 }
 
-/// The holds of `list` in an event log's lines, in order, `(start, end, why)`:
-/// from a `worklist-held` to the first `worklist-go` or `worklist-resumed`
-/// after it; one with neither after it runs to `now`. A hold taken again while
-/// held is the same hold.
-pub(crate) fn holds_of(events: &[(i64, String, Value)], list: &str, now: i64) -> Vec<(i64, i64, String)> {
+/// One hold of a list, from its hold event to the go or resume that took it
+/// back.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Hold {
+    pub start: i64,
+    pub end: i64,
+    /// Who took it, as the event names them (`wsp-1140`); empty where it names
+    /// no one, as one written before the event did.
+    pub by: String,
+    pub why: String,
+}
+
+impl Hold {
+    /// What a stretch it covers is booked under ([`hold_words`]).
+    pub(crate) fn words(&self) -> String {
+        hold_words(self.start, &self.by, &self.why)
+    }
+}
+
+/// A question a barrier's check seat put to a person (`wsp-1066`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CheckAsk {
+    /// The barrier's group (from 1).
+    pub group: usize,
+    /// The check seat that asked.
+    pub seat: String,
+    pub at: i64,
+    /// When a person answered; `None` where nobody had by the end of what was read.
+    pub answered: Option<i64>,
+    /// The person's item the check waits on: the open item its question names
+    /// (`the barrier is held on the person's open item m-…`), else the question's own id.
+    pub item: String,
+}
+
+/// The first message id a question's title names other than its own: the item
+/// of the person's the check seat reports the barrier held on.
+fn named_item(title: &str, own: &str) -> Option<String> {
+    title
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .find(|w| w.len() > 4 && w.starts_with("m-") && *w != own && w[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .map(str::to_string)
+}
+
+/// The questions to a person each barrier check seat asked, `seats` being
+/// `(group, pane, opened)` of the list's check entries and `events` the event
+/// log's `message-raised` and `message-answered` lines. A seat's id is handed
+/// out again, so a question counts only from when its check opened to when the
+/// next check of that group did. An answer is a `message-answered` of the
+/// question or a message that replies to it, whichever is first.
+pub(crate) fn check_asks_of(seats: &[(usize, String, i64)], events: &[(i64, String, Value)]) -> Vec<CheckAsk> {
+    let mut out = Vec::new();
+    for (group, pane, opened) in seats {
+        let until = seats.iter().filter(|(g, p, o)| g == group && o > opened && p != pane).map(|(_, _, o)| *o).min().unwrap_or(i64::MAX);
+        for (t, kind, d) in events {
+            let mid = d["id"].as_str().unwrap_or_default();
+            let asked = kind == "message-raised" && d["from"]["pane"].as_str() == Some(pane.as_str()) && d["shape"] == "question" && for_the_person(&d["for"]);
+            if !asked || mid.is_empty() || *t < *opened || *t >= until {
+                continue;
+            }
+            let answered = events
+                .iter()
+                .filter(|(a, k, r)| *a >= *t && ((k == "message-answered" && r["id"] == mid) || (k == "message-raised" && r["reply_to"] == mid)))
+                .map(|(a, _, _)| *a)
+                .min();
+            let item = d["title"].as_str().and_then(|title| named_item(title, mid)).unwrap_or_else(|| mid.to_string());
+            out.push(CheckAsk { group: *group, seat: pane.clone(), at: *t, answered, item });
+        }
+    }
+    out.sort_by_key(|a| a.at);
+    out
+}
+
+/// The holds of `list` in an event log's lines, in order: from a
+/// `worklist-held` to the first `worklist-go` or `worklist-resumed` after it;
+/// one with neither after it runs to `now`. A hold taken again while held is
+/// the same hold.
+pub(crate) fn holds_of(events: &[(i64, String, Value)], list: &str, now: i64) -> Vec<Hold> {
     let mut at: Vec<&(i64, String, Value)> = events.iter().filter(|(_, k, d)| matches!(k.as_str(), "worklist-held" | "worklist-go" | "worklist-resumed") && d["id"].as_str() == Some(list)).collect();
     at.sort_by_key(|e| e.0);
-    let mut out: Vec<(i64, i64, String)> = Vec::new();
-    let mut open: Option<(i64, String)> = None;
+    let mut out: Vec<Hold> = Vec::new();
+    let mut open: Option<Hold> = None;
     for (t, kind, d) in at {
         if kind == "worklist-held" {
             if open.is_none() {
-                open = Some((*t, d["why"].as_str().unwrap_or_default().trim().to_string()));
+                let said = |k: &str| d[k].as_str().unwrap_or_default().trim().to_string();
+                open = Some(Hold { start: *t, end: *t, by: said("by"), why: said("why") });
             }
-        } else if let Some((s, why)) = open.take() {
-            out.push((s, *t, why));
+        } else if let Some(h) = open.take() {
+            out.push(Hold { end: *t, ..h });
         }
     }
-    if let Some((s, why)) = open {
-        out.push((s, now.max(s), why));
+    if let Some(h) = open {
+        out.push(Hold { end: now.max(h.start), ..h });
     }
     out
 }
@@ -344,9 +487,16 @@ fn wait_name(i: &Inputs, from: i64, to: i64, who: &str) -> String {
         let head = format!("{list} group {at}: barrier waits: ");
         i.cycle.iter().filter(|(t, _)| *t >= from && *t <= to).filter_map(|(_, l)| l.split_once(&head).map(|(_, w)| w.trim().to_string())).last()
     });
+    // The barrier's run said it waited for the tree lock, and whose it was
+    // (`wsp-1168`): that is what the stretch was, not nothing the logs name.
+    let lock = crate::barrier::parse_label(who).and_then(|(list, at)| {
+        i.cycle.iter().filter(|(t, _)| *t >= from && *t <= to).filter_map(|(_, l)| crate::barrier_run::tree_lock_holder(l, list, at)).last()
+    });
     if let Some(held) = hold.filter(|h| !h.is_empty()) {
         let held = cut_at_word(&held, 300);
         format!("{}{held}", crate::wallbuckets::BARRIER_HOLD)
+    } else if let Some(by) = lock {
+        format!("the barrier waits for the tree lock — held by {by}")
     } else if let Some(after) = cap {
         let held = cap_holders(i, &after, to);
         if held.is_empty() { "the seat's cap (a place to come free)".into() } else { format!("the seat's cap (a place to come free) — held by {held}") }
@@ -364,8 +514,52 @@ fn wait_name(i: &Inputs, from: i64, to: i64, who: &str) -> String {
         format!("{TICK_CAUSE} (every {TICK}s) — nothing poked the step")
     } else {
         // Named for its row, so the bucket in a list's report says whose.
-        format!("nothing the logs name — the step of {who} did not run for longer than a tick")
+        format!("{UNNAMED} — the step of {who} did not run for longer than a tick")
     }
+}
+
+/// What a stretch is booked under where nothing in the logs says what it waited on.
+const UNNAMED: &str = "nothing the logs name";
+
+/// The barrier's wait from `from` to `to` as phases: one, or where nothing
+/// names it and a row cut from the group stood blocked inside it, the stretch
+/// from its block to the end of the wait is that row's person step and the
+/// rest keeps its own cause (`wsp-1161`: wsp-fixes-5's group 1 booked 795 s as
+/// nothing the logs name, the time wsp-1130 held it blocked until it was cut).
+fn barrier_wait(i: &Inputs, label: String, from: i64, to: i64, who: &str) -> Vec<Phase> {
+    let whole = wait_name(i, from, to, who);
+    if !whole.starts_with(UNNAMED) {
+        return vec![Phase::gap(label, from, to, whole).shared()];
+    }
+    // The wait ends at the barrier's start, which is after the cut: the cut
+    // takes effect at the run's next step, and that stretch is the cut's too.
+    // A stretch that ended before the cut was a reopened row's, and ends there.
+    let mut held: Vec<(i64, i64, &str)> = i
+        .left
+        .iter()
+        .flat_map(|l| l.spans.iter().map(move |(a, b, c)| (*a.max(&from), if *b >= l.cut { to } else { *b.min(&to) }, c.as_str())))
+        .filter(|(a, b, _)| a < b)
+        .collect();
+    held.sort_by_key(|h| h.0);
+    let mut out = Vec::new();
+    let mut at = from;
+    for (a, b, cause) in held {
+        if a < at {
+            continue;
+        }
+        if a > at {
+            out.push(Phase::gap(label.clone(), at, a, wait_name(i, at, a, who)).shared());
+        }
+        out.push(Phase::gap(label.clone(), a, b, cause.to_string()).shared());
+        at = b;
+    }
+    if out.is_empty() {
+        return vec![Phase::gap(label, from, to, whole).shared()];
+    }
+    if at < to {
+        out.push(Phase::gap(label, at, to, wait_name(i, at, to, who)).shared());
+    }
+    out
 }
 
 /// The causes [`wait_name`] gives a stretch no longer than the run's own
@@ -451,11 +645,13 @@ fn row_parked_spans(i: &Inputs) -> Vec<(i64, i64)> {
     out
 }
 
-/// What a stretch a hold of the list covers is booked under: the hold, since
-/// when, and the reason it was given (`wsp-902`, `wsp-925`).
-pub(crate) fn hold_words(start: i64, said: &str) -> String {
+/// What a stretch a hold of the list covers is booked under: the hold, who took
+/// it, since when, and the reason it was given (`wsp-902`, `wsp-925`,
+/// `wsp-1140`).
+pub(crate) fn hold_words(start: i64, by: &str, said: &str) -> String {
     let said = if said.trim().is_empty() { "no reason given".to_string() } else { cut_at_word(said, 300) };
-    format!("{LIST_HELD} — since {}: {said}", clock(start))
+    let by = if by.is_empty() { String::new() } else { format!("by {by} ") };
+    format!("{LIST_HELD} — {by}since {}: {said}", clock(start))
 }
 
 /// A member's wait `from..to`, labelled `label`, cut where a hold of the list
@@ -464,14 +660,14 @@ pub(crate) fn hold_words(start: i64, said: &str) -> String {
 /// piece is named by [`wait_name`] for itself.
 fn member_wait(i: &Inputs, label: &str, from: i64, to: i64, who: &str) -> Vec<Phase> {
     let mut cuts = vec![from, to];
-    cuts.extend(i.holds.iter().flat_map(|h| [h.0, h.1]).filter(|t| *t > from && *t < to));
+    cuts.extend(i.holds.iter().flat_map(|h| [h.start, h.end]).filter(|t| *t > from && *t < to));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out: Vec<Phase> = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let phase = match i.holds.iter().find(|h| h.0 <= a && a < h.1) {
-            Some((s, _, said)) => Phase::gap(format!("{label}: list held from {}", clock(a)), a, b, hold_words(*s, said)),
+        let phase = match i.holds.iter().find(|h| h.start <= a && a < h.end) {
+            Some(h) => Phase::gap(format!("{label}: list held from {}", clock(a)), a, b, h.words()),
             None => Phase::gap(label.to_string(), a, b, wait_name(i, a, b, who)),
         };
         match out.last_mut().filter(|p| p.waiting_for == phase.waiting_for && p.label == phase.label) {
@@ -488,10 +684,10 @@ fn member_wait(i: &Inputs, label: &str, from: i64, to: i64, who: &str) -> Vec<Ph
 fn held_after_reset(i: &Inputs, name: &str, end: i64) -> Vec<Phase> {
     i.holds
         .iter()
-        .filter(|h| h.1 > end)
-        .map(|(s, e, said)| {
-            let a = (*s).max(end);
-            Phase::gap(format!("leg {name}: list held from {}", clock(a)), a, *e, hold_words(*s, said))
+        .filter(|h| h.end > end)
+        .map(|h| {
+            let a = h.start.max(end);
+            Phase::gap(format!("leg {name}: list held from {}", clock(a)), a, h.end, h.words())
         })
         .collect()
 }
@@ -502,15 +698,15 @@ fn held_after_reset(i: &Inputs, name: &str, end: i64) -> Vec<Phase> {
 fn between_leg_attempts(i: &Inputs, name: &str, from: i64, to: i64, why: &str) -> Vec<Phase> {
     let parked = row_parked_spans(i);
     let mut cuts = vec![from, to];
-    let edges = i.holds.iter().flat_map(|h| [h.0, h.1]).chain(i.parks.iter().flat_map(|p| [p.start, p.end])).chain(parked.iter().flat_map(|p| [p.0, p.1]));
+    let edges = i.holds.iter().flat_map(|h| [h.start, h.end]).chain(i.parks.iter().flat_map(|p| [p.start, p.end])).chain(parked.iter().flat_map(|p| [p.0, p.1]));
     cuts.extend(edges.filter(|t| *t > from && *t < to));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out: Vec<Phase> = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let (what, cause) = if let Some((s, _, said)) = i.holds.iter().find(|h| h.0 <= a && a < h.1) {
-            ("list held", hold_words(*s, said))
+        let (what, cause) = if let Some(h) = i.holds.iter().find(|h| h.start <= a && a < h.end) {
+            ("list held", h.words())
         } else if let Some(p) = i.parks.iter().find(|p| p.start <= a && a < p.end) {
             ("list parked", format!("{PARKED_LIST} — {}", p.words()))
         } else if let Some((s, _)) = parked.iter().find(|p| p.0 <= a && a < p.1) {
@@ -1124,6 +1320,7 @@ fn verifier_phases(i: &Inputs, pass: &Pass, out: &mut Vec<Phase>) {
     let step = format!(" {id} · verifying");
     let up = i.first_line(s, |l| l.contains(": started ") && l.contains(&step)).filter(within);
     let started = first.map(|f| (f, VERIFIER_START)).or(up.map(|u| (u, VERIFIER_START_LINE)));
+    let mark = out.len();
     let reads = match pass.outcome {
         Outcome::Blocks => "verifier reads → verdict recorded (sent back on a block)",
         Outcome::Other => "verifier reads → verdict recorded",
@@ -1147,6 +1344,18 @@ fn verifier_phases(i: &Inputs, pass: &Pass, out: &mut Vec<Phase>) {
         }
         _ => {}
     }
+    // From wsp's flag on the verifier's item to where the pass moved, the seat
+    // waits on a person, whatever it still does (`wsp-1066`: wsp-991's verifier
+    // sat 65 min on a refused exit, flagged at 09:23, booked as working).
+    let flag = format!("the verifier of {id}: {NEEDS_A_PERSON}");
+    if let Some((f, line)) = i.cycle.iter().find(|(t, l)| *t >= s && within(t) && l.starts_with(&flag)) {
+        let hhmm = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
+        let why = cut_at_word(line.split_once(" — ").map_or("", |(_, w)| w), 200);
+        let until = verdict.map_or(String::new(), |v| format!(", until the pass moved at {}", hhmm(v)));
+        let cause = format!("the verifier flagged {NEEDS_A_PERSON} at {}{until}{}", hhmm(*f), if why.is_empty() { String::new() } else { format!(": {why}") });
+        let mine = out.split_off(mark);
+        out.extend(cut_for_waits(mine, &[(*f, i64::MAX, cause)], "verifier flagged needs a person → pass moved", false));
+    }
 }
 
 /// The phases of a row, in time order.
@@ -1159,8 +1368,15 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
     // after it is the seat's end, long after its verdict: it is not where the
     // seat's work stopped (`wsp-429`: compounding-114 and 117 read as one seat
     // phase to the release, with the verifier and the barrier inside it).
-    let released = i.kind("task-released", id).first().map(|(t, _)| *t).filter(|t| reviews.first().is_none_or(|r| t <= r));
-    let released_last = i.kind("task-released", id).last().map(|(t, _)| *t);
+    //
+    // A release before the row's first claim is no seat's: a governor vacating
+    // a row it held for the run, which no member had started (`wsp-1167`:
+    // wsp-1096's at 04:45:16, an hour before the seat at 05:44:33, read as the
+    // row's own seat ending and its first start). It is the row's start that
+    // counts for the group's first start, so it is skipped.
+    let own_release = |t: &i64| claimed.is_none_or(|c| *t >= c);
+    let released = i.kind("task-released", id).into_iter().map(|(t, _)| t).filter(own_release).next().filter(|t| reviews.first().is_none_or(|r| t <= r));
+    let released_last = i.kind("task-released", id).into_iter().map(|(t, _)| t).filter(own_release).last();
     let learned = i.kind("session-learned", id).first().map(|(t, _)| *t);
     let verdicts: Vec<i64> = i.kind("task-verified", id).into_iter().map(|(t, _)| t).collect();
     let passes = verifier_passes(i, &reviews);
@@ -1438,8 +1654,8 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             .max()
             .unwrap_or(0);
         let from = last.max(verdict.unwrap_or(0));
-        let req = i.first_line(from.saturating_sub(1), |l| l.starts_with(&format!("spawn {list} --agent --check {at}")) || l.contains(&format!("barrier-run {at}")));
-        let seat_up = i.first_line(from, |l| l.contains(&format!("started {list} · barrier {at}")));
+        let req = i.first_line(from.saturating_sub(1), |l| is_request(l, &list, *at));
+        let seat_up = i.first_line(from, |l| is_started(l, &list, *at));
         // The run's own line is written when it ENDS, with its elapsed seconds
         // (lock wait included): it began that long before.
         // Copies of a run share one line of the log, or follow one another; the
@@ -1503,14 +1719,14 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
                 // follow-up's own time.
                 let waited_from = if n == 0 { verdicts_of_group.iter().copied().filter(|v| *v <= start).max().unwrap_or(prev).max(prev) } else { from.max(prev) };
                 if waited_from < start && (n == 0 || from < start) {
-                    out.push(Phase::gap(format!("last verdict → barrier {at} run started{others}"), waited_from, start, wait_name(i, waited_from, start, &who)).shared());
+                    out.extend(barrier_wait(i, format!("last verdict → barrier {at} run started{others}"), waited_from, start, &who));
                 }
                 out.push(Phase::work(run_label(*at, line), start, *e).shared());
                 // A run that failed had its own check seat, before the next
                 // run: from its start to the line that settles the barrier
                 // (the follow-ups added), whether or not a row joined after.
                 if let Some(next) = begins.get(n + 1) {
-                    let is_seat = |l: &str| l.starts_with(&format!("spawn {list} --agent --check {at}")) || l.contains(&format!("barrier-run {at}")) || l.contains(&format!("started {list} · barrier {at}"));
+                    let is_seat = |l: &str| is_request(l, &list, *at) || is_started(l, &list, *at);
                     let up = i.first_line(*e, is_seat).filter(|b| b < next);
                     let settled = up.and_then(|u| i.first_line(u, |l| l.contains(&format!("{list}: the check in ")) && l.contains("settled its barrier"))).filter(|d| d <= next);
                     if let (Some(u), Some(d)) = (up, settled) {
@@ -1535,7 +1751,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
                 out.push(Phase::work(format!("barrier {at} run ended → passed"), end, p).shared());
             }
         } else if let Some(b) = req.or(seat_up) {
-            out.push(Phase::gap(format!("last verdict → barrier {at} started{others}"), from, b, wait_name(i, from, b, &who)).shared());
+            out.extend(barrier_wait(i, format!("last verdict → barrier {at} started{others}"), from, b, &who));
             // A hold inside it is the hold here too, with no run line to
             // read (`wsp-852`: cr-linux-panes' group 1).
             // With no run line, a check seat's spawn line says the stretch
@@ -1543,8 +1759,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
             // The spawn, where there is one, is `b`: the wait before it is
             // the gap above.
             if let Some(p) = pass.filter(|p| *p >= b) {
-                let spawn = format!("spawn {list} --agent --check {at}");
-                let what = match i.first_line(from.saturating_sub(1), |l| l.starts_with(&spawn)) {
+                let what = match i.first_line(from.saturating_sub(1), |l| is_spawn(l, &list, *at)) {
                     Some(s) if s <= p => "check seat",
                     _ => "runs",
                 };
@@ -1584,8 +1799,8 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
     let hhmm = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
     let mut out = Vec::new();
     let mut cur = from;
-    for (a, b, why) in i.holds.iter().filter(|(a, b, _)| *b > from && *a < to) {
-        let (written, b) = ((*a).max(cur), (*b).min(to));
+    for h in i.holds.iter().filter(|h| h.end > from && h.start < to) {
+        let (written, b) = (h.start.max(cur), h.end.min(to));
         // The seat that wrote the hold stays the check seat until it stops.
         let a = seat_stop(i, list, at, written, b).map_or(written, |e| e.max(written));
         if b <= a {
@@ -1595,10 +1810,11 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
         if a > cur {
             out.push(Phase::work(label.clone(), cur, a).shared());
         }
-        let why = cut_at_word(why, 200);
+        let why = cut_at_word(&h.why, 200);
+        let by = if h.by.is_empty() { String::new() } else { format!(" by {}", h.by) };
         let until = if b < to { format!("started again at {}", hhmm(b)) } else { "still held at the pass".to_string() };
         let cause = format!(
-            "{}{HELD_FOR_STEP} — barrier {at} of {list} held at {}{stopped}, {until}{}",
+            "{}{HELD_FOR_STEP} — barrier {at} of {list} held{by} at {}{stopped}, {until}{}",
             crate::wallbuckets::BARRIER_HOLD,
             hhmm(written),
             if why.is_empty() { String::new() } else { format!(": {why}") }
@@ -1608,6 +1824,117 @@ fn check_seat(i: &Inputs, label: String, from: i64, to: i64, list: &str, at: usi
     }
     if to > cur || out.is_empty() {
         out.push(Phase::work(label, cur, to).shared());
+    }
+    let waits = check_waits(i, list, at, from, to);
+    cut_for_waits(out, &waits, &format!("barrier {at} check seat waiting on a person"), true)
+}
+
+/// What a barrier's wait on a person is named for, after
+/// [`crate::wallbuckets::BARRIER_HOLD`]: the check seat's question, naming the
+/// person's item the barrier is held on (`wsp-1066`).
+pub(crate) const PERSON_ITEM: &str = "waiting on a person's item";
+/// What a flag a seat's item raised is named for: wsp's `<what> of <row>: needs
+/// a person — …` line (`wsp-1066`).
+pub(crate) const NEEDS_A_PERSON: &str = "needs a person";
+
+/// Whether `line` holds `marker` followed by the group number `at` as a whole
+/// number: not another digit after it (`barrier 1` is not `barrier 10`, as
+/// `wsp-089` reads the same lines). With `anchored`, the line starts with it.
+fn barrier_line(line: &str, marker: &str, at: usize, anchored: bool) -> bool {
+    let needle = format!("{marker}{at}");
+    let whole = |k: usize| !line[k + needle.len()..].starts_with(|c: char| c.is_ascii_digit());
+    if anchored {
+        line.starts_with(&needle) && whole(0)
+    } else {
+        line.match_indices(&needle).any(|(k, _)| whole(k))
+    }
+}
+
+/// The line that asks for barrier `at` of `list`'s check seat: its spawn, or `barrier-run`.
+fn is_request(line: &str, list: &str, at: usize) -> bool {
+    is_spawn(line, list, at) || barrier_line(line, "barrier-run ", at, false)
+}
+
+/// The line that spawns barrier `at` of `list`'s check seat.
+fn is_spawn(line: &str, list: &str, at: usize) -> bool {
+    barrier_line(line, &format!("spawn {list} --agent --check "), at, true)
+}
+
+/// The line that says barrier `at` of `list`'s check seat started.
+fn is_started(line: &str, list: &str, at: usize) -> bool {
+    barrier_line(line, &format!("started {list} · barrier "), at, false)
+}
+
+/// The stretches the barrier `at` of `list`'s check seat, from `from` to `to`,
+/// stood waiting on a person, `(from, to, cause)`, sorted and apart
+/// (`wsp-1066`): each question it put to a person, from the ask to its answer
+/// (or the pass), named for the item it names, and from wsp's `needs a person`
+/// flag on the check to the pass. A seat waiting on a person is not at work and
+/// is not the check seat's time (pa1-tell's barrier 3 booked 615 of its 619
+/// check-seat minutes to a night spent on a person's open item).
+fn check_waits(i: &Inputs, list: &str, at: usize, from: i64, to: i64) -> Vec<(i64, i64, String)> {
+    let hhmm = |t: i64| util::iso_at(t).get(11..16).unwrap_or_default().to_string();
+    let mut waits: Vec<(i64, i64, String)> = Vec::new();
+    for a in i.check_asks.iter().filter(|a| a.group == at && a.at < to) {
+        let (start, end) = (a.at.max(from), a.answered.unwrap_or(to).min(to));
+        let until = match a.answered.filter(|e| *e < to) {
+            Some(e) => format!("answered at {}", hhmm(e)),
+            None => "unanswered at the pass".to_string(),
+        };
+        let cause = format!("{}{PERSON_ITEM} {} — the check seat {} asked at {}, {until}", crate::wallbuckets::BARRIER_HOLD, a.item, a.seat, hhmm(a.at));
+        waits.push((start, end, cause));
+    }
+    let flag = format!("the barrier {at} check of {list}: {NEEDS_A_PERSON}");
+    if let Some((f, line)) = i.cycle.iter().find(|(t, l)| *t >= from && *t < to && l.starts_with(&flag)) {
+        let why = cut_at_word(line.split_once(" — ").map_or("", |(_, w)| w), 200);
+        let cause = format!("{}the check seat flagged {NEEDS_A_PERSON} at {}, until the pass{}", crate::wallbuckets::BARRIER_HOLD, hhmm(*f), if why.is_empty() { String::new() } else { format!(": {why}") });
+        waits.push((*f, to, cause));
+    }
+    apart(waits)
+}
+
+/// `waits` sorted by start with what an earlier one covers taken off the later
+/// ones, and the empty ones dropped.
+fn apart(mut waits: Vec<(i64, i64, String)>) -> Vec<(i64, i64, String)> {
+    waits.sort_by_key(|w| (w.0, w.1));
+    let mut out: Vec<(i64, i64, String)> = Vec::new();
+    let mut cursor = i64::MIN;
+    for (a, b, cause) in waits {
+        let a = a.max(cursor);
+        if a < b {
+            out.push((a, b, cause));
+            cursor = b;
+        }
+    }
+    out
+}
+
+/// `phases` with the stretches of each work phase that `waits` (sorted, apart)
+/// cover made a gap of that cause, labelled `label`; the work around them keeps
+/// its label. A phase already a gap is left as it is.
+fn cut_for_waits(phases: Vec<Phase>, waits: &[(i64, i64, String)], label: &str, shared: bool) -> Vec<Phase> {
+    let mut out = Vec::with_capacity(phases.len());
+    for p in phases {
+        if p.gap {
+            out.push(p);
+            continue;
+        }
+        let mut cursor = p.start;
+        for (a, b, cause) in waits {
+            let (a, b) = ((*a).max(cursor), (*b).min(p.end));
+            if a >= b {
+                continue;
+            }
+            if a > cursor {
+                out.push(Phase { start: cursor, end: a, ..p.clone() });
+            }
+            let gap = Phase::gap(label, a, b, cause.clone());
+            out.push(if shared { gap.shared() } else { gap });
+            cursor = b;
+        }
+        if cursor < p.end || cursor == p.start {
+            out.push(Phase { start: cursor, ..p });
+        }
     }
     out
 }
@@ -1708,7 +2035,7 @@ fn render(i: &Inputs, phases: &[Phase], p: &Paint) -> String {
         "fixed parts: seat spawn → first line {} · verifier spawn → first line {} · verifier test and build {} · verdict → despawn {}\n",
         secs(member),
         secs(verifier),
-        if i.verifiers.is_empty() { "not read".to_string() } else { format!("{tests}s") },
+        secs(tests),
         secs(held)
     ));
     let seats = holds_after_verdict(i, phases);
@@ -1968,11 +2295,22 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
         i.parks = parks_of(&ev, l, util::epoch_secs());
         i.holds = holds_of(&ev, l, util::epoch_secs());
         i.passes = passes_in(&ev, l);
+        if let Some((_, n, _)) = &group {
+            i.left = left_in(&list_events(store, &["worklist-edited"]), l, *n, &|row, until| row_events(store, row, until));
+        }
         let groups = store.worklist(l).map(|w| w.groups()).unwrap_or_default();
         i.window = group.as_ref().and_then(|(_, n, _)| {
             let passed = i.passes.iter().filter(|(g, _)| *g + 1 == *n).map(|(_, t)| *t).min();
             window_open(&groups, *n, passed, start_in(&ev, l))
         });
+        // The questions the group's check seats put to a person (`wsp-1066`).
+        if let Some(w) = store.worklist(l) {
+            let seats: Vec<(usize, String, i64)> =
+                w.groups().iter().enumerate().flat_map(|(n, g)| g.checks.iter().filter_map(move |c| Some((n + 1, c.pane.clone()?, util::epoch_of(&c.at))))).collect();
+            if !seats.is_empty() {
+                i.check_asks = check_asks_of(&seats, &list_events(store, &["message-raised", "message-answered"]));
+            }
+        }
         // Read only inside a hold ([`seat_stop`]). A check's stop is its own
         // session's: its seat id is handed out again (`wsp-932`).
         if let Some(w) = store.worklist(l).filter(|_| !i.holds.is_empty()) {
@@ -2078,8 +2416,15 @@ pub(crate) struct SeatPhase {
     pub tokens_in: u64,
     pub cache_read: u64,
     pub tokens_out: u64,
-    /// Seconds from a tool call to its result, by tool.
+    /// Seconds from a tool call to its result (a background run's, to its
+    /// task-notification), by tool: each kind's own sum, so a background run and
+    /// a call inside it are both in it.
     pub tools: std::collections::BTreeMap<String, i64>,
+    /// The part of those kinds' sum that other tools' intervals already cover
+    /// (`wsp-1175`): the sum less the union of the intervals. Read off
+    /// `tool_spans` when the seat's sessions are all in.
+    pub tool_overlap: i64,
+    tool_spans: Vec<(i64, i64)>,
 }
 
 impl SeatPhase {
@@ -2123,15 +2468,13 @@ const TOOL_KINDS: [&str; 4] = ["Bash", "Read", "Edit", "Write"];
 /// one transcript line per content block repeats its usage, so the figures are
 /// kept once (the largest seen). A call's model seconds run from the
 /// `api-request` line that sent it to its last line; a tool's from its call to
-/// its result. A transcript that writes no `api-request` lines times a call
+/// its result (a background run's to its task-notification, [`tool_intervals`]). A transcript that writes no `api-request` lines times a call
 /// from the line before it: there an `attachment` or `file-history-delta` line
 /// stamped when the reply came back would make a long call read as 0 s
 /// (`wsp-313`), which is why the request's own line is taken where it is.
 fn read_transcript(text: &str) -> (Vec<Call>, Vec<(i64, String, i64)>) {
     let mut calls: Vec<Call> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = Default::default();
-    let mut pending: std::collections::HashMap<String, (i64, String)> = Default::default();
-    let mut tools: Vec<(i64, String, i64)> = Vec::new();
     let mut prev: Option<i64> = None;
     // The last request sent since the last user line, not yet answered.
     let mut sent: Option<i64> = None;
@@ -2165,26 +2508,18 @@ fn read_transcript(text: &str) -> (Vec<Call>, Vec<(i64, String, i64)>) {
                     if b["type"] == "tool_use" {
                         let ran = b["input"]["command"].as_str().or_else(|| b["name"].as_str()).unwrap_or("");
                         c.cmds.push(ran.trim().to_string());
-                        if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
-                            pending.entry(id.to_string()).or_insert((t, name.to_string()));
-                        }
                     }
                 }
             }
-            Some("user") => {
-                sent = None;
-                for b in v["message"]["content"].as_array().into_iter().flatten() {
-                    if b["type"] == "tool_result" {
-                        if let Some((at, name)) = b["tool_use_id"].as_str().and_then(|id| pending.remove(id)) {
-                            tools.push((at, name, (t - at).max(0)));
-                        }
-                    }
-                }
-            }
+            Some("user") => sent = None,
             _ => {}
         }
         prev = Some(t);
     }
+    // A tool runs from its call to its result, a background run to its
+    // task-notification (`wsp-1175`): [`tool_intervals`] times both.
+    let mut tools: Vec<(i64, String, i64)> = tool_intervals(text).into_iter().map(|(a, b, name)| (a, name, b - a)).collect();
+    tools.sort_by_key(|t| t.0);
     (calls, tools)
 }
 
@@ -2192,13 +2527,6 @@ fn read_transcript(text: &str) -> (Vec<Call>, Vec<(i64, String, i64)>) {
 /// cannot be timed (`wsp-313`).
 fn untimed_calls(text: &str) -> bool {
     text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|v| v["type"] == "assistant" && v["timestamp"].as_str().map(util::epoch_of).is_none_or(|t| t <= 0))
-}
-
-/// A session's test and build seconds and the time of its first line, as
-/// `util::iso_at` writes it: what a verifier's pass keeps (`wsp-429`).
-pub(crate) fn session_fixed(session: &str) -> Option<(i64, String)> {
-    let text = transcript(session)?;
-    Some((test_secs(&text), util::iso_at(first_stamp(&text)?)))
 }
 
 /// A session's model seconds and tool seconds from `since` on, read off its
@@ -2209,6 +2537,131 @@ pub(crate) fn session_secs(session: &str, since: i64) -> Option<(i64, i64)> {
     let model = calls.iter().filter(|c| c.at >= since).map(|c| (c.end - c.start).max(0)).sum();
     let tool = tools.iter().filter(|(at, _, _)| *at >= since).map(|(_, _, s)| *s).sum();
     Some((model, tool))
+}
+
+/// A session's tool time (`wsp-1164`): `by_kind` holds each kind's own sum
+/// (`Bash`, `Read`, `Edit`, `Write`, `other`, as a member's are), and `seconds`
+/// the union of every tool's interval, so a background run and a foreground call
+/// inside it count once there: `seconds` is the session's tool time and can be
+/// less than the kinds' sum.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct SessionTools {
+    pub by_kind: std::collections::BTreeMap<String, i64>,
+    pub seconds: i64,
+}
+
+/// The text a tool result carries, whether it is a string or text blocks.
+fn result_text(b: &Value) -> String {
+    match &b["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The tool-use id a `<task-notification>` names, where the text is one.
+fn notified_tool(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("<task-notification>")?;
+    let (_, rest) = rest.split_once("<tool-use-id>")?;
+    rest.split_once("</tool-use-id>").map(|(id, _)| id.trim())
+}
+
+/// Each tool's interval in a transcript, `(start, end, name)`, epoch seconds.
+/// A call runs from its line to its result's, as [`read_transcript`] times it,
+/// except a call whose result says it is "running in background": that result
+/// comes a second after the call, and the run ends at the `task-notification`
+/// that names the call's tool-use id (on the `queue-operation` line that
+/// enqueues it and on the `user` line after it; the first stamp is taken). A
+/// background call with no notification found ends at the session's last stamp.
+fn tool_intervals(text: &str) -> Vec<(i64, i64, String)> {
+    use std::collections::HashMap;
+    let mut pending: HashMap<String, (i64, String)> = HashMap::new();
+    let mut background: Vec<(String, i64, String)> = Vec::new();
+    let mut notified: HashMap<String, i64> = HashMap::new();
+    let mut out: Vec<(i64, i64, String)> = Vec::new();
+    let mut last = 0;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(t) = v["timestamp"].as_str().map(util::epoch_of).filter(|t| *t > 0) else { continue };
+        last = last.max(t);
+        let mut texts: Vec<String> = Vec::new();
+        match v["type"].as_str() {
+            Some("assistant") => {
+                for b in v["message"]["content"].as_array().into_iter().flatten() {
+                    if let ("tool_use", Some(id), Some(name)) = (b["type"].as_str().unwrap_or(""), b["id"].as_str(), b["name"].as_str()) {
+                        pending.entry(id.to_string()).or_insert((t, name.to_string()));
+                    }
+                }
+            }
+            Some("queue-operation") => texts.extend(v["content"].as_str().map(String::from)),
+            Some("user") => match &v["message"]["content"] {
+                Value::String(s) => texts.push(s.clone()),
+                Value::Array(blocks) => {
+                    for b in blocks {
+                        if b["type"] == "text" {
+                            texts.extend(b["text"].as_str().map(String::from));
+                        } else if b["type"] == "tool_result" {
+                            let Some(id) = b["tool_use_id"].as_str() else { continue };
+                            let Some((at, name)) = pending.remove(id) else { continue };
+                            if result_text(b).trim_start().starts_with("Command running in background") {
+                                background.push((id.to_string(), at, name));
+                            } else {
+                                out.push((at, t.max(at), name));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        for x in &texts {
+            if let Some(id) = notified_tool(x) {
+                notified.entry(id.to_string()).or_insert(t);
+            }
+        }
+    }
+    for (id, at, name) in background {
+        out.push((at, notified.get(&id).copied().unwrap_or(last).max(at), name));
+    }
+    out
+}
+
+/// The seconds that the intervals cover, each second once.
+fn union_seconds(mut spans: Vec<(i64, i64)>) -> i64 {
+    spans.sort_unstable();
+    let (mut total, mut reach) = (0, i64::MIN);
+    for (a, b) in spans {
+        let a = a.max(reach);
+        if b > a {
+            total += b - a;
+        }
+        reach = reach.max(b);
+    }
+    total
+}
+
+/// A whole session's tool time (`wsp-1164`: a barrier check seat's, where its
+/// tests ran in the background), read off its transcript by [`tool_intervals`].
+/// `transcript_or_session` is named as [`first_act`] takes it. `None` where no
+/// transcript is found; a session that ran no tool reads 0.
+pub(crate) fn session_tools(transcript_or_session: &str) -> Option<SessionTools> {
+    let text = match transcript_or_session {
+        "" => return None,
+        t if t.starts_with('/') => transcript_at(std::path::Path::new(t))?,
+        s => transcript(s)?,
+    };
+    Some(tools_of(&text))
+}
+
+fn tools_of(text: &str) -> SessionTools {
+    let spans = tool_intervals(text);
+    let mut by_kind = std::collections::BTreeMap::new();
+    for (a, b, name) in &spans {
+        let kind = if TOOL_KINDS.contains(&name.as_str()) { name.clone() } else { "other".to_string() };
+        *by_kind.entry(kind).or_insert(0) += b - a;
+    }
+    SessionTools { by_kind, seconds: union_seconds(spans.iter().map(|(a, b, _)| (*a, *b)).collect()) }
 }
 
 /// The governor's turns inside one window of the run: from a group's barrier
@@ -2283,7 +2736,8 @@ fn governor_window_of(texts: &[(String, Vec<(i64, i64)>)], from: i64, to: i64) -
                 w.looking_secs += secs;
             }
         }
-        w.tool_secs += tools.iter().filter(|(at, _, _)| *at >= from && *at < to && held(spans, *at)).map(|(_, _, s)| *s).sum::<i64>();
+        // The union, so a background run and a call inside it count once.
+        w.tool_secs += union_seconds(tools.iter().filter(|(at, _, _)| *at >= from && *at < to && held(spans, *at)).map(|(at, _, s)| (*at, at + s)).collect());
     }
     w.idle_secs = (w.seconds - w.model_secs - w.tool_secs).max(0);
     Some(w)
@@ -2538,12 +2992,16 @@ pub(crate) fn seat_report(i: &Inputs, phases: &[Phase], run_legs: &[Span], load:
                 let o = (at + secs).min(p.end) - at.max(p.start);
                 if o > 0 {
                     *p.tools.entry(kind.clone()).or_insert(0) += o;
+                    p.tool_spans.push((at.max(p.start), (at + secs).min(p.end)));
                 }
             }
         }
     }
     if during.calls > 0 {
         r.phases.push(during);
+    }
+    for p in r.phases.iter_mut() {
+        p.tool_overlap = (p.tools.values().sum::<i64>() - union_seconds(std::mem::take(&mut p.tool_spans))).max(0);
     }
     r
 }
@@ -2649,6 +3107,9 @@ pub(crate) struct RowFigures {
     pub cache_read: u64,
     pub tokens_out: u64,
     pub tools: std::collections::BTreeMap<String, i64>,
+    /// What `tools` counts twice (`wsp-1175`): a background run and a call inside
+    /// it. The seat's tool seconds are `tools`' sum less this.
+    pub tool_overlap: i64,
     /// Sessions whose transcript was not found: their calls are not counted.
     pub missing: usize,
     /// Sessions read whose model calls carry no time (`wsp-313`).
@@ -2667,7 +3128,7 @@ pub(crate) struct RowFigures {
     /// is not read (no transcript, no verifier, no despawn line yet).
     pub spawn_to_first: Option<i64>,
     pub verifier_spawn_to_first: Option<i64>,
-    pub verifier_test_secs: i64,
+    pub verifier_test_secs: Option<i64>,
     pub verdict_to_despawn: Option<i64>,
     /// Each seat that hold is read from, by id ([`holds_after_verdict`]).
     pub verdict_to_despawn_seats: Vec<(String, i64)>,
@@ -2969,7 +3430,7 @@ fn book_blocked(i: &Inputs, out: &mut Vec<Phase>) {
 }
 
 /// The fixed parts of a row, from what [`gather`] read and the phases [`build`] made.
-pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64>, i64, Option<i64>) {
+pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
     let spawn = spawn_line(i).or_else(|| phases.iter().map(|p| p.start).min());
     let member = match (spawn, i.seat_first) {
         (Some(a), Some(b)) if b >= a => Some(b - a),
@@ -2981,7 +3442,9 @@ pub(crate) fn fixed_of(i: &Inputs, phases: &[Phase]) -> (Option<i64>, Option<i64
     let last = verifier_passes(i, &reviews).last().map_or(0, |p| p.spawn.max(p.from));
     let verifier = phases.iter().find(|p| p.label == VERIFIER_START && p.start >= last).map(|p| p.seconds());
     let held = holds_after_verdict(i, phases).into_iter().map(|(_, s)| s).max();
-    (member, verifier, i.verifiers.iter().map(|v| v.test_secs).sum(), held)
+    // No pass with a reading is no figure: nothing fills one since wsp-028, and 0 would say the checks took no time.
+    let tests = (!i.verifiers.is_empty()).then(|| i.verifiers.iter().map(|v| v.test_secs).sum());
+    (member, verifier, tests, held)
 }
 
 /// Every seat left standing past a verdict that holds, and for how long
@@ -3089,6 +3552,7 @@ pub(crate) fn figures_of(phases: &[Phase], seat: &SeatReport) -> RowFigures {
         f.tokens_in += p.tokens_in;
         f.cache_read += p.cache_read;
         f.tokens_out += p.tokens_out;
+        f.tool_overlap += p.tool_overlap;
         for (k, v) in &p.tools {
             *f.tools.entry(k.clone()).or_insert(0) += v;
         }
@@ -3211,6 +3675,64 @@ pub(crate) mod shapes {
 
 #[cfg(test)]
 mod tests {
+    /// `wsp-1164`: a background tool runs from its call to the task-notification
+    /// that names its tool-use id, not to the 1 s result that says it started.
+    #[test]
+    fn a_background_tool_runs_to_its_task_notification() {
+        let stamp = |t: &str| format!("2026-12-02T{t}.000Z");
+        let call = |at: &str, id: &str| json!({ "type": "assistant", "timestamp": stamp(at), "requestId": id, "message": { "id": id, "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "run_in_background": true } }] } }).to_string();
+        let result = |at: &str, id: &str, text: &str| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": text }] } }).to_string();
+        let note = |id: &str| format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n</task-notification>");
+        let started = "Command running in background with ID: b1";
+        let line = |kind: &str, at: &str, id: &str| match kind {
+            "queue" => json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": stamp(at), "content": note(id) }).to_string(),
+            _ => json!({ "type": "user", "timestamp": stamp(at), "message": { "content": note(id) } }).to_string(),
+        };
+        let text = [call("10:00:00", "a"), result("10:00:01", "a", started), line("queue", "10:09:00", "a"), line("user", "10:09:01", "a")].join("\n");
+        let t = tools_of(&text);
+        assert_eq!(t.seconds, 540, "to the first stamp that names the call, the queue line's");
+        assert_eq!(t.by_kind["Bash"], 540);
+        // A notification that names another call does not end this one; with
+        // none for it, the run ends at the session's last stamp.
+        let text = [call("10:00:00", "a"), result("10:00:01", "a", started), line("user", "10:05:00", "other"), json!({ "type": "user", "timestamp": stamp("10:07:30") }).to_string()].join("\n");
+        assert_eq!(tools_of(&text).seconds, 450, "ends at the session's last stamp (10:07:30)");
+    }
+
+    /// `wsp-1175`: a member's and a verifier's tool time (`read_transcript`, which
+    /// `session_secs`, the seat's phases and the governor's window read) runs a
+    /// background Bash call to its task-notification, not to the result a second
+    /// after it.
+    #[test]
+    fn read_transcript_times_a_background_call_to_its_notification() {
+        let stamp = |t: &str| format!("2026-12-02T{t}.000Z");
+        let call = |at: &str, id: &str, name: &str| json!({ "type": "assistant", "timestamp": stamp(at), "requestId": id, "message": { "id": id, "content": [{ "type": "tool_use", "id": id, "name": name, "input": {} }] } }).to_string();
+        let result = |at: &str, id: &str, text: &str| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": text }] } }).to_string();
+        let note = json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": stamp("10:09:00"), "content": "<task-notification>\n<tool-use-id>a</tool-use-id>\n</task-notification>" }).to_string();
+        let text = [call("10:00:00", "a", "Bash"), result("10:00:01", "a", "Command running in background with ID: b1"), call("10:01:00", "b", "Read"), result("10:01:05", "b", "ok"), note].join("\n");
+        let (_, tools) = read_transcript(&text);
+        assert_eq!(tools, [(parse("10:00:00"), "Bash".to_string(), 540), (parse("10:01:00"), "Read".to_string(), 5)].to_vec());
+        fn parse(t: &str) -> i64 {
+            util::epoch_of(&format!("2026-12-02T{t}.000Z"))
+        }
+        let w = governor_window_of(&[(text, vec![])], parse("10:00:00"), parse("10:10:00")).unwrap();
+        assert_eq!(w.tool_secs, 540, "the governor's window counts the background run and the call inside it once");
+    }
+
+    /// `wsp-1164`: a session's tool seconds are the union of its tools'
+    /// intervals; each kind keeps its own sum.
+    #[test]
+    fn overlapping_tool_intervals_count_once_in_a_sessions_tool_seconds() {
+        assert_eq!(union_seconds(vec![(0, 100), (10, 30), (90, 120), (200, 210)]), 130);
+        assert_eq!(union_seconds(vec![]), 0);
+        let stamp = |t: &str| format!("2026-12-02T{t}.000Z");
+        let call = |at: &str, id: &str, name: &str| json!({ "type": "assistant", "timestamp": stamp(at), "requestId": id, "message": { "id": id, "content": [{ "type": "tool_use", "id": id, "name": name, "input": {} }] } }).to_string();
+        let result = |at: &str, id: &str| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } }).to_string();
+        let text = [call("10:00:00", "a", "Bash"), call("10:00:10", "b", "Read"), result("10:00:20", "b"), result("10:01:00", "a")].join("\n");
+        let t = tools_of(&text);
+        assert_eq!(t.seconds, 60, "the Read is inside the Bash: counted once");
+        assert_eq!((t.by_kind["Bash"], t.by_kind["Read"]), (60, 10));
+    }
+
     use super::*;
 
     fn ev(t: i64, kind: &str, d: Value) -> (i64, String, Value) {
@@ -3386,6 +3908,29 @@ mod tests {
         assert_eq!(f.waits.values().sum::<i64>(), 90);
     }
 
+    /// `wsp-1167`, kl1-files' wsp-1096: a governor vacated a row it held for the
+    /// run, a `task-released` an hour before the row's first claim. It is no
+    /// seat's end, so the row starts at its own spawn, not at the vacate.
+    #[test]
+    fn a_release_before_the_rows_first_claim_is_not_its_seat_and_not_its_start() {
+        let id = "r-9";
+        let i = Inputs {
+            id: id.into(),
+            events: vec![
+                ev(100, "task-released", json!({"id": id, "reason": "release", "to": null})),
+                ev(3710, "task-claimed", json!({"id": id, "pane": "p1"})),
+                ev(3712, "session-learned", json!({"id": id, "pane": "p1", "session": "s1"})),
+                ev(4500, "task-review", json!({"id": id})),
+                ev(4600, "task-verified", json!({"id": id, "verdict": "holds"})),
+            ],
+            cycle: vec![(3700, format!("starting {id} on claude (new)"))],
+            ..Default::default()
+        };
+        let ph = build(&i);
+        assert!(ph.iter().all(|p| p.start >= 3700), "nothing from the vacate on: {ph:#?}");
+        assert_eq!(ph.first().map(|p| p.start), Some(3700), "{ph:#?}");
+    }
+
     /// `wsp-857`, turnaround's wsp-802: a row never seated itself, whose legs
     /// were added days before its group: its first leg is ready from the
     /// window, not from the leg-added time.
@@ -3444,7 +3989,7 @@ mod tests {
             leg_panes: panes.iter().map(|(t, p)| (at(t), "move".to_string(), p.to_string())).collect(),
             leg_seats: vec![LegSeat { leg: "move".into(), pane: "cpd-984".into(), start: at("07:45:15"), end: Some(at("08:01:15")) }],
             leg_marks: marks,
-            holds: vec![(at("02:15:11"), at("05:39:03"), "/tmp inodes near full".into())],
+            holds: vec![Hold { start: at("02:15:11"), end: at("05:39:03"), why: "/tmp inodes near full".into(), ..Default::default() }],
             ..Default::default()
         };
         let ph = build(&i);
@@ -3491,7 +4036,7 @@ mod tests {
             cycle: vec![(start, format!("mp-coord group 18: starting leg two-machines of {id}"))],
             legs: vec![LegIn { name: "two-machines".into(), ..Default::default() }],
             window: Some(go),
-            holds: vec![(held, freed, "the runbook needs a person on both machines".into())],
+            holds: vec![Hold { start: held, end: freed, why: "the runbook needs a person on both machines".into(), ..Default::default() }],
             ..Default::default()
         };
         let ph = build(&i);
@@ -3502,7 +4047,7 @@ mod tests {
 
         // In the wall: the hold's seconds are waiting, named for the hold, and
         // in `held`, so the wall can be read without them.
-        let words = hold_words(held, "the runbook needs a person on both machines");
+        let words = hold_words(held, "", "the runbook needs a person on both machines");
         let m = crate::wallbuckets::MemberIn { id: id.clone(), spans: ph.iter().filter(|p| p.start >= go).map(crate::wallbuckets::Span::of).collect(), measured: true, ..Default::default() };
         let g = crate::wallbuckets::group_wall_for(&[m], Some(go), Some(start + 100), &[], &[(held, freed, words.clone())], false).unwrap();
         assert_eq!(g.held, [(words.clone(), freed - held)].into_iter().collect(), "{g:?}");
@@ -3678,7 +4223,7 @@ mod tests {
         assert_eq!(reads.start, 313, "the reading starts at the first line");
         assert!(!ph.iter().any(|p| p.label == VERIFIER_START_LINE));
         let (member, verifier, tests, _) = fixed_of(&i, &ph);
-        assert_eq!((verifier, tests), (Some(7), 21));
+        assert_eq!((verifier, tests), (Some(7), Some(21)));
         assert_eq!(member, None, "no transcript of the row's own seat was read");
     }
 
@@ -4009,6 +4554,32 @@ mod tests {
         }
     }
 
+    /// `wsp-1138`: the line a despawn from outside any seat writes, and the one
+    /// a successor's does, are lines this reader takes.
+    #[test]
+    fn a_despawn_from_outside_any_seat_writes_the_line_this_reads() {
+        let env = util::isolated("timeline-despawn-outside");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let mut t = crate::model::Task::new("r-1", "r-1");
+        t.body = "## Verification\n- 2026-11-17T10:00:00Z superseded · pane cpd-2\n- 2026-11-17T10:30:00Z blocks · pane cpd-3\n".into();
+        store.save_task(&t).unwrap();
+        store.set_handover("run", json!({ "from": "cpd-3", "to": "cpd-4" }));
+        let args = |line: &[&str]| crate::base::args::Args::parse(line.iter().map(|s| s.to_string()).collect());
+        let person = args(&["despawn", "--pane", "cpd-2"]);
+        let line = crate::cmd_role::gate_despawn(&store, &person, (None, None, false), "cpd-2", None).unwrap();
+        crate::store::log_line(&store, &line);
+        let successor = args(&["despawn", "--pane", "cpd-3", "--why", "replaced"]);
+        let line = crate::cmd_role::gate_despawn(&store, &successor, (Some("cpd-4"), None, true), "cpd-3", Some("r-1")).unwrap();
+        crate::store::log_line(&store, &line);
+
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        let said: Vec<&str> = log.lines().map(|l| &l[21..]).collect();
+        assert_eq!(said, ["despawn cpd-2 by a caller outside any seat", "despawn cpd-3 (r-1) by its successor — replaced"]);
+        let seats: Vec<String> = gather(&store, "r-1").verifier_despawns.into_iter().map(|(_, seat)| seat).collect();
+        assert_eq!(seats, ["cpd-2", "cpd-3"]);
+    }
+
     /// `compound-react-123`: reviewed again while the verifier read, which
     /// superseded it. Its run records no verdict and ends at its `ended` line.
     #[test]
@@ -4154,6 +4725,19 @@ mod tests {
         .join("\n");
         assert_eq!(test_secs(&text), 30);
         assert_eq!(first_stamp(&text), Some(10));
+    }
+
+    /// `wsp-1083`: a pass with no reading has no test seconds, which is not
+    /// the 0 of a verifier that read and ran no test command.
+    #[test]
+    fn a_verifier_with_no_reading_has_no_test_seconds_and_one_that_read_has_its_own() {
+        let mut i = row();
+        let ph = build(&i);
+        assert_eq!(fixed_of(&i, &ph).2, None, "no verifier pass was read");
+        i.verifiers = vec![VerifierSeat { learned: 306, first: 313, test_secs: 0 }];
+        assert_eq!(fixed_of(&i, &ph).2, Some(0), "read, and ran no test command");
+        i.verifiers.push(VerifierSeat { learned: 901, first: 904, test_secs: 36 });
+        assert_eq!(fixed_of(&i, &ph).2, Some(36));
     }
 
     #[test]
@@ -4421,6 +5005,62 @@ mod tests {
         assert_eq!(unnamed, 0);
     }
 
+    /// wsp-1163: wsp-fixes-3's group 1 booked 211 min of "barrier 1 did not run"
+    /// to the line that started group 10's barrier, hours after group 1 passed:
+    /// `barrier 1` is a prefix of `barrier 10`.
+    #[test]
+    fn a_later_groups_barrier_start_is_not_the_check_seat_of_group_1_in_a_list_of_ten_groups() {
+        let mut i = row();
+        i.group = Some(("list".into(), 1, vec!["r-1".into()]));
+        // Group 1's own start comes before its last verdict (380), so the first
+        // line from there on that names "barrier 1" by prefix is group 10's.
+        i.cycle.insert(0, (370, "list group 1: started list · barrier 1".into()));
+        i.cycle.push((1000, "list group 1: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 600s".into()));
+        i.cycle.push((1002, "tell list: Barrier 1 of list passed".into()));
+        i.cycle.push((13000, "list group 10: started list · barrier 10".into()));
+        i.cycle.push((13001, "spawn list --agent --check 10 --kind claude".into()));
+        i.cycle.push((13002, "list group 10: barrier-run 10".into()));
+        let ph = build(&i);
+        let longest = ph.iter().filter(|p| p.gap).map(|p| p.seconds()).max().unwrap_or(0);
+        assert!(longest < 1000, "no gap reaches group 10's lines: {ph:?}");
+        let unnamed: i64 = ph.iter().filter(|p| p.gap && p.waiting_for.as_deref().is_some_and(|w| w.starts_with("nothing the logs"))).map(|p| p.seconds()).sum();
+        assert_eq!(unnamed, 0, "{ph:?}");
+        assert!(ph.iter().all(|p| p.end <= 1002), "nothing of group 1 runs past its pass: {ph:?}");
+    }
+
+    #[test]
+    fn group_10_still_finds_its_own_barrier_lines_and_barrier_1_is_not_barrier_10_or_11() {
+        let mut i = row();
+        i.group = Some(("list".into(), 10, vec!["r-1".into()]));
+        i.cycle.push((1000, "list group 10: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 600s".into()));
+        i.cycle.push((1100, "list group 10: started list · barrier 10".into()));
+        i.cycle.push((1200, "tell list: Barrier 10 of list passed".into()));
+        let ph = build(&i);
+        assert!(ph.iter().any(|p| p.label == "barrier 10 run ended → check seat started" && (p.start, p.end) == (1000, 1100)), "{ph:?}");
+        assert!(ph.iter().any(|p| p.label.starts_with("barrier 10 check seat → passed") && (p.start, p.end) == (1100, 1200)), "{ph:?}");
+
+        for (line, at, hit) in [
+            ("list group 1: started list · barrier 10", 1, false),
+            ("list group 1: started list · barrier 11", 1, false),
+            ("list group 1: started list · barrier 1", 1, true),
+            ("list group 1: started list · barrier 10", 10, true),
+            ("list group 1: started list · barrier 1: held", 1, true),
+        ] {
+            assert_eq!(is_started(line, "list", at), hit, "{line} / {at}");
+        }
+        for (line, at, hit) in [
+            ("spawn list --agent --check 1 --kind claude", 1, true),
+            ("spawn list --agent --check 12 --kind claude", 1, false),
+            ("spawn list --agent --check 1", 1, true),
+            ("spawn list --agent --check 12", 12, true),
+            ("tell list: barrier-run 10", 1, false),
+            ("tell list: barrier-run 1", 1, true),
+            ("tell list: barrier-run 13, then", 1, false),
+        ] {
+            assert_eq!(is_request(line, "list", at), hit, "{line} / {at}");
+        }
+    }
+
     #[test]
     fn the_first_barrier_run_waits_from_the_last_verdict_not_the_first_while_another_member_is_still_at_work() {
         let mut i = row();
@@ -4477,7 +5117,7 @@ mod tests {
             (go, "worklist-go".to_string(), json!({"id": "list", "passed": null, "started": true})),
         ];
         i.holds = holds_of(&evs, "list", 99_999_999);
-        assert_eq!(i.holds, vec![(held, go, "the migration needs a person to run it on the box".to_string())]);
+        assert_eq!(i.holds, vec![Hold { start: held, end: go, why: "the migration needs a person to run it on the box".into(), ..Default::default() }]);
         let ph = build(&i);
         let hold = ph.iter().find(|p| p.label == "barrier 3 held → started again").unwrap_or_else(|| panic!("{ph:?}"));
         assert!(hold.gap && hold.shared && (hold.start, hold.end) == (held, go), "{hold:?}");
@@ -4548,7 +5188,7 @@ mod tests {
         i.cycle.push((1000, "list group 3: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
         i.cycle.push((1010, "spawn list --agent --check 3 --kind claude".into()));
         i.cycle.push((9000, "tell list: Barrier 3 of list passed".into()));
-        i.holds = vec![(2000, 8000, why.into())];
+        i.holds = vec![Hold { start: 2000, end: 8000, why: why.into(), ..Default::default() }];
         let ph = build(&i);
         let cause = ph.iter().find_map(|p| p.waiting_for.as_deref().filter(|w| w.contains(HELD_FOR_STEP))).unwrap_or_else(|| panic!("{ph:?}"));
         assert!(cause.ends_with("is not running it yet.…"), "{cause}");
@@ -4604,6 +5244,102 @@ mod tests {
         assert!(g.waits.iter().any(|((_, c), s)| c.contains("r-1's verifier is still seated") && *s >= 6900), "{g:?}");
     }
 
+    /// wsp-fixes-5's group 1 (`wsp-1161`): wsp-1130 blocked on the person's
+    /// question while the other members landed, was cut from the group, and the
+    /// barrier started at its next advance. wsp-1130 is in no group's members,
+    /// so only the cut names it; effort.json booked the 795 s as nothing the
+    /// logs name. Times are seconds from the last verdict (wsp-1078's, 17:33:35).
+    #[test]
+    fn a_barrier_that_waited_on_a_cut_row_blocked_on_the_person_is_waiting_on_that_step() {
+        let verdict = 380;
+        let at = |s: i64| verdict + s;
+        let mut i = row();
+        i.group = Some(("wsp-fixes-5".into(), 1, vec!["r-1".into()]));
+        // wsp-1130: blocked 17:25:03 with the person's question, cut at 17:45:54, the barrier at 17:46:51.
+        let (blocked, cut, started) = (at(-512), at(740), at(796));
+        let ask = "m-dn9kl11ufztp";
+        let events_of = |row: &str, until: i64| -> Vec<(i64, String, Value)> {
+            assert_eq!(row, "wsp-1130");
+            let all = vec![
+                ev(blocked - 5, "message-raised", json!({"id": ask, "for": "person", "shape": "question", "title": "May the corrected script be published?", "about": {"task": "wsp-1130"}})),
+                ev(blocked, "task-blocked", json!({"id": "wsp-1130", "asks": [ask]})),
+                ev(cut + 28, "task-note", json!({"id": "wsp-1130"})),
+            ];
+            all.into_iter().filter(|e| e.0 <= until).collect()
+        };
+        let cuts = vec![
+            ev(cut, "worklist-edited", json!({"id": "wsp-fixes-5", "what": "cut", "group": 1, "rows": ["wsp-1130"], "by": "`wsp-fixes-5`'s governor"})),
+            ev(cut, "worklist-edited", json!({"id": "wsp-fixes-5", "what": "cut", "group": 2, "rows": ["wsp-999"]})),
+            ev(cut + 28, "worklist-edited", json!({"id": "wsp-fixes-5", "what": "rm"})),
+        ];
+        let line = "wsp-fixes-5 group 1: barrier run — 7 step(s), 2 reused, 5 ran, 0 failed, 48s";
+        i.cycle.push((started, "wsp-fixes-5 group 1: started wsp-fixes-5 · barrier 1".into()));
+        i.cycle.push((started + 48, line.into()));
+        i.cycle.push((started + 49, "tell wsp-fixes-5: Barrier 1 of wsp-fixes-5 passed".into()));
+        let unnamed = |i: &Inputs| {
+            let g = wall_of(&build(i), started + 49);
+            (g.waits.iter().filter(|((_, c), _)| c.starts_with(UNNAMED)).map(|(_, s)| *s).sum::<i64>(), g)
+        };
+
+        assert_eq!(unnamed(&i).0, started - verdict, "with no cut read, the stretch is unnamed");
+
+        i.left = left_in(&cuts, "wsp-fixes-5", 1, &events_of);
+        assert_eq!(i.left.len(), 1, "only the cut of group 1: {:?}", i.left);
+        assert_eq!((i.left[0].row.as_str(), i.left[0].cut), ("wsp-1130", cut));
+        assert_eq!(i.left[0].spans.len(), 1);
+        assert_eq!((i.left[0].spans[0].0, i.left[0].spans[0].1), (blocked, cut), "the block runs to the cut");
+
+        let (none, g) = unnamed(&i);
+        assert_eq!(none, 0, "{g:?}");
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with(crate::wallbuckets::BARRIER_HOLD) && c.contains("wsp-1130") && c.contains(PERSON_STEP_CAUSE) && c.contains(ask)).map(|(_, s)| *s).sum();
+        assert_eq!(waited, started - verdict, "the whole stretch is wsp-1130's person step: {g:?}");
+        assert!(g.waits.iter().any(|((_, c), _)| c.contains("cut from group 1 at") && c.contains("by `wsp-fixes-5`'s governor")), "{g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+
+        // A block that ended before the barrier's wait began (the row was reopened) is not the wait.
+        let mut gone = i.left.clone();
+        gone[0].spans[0].1 = at(-100);
+        i.left = gone;
+        assert_eq!(unnamed(&i).0, started - verdict, "{:?}", i.left);
+    }
+
+    /// wsp-fixes-4's group 6 (`wsp-1168`): the barrier started at 15:40:43Z, its
+    /// run said it waited for the tree lock, held by pid 4150321 since
+    /// 15:39:45Z, and ran nothing (2 reused) by 15:43:17Z. effort.json booked
+    /// the 154 s as nothing the logs name. The line names it, and a stretch with
+    /// no such line is still unnamed.
+    #[test]
+    fn a_barrier_that_waited_for_the_tree_lock_is_waiting_on_whose_lock_it_was() {
+        // Seconds on from the group's start, 15:40:10Z: the barrier at 15:40:43Z, its run line at 15:43:17Z.
+        let (started, ran) = (400 + 33, 400 + 33 + 154);
+        let mut i = row();
+        i.group = Some(("wsp-fixes-4".into(), 6, vec!["r-1".into()]));
+        i.cycle.push((started, "wsp-fixes-4 group 6: started wsp-fixes-4 · barrier 6".into()));
+        i.cycle.push((ran, "wsp-fixes-4 group 6: barrier run — 2 step(s), 2 reused, 0 ran, 0 failed, 0s".into()));
+        i.cycle.push((ran + 1, "tell wsp-fixes-4: Barrier 6 of wsp-fixes-4 passed".into()));
+        let unnamed = |i: &Inputs| {
+            let g = wall_of(&build(i), ran + 1);
+            (g.waits.iter().filter(|((_, c), _)| c.starts_with(UNNAMED)).map(|(_, s)| *s).sum::<i64>(), g)
+        };
+        let (none, g) = unnamed(&i);
+        let before = none;
+        assert!(before >= ran - started, "with no tree-lock line the stretch is unnamed: {g:?}");
+
+        i.cycle.push((started + 1, "barrier wsp-fixes-4 6: waits for the tree lock in ~/.local/state/wsp/barrier/wsp-wsp — held by pid 4150321, since 2026-12-01T15:39:45Z".into()));
+        i.cycle.sort_by_key(|(t, _)| *t);
+        let (none, g) = unnamed(&i);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with("the barrier waits for the tree lock") && c.contains("pid 4150321") && c.contains("15:39:45")).map(|(_, s)| *s).sum();
+        assert_eq!(waited, before, "the whole unnamed stretch, the 154 s of the barrier's run among it: {g:?}");
+        assert_eq!(none, 0, "{g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+
+        // Another group's line, or another list's, is not this barrier's.
+        let held = crate::barrier_run::tree_lock_holder;
+        assert_eq!(held("barrier wsp-fixes-4 6: waits for the tree lock in /d — held by another run", "wsp-fixes-4", 6), Some("another run"));
+        assert_eq!(held("barrier wsp-fixes-4 6: waits for the tree lock in /d — held by another run", "wsp-fixes-4", 1), None);
+        assert_eq!(held("barrier wsp-fixes-4 60: waits for the tree lock in /d — held by another run", "wsp-fixes-4", 6), None);
+    }
+
     /// cr-linux-panes' group 1 (2026-11-23): no barrier run line, the check
     /// seat up at 08:56:54, the hold at 08:59:11, the pass at 09:25:45
     /// (`wsp-852`). The verdict (08:56:54) is at 380 here.
@@ -4648,13 +5384,14 @@ mod tests {
     #[test]
     fn a_hold_with_no_go_after_it_runs_to_now_and_a_second_hold_while_held_is_the_same() {
         let evs = vec![
-            (10, "worklist-held".to_string(), json!({"id": "l", "why": "a"})),
+            (10, "worklist-held".to_string(), json!({"id": "l", "why": "a", "by": "person:ed"})),
             (20, "worklist-held".to_string(), json!({"id": "l", "why": "b"})),
             (30, "worklist-resumed".to_string(), json!({"id": "l"})),
             (40, "worklist-go".to_string(), json!({"id": "l"})),
             (50, "worklist-held".to_string(), json!({"id": "l", "why": "c"})),
         ];
-        assert_eq!(holds_of(&evs, "l", 90), vec![(10, 30, "a".to_string()), (50, 90, "c".to_string())]);
+        let hold = |start, end, by: &str, why: &str| Hold { start, end, by: by.into(), why: why.into() };
+        assert_eq!(holds_of(&evs, "l", 90), vec![hold(10, 30, "person:ed", "a"), hold(50, 90, "", "c")]);
     }
 
     #[test]
@@ -4840,6 +5577,31 @@ mod tests {
         assert_eq!(p.tools["Edit"], 5);
         let p = &r.phases[2];
         assert_eq!((p.calls, p.tokens_in, p.tokens_out, p.tools["Write"]), (1, 4, 8, 4));
+    }
+
+    /// `wsp-1175`: a seat's background Bash run is timed to its task-notification,
+    /// a call inside it counts under its own kind, and the overlap is what the
+    /// kinds' sum holds twice.
+    #[test]
+    fn a_seats_background_run_runs_to_its_notification_and_its_overlap_is_named() {
+        let i = two_legs();
+        let ph = build(&i);
+        let started = line(121, json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Command running in background with ID: b1"}]}}));
+        let note = line(180, json!({"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<tool-use-id>t1</tool-use-id>\n</task-notification>"}));
+        let text = [
+            line(118, json!({"type": "user", "message": {"content": "go"}})),
+            asst(120, "q1", (10, 100, 5), Some(("t1", "Bash"))),
+            started,
+            asst(133, "q2", (20, 200, 7), Some(("t2", "Read"))),
+            result(134, "t2"),
+            note,
+        ]
+        .join("\n");
+        let r = seat_report(&i, &ph, &[], &|s| (s == "s").then(|| text.clone()));
+        let p = &r.phases[0];
+        assert_eq!((p.tools["Bash"], p.tools["Read"]), (60, 1), "the run to the notification at 180, not to the result at 121");
+        assert_eq!(p.tool_overlap, 1, "the Read is inside the run");
+        assert_eq!(figures_of(&ph, &r).tool_overlap, 1);
     }
 
     #[test]
@@ -5385,5 +6147,145 @@ mod tests {
         assert_eq!(was.len(), 5, "{was:?}");
         assert!(was.iter().all(|g| g.waiting_for.as_deref().unwrap_or_default().contains("the step of wsp-030 did not run for longer than a tick")), "{was:?}");
         assert_eq!(was.iter().map(|g| g.seconds()).sum::<i64>(), 614);
+    }
+
+    /// pa1-tell's group 3 (`wsp-1066`, 2026-11-28): the check seat cpd-1310 came
+    /// up at 20:26:55, found the barrier held on the person's open item
+    /// m-dn74faxewaqx, asked at 20:28:34 and 20:28:56, and sat until the answers
+    /// at 06:43:50; the pass was 06:46:03. effort.json booked all 619 min as the
+    /// check seat, where 4 were the seat's.
+    fn pa1_tell_group_3() -> (Vec<Phase>, crate::wallbuckets::GroupWall, i64, i64) {
+        let mut i = row();
+        i.group = Some(("pa1-tell".into(), 3, vec!["r-1".into()]));
+        let at = |d: i64, h: i64, m: i64, sec: i64| 1000 + (d * 86_400 + h * 3600 + m * 60 + sec) - (20 * 3600 + 26 * 60 + 55);
+        let (seat, pass) = (at(0, 20, 26, 55), at(1, 6, 46, 3));
+        i.cycle.push((seat, "pa1-tell group 3: barrier run — 13 step(s), 8 reused, 5 ran, 0 failed, 43s · per step: address 15s".into()));
+        i.cycle.push((seat, "spawn pa1-tell --agent --check 3 --kind claude --model opus --effort high".into()));
+        i.cycle.push((at(1, 6, 44, 21), "the pa1-tell barrier 3 check: cpd-1310 idle 614 min with it open — told to close it".into()));
+        i.passes = vec![(3, pass)];
+        let ask = |t: i64, id: &str, from: &str, about: &str| {
+            ev(t, "message-raised", json!({"id": id, "about": {"task": about}, "for": "person", "from": {"pane": from}, "shape": "question",
+                "title": "Barrier 3 holds on the stop condition, but submit is refused: the barrier is held on the person's open item m-dn74faxewaqx-p14cb870 (should both repos add unicode-security?)."}))
+        };
+        let answered = |t: i64, id: &str| ev(t, "message-answered", json!({"id": id, "state": "answered"}));
+        let events = vec![
+            // The item itself, raised by a member's seat before the check came up.
+            ev(at(0, 20, 19, 57), "message-raised", json!({"id": "m-dn74faxewaqx-p14cb870", "for": "person", "from": {"seat": "pa1-tell"}, "shape": "question", "title": "Lookalike user names"})),
+            ask(at(0, 20, 28, 34), "m-dn74lwl1r461-p1559060", "cpd-1310", "wsp-993"),
+            ask(at(0, 20, 28, 56), "m-dn74m6ep9jjj-p155bb20", "cpd-1310", "wsp-993"),
+            // A question another seat put to the person at the same time is not the check's.
+            ask(at(0, 20, 30, 0), "m-other", "cpd-1291", "wsp-992"),
+            answered(at(1, 6, 43, 19), "m-dn74faxewaqx-p14cb870"),
+            answered(at(1, 6, 43, 50), "m-dn74m6ep9jjj-p155bb20"),
+            answered(at(1, 6, 43, 50), "m-dn74lwl1r461-p1559060"),
+        ];
+        i.check_asks = check_asks_of(&[(3, "cpd-1310".into(), seat)], &events);
+        let ph = build(&i);
+        let g = wall_of(&ph, pass);
+        (ph, g, seat, pass)
+    }
+
+    #[test]
+    fn a_check_seat_waiting_on_a_persons_open_item_is_waiting_named_for_the_item_not_the_check_seat() {
+        let (ph, g, seat, pass) = pa1_tell_group_3();
+        let (asked, answered) = (seat + 99, seat + (86_400 - (20 * 3600 + 26 * 60 + 55) + 6 * 3600 + 43 * 60 + 50));
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with(crate::wallbuckets::BARRIER_HOLD) && c.contains("m-dn74faxewaqx-p14cb870")).map(|(_, s)| s).sum();
+        assert_eq!(waited, answered - asked, "20:28:34 to 06:43:50, 615 min: {g:?}");
+        assert_eq!(waited / 60, 615);
+        assert_eq!(g.seconds("check_seat"), (asked - 1000) + (pass - answered), "only the check's own time: the 99 s before its ask and the 133 s after the answer: {g:?}");
+        assert!(g.waits.keys().all(|(_, c)| !c.contains("m-other")), "another seat's question is not the check's: {g:?}");
+        let gap = ph.iter().find(|p| p.gap && p.shared && p.label.contains("check seat waiting on a person")).unwrap_or_else(|| panic!("{ph:#?}"));
+        assert_eq!((gap.start, gap.end), (asked, answered));
+        let clock = |t: i64| util::iso_at(t)[11..16].to_string();
+        assert!(gap.waiting_for.as_deref().is_some_and(|w| w.contains(&format!("cpd-1310 asked at {}, answered at {}", clock(asked), clock(answered)))), "{gap:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+    }
+
+    #[test]
+    fn a_check_seats_question_that_names_no_item_is_named_by_its_own_id_and_one_unanswered_runs_to_the_pass() {
+        let mut i = row();
+        i.group = Some(("l".into(), 1, vec!["r-1".into()]));
+        i.cycle.push((1000, "l group 1: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
+        i.cycle.push((1010, "spawn l --agent --check 1 --kind claude".into()));
+        i.cycle.push((5000, "tell l: Barrier 1 of l passed".into()));
+        let events = vec![
+            ev(1100, "message-raised", json!({"id": "m-q1", "for": "person", "from": {"pane": "cpd-5"}, "shape": "question", "title": "Which of the two?"})),
+            // A pane id handed out again to a later check of the group is that one's.
+            ev(4000, "message-raised", json!({"id": "m-late", "for": "person", "from": {"pane": "cpd-5"}, "shape": "question", "title": "Late"})),
+        ];
+        i.check_asks = check_asks_of(&[(1, "cpd-5".into(), 1010), (1, "cpd-6".into(), 3000)], &events);
+        assert_eq!(i.check_asks.iter().map(|a| (a.at, a.item.as_str(), a.answered)).collect::<Vec<_>>(), vec![(1100, "m-q1", None)]);
+        let g = wall_of(&build(&i), 5000);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.contains(PERSON_ITEM) && c.contains("m-q1") && c.contains("unanswered at the pass")).map(|(_, s)| s).sum();
+        assert_eq!(waited, 5000 - 1100, "{g:?}");
+        assert_eq!(g.seconds("check_seat"), 1100 - 1000, "the run's end to the ask: {g:?}");
+    }
+
+    #[test]
+    fn a_check_seat_flagged_needs_a_person_is_waiting_on_the_flag_to_the_pass() {
+        let mut i = row();
+        i.group = Some(("l".into(), 2, vec!["r-1".into()]));
+        i.cycle.push((1000, "l group 2: barrier run — 1 step(s), 0 reused, 1 ran, 0 failed, 60s".into()));
+        i.cycle.push((1010, "spawn l --agent --check 2 --kind claude".into()));
+        i.cycle.push((1500, "the barrier 2 check of l: needs a person — the exit is refused as it stands".into()));
+        i.cycle.push((1600, "the barrier 1 check of l: needs a person — not this barrier's".into()));
+        i.cycle.push((9000, "tell l: Barrier 2 of l passed".into()));
+        let g = wall_of(&build(&i), 9000);
+        let waited: i64 = g.waits.iter().filter(|((_, c), _)| c.contains("the check seat flagged needs a person") && c.contains("the exit is refused")).map(|(_, s)| s).sum();
+        assert_eq!(waited, 9000 - 1500, "{g:?}");
+        assert_eq!(g.seconds("check_seat"), 1500 - 1000, "the run's end to the flag: {g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open);
+    }
+
+    /// pa1-tell's group 7 (`wsp-1066`, 2026-11-29): wsp-991's verifier was
+    /// flagged at 09:23:57, its seat sat on a refused exit, and the run found it
+    /// gone and started another at 10:29:06. The 65 min were booked as working.
+    #[test]
+    fn a_verifier_flagged_needs_a_person_is_waiting_from_the_flag_to_where_the_pass_moved() {
+        let at = |h: i64, m: i64, sec: i64| 1000 + (h * 3600 + m * 60 + sec) - (8 * 3600 + 57 * 60 + 40);
+        let (flag, moved) = (at(9, 23, 57), at(10, 29, 6));
+        let mut i = row();
+        i.events.retain(|(_, k, _)| k == "task-claimed");
+        i.legs.clear();
+        i.events.extend([ev(at(8, 57, 40), "task-review", json!({"id": "r-1"})), ev(at(10, 41, 9), "task-verified", json!({"id": "r-1", "verdict": "holds"}))]);
+        i.cycle.retain(|(t, _)| *t < 300);
+        i.cycle.extend([
+            (at(8, 58, 20), "spawn r-1 --agent --verify --kind claude".to_string()),
+            (at(8, 58, 50), "list group 7: started r-1 · verifying".to_string()),
+            (at(9, 8, 28), "the r-1 verifier's pass: cpd-1432 idle 3 min with it open — told to close it".to_string()),
+            (flag, "the verifier of r-1: needs a person — the seat is bound to no tree wsp can read; a verdict was written at 09:12Z; seat idle 8m (the exit is refused as it stands)".to_string()),
+            (moved, "spawn r-1 --agent --verify --kind claude".to_string()),
+            (moved + 1, "list group 7: started r-1 · verifying".to_string()),
+        ]);
+        let ph = build(&i);
+        let first: Vec<(i64, i64, bool)> = ph.iter().filter(|p| p.label.starts_with("verifier") && p.start < flag + 10).map(|p| (p.start, p.end, p.gap)).collect();
+        assert!(first.contains(&(at(8, 58, 50), flag, false)), "the first run reads to the flag: {ph:#?}");
+        let gap = ph.iter().find(|p| p.gap && p.start == flag).unwrap_or_else(|| panic!("{ph:#?}"));
+        assert_eq!(gap.end, moved);
+        let clock = |t: i64| util::iso_at(t)[11..16].to_string();
+        assert!(gap.waiting_for.as_deref().is_some_and(|w| w.starts_with(&format!("the verifier flagged needs a person at {}, until the pass moved at {}", clock(flag), clock(moved))) && w.contains("refused")), "{gap:?}");
+        let g = wall_of(&ph, at(10, 41, 9));
+        let waited: i64 = g.waits.iter().filter(|((r, c), _)| r == "r-1" && c.contains("the verifier flagged needs a person at")).map(|(_, s)| s).sum();
+        assert_eq!(waited, moved - flag, "09:23:57 to 10:29:06: {g:?}");
+        let working_in_it = ph.iter().filter(|p| !p.gap && p.label.starts_with("verifier")).any(|p| p.start < moved && p.end > flag);
+        assert!(!working_in_it, "no verifier run covers the flagged stretch: {ph:#?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+    }
+
+    #[test]
+    fn a_flag_on_another_rows_verifier_or_before_the_run_changes_nothing() {
+        let build_with = |line: Option<(i64, &str)>| {
+            let mut i = row();
+            i.events.retain(|(_, k, _)| k == "task-claimed");
+            i.legs.clear();
+            i.events.extend([ev(400, "task-review", json!({"id": "r-1"})), ev(620, "task-verified", json!({"id": "r-1", "verdict": "holds"}))]);
+            i.cycle.retain(|(t, _)| *t < 300);
+            i.cycle.extend([(410, "spawn r-1 --agent --verify --kind claude".to_string()), (411, "list group 1: started r-1 · verifying".to_string())]);
+            i.cycle.extend(line.map(|(t, l)| (t, l.to_string())));
+            build(&i)
+        };
+        let plain = build_with(None);
+        assert_eq!(build_with(Some((500, "the verifier of r-10: needs a person — x"))), plain);
+        assert_eq!(build_with(Some((405, "the verifier of r-1: needs a person — before the run began"))), plain);
     }
 }

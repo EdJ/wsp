@@ -13,7 +13,10 @@
 //! Pane ids are handed out again, so every entry, whatever its role, reads the
 //! session of its id that ran from the entry's opening (see [`Sessions`]), not
 //! the newest one. An entry is *shared* only where its seat was still in a
-//! session already counted when it opened.
+//! session already counted when it opened, or its session is one a check or
+//! pass opened after it was counted for (`wsp-1148`). Member attempts are read in the
+//! order they were claimed, whatever group or row they are listed under, so the
+//! session is the first claim's (`wsp-1143`).
 //!
 //! **A session that took two rows is split by the windows the claims were open**
 //! (`wsp-956`): where nothing says when the session started, and an earlier row
@@ -49,6 +52,12 @@ pub struct Fig {
     /// The seconds the seat was seated; `None` where they were not read (a
     /// barrier seat with no reading: not measured, which is not zero).
     pub seconds: Option<i64>,
+    /// The seat's tool time, read off its own transcript (`wsp-1164`): by kind,
+    /// and the union of its tools' intervals (a background run and the calls
+    /// inside it count once). Kept for a barrier check seat, whose time no row's
+    /// figures hold. `None`
+    /// where not read: not 0, which is a seat that ran no tool.
+    pub tools: Option<crate::timeline::SessionTools>,
     pub exact: bool,
     pub measured: bool,
 }
@@ -66,8 +75,15 @@ pub struct Entry {
     pub dropped: bool,
     /// A verifier pass whose seat is the list's governor, counted there.
     pub by_governor: bool,
-    /// Its seat's session was already counted at an earlier entry.
+    /// Its seat's session is counted at another entry.
     pub shared: bool,
+    /// Where `shared`, the opening of the entry on its seat that its session is
+    /// counted at, listed above it or below.
+    pub counted_at: Option<i64>,
+    /// The figures here hold later work's turns too: a later entry is shared
+    /// with this one's session (`wsp-1142`), or the session ran on past a
+    /// later claim on the seat, of any row, listed or not (`wsp-1143`).
+    pub held_later: bool,
     pub through: Option<usize>,
     /// When the entry opened (epoch); 0 where it is not recorded.
     pub opened: i64,
@@ -87,6 +103,7 @@ fn of_reading(r: &Value, turns_hint: usize, seconds: Option<i64>) -> Fig {
         usd: n("cost"),
         turns: n("turns").map_or(turns_hint, |t| t as usize),
         seconds,
+        tools: None,
         exact: true,
         measured: true,
     }
@@ -104,6 +121,7 @@ fn of_clause(ran: &str, s: &crate::agent_kind::Spend, turns: usize, seconds: Opt
         usd: priced(ran, s),
         turns,
         seconds,
+        tools: None,
         exact: false,
         measured: true,
     }
@@ -289,13 +307,24 @@ impl Sessions {
         &self.ledger
     }
 
+    /// Whether a row, in the list or not, was claimed on `pane` after `from`
+    /// and before `to`.
+    fn claimed_within(&self, pane: &str, from: i64, to: i64) -> bool {
+        self.claimed.iter().any(|c| c.0 == pane && from < c.1 && c.1 < to)
+    }
+
     /// The reading of the entry that opened on `pane` at `opened` (epoch): its
     /// [`session`](Self::session). A row's attempt reads nothing where that may
     /// hold an earlier row's window too and names no transcript to say when it
     /// began (`wsp-956`, `wsp-1030`), so a caller keeps the claim's own window.
     pub(crate) fn reading(&self, pane: &str, opened: i64) -> Option<Value> {
+        self.session(pane, opened).filter(|r| self.all_its_own(pane, opened, r))
+    }
+
+    /// Whether the session `r` is the entry's to read whole (see [`reading`](Self::reading)).
+    fn all_its_own(&self, pane: &str, opened: i64, r: &Value) -> bool {
         let attempt = self.claimed.iter().any(|c| c.0 == pane && c.1 == opened);
-        self.session(pane, opened).filter(|r| !(attempt && session_start(r).is_none() && self.took_an_earlier_row(pane, opened)))
+        !(attempt && session_start(r).is_none() && self.took_an_earlier_row(pane, opened))
     }
 
     /// The session that ran from the entry's opening: the one of that id that
@@ -351,17 +380,47 @@ fn ended_of(r: &Value) -> Option<i64> {
 struct Counted(BTreeMap<String, Vec<(i64, i64)>>);
 
 impl Counted {
-    /// The reading for `e`, opened at `opened`; marks it shared, and reads
-    /// nothing, where its seat was still in a session already counted.
-    fn read(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
-        let seen = self.0.entry(e.seat.clone()).or_default();
-        if seen.iter().any(|&(from, to)| from <= opened && opened < to) {
-            e.shared = true;
-            return None;
+    /// The reading for the entry that opened on `seat` at `opened`. `Err` is
+    /// shared, with the opening of the entry the session is counted at: its seat
+    /// was still in a session already counted, or its session is one that an
+    /// entry opened later was read for first: a check or pass is read ahead of
+    /// the claims (`wsp-1148`).
+    fn read(&mut self, sessions: &Sessions, seat: &str, opened: i64) -> Result<Option<Value>, i64> {
+        if let Some(from) = self.holding(seat, opened) {
+            return Err(from);
         }
-        let r = sessions.reading(&e.seat, opened)?;
-        seen.push((opened, ended_of(&r).unwrap_or(i64::MAX)));
-        Some(r)
+        let Some(r) = sessions.session(seat, opened) else { return Ok(None) };
+        // A seat's session ends once, so its end names it.
+        let to = ended_of(&r).unwrap_or(i64::MAX);
+        if let Some(w) = self.0.get(seat).and_then(|w| w.iter().find(|w| w.1 == to)) {
+            return Err(w.0);
+        }
+        if !sessions.all_its_own(seat, opened, &r) {
+            return Ok(None);
+        }
+        self.0.entry(seat.to_string()).or_default().push((opened, to));
+        Ok(Some(r))
+    }
+
+    /// [`read`](Self::read) for `e`: marks it shared, and reads nothing, where
+    /// its session is counted at another entry.
+    fn read_for(&mut self, sessions: &Sessions, e: &mut Entry, opened: i64) -> Option<Value> {
+        self.read(sessions, &e.seat, opened).unwrap_or_else(|at| {
+            e.shared = true;
+            e.counted_at = Some(at);
+            None
+        })
+    }
+
+    /// When the session read by the entry that opened on `seat` at `opened`
+    /// ended; `None` where that entry read none.
+    fn end_of(&self, seat: &str, opened: i64) -> Option<i64> {
+        self.0.get(seat)?.iter().find(|w| w.0 == opened).map(|w| w.1)
+    }
+
+    /// The opening of the entry whose counted session `seat` was in at `at`.
+    fn holding(&self, seat: &str, at: i64) -> Option<i64> {
+        self.0.get(seat)?.iter().find(|&&(from, to)| from <= at && at < to).map(|w| w.0)
     }
 }
 
@@ -378,6 +437,14 @@ fn check_seconds(r: &Value, opened: i64) -> Option<i64> {
     let end = ended_of(r).unwrap_or_else(util::epoch_secs);
     let start = session_start(r).unwrap_or(opened);
     (start > 0 && end >= start).then_some(end - start)
+}
+
+/// A barrier check seat's tool time (`wsp-1164`), off the transcript
+/// its reading names (by path, else session id): no row's figures hold them.
+/// `None` where no transcript is found.
+fn check_tools(r: &Value) -> Option<crate::timeline::SessionTools> {
+    let s = |k: &str| r.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    crate::timeline::session_tools(s("transcript").or(s("session_id"))?)
 }
 
 /// One governor seat of a list: the workspace, the group it counts toward, the
@@ -476,6 +543,8 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
         dropped: false,
         by_governor: false,
         shared: false,
+        counted_at: None,
+        held_later: false,
         through: None,
         opened: 0,
         why: None,
@@ -486,7 +555,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
         e.through = through;
         e.opened = spans.first().map_or(0, |s| s.0);
         let opened = e.opened;
-        let r = counted.read(&sessions, &mut e, opened);
+        let r = counted.read_for(&sessions, &mut e, opened);
         e.fig = fig_of(r, None, Some(seconds));
         out.push(e);
     }
@@ -497,8 +566,9 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             e.tier = c.on.clone().unwrap_or_default();
             let opened = util::epoch_of(&c.at);
             e.opened = opened;
-            if let Some(r) = counted.read(&sessions, &mut e, opened) {
+            if let Some(r) = counted.read_for(&sessions, &mut e, opened) {
                 e.fig = of_reading(&r, 0, check_seconds(&r, opened));
+                e.fig.tools = check_tools(&r);
             }
             out.push(e);
         }
@@ -519,7 +589,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             if sessions.governed(pane, opened) == Some(slug) {
                 e.by_governor = true;
             } else {
-                let r = counted.read(&sessions, &mut e, opened);
+                let r = counted.read_for(&sessions, &mut e, opened);
                 if !e.shared {
                     let clause = p.spent.as_ref().map(|s| (s.ran.as_str(), &s.spend, s.turns));
                     e.fig = fig_of(r, clause, seconds);
@@ -528,6 +598,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             out.push(e);
         }
     }
+    let mut attempts = Vec::new();
     for (gi, t) in &tasks {
         let mut claims = 0;
         for a in attempts_of(t).into_iter().filter(|a| !a.never_took()) {
@@ -543,17 +614,32 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
             e.tier = Row(a.clone()).tier();
             e.dropped = a.outcome.as_str() == "dropped";
             e.opened = util::epoch_of(&a.at);
-            if a.pane.is_empty() {
-                e.fig = of_clause(&a.ran, &a.spend, a.turns, Some(a.seconds()));
-            } else {
-                let opened = e.opened;
-                let r = counted.read(&sessions, &mut e, opened);
-                if !e.shared {
-                    e.fig = fig_of(r, Some((&a.ran, &a.spend, a.turns)), Some(a.seconds()));
-                }
-            }
-            out.push(e);
+            attempts.push((e, a));
         }
+    }
+    // Read in claim order, kept in listed order: a session belongs to the first
+    // claim in it, and a row listed ahead of that one must not read it first
+    // (`wsp-1143`).
+    let mut by_claim: Vec<usize> = (0..attempts.len()).collect();
+    by_claim.sort_by_key(|&i| attempts[i].0.opened);
+    for i in by_claim {
+        let (e, a) = &mut attempts[i];
+        if a.pane.is_empty() {
+            e.fig = of_clause(&a.ran, &a.spend, a.turns, Some(a.seconds()));
+        } else {
+            let opened = e.opened;
+            let r = counted.read_for(&sessions, e, opened);
+            if !e.shared {
+                e.fig = fig_of(r, Some((&a.ran, &a.spend, a.turns)), Some(a.seconds()));
+            }
+        }
+    }
+    out.extend(attempts.into_iter().map(|(e, _)| e));
+    let held: Vec<(String, i64)> = out.iter().filter(|e| e.shared).filter_map(|e| Some((e.seat.clone(), counted.holding(&e.seat, e.opened)?))).collect();
+    for e in out.iter_mut().filter(|e| !e.shared) {
+        let attempt = matches!(e.role, "worker" | "rework" | "leg");
+        e.held_later = held.iter().any(|(seat, from)| *seat == e.seat && *from == e.opened)
+            || (attempt && counted.end_of(&e.seat, e.opened).is_some_and(|to| sessions.claimed_within(&e.seat, e.opened, to)));
     }
     for e in out.iter_mut().filter(|e| !e.fig.measured && !e.shared && !e.by_governor) {
         e.why = Some(sessions.unread_why(&e.seat, e.opened));
@@ -639,15 +725,23 @@ impl Sum {
 
 fn entry_json(e: &Entry) -> Value {
     let f = &e.fig;
-    json!({
+    let mut v = json!({
         "role": e.role, "member": e.member, "leg": (!e.label.is_empty()).then(|| e.label.clone()),
         "seat": e.seat, "tier": e.tier, "dropped": e.dropped, "by_governor": e.by_governor,
-        "shared": e.shared, "through": e.through,
+        "shared": e.shared, "held_later": e.held_later, "through": e.through,
         "measured": f.measured, "why": e.why, "exact": f.exact,
         "input_tokens": f.input, "output_tokens": f.output,
         "cache_tokens": f.cache_read, "cache_write_tokens": f.cache_write,
         "usd_micros": f.usd, "turns": if f.measured || f.turns > 0 { json!(f.turns) } else { Value::Null }, "seconds": f.seconds,
-    })
+    });
+    // A barrier check seat's tool time is its own (`wsp-1164`): no row's
+    // figures hold it. 0 is a check that ran no tool; null, one whose
+    // transcript was not read.
+    if e.role == "barrier" {
+        v["tool_seconds"] = json!(f.tools.as_ref().map(|t| t.seconds));
+        v["tool_seconds_by_kind"] = json!(f.tools.as_ref().map(|t| &t.by_kind));
+    }
+    v
 }
 
 pub fn cost_json(slug: &str, es: &[Entry], groups: usize) -> Value {
@@ -712,7 +806,7 @@ fn sum_line(p: &Paint, what: &str, s: &Sum) -> String {
     }
     let f = Fig {
         input: Some(s.input), output: Some(s.output), cache_read: Some(s.cache_read), cache_write: Some(s.cache_write),
-        usd: Some(s.usd), turns: s.turns, seconds: Some(s.seconds), exact: true, measured: true,
+        usd: Some(s.usd), turns: s.turns, seconds: Some(s.seconds), tools: None, exact: true, measured: true,
     };
     let mut l = line(p, what, "", &f, "");
     if let Some(why) = s.why() {
@@ -741,11 +835,20 @@ fn render(slug: &str, es: &[Entry], groups: usize) -> String {
         }
         out.push(String::new());
         out.push(p.bold(&format!("group {g}")));
+        // The entry a shared one's session is counted at, by its row and role.
+        let counted_at = |e: &Entry| -> String {
+            let at = es.iter().find(|c| !c.shared && !c.by_governor && c.seat == e.seat && Some(c.opened) == e.counted_at);
+            at.map_or("elsewhere".to_string(), |c| {
+                let of = c.member.clone().unwrap_or_else(|| format!("group {}", c.group));
+                let leg = if c.label.is_empty() { String::new() } else { format!(" {}", c.label) };
+                format!("at {of} {}{leg}", c.role)
+            })
+        };
         let note = |e: &Entry| -> String {
             let mut n = Vec::new();
             if e.dropped { n.push("dropped".to_string()); }
             if e.by_governor { n.push("by the governor".to_string()); }
-            if e.shared { n.push(format!("{} counted above", e.seat)); }
+            if e.shared { n.push(format!("{} counted {}", e.seat, counted_at(e))); }
             if let Some(t) = e.through { n.push(format!("through group {t}")); }
             if !e.fig.measured && !e.by_governor && !e.shared { n.push(e.why.map_or("no reading".to_string(), |w| format!("no reading: {w}"))); }
             if e.fig.measured && !e.fig.exact { n.push("rounded".to_string()); }
@@ -792,25 +895,38 @@ pub fn cost(store: &Store, args: &Args, slug: &str) -> i32 {
     0
 }
 
-/// The tasks' verifier passes as `attempts --json` rows, `role: "verifier"`.
+/// The tasks' verifier passes as `attempts --json` rows, `role: "verifier"`. A
+/// session is listed once among them, at the first pass in it to open; the
+/// others are `shared` and list none of it (`wsp-1150`).
 pub fn verifier_rows(store: &Store, tasks: &[crate::model::Task]) -> Vec<Value> {
     let sessions = Sessions::of(store);
-    tasks
-        .iter()
-        .flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p)))
-        .filter_map(|(t, p)| {
-            let pane = p.pane.as_deref()?;
+    let passes: Vec<(&crate::model::Task, crate::verification::Pass)> =
+        tasks.iter().flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p))).filter(|(_, p)| p.pane.is_some()).collect();
+    // Read in opening order, kept in listed order, as claims are (`wsp-1143`).
+    let mut by_opening: Vec<usize> = (0..passes.len()).collect();
+    by_opening.sort_by_key(|&i| util::epoch_of(&passes[i].1.at));
+    let mut counted = Counted::default();
+    let mut read: Vec<Result<Option<Value>, i64>> = vec![Ok(None); passes.len()];
+    for i in by_opening {
+        let p = &passes[i].1;
+        read[i] = counted.read(&sessions, p.pane.as_deref().unwrap_or_default(), util::epoch_of(&p.at));
+    }
+    passes
+        .into_iter()
+        .zip(read)
+        .map(|((t, p), read)| {
             let seconds = sessions.pass_seconds(&p);
             let clause = p.spent.as_ref().map(|s| (s.ran.as_str(), &s.spend, s.turns));
-            let f = fig_of(sessions.reading(pane, util::epoch_of(&p.at)), clause, seconds);
-            Some(json!({
-                "task": t.id, "role": "verifier", "leg": null, "at": p.at, "pane": pane,
+            let shared = read.is_err();
+            let f = read.map_or_else(|_| Fig::default(), |r| fig_of(r, clause, seconds));
+            json!({
+                "task": t.id, "role": "verifier", "leg": null, "at": p.at, "pane": p.pane,
                 "ran_at": p.spent.as_ref().map(|s| s.ran.clone()).unwrap_or_default(),
                 "turns": f.turns, "cache_tokens": f.cache_read, "input_tokens": f.input,
                 "output_tokens": f.output, "cache_write_tokens": f.cache_write,
-                "usd_micros": f.usd, "exact": f.exact, "seconds": seconds,
+                "usd_micros": f.usd, "exact": f.exact, "seconds": seconds, "shared": shared,
                 "outcome": p.state.as_str(),
-            }))
+            })
         })
         .collect()
 }
@@ -1380,5 +1496,90 @@ mod tests {
         let es = entries(&store, "run").unwrap();
         assert_eq!(read_as(&es, "worker"), [own("cpd-7", 100)]);
         assert!(es.iter().any(|e| e.role == "rework" && e.shared), "{es:?}");
+    }
+
+    /// `wsp-1148`: a seat governing another project claims a rework, then
+    /// verifies or is checked on. Passes and checks are read before claims.
+    fn governing_claim(tag: &str, earlier: bool) -> (util::Isolated, Store) {
+        let (env, store) = fixture(tag);
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "governor-set", "ts": "2026-11-17T09:00:00Z", "data": { "project": "other", "workspace": "cpd-9" } }).to_string() + "\n").unwrap();
+        let spend = "ran opus-5-5/high · 3 turns · 1M cache 1k in 1k out";
+        let mut t = store.find_task("m-1").unwrap();
+        t.body = format!("## Log\n- 2026-11-17T01:00:00Z claimed by pane cpd-2\n- 2026-11-17T01:30:00Z released after 30m · {spend}\n- 2026-11-17T10:00:00Z claimed by pane cpd-9\n- 2026-11-17T10:30:00Z released after 30m · {spend}\n");
+        store.save_task(&t).unwrap();
+        if earlier {
+            // A row of the seat's own before it, with a window of its own.
+            store.save_task(&Task { body: format!("## Log\n- 2026-11-17T09:10:00Z claimed by pane cpd-9\n- 2026-11-17T09:40:00Z released after 30m · {spend}\n"), ..Task::new("m-0", "m-0") }).unwrap();
+        }
+        ledger(&env.state(), &[spent("cpd-9", "2026-11-17T12:00:00Z", 8, 900)]);
+        (env, store)
+    }
+
+    #[test]
+    fn a_claim_opened_before_a_pass_on_a_governing_seat_does_not_sum_its_session_again() {
+        for earlier in [false, true] {
+            let (_env, store) = governing_claim("cost-claim-pass", earlier);
+            verifier_at(&store, "m-2", "2026-11-17T11:00:00Z", "cpd-9");
+            let es = entries(&store, "run").unwrap();
+            assert_eq!(read_as(&es, "verifier"), [own("cpd-9", 900)]);
+            let rework = es.iter().find(|e| e.role == "rework").unwrap();
+            assert_eq!((rework.shared, &rework.fig), (true, &Fig::default()), "earlier {earlier}: {es:?}");
+            let of_seat = Sum::of(es.iter().filter(|e| e.seat == "cpd-9"));
+            assert_eq!((of_seat.turns, of_seat.usd, of_seat.seats), (8, 900, 1), "earlier {earlier}: {es:?}");
+        }
+    }
+
+    /// A check on the id is a new seat: the claim's session ended before it.
+    #[test]
+    fn a_claim_opened_before_a_check_on_a_governing_seat_holds_none_of_its_turns() {
+        let (_env, store) = governing_claim("cost-claim-check", false);
+        checked(&store, &[("2026-11-17T11:00:00Z", "cpd-9")]);
+        let es = entries(&store, "run").unwrap();
+        assert_eq!(read_as(&es, "barrier"), [own("cpd-9", 900)]);
+        let rework = es.iter().find(|e| e.role == "rework").unwrap();
+        assert_eq!((rework.fig.exact, rework.fig.turns), (false, 3), "its own window only: {es:?}");
+    }
+
+    /// `wsp-1150`: one seat verifies a row twice, and a seat governing another
+    /// project verifies two rows, the one listed second first.
+    #[test]
+    fn passes_sharing_a_session_list_its_turns_once_in_attempts_json() {
+        let listed = |store: &Store| -> Vec<(String, u64, Option<u64>, bool)> {
+            let tasks = [store.find_task("m-1").unwrap(), store.find_task("m-2").unwrap()];
+            verifier_rows(store, &tasks).iter().map(|r| (r["task"].as_str().unwrap().to_string(), r["turns"].as_u64().unwrap(), r["usd_micros"].as_u64(), r["shared"] == true)).collect()
+        };
+        // Each fixture holds the test environment until it drops.
+        {
+            let (env, store) = fixture("cost-pass-twice");
+            verifier_at(&store, "m-1", "2026-11-17T10:00:00Z", "cpd-7");
+            verifier_at(&store, "m-1", "2026-11-17T11:00:00Z", "cpd-7");
+            ledger(&env.state(), &[spent("cpd-7", "2026-11-17T12:00:00Z", 8, 900)]);
+            assert_eq!(listed(&store), [("m-1".to_string(), 8, Some(900), false), ("m-1".to_string(), 0, None, true)]);
+        }
+
+        let (env, store) = fixture("cost-pass-two-rows");
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "governor-set", "ts": "2026-11-17T09:00:00Z", "data": { "project": "other", "workspace": "cpd-9" } }).to_string() + "\n").unwrap();
+        verifier_at(&store, "m-1", "2026-11-17T11:00:00Z", "cpd-9");
+        verifier_at(&store, "m-2", "2026-11-17T10:00:00Z", "cpd-9");
+        ledger(&env.state(), &[spent("cpd-9", "2026-11-17T12:00:00Z", 8, 900)]);
+        assert_eq!(listed(&store), [("m-1".to_string(), 0, None, true), ("m-2".to_string(), 8, Some(900), false)]);
+    }
+
+    /// `wsp-1150`: the table names the row a shared claim is counted at, which
+    /// may be listed above it or below.
+    #[test]
+    fn a_shared_claim_names_the_row_its_turns_are_counted_at() {
+        let rework = |store: &Store| render("run", &entries(store, "run").unwrap(), 2).lines().find(|l| l.contains("rework")).unwrap().to_string();
+        {
+            let (env, store) = fixture("cost-note-above");
+            claims(&store, "m-1", &[("cpd-7", true), ("cpd-7", false)]);
+            ledger(&env.state(), &[spent("cpd-7", "2026-10-18T05:00:00Z", 5, 100)]);
+            let l = rework(&store);
+            assert!(l.contains("cpd-7 counted at m-1 worker"), "{l}");
+        }
+        let (_env, store) = governing_claim("cost-note-below", false);
+        verifier_at(&store, "m-2", "2026-11-17T11:00:00Z", "cpd-9");
+        let l = rework(&store);
+        assert!(l.contains("cpd-9 counted at m-2 verifier"), "{l}");
     }
 }

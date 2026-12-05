@@ -209,15 +209,25 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
 
     // A task, or — for a barrier check, which holds none (`wsp-230`) — the
     // worklist it is checking, whose log is then where the answer lives.
-    let subject = match store.task_or_why(&needle) {
-        Ok(t) => Ok(t),
-        Err(why) => match store.worklist(&needle) {
+    //
+    // **A whole id is read as what it is before any title search** (`wsp-1064`).
+    // `task_or_why` falls through to a title substring, so a list's id that one
+    // open row's title mentions resolved to that row: pa1-tell's barrier checks
+    // asked `wsp ask pa1-tell -` and both questions landed on wsp-993, for the
+    // person, and never reached the governor. A row's own id still wins over a
+    // list of the same name; a list's id wins over a title.
+    let subject = match store.task(&needle) {
+        Some(t) => Ok(t),
+        None => match store.worklist(&needle) {
             Some(w) => Err(w),
-            None => {
-                eprintln!("{why}");
-                eprintln!("     a question needs a task or a worklist to land its answer on · `wsp tell` is for prose");
-                return 1;
-            }
+            None => match store.task_or_why(&needle) {
+                Ok(t) => Ok(t),
+                Err(why) => {
+                    eprintln!("{why}");
+                    eprintln!("     a question needs a task or a worklist to land its answer on · `wsp tell` is for prose");
+                    return 1;
+                }
+            },
         },
     };
     // `--wait` (`wsp-300`): block on the answer. Read and checked first too, so
@@ -360,6 +370,20 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
         None => q = q.for_the_person(),
     }
 
+    // **The asker says, at filing, whether the answer holds its group**
+    // (`wsp-1067`). A question to the person holds the barrier it is about by
+    // default, since a governor passing it would be answering for them; one
+    // whose answer changes nothing in the group says so, and the barrier passes
+    // with it open. Only the asker can know, and nobody can withdraw or re-file
+    // it later, so group 3 of pa1-tell waited 615 minutes overnight.
+    if args.has("no-hold") {
+        if !q.for_person {
+            eprintln!("wsp: --no-hold is for a question to the person — add --person");
+            return 2;
+        }
+        q = q.letting_the_barrier_pass();
+    }
+
     if let Some(c) = choices {
         // Choices are buttons for the person. A seat's question is answered in
         // words by a seat, and an answer that had to be one of a list would
@@ -466,7 +490,9 @@ fn ask_with(store: &Store, args: &Args, clock: &dyn Clock) -> i32 {
                     _ => println!("  {}", p.dim(&format!("{} · answered with `wsp answer {} --choice …`: {}", c.kind(), q.id, c.options_line()))),
                 }
             }
-            if let Some(holds) = unblocks(store, &q) {
+            if q.lets_pass {
+                println!("  {}", p.dim("holds nothing · its group's barrier does not wait for the answer"));
+            } else if let Some(holds) = unblocks(store, &q) {
                 println!("  {}", p.dim(&format!("holds {holds}")));
             }
         }
@@ -1555,6 +1581,16 @@ pub fn census(store: &Store) -> Vec<(Option<String>, String)> {
     message::for_the_person(store).iter().map(|q| (project_of(store, &q.about), q.title().to_string())).collect()
 }
 
+/// The `holds …` part of an item's line on `wsp yours` (`wsp-1067`): what it holds
+/// open, or `holds nothing` for a question filed `--no-hold`, so the person sees
+/// from their list that it does not hold the run.
+pub(crate) fn yours_holds(store: &Store, q: &Message) -> Option<String> {
+    if q.lets_pass {
+        return Some("holds nothing".to_string());
+    }
+    unblocks(store, q).map(|u| format!("holds {u}"))
+}
+
 /// `wsp yours [-p proj] [--json]` — what waits on the person.
 ///
 /// The questions only the person may answer, oldest first — the questions
@@ -1629,8 +1665,8 @@ pub fn yours(store: &Store, args: &Args) -> i32 {
             }
         }
         let mut parts = vec![format!("from {}", q.from.byline())];
-        if let Some(u) = unblocks(store, q) {
-            parts.push(format!("holds {u}"));
+        if let Some(h) = yours_holds(store, q) {
+            parts.push(h);
         }
         let held = util::since(&q.at);
         if held > 0 {
@@ -2075,7 +2111,7 @@ fn deliver_as_order(
         receipt(false, true, &format!("{pane}: {why} — sent as order {}, typed there by the daemon when it is next idle", id.0));
         return Some(0);
     }
-    let now = match crate::orders::answer(store, &id, crate::orders::TELL_WAIT) {
+    let now = match crate::orders::answer_or_held(store, &id, crate::orders::TELL_WAIT) {
         Ok(Some(o)) => Some(o),
         _ => crate::orders::order(store, &id).ok().flatten(),
     };
@@ -2669,7 +2705,10 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 text: r##"  wsp ask <id|list> --person "…"    a question only the person may answer: it is
                                     in `wsp yours`, holds the barrier of the
                                     group it names, and a seat or an agent may
-                                    raise one and never close one"##,
+                                    raise one and never close one
+  wsp ask <id> --person --no-hold "…"  the same, when the answer changes
+                                    nothing in the group: the barrier passes
+                                    with it open; say so when you file it"##,
             },
         ],
     },
@@ -2753,6 +2792,10 @@ pub fn say_to_governor(store: &Store, scope: &str, q: &Message) {
 // the sender reads the leg its message is at here. Each record carries the
 // hub's facts of the message ([`HubFacts`]), and [`note_leg`] writes a leg the
 // hub reports onto whichever of the two holds it.
+//
+// A message handed over is only queued. One whose seat ends before it is typed
+// is settled as `wsp tell`'s own is (the seats' `wake`), and said back to its sender
+// through the hub ([`hub_undelivered`]).
 
 /// The two boxes a hub message is kept in here, by the hub's id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3032,7 +3075,75 @@ pub fn note_listed(store: &Store, b: HubBox, m: &crate::addon::Incoming) -> std:
 /// Whether the hub's message `id` was handed to a seat here: a received record
 /// that [`receive`] wrote, not one [`note_listed`] kept.
 fn told_here(store: &Store, id: &str) -> bool {
-    received(store, id).is_some_and(|r| r.get("listed").and_then(|l| l.as_bool()) != Some(true))
+    received(store, id).is_some_and(|r| r.get("listed").and_then(|l| l.as_bool()) != Some(true) && r.get(UNDELIVERED).is_none())
+}
+
+/// The key of a received record saying why the seat it was handed to never
+/// read it: a record that has it is not told (`wsp-1139`).
+const UNDELIVERED: &str = "undelivered";
+
+/// The key of a received record keeping the dressed sentence its seat was
+/// handed, which is how [`hub_undelivered`] knows it again.
+const HANDED: &str = "handed";
+
+/// The seat the note on an undelivered message is sent from: this wsp's own
+/// word, which is never itself said back, so two wsps cannot answer each other.
+pub const UNDELIVERED_NOTE_SEAT: &str = "wsp:undelivered";
+
+/// `said`, handed to `seat`, which nobody will type there (`wsp-1139`):
+/// `false` where it is no hub message handed here, which is the caller's to say
+/// back. Offered to `next`, the record follows it there; else the record is
+/// marked [`UNDELIVERED`], so it is not told. Either way its sender is sent one
+/// note `re` it through the hub; where the hub does not take that, and for a
+/// note that was itself one of these, this machine's person is told instead.
+pub fn hub_undelivered(store: &Store, seat: &str, next: Option<&str>, said: &str, why: Option<&str>) -> bool {
+    let found = store.locked(|| {
+        let mut all = inbox(store);
+        let (id, r) = all.iter_mut().find(|(_, r)| record_str(r, HANDED) == said && record_str(r, "pane") == seat)?;
+        let (id, was) = (id.clone(), r.clone());
+        match next {
+            Some(n) => r["pane"] = serde_json::json!(n),
+            None => r[UNDELIVERED] = serde_json::json!(why.unwrap_or("the seat ended with it unread")),
+        }
+        if let Err(e) = write_box(store, HubBox::Received, all) {
+            crate::store::log_line(store, &format!("that {id} was not delivered was not written: {e}"));
+        }
+        Some((id, was))
+    });
+    let Some((id, rec)) = found else { return false };
+    let (to, user, from_user) = (record_str(&rec, "to"), record_str(&rec, "user"), record_str(&rec, "from_user"));
+    let how = match why {
+        Some(_) => "it could not be typed at the seat there",
+        None => "the seat there ended with it unread",
+    };
+    let fate = match next {
+        Some(_) => "it was offered to the next seat there".to_string(),
+        None => format!("`wsp tell {to} -` sends it again"),
+    };
+    let words = crate::util::truncate(record_str(&rec, "text"), 120);
+    let note = format!("your message {id} to {to} was not delivered — {how}; {fate}. It said: {words}");
+    let back = match crate::address::parse(record_str(&rec, "from")) {
+        Some(crate::address::Address::Primary) | Some(crate::address::Address::List(_)) | None => crate::governors::primary_of(from_user),
+        Some(_) => record_str(&rec, "from").trim().to_string(),
+    };
+    let sent = match record_str(&rec, "seat") == UNDELIVERED_NOTE_SEAT {
+        true => Err("it is itself such a note".to_string()),
+        false => {
+            let mut m = crate::addon::Outgoing::tell(back.clone(), crate::governors::primary_of(user), Some(UNDELIVERED_NOTE_SEAT.into()), note.clone(), Some(id.clone()));
+            m.kind = wsp_store_contract::AskKind::Note;
+            send_kept(store, &m).map(|_| ())
+        }
+    };
+    let said_to = match sent {
+        Ok(()) => format!("said back to {back} through the hub"),
+        Err(e) => {
+            let here = format!("{from_user}'s message {id} to {to} was not delivered here — {how}, and they were not told ({e}). It said: {words}");
+            let _ = message::raise(store, &Message::new(Party::wsp(), message::Kind::Note, &here));
+            format!("not said back to {back} ({e}), said back to the person here")
+        }
+    };
+    crate::store::log_line(store, &format!("told {seat}: {id} undelivered — {said_to}"));
+    true
 }
 
 /// Who a message from another user's spoke is from, as the receiving seat reads
@@ -3218,11 +3329,20 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
         many => return Err(format!("`{}` names {} seats here", m.to, many.len())),
     };
     let text = hub_dressed(m);
-    let order = hand(&wsp_store_contract::SeatId(n.pane.clone()), &text, &hub_sender(m), &format!("hub:{}", m.id))?;
+    // A repeated key is the first apply's order, and an undelivered message's
+    // will type nothing (`wsp-1145`): handed again, it is keyed past that one.
+    // The key is read off the record, so a retry before it is rewritten meets
+    // the same order.
+    let key = match received(store, &m.id).filter(|r| r.get(UNDELIVERED).is_some()) {
+        Some(r) => format!("hub:{}:after:{}", m.id, record_str(&r, "order")),
+        None => format!("hub:{}", m.id),
+    };
+    let order = hand(&wsp_store_contract::SeatId(n.pane.clone()), &text, &hub_sender(m), &key)?;
     let who = hub_speaker(m);
     let mut record = serde_json::json!({
-        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "pane": n.pane,
+        "from_user": m.from_user, "from": m.from, "seat": m.seat, "to": m.to, "user": m.user, "pane": n.pane,
         "order": order, "re": m.re, "corrects": m.corrects, "text": m.text, "at": crate::util::epoch_secs(),
+        (HANDED): text,
     });
     HubFacts::of_message(m).put(&mut record);
     if let Some(u) = received(store, &m.id).and_then(|r| r.get(URGENT).cloned()) {
@@ -3234,8 +3354,15 @@ pub fn receive_at(store: &Store, m: &crate::addon::Incoming, hand: &crate::addon
         serde_json::json!({
             "target": m.to, "pane": n.pane, "chars": m.text.len(), "id": m.id, "from": who, "re": m.re,
             "text": m.text, "via": "hub", "order": order, "at": crate::util::epoch_secs(), "turn": false,
+            // An order or a spooled line: typed later, and settled by the daemon.
+            "held": true, "queued": true,
         }),
     );
+    // Settled as `wsp tell`'s orders are (wsp-1121); a spooled one by the spool.
+    if crate::orders::mode() == crate::orders::Mode::Store {
+        let row = store.bindings().get(&n.pane).and_then(|b| b.get("task_id").and_then(|t| t.as_str()).map(str::to_string));
+        crate::sent::note_ordered_tell(store, &n.pane, &order, &text, row.as_deref().filter(|r| !r.is_empty()));
+    }
     crate::store::log_line(store, &format!("told {}: from {who} through the hub ({}), {order}", n.what, m.id));
     Ok(true)
 }
@@ -3900,6 +4027,8 @@ const LIST_MS: u64 = 2000;
 
 /// The answer to a hub message `id` this wsp sent: who answered, and the words
 /// where the reply carrying them is here (a received message naming it `re`).
+/// wsp's own notes name it too ([`URGENT_NOTE_SEAT`],
+/// [`UNDELIVERED_NOTE_SEAT`]), and neither is an answer.
 fn hub_answer(store: &Store, id: &str) -> Option<(Option<wsp_store_contract::Principal>, Option<String>)> {
     let f = HubFacts::of(&sent(store, id)?);
     if f.leg != wsp_store_contract::Leg::Answered {
@@ -3907,7 +4036,7 @@ fn hub_answer(store: &Store, id: &str) -> Option<(Option<wsp_store_contract::Pri
     }
     let words = hub_box(store, HubBox::Received)
         .values()
-        .find(|r| r.get("re").and_then(|v| v.as_str()) == Some(id) && r.get("seat").and_then(|v| v.as_str()) != Some(URGENT_NOTE_SEAT))
+        .find(|r| record_str(r, "re") == id && ![URGENT_NOTE_SEAT, UNDELIVERED_NOTE_SEAT].contains(&record_str(r, "seat")))
         .and_then(|r| r.get("text").and_then(|t| t.as_str()).map(str::to_string));
     Some((f.answered_by, words))
 }
@@ -5527,6 +5656,70 @@ pub mod tests {
         assert_eq!(q.from.scope(), Some(crate::governors::PRIMARY), "and it says who asked");
     }
 
+    /// `wsp-1064`: a list's id is the list, though one open row's title names
+    /// it. pa1-tell's barrier checks asked `wsp ask pa1-tell -` and both
+    /// questions were raised about wsp-993 ("pa1-tell's gate also proves…"),
+    /// for the person, and the governor never heard them. A row's own id still
+    /// is that row.
+    #[test]
+    fn a_list_named_in_a_rows_title_is_asked_about_as_the_list() {
+        let _env = util::isolated("ask-list-title");
+        let store = scratch("ask-list-title");
+        let mut t = Task::new("pa1-tell's gate also proves the safeguards", "wsp-993");
+        t.project = Some("worklist".into());
+        t.body = String::from("## Overview\nthe brief\n\n## Log\n- 2026-08-19 claimed\n");
+        store.save_task(&t).unwrap();
+        task(&store, "m-1");
+        let mut w = crate::model::Worklist::new("pa1-tell", "r");
+        w.set_groups(&[crate::model::Group { members: vec!["m-1".into()], ..Default::default() }]);
+        w.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        store.set_governor("pa1-tell", serde_json::json!({ "workspace": "cpd-1291", "pane": "cpd-1291" }));
+        assert!(store.find_task("pa1-tell").is_some(), "the premise: a title search finds wsp-993");
+
+        std::env::set_var(crate::base::seat::SEAT_ENV, "cpd-1310");
+        // `--no-hold` waives a hold on the person's barrier; a question for a
+        // seat holds none, so it is refused rather than dropped.
+        let before = message::all(&store).len();
+        let code = ask(&store, &crate::base::args::Args::synth("ask", &["pa1-tell", "can the item be reworded?"], &[("no-hold", "")]));
+        assert_eq!((code, message::all(&store).len()), (2, before), "for a seat: refused, nothing raised");
+        let code = ask(&store, &crate::base::args::Args::synth("ask", &["pa1-tell", "can the item be reworded?"], &[]));
+        assert_eq!(code, 0);
+
+        let q = last_question(&store);
+        assert_eq!(q.about, About::Scope("pa1-tell".into()), "about the list, not wsp-993: {}", q.to_json());
+        assert!(!q.for_person, "asked of the governor, not the person: {}", q.to_json());
+        assert_eq!(q.for_seat.as_deref(), Some("pa1-tell"), "{}", q.to_json());
+
+        // A row's own id is still that row.
+        let code = ask(&store, &crate::base::args::Args::synth("ask", &["wsp-993", "and this?"], &[]));
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        assert_eq!(code, 0);
+        assert_eq!(last_question(&store).about, About::Task("wsp-993".into()));
+    }
+
+    /// `wsp-1067`: `--no-hold` is the asker's word, at filing, that the answer
+    /// changes nothing in the group, and it marks the question.
+    #[test]
+    fn ask_person_no_hold_marks_the_question() {
+        let _env = util::isolated("ask-no-hold");
+        let store = scratch("ask-no-hold");
+        task(&store, "lone-1");
+        std::env::set_var(crate::base::seat::SEAT_ENV, "cpd-977");
+        let asked = |flags: &[(&str, &str)]| {
+            let before = message::all(&store).len();
+            let code = ask(&store, &crate::base::args::Args::synth("ask", &["lone-1", "add it in both repos?"], flags));
+            (code, message::all(&store).len() - before)
+        };
+        assert_eq!(asked(&[("person", "")]).0, 0);
+        assert!(!last_question(&store).lets_pass, "holds unless the asker says");
+        assert_eq!(asked(&[("person", ""), ("no-hold", "")]).0, 0);
+        std::env::remove_var(crate::base::seat::SEAT_ENV);
+        let q = last_question(&store);
+        assert!(q.for_person && q.lets_pass, "{}", q.to_json());
+        assert_eq!(q.to_json()["holds"], false);
+    }
+
     /// `wsp-276`'s done-when: an authored caption is the question's line in
     /// `ask --json` and `yours --json`, and survives the file; with none it is
     /// the first clause, `from: "derived"`; and one past sixty is refused
@@ -6598,6 +6791,60 @@ mod hub_record_tests {
         Ok("o-1".into())
     }
 
+    /// `wsp-1145`: the hub redelivers a message whose ack it lost, after its
+    /// order was cancelled with the seat. It is handed as a fresh order, not
+    /// given the cancelled one back, and its sender has heard of one loss only.
+    #[test]
+    fn a_redelivery_after_its_order_was_cancelled_is_a_fresh_order_said_back_once() {
+        use crate::orders::tests::{db, ed, seat};
+        use wsp_store_contract::{Command, IdempotencyKey, OrderState, SeatState};
+        #[derive(Default)]
+        struct Hub(std::sync::Mutex<usize>);
+        impl SharedWork for Hub {
+            fn active(&self, _: &Store) -> bool {
+                true
+            }
+            fn send(&self, _: &Store, _: crate::addon::Outgoing) -> Result<(String, String), String> {
+                *self.0.lock().unwrap() += 1;
+                Ok(("h-back".into(), "jesper".into()))
+            }
+        }
+        let (_env, store) = crate::testkit::isolated_store("hub-redelivered");
+        let hub = std::sync::Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        tests_govern(&store, "primary", "cpd-e1");
+        let db = db(&store.state.join("orders-db"), wsp_server::Mode::Owned);
+        seat(&db, "cpd-e1", SeatState::Working);
+        let typed = std::cell::RefCell::new(String::new());
+        let hand = |to: &SeatId, text: &str, _: &Principal, key: &str| {
+            *typed.borrow_mut() = text.to_string();
+            crate::orders::send_keyed_in(&db, to, text, &ed(), false, key).map(|o| o.0).map_err(|e| e.to_string())
+        };
+        let order = || received(&store, "h-1").unwrap()["order"].as_str().unwrap().to_string();
+        let state = |o: &str| crate::orders::order_in(&db, &wsp_store_contract::OrderId(o.into())).unwrap().unwrap().state;
+        let lose = |o: &str| {
+            let cancel = Command::OrderCancel { order: wsp_store_contract::OrderId(o.into()) };
+            db.apply(cancel, IdempotencyKey(format!("test:cancel:{o}")), ed()).unwrap();
+            assert!(hub_undelivered(&store, "cpd-e1", None, &typed.borrow(), None));
+        };
+
+        assert_eq!(receive(&store, &asked(), &hand), Ok(true));
+        let first = order();
+        lose(&first);
+        assert_eq!(receive(&store, &asked(), &hand), Ok(true), "handed again");
+        let second = order();
+        assert_ne!(first, second);
+        assert_eq!((state(&first), state(&second)), (OrderState::Cancelled, OrderState::Queued));
+        assert!(received(&store, "h-1").unwrap().get(UNDELIVERED).is_none());
+        assert_eq!(receive(&store, &asked(), &hand), Ok(false), "told once");
+        assert_eq!(*hub.0.lock().unwrap(), 1, "said back once");
+
+        // That one lost too: a third order, not either of the dead ones.
+        lose(&second);
+        assert_eq!(receive(&store, &asked(), &hand), Ok(true));
+        assert_eq!(state(&order()), OrderState::Queued);
+    }
+
     /// Jesper, at his shell, asks Ed's agent: message `id` at `leg`, as Ed's wsp keeps it.
     fn to_ed(id: &str, leg: Leg, why: Option<&str>) -> Incoming {
         Incoming {
@@ -6905,6 +7152,20 @@ mod hub_record_tests {
         note_listed(&store, HubBox::Received, &note("n-4", agent("ed"), URGENT_NOTE_SEAT)).unwrap();
         let r = sent(&store, "h-1").unwrap();
         assert!(sent_where(&r).ends_with(" · downgraded: not on Ed's urgent list"), "{}", sent_where(&r));
+    }
+
+    /// `wsp-1139`: the note that a message was not delivered names it `re` and
+    /// is not its answer: no words while only the note is here, then the reply's.
+    #[test]
+    fn the_note_that_a_message_was_not_delivered_is_not_its_answer() {
+        let (_env, store) = crate::testkit::isolated_store("hub-rec-undelivered-note");
+        note_listed(&store, HubBox::Sent, &to_ed("h-1", Leg::Answered, None)).unwrap();
+        let re_it = |id: &str, seat: &str, text: &str| Incoming { id: id.into(), re: Some("h-1".into()), seat: Some(seat.into()), text: text.into(), ..asked() };
+        let words = || hub_answer(&store, "h-1").expect("answered").1;
+        note_listed(&store, HubBox::Received, &re_it("h-2", UNDELIVERED_NOTE_SEAT, "your message h-1 was not delivered")).unwrap();
+        assert_eq!(words(), None);
+        note_listed(&store, HubBox::Received, &re_it("h-3", "cpd-e1", "yes, I will take it")).unwrap();
+        assert_eq!(words().as_deref(), Some("yes, I will take it"));
     }
 
     /// wsp-651: a withdrawn message stays with its words where it was waiting.

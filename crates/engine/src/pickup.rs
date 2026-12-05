@@ -26,6 +26,18 @@
 //! nothing is started. The daemon never calls a start that does not carry the
 //! guard.
 //!
+//! # A plan is read again if the design moved (`wsp-1068`)
+//!
+//! A list planned on the 19th and started on the 27th had rested, in its
+//! groups 2-7, on a hub design that was re-scoped on the 23rd: group 1 ran, its
+//! barrier found it, and the answer took eleven hours. So the write that starts
+//! a planned list also asks [`stale_plan`]: has its project (or one above it)
+//! recorded a decision since the list was planned? If so the list starts and is
+//! **parked before any seat**, with the decisions named; the person reads the
+//! groups against them and `wsp worklist resume`s, or sets the list `planned`
+//! again, which dates it afresh. Only wsp's own start asks: a person who types
+//! `go` has just looked at the list.
+//!
 //! # What it tells, and where
 //!
 //! The reason is a sentence — when the list was planned, what it had been
@@ -118,7 +130,7 @@ pub fn tick_on(store: &Store, machine: Option<Machine>) -> Option<String> {
             0 => {
                 // `go` parked it before a seat (`wsp-981`) and has said why:
                 // not a start to record.
-                if store.worklist(&w.id).is_some_and(|n| n.status() == WorklistStatus::Parked) {
+                if parked_reason(store, &w.id).is_some() {
                     return None;
                 }
                 told(store, &w.id, &why);
@@ -129,6 +141,52 @@ pub fn tick_on(store: &Store, machine: Option<Machine>) -> Option<String> {
         }
     }
     None
+}
+
+/// Why a list that `go` has just started stands parked, from its log's last
+/// line, or `None` when it is running.
+fn parked_reason(store: &Store, id: &str) -> Option<String> {
+    let w = store.worklist(id).filter(|n| n.status() == WorklistStatus::Parked)?;
+    Some(crate::cmd_worklist::parked_why(&w).unwrap_or_default())
+}
+
+/// Whether the plan of a list `go` is about to start by wsp's own say-so is
+/// older than the design it rests on (`wsp-1068`): the decisions its project,
+/// or a project above it, has recorded since the list was last set `planned`.
+/// `None` when there are none, or the list was never dated.
+///
+/// Decisions are the record of a design change, and they are the one thing a
+/// plan's author and the daemon can both read; a decision that touches nothing
+/// of the list costs the person one `resume`. An entry kept with a bare date
+/// is later only when its day is after the day the list was planned.
+pub fn stale_plan(store: &Store, w: &Worklist) -> Option<String> {
+    let planned = w.planned.as_deref().filter(|p| util::is_stamp(p))?;
+    let home = worklist::home(store, w)?.project;
+    let index = crate::resolve::Index::new(store.projects());
+    let mut new: Vec<String> = Vec::new();
+    for slug in std::iter::once(home.clone()).chain(index.ancestors(&home)) {
+        let Some(project) = store.project(&slug) else { continue };
+        for d in crate::model::decisions_of(&project.body) {
+            let later = match d.at.len() {
+                20 => d.at.as_str() > planned,
+                10 => d.at.as_str() > &planned[..10],
+                _ => false,
+            };
+            if later && !d.id.is_empty() {
+                let mark = if slug == home { d.id.clone() } else { format!("{slug} {}", d.id) };
+                new.push(format!("{mark} ({}: {})", d.when, util::truncate(&d.text, 70)));
+            }
+        }
+    }
+    if new.is_empty() {
+        return None;
+    }
+    let (day, ago) = (&planned[..10], util::duration_human(util::since(planned)));
+    Some(format!(
+        "planned {day} ({ago} ago), and since then {home} decided {}: read the groups against {}",
+        new.join("; "),
+        if new.len() == 1 { "it" } else { "them" }
+    ))
 }
 
 /// What asking for a list to start now came to.
@@ -142,6 +200,10 @@ pub enum Started {
     Refused(i32),
     /// It is not a planned list (any more).
     NotPlanned,
+    /// Started and parked before a seat, for the reason given: its plan is
+    /// older than a decision of its project (`wsp-1068`) or its repository is
+    /// not trusted (`wsp-981`).
+    Parked(String),
 }
 
 /// Start these lists now, by the path the daemon's tick takes (`go
@@ -174,10 +236,13 @@ pub fn start_these(store: &Store, ids: &[String], by: &str) -> Vec<(String, Star
         out.push((
             id.clone(),
             match crate::cmd_worklist::start_planned(store, &w.id, &why, &caption) {
-                0 => {
-                    told(store, &w.id, &why);
-                    Started::Yes
-                }
+                0 => match parked_reason(store, &w.id) {
+                    Some(why) => Started::Parked(why),
+                    None => {
+                        told(store, &w.id, &why);
+                        Started::Yes
+                    }
+                },
                 NOT_PLANNED => Started::NotPlanned,
                 code => {
                     refuse(store, &w.id, code);
@@ -196,6 +261,7 @@ pub fn started_line(id: &str, s: &Started) -> String {
         Started::Held(w) => format!("  {id} stays planned — {w}; the run starts it when it may"),
         Started::Refused(c) => format!("  {id} stays planned — `wsp worklist go` refused it (code {c}); see above"),
         Started::NotPlanned => format!("  {id} is not planned — nothing started"),
+        Started::Parked(why) => format!("  {id} started and parked before any seat — {why}"),
     }
 }
 
@@ -520,6 +586,66 @@ mod tests {
         assert_eq!((resumed_untrusted, after_resume), (1, WorklistStatus::Parked));
         assert_eq!(resumed_trusted, 0);
         assert_eq!(store.worklist("list").unwrap().status(), WorklistStatus::Running);
+    }
+
+    /// A project `proj` with one decision taken now, and a list of it planned `when`.
+    fn planned_in_decided_project(store: &Store, slug: &str, when: &str) {
+        let mut p = crate::model::Project::new("proj");
+        crate::model::append_decision(&mut p.body, "the hub is re-scoped: no org domain", &[]);
+        store.save_project(&p).unwrap();
+        planned(store, slug, &format!("{slug}-1"), when);
+        let mut w = store.worklist(slug).unwrap();
+        w.project = Some("proj".into());
+        store.save_worklist(&w).unwrap();
+    }
+
+    /// `wsp-1068`: a decision of the list's project newer than its plan parks it
+    /// at wsp's own start, before any seat, naming the decision; `resume` is the
+    /// person's "the plan holds".
+    #[test]
+    fn a_list_planned_before_a_decision_of_its_project_parks_at_its_start() {
+        let (_env, store) = setup("stale");
+        planned_in_decided_project(&store, "old", "2026-11-05T09:00:00Z");
+
+        let started = tick_on(&store, room(8));
+        let w = store.worklist("old").unwrap();
+
+        assert_eq!(started, None, "a parked list is not told as started");
+        assert_eq!(w.status(), WorklistStatus::Parked);
+        let log = w.section("Log").unwrap_or_default();
+        assert!(log.contains("stale plan, nothing is started: planned 2026-11-05"), "{log}");
+        assert!(log.contains("proj decided d1 ") && log.contains("the hub is re-scoped"), "{log}");
+        assert_eq!(wl(&store, &["resume", "old"]), 0);
+        assert_eq!(store.worklist("old").unwrap().status(), WorklistStatus::Running);
+    }
+
+    /// A plan dated after the decision, or a project with none, starts as before.
+    #[test]
+    fn a_list_planned_after_the_last_decision_starts() {
+        let (_env, store) = setup("fresh");
+        planned_in_decided_project(&store, "new", "2099-01-01T00:00:00Z");
+        planned(&store, "bare", "b-1", "2026-11-05T09:00:00Z");
+        assert_eq!(tick_on(&store, room(8)).as_deref(), Some("bare"));
+        assert_eq!(tick_on(&store, room(8)).as_deref(), Some("new"));
+        assert_eq!(word(&store, "new"), "executing");
+    }
+
+    /// A person's own `go` has just looked at the list: no check.
+    #[test]
+    fn a_persons_go_does_not_ask_whether_the_plan_is_stale() {
+        let (_env, store) = setup("go");
+        planned_in_decided_project(&store, "old", "2026-11-05T09:00:00Z");
+        assert_eq!(wl(&store, &["go", "old", "read it"]), 0);
+        assert_eq!(store.worklist("old").unwrap().status(), WorklistStatus::Running);
+    }
+
+    /// The verbs that start lists through [`start_these`] say it parked.
+    #[test]
+    fn start_these_says_a_stale_list_parked() {
+        let (_env, store) = setup("these");
+        planned_in_decided_project(&store, "old", "2026-11-05T09:00:00Z");
+        let got = start_these(&store, &["old".to_string()], "wsp after");
+        assert!(matches!(&got[0].1, Started::Parked(why) if why.contains("stale plan")), "{got:?}");
     }
 
     /// A list of three members in one x3 group, `together` or not.

@@ -232,6 +232,11 @@ pub struct Project {
     /// row it waits on (`wsp after`) has landed (wsp-853); empty is the default,
     /// and then it tells the project's governor instead.
     pub auto_start: String,
+    /// `install_hold:` — a UTC stamp (`2026-12-11T16:29:00Z`) before which no
+    /// governor installs wsp for this project (wsp-1085). A barrier that
+    /// changed wsp's own code then says the install is owed and held, not
+    /// "install now"; empty is no hold, which is every project before this.
+    pub install_hold: String,
     /// Highest number this project has handed out — a hint, not the truth.
     ///
     /// [`crate::store::Store::alloc_task_id`] reads it to skip the directory
@@ -298,6 +303,7 @@ impl Project {
             lands: doc.opt("lands").map(|l| l.trim().to_string()).unwrap_or_default(),
             kind: doc.opt("kind").unwrap_or_default(),
             auto_start: doc.opt("auto_start").unwrap_or_default(),
+            install_hold: doc.opt("install_hold").unwrap_or_default(),
             seq: doc.opt("seq").and_then(|s| s.parse().ok()).unwrap_or(0),
             workspace: workspace_of_doc(doc),
             remote_raw: doc.opt("remote").unwrap_or_default(),
@@ -345,6 +351,9 @@ impl Project {
         }
         if !self.auto_start.trim().is_empty() {
             d.set_str("auto_start", &self.auto_start);
+        }
+        if !self.install_hold.trim().is_empty() {
+            d.set_str("install_hold", &self.install_hold);
         }
         if !self.remote_raw.trim().is_empty() {
             d.set_str("remote", &self.remote_raw);

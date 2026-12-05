@@ -41,8 +41,12 @@ pub struct Figures {
     pub rows: usize,
     pub buckets: Vec<(String, i64)>,
     /// Of `wall`, the seconds a person parked the whole list (`compounding-464`):
-    /// the list stood still, so a retro attributes `working_wall()`.
+    /// the list stood still.
     pub parked: i64,
+    /// Of `wall`, the waiting seconds a person held the list (`wsp-925`), and
+    /// each hold's words with its seconds. A retro attributes `attributed_wall()`.
+    pub held: i64,
+    pub held_by: Vec<(String, i64)>,
     /// Where the list is still running (no pass for its last started group): the
     /// time its wall was cut at, which is then to that time and not to a last
     /// pass (`wsp-628`).
@@ -65,6 +69,8 @@ impl Figures {
             // `parked` is shown only where a person parked the list.
             buckets: if wb.is_object() { BUCKETS.iter().map(|b| (b.to_string(), secs(wb, &format!("{b}_seconds")))).filter(|(b, s)| *s > 0 || *b != "parked").collect() } else { Vec::new() },
             parked: secs(wb, "parked_seconds"),
+            held: secs(wb, "held_seconds"),
+            held_by: wb["held_by"].as_array().into_iter().flatten().map(|h| (h["why"].as_str().unwrap_or("").to_string(), secs(h, "seconds"))).collect(),
             cut_at: effort["totals"]["cut_at"].as_str().filter(|_| effort["totals"]["still_running"] == true).map(str::to_string),
         }
     }
@@ -74,12 +80,19 @@ impl Figures {
         (self.wall - self.parked).max(0)
     }
 
-    /// `1310m`, or `642m without a 668m park` where a person parked the list.
+    /// The wall without the park and the hold: what a retro attributes.
+    pub fn attributed_wall(&self) -> i64 {
+        (self.working_wall() - self.held).max(0)
+    }
+
+    /// `1310m`, or `1310m (600m without a 668m park and a 42m hold)` where a
+    /// person parked or held the list.
     pub fn wall_words(&self) -> String {
-        let w = if self.parked > 0 {
-            format!("{} ({} without a {} park)", mins(self.wall), mins(self.working_wall()), mins(self.parked))
-        } else {
+        let without: Vec<String> = [(self.parked, "park"), (self.held, "hold")].iter().filter(|(s, _)| *s > 0).map(|(s, what)| format!("a {} {what}", mins(*s))).collect();
+        let w = if without.is_empty() {
             mins(self.wall)
+        } else {
+            format!("{} ({} without {})", mins(self.wall), mins(self.attributed_wall()), without.join(" and "))
         };
         match &self.cut_at {
             Some(t) => format!("{w} so far, still running, cut at {t}"),
@@ -220,7 +233,7 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
 
     o.push_str("## Rules\n\n");
     for r in [
-        "Attribute the wall to its causes within 10 %: the causes you name must add up to the wall to within a tenth of it. Where a person parked the whole list the wall is shown with and without the park: the park is not a cause to fix (the list stood still, and who parked it is in the bucket), so attribute the wall without it.",
+        "Attribute the wall to its causes within 10 %: the causes you name must add up to the wall to within a tenth of it. Where a person parked or held the list the wall is shown with and without the park and the hold: neither is a cause to fix (a person stopped the list; the park's entry says who parked it, and each hold is named under the wall, its seconds inside waiting), so attribute the wall without both.",
         "Name every cause that is over 10 minutes in total or over 10 % of the wall — even one with nothing to fix.",
         "Search every project's rows before you file anything: `wsp ls --all` (every project, rows at review included, and the `landed` ones too — a bare `wsp ls` lists only your own project), then `wsp show <row>` on what looks like it. Where one of these commands is denied (`wsp find --all`, a second `wsp ls --all`, `wsp show`), do not stop: file the unambiguous defects anyway, and name in each row's evidence the search you could not finish.",
         "Where an open row already covers a cause, add the new evidence to it with `wsp retro note` — do not file a duplicate. Where a `landed` row already fixed the cause, note it on that row (\"recurs / fixed by\") instead of filing it again.",
@@ -248,6 +261,12 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
         o.push_str(&format!("- {b}: {} ({pct:.0} %)\n", mins(*s)));
     }
     let wb = &effort["totals"]["wall_buckets"];
+    if !f.held_by.is_empty() {
+        o.push_str("\nHeld by a person (inside waiting):\n");
+        for (why, s) in &f.held_by {
+            o.push_str(&format!("- {why} — {}\n", mins(*s)));
+        }
+    }
     if let Some(a) = wb["waiting_by_cause"].as_array().filter(|a| !a.is_empty()) {
         o.push_str("\nWaiting, by cause:\n");
         for c in a {
@@ -271,12 +290,12 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
             let id = m["task"].as_str().unwrap_or("");
             let s = |k: &str| m[k].as_i64().map_or("—".to_string(), |v| format!("{v}s"));
             o.push_str(&format!(
-                "### {id} (group {})\n\nwall {} · spawn to first line {} · verifier spawn to first line {} · verifier tests {}s · verdict to despawn {}\n\n",
+                "### {id} (group {})\n\nwall {} · spawn to first line {} · verifier spawn to first line {} · verifier tests {} · verdict to despawn {}\n\n",
                 gi + 1,
                 s("wall_seconds"),
                 s("spawn_to_first_line_seconds"),
                 s("verifier_spawn_to_first_line_seconds"),
-                m["verifier_test_seconds"].as_i64().unwrap_or(0),
+                m["verifier_test_seconds"].as_i64().map_or("not measured".to_string(), |v| format!("{v}s")),
                 s("verdict_to_despawn_seconds"),
             ));
             let life = row_life(store, id);
@@ -536,5 +555,26 @@ mod tests {
         let plain = Figures::of(&effort("l"));
         assert_eq!(plain.wall_words(), "120m");
         assert!(!plain.buckets.iter().any(|(b, _)| b == "parked"), "no park, no bucket line");
+    }
+
+    /// A person's hold, alone and beside a park: the packet gives the wall
+    /// without both, names each hold, and asks for that wall to be attributed.
+    #[test]
+    fn a_held_list_shows_the_wall_without_the_park_and_the_hold() {
+        let (_env, store) = crate::testkit::isolated_store("retro-held");
+        let w = list(&store, "l");
+        let why = "the list held — since 10:03: the runbook needs a person";
+        let mut e = effort("l");
+        e["totals"]["wall_buckets"]["held_seconds"] = json!(1700);
+        e["totals"]["wall_buckets"]["held_by"] = json!([{ "why": why, "seconds": 1700 }]);
+        let p = packet_from(&store, &w, &e, &[], "");
+        for want in ["## The wall: 120m (92m without a 28m hold)\n", &format!("Held by a person (inside waiting):\n- {why} — 28m\n"), "attribute the wall without both"] {
+            assert!(p.contains(want), "packet lacks `{want}`:\n{p}");
+        }
+        e["totals"]["wall_buckets"]["parked_seconds"] = json!(4000);
+        let f = Figures::of(&e);
+        assert_eq!((f.working_wall(), f.attributed_wall()), (3200, 1500));
+        assert_eq!(f.wall_words(), "120m (25m without a 67m park and a 28m hold)");
+        assert!(!packet_from(&store, &w, &effort("l"), &[], "").contains("Held by a person"));
     }
 }

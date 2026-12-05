@@ -1257,6 +1257,13 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
         return code;
     }
 
+    // A tell from a caller with no seat and no terminal is a script's or a
+    // watcher's, not a person's: named so, and with no reply asked for.
+    let (from, reply_to) = match from_a_script(std::env::var_os(OWN_SENTENCE).is_some(), crate::place::seat_from_env().is_some(), typed_here()) {
+        true => (SCRIPT.to_string(), None),
+        false => (from, reply_to),
+    };
+
     // Not `peek_target`, and the difference is worth a line rather than the
     // reuse. That resolver's whole value is that it also finds the panel, the
     // view and the board, which are wsp's own panes and hold no agent — the
@@ -1268,7 +1275,7 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
     // seat id, as it always was. See [`crate::address`].
     let addressed = crate::address::parse(&needle);
     if let Some(crate::address::Address::List(name)) = &addressed {
-        return tell_list(store, args, &from, re.as_deref(), &text, &needle, name);
+        return tell_list(store, args, &from, reply_to.as_deref(), re.as_deref(), &text, &needle, name);
     }
     let (seat, what) = match &addressed {
         Some(addr) => match addressed_seat(store, addr) {
@@ -1287,6 +1294,24 @@ pub fn tell(store: &Store, args: &Args) -> i32 {
         },
     };
     tell_seat(store, args, &p, &from, reply_to.as_deref(), re.as_deref(), &text, &needle, addressed.is_some(), None, seat, what)
+}
+
+/// Who a tell from a caller with no seat and no terminal speaks as.
+const SCRIPT: &str = "script";
+
+/// Whether this process has a terminal, so a person typed what it runs. A person
+/// can pipe a tell from their own shell (`wsp tell <row> -`), so stdin alone
+/// does not say; any of the three being a terminal does, as `wsp check --set`
+/// reads it.
+fn typed_here() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
+}
+
+/// Whether a tell is a script's: not wsp's own sentence, from no seat, and with
+/// no terminal. Pure, so the cases are proved without an environment.
+fn from_a_script(own_sentence: bool, in_a_seat: bool, typed: bool) -> bool {
+    !own_sentence && !in_a_seat && !typed
 }
 
 /// Who a sentence of wsp's own ([`OWN_SENTENCE`]) is signed by, and the address
@@ -1318,7 +1343,8 @@ fn signed_by_wsp(store: &Store, row: &str, sender: String) -> (String, Option<St
 /// each as its own message with its own id (the id is of the pane and the
 /// text), and the sender's `cycle.log` gets one line for the lot with its count
 /// (`wsp-523`). The sender's own seat is not told its own sentence.
-fn tell_list(store: &Store, args: &Args, from: &str, re: Option<&str>, text: &str, needle: &str, name: &str) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn tell_list(store: &Store, args: &Args, from: &str, reply_to: Option<&str>, re: Option<&str>, text: &str, needle: &str, name: &str) -> i32 {
     let p = Paint::new();
     let seats = match crate::address::resolve(&crate::address::Address::List(name.into()), &crate::address::Book::read(store)) {
         Ok(v) => v,
@@ -1338,7 +1364,7 @@ fn tell_list(store: &Store, args: &Args, from: &str, re: Option<&str>, text: &st
     // fan-out: the list, the sentence and the moment it went.
     let fan = format!("{}@{}", message_id(needle, text), util::epoch_secs());
     for n in &seats {
-        match tell_seat(store, args, &p, from, Some(from), re, text, needle, true, Some((fan.as_str(), seats.len())), n.pane.clone(), n.what.clone()) {
+        match tell_seat(store, args, &p, from, reply_to, re, text, needle, true, Some((fan.as_str(), seats.len())), n.pane.clone(), n.what.clone()) {
             0 => told += 1,
             _ => failed += 1,
         }
@@ -1479,11 +1505,20 @@ fn tell_seat(
     // `--anyway` (a person who has looked at the seat) keeps the files path;
     // wsp-130, the deletion row of s2-state-core-2, decides what it becomes.
     let by_order = !args.has("anyway") && crate::orders::mode() == crate::orders::Mode::Store;
-    // A send-back an order carries is owed until the order is typed (`wsp-1059`).
-    let note_ordered = |order: &str| {
-        if let Some((row, through)) = &send_back {
-            crate::repair::note_ordered_send_back(store, &seat, row, crate::cmd_agent::undressed(&said), *through, order);
-        }
+    // The row the seat holds, for what is held or queued to be offered on from.
+    let row_held = || {
+        store
+            .bindings()
+            .get(&seat)
+            .and_then(|b| b.get("task_id").and_then(Value::as_str).map(str::to_string))
+            .filter(|t| !t.is_empty())
+            .or_else(|| store.find_task(needle).filter(|_| !addressed).map(|t| t.id))
+    };
+    // A send-back an order carries is owed until the order is typed
+    // (`wsp-1059`); any other tell is said back if nothing types it (`wsp-1121`).
+    let note_ordered = |order: &str| match &send_back {
+        Some((row, through)) => crate::repair::note_ordered_send_back(store, &seat, row, crate::cmd_agent::undressed(&said), *through, order),
+        None => crate::wake::note_ordered_tell(store, &seat, order, &said, row_held().as_deref()),
     };
     if by_order && queues_for_idle(row.state) {
         if let Some(code) = queue_as_order(store, args, p, from, re, text, needle, &said, &seat, &what, row.state, &note_ordered) {
@@ -1511,12 +1546,7 @@ fn tell_seat(
             }
             return 0;
         }
-        let row_id = store
-            .bindings()
-            .get(&seat)
-            .and_then(|b| b.get("task_id").and_then(Value::as_str).map(str::to_string))
-            .filter(|t| !t.is_empty())
-            .or_else(|| store.find_task(needle).filter(|_| !addressed).map(|t| t.id));
+        let row_id = row_held();
         note_held();
         let n = crate::wake::hold_tell_for(store, &seat, &said, row_id.as_deref());
         store.log_event(
@@ -1612,7 +1642,7 @@ pub fn tell_as_order(
     wait: std::time::Duration,
 ) -> Result<(wsp_store_contract::OrderId, Option<crate::place::Result<Delivery>>), crate::orders::Error> {
     let id = crate::orders::send(store, &wsp_store_contract::SeatId(seat.into()), said, &crate::orders::principal(from), false)?;
-    let now = match crate::orders::answer(store, &id, wait)? {
+    let now = match crate::orders::answer_or_held(store, &id, wait)? {
         Some(o) => Some(o),
         None => crate::orders::order(store, &id)?,
     };
@@ -2763,143 +2793,12 @@ pub fn claim(store: &Store, args: &Args) -> i32 {
     0
 }
 
-/// What a backend reading teaches about the agents in seats already bound.
-///
-/// **A session id cannot be recorded when the claim is made, and that is the
-/// whole reason this exists rather than one line in [`claim`].** `spawn`'s order
-/// is workspace, claim, agent, and the claim has to land first because the agent
-/// reads it in the `SessionStart` brief on its way in. So at the instant the
-/// binding is written the seat is still a shell, there is no session, and every
-/// binding written by a spawn is written inside that window. Fixing where
-/// `claim` reads from is necessary — it was reading the *caller's* environment —
-/// and on its own it would have left the field empty for every spawned agent,
-/// which is all of them.
-///
-/// The two rules, and both are the point.
-///
-/// **Silence is not a correction.** A row carrying no session leaves the
-/// recorded one alone. A pane whose agent has died reports no `agent_session`,
-/// and that is the moment the id is worth the most: it is what `claude --resume`
-/// needs to bring the same session back, which is what `wsp-073` buys a remote
-/// agent for the price of a dropped ssh. Writing `""` over it would delete the
-/// fact at the instant it became useful. Same judgement `sync` already makes
-/// about a machine that did not answer, one field further in.
-///
-/// **A different session is a correction, and is taken.** `/clear`, a restart by
-/// hand and a resume that mints a fresh id all leave a seat holding a session
-/// that is not the recorded one, and the backend is the party that knows. A
-/// recorded id that no longer names the agent in the seat is worse than none:
-/// it resumes the wrong conversation.
-///
-/// # And the kind, on the same rows and under the same two rules
-///
-/// `core-031`. `--kind` was read by `spawn` and never written down, so every
-/// reader that later asked what is in this seat was answered `claude` whatever
-/// had been started — `wsp resume` on a live opencode printed
-/// `claude --resume ses_…`, and [`crate::cmd_attempts::live`] would have asked
-/// `Claude::ran` to read an opencode's transcript.
-///
-/// **Observed rather than declared, which is the choice worth arguing.** The
-/// obvious fix is to carry `--kind` down into the claim beside `--model`, and
-/// it is worse in two ways: it cannot answer for an agent wsp did not start —
-/// a person's own claude claiming at its own shell — and it records what wsp
-/// *asked for* rather than what is there. The backend reports the kind on
-/// every census row, so the fact is free and it is first-hand. That is also what makes
-/// [`crate::cmd_spawn::kind_or_default`]'s fallback safe: an absence lasts one
-/// tick on any record whose agent is still alive.
-///
-/// **Where it lands is both, for the session's reason.** A binding dies with
-/// the pane and the claim outlives it, and the one moment anybody asks what was
-/// running is the end of the attempt — after `release_pane` has dropped the
-/// binding. A kind on the binding alone would be gone exactly when `ran_at`
-/// reaches for it.
-fn sessions_learned<'a>(
-    bindings: &BTreeMap<String, Value>,
-    seen: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
-) -> Vec<(String, String, String)> {
-    seen.filter(|(_, session, _)| !session.trim().is_empty())
-        .filter_map(|(seat, session, kind)| {
-            // An unbound pane is not this function's business — a session in a
-            // seat nobody has claimed anything in is `reconcile`'s to notice, if
-            // it is anybody's. A binding with no such key at all reads as empty
-            // and is therefore learned rather than skipped: `adopt` writes one
-            // of those every time, so that is a live shape and not a defence
-            // against an imagined store.
-            let b = bindings.get(seat)?;
-            let had = b.get("agent_session_id").and_then(|v| v.as_str()).unwrap_or("");
-            let was = b.get("agent_kind").and_then(|v| v.as_str()).unwrap_or("");
-            // Either field disagreeing is worth a write, and the `||` is what
-            // carries the records that already existed: their session was
-            // learned long ago and will never change again, so a check on the
-            // session alone would leave every one of them with no kind for as
-            // long as it lives.
-            let moved = had != session || (!kind.trim().is_empty() && was != kind);
-            moved.then(|| (seat.to_string(), session.to_string(), kind.to_string()))
-        })
-        .collect()
-}
-
-/// Record against each bound seat what the backend says is sitting in it: the
-/// session it is running under, and what kind of agent it is.
-///
-/// Called from wherever a backend reading is already in hand — `sync`, which has
-/// the pane list every tick, and `spawn`, which asks once the moment its agent
-/// is ready. Neither pays a round-trip for it. Returns how many bindings
-/// changed, which is zero on every tick after the one where an agent started.
-///
-/// The event is logged because it is the only place a *history* of sessions
-/// against a task can come from: a binding holds one at a time, and an agent
-/// that is cleared and resumed twice leaves three. `render-061` wants exactly
-/// that list, and this is where it accrues without being built.
-pub fn learn_sessions<'a>(
-    store: &Store,
-    seen: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
-) -> usize {
-    // Read unlocked, because the expensive half is the caller's backend reading
-    // and this is only deciding whether there is anything to write at all.
-    let learned = sessions_learned(&store.bindings(), seen);
-    if learned.is_empty() {
-        return 0;
-    }
-    store.locked(|| {
-        // Re-read inside the lock: a claim landing between the two readings has
-        // rebound this pane to another task, and the session belongs to the
-        // agent in the seat either way — but the rest of the record is now
-        // somebody else's and must not be written back from the stale copy.
-        let bindings = store.bindings();
-        for (seat, session, kind) in &learned {
-            let Some(mut b) = bindings.get(seat).cloned() else { continue };
-            let task = b.get("task_id").and_then(|t| t.as_str()).unwrap_or("").to_string();
-            let Some(o) = b.as_object_mut() else { continue };
-            o.insert("agent_session_id".to_string(), json!(session));
-            // Silence is not a correction here either: a pane whose agent has
-            // died reports no kind and the recorded one is still the truth
-            // about what was in that seat — which is precisely when it is read,
-            // because `ran_at` asks at the end of an attempt.
-            if !kind.trim().is_empty() {
-                o.insert("agent_kind".to_string(), json!(kind));
-            }
-            store.set_binding(seat, b);
-            // And on the claim, which is the copy that is still there when the
-            // attempt ends. Only where there is one: a session learned for a
-            // seat holding nothing has no task to be recorded against.
-            if let Some(mut c) = store.claims().get(&task).cloned() {
-                if let Some(o) = c.as_object_mut() {
-                    o.insert("agent_session_id".to_string(), json!(session));
-                    if !kind.trim().is_empty() {
-                        o.insert("agent_kind".to_string(), json!(kind));
-                    }
-                    store.set_claim(&task, c);
-                }
-            }
-            store.log_event(
-                "session-learned",
-                json!({ "id": task, "pane": seat, "session": session, "kind": kind }),
-            );
-        }
-    });
-    learned.len()
-}
+/// What a backend reading teaches about the agents in seats already bound:
+/// [`crate::fold::learn_sessions`], which lives in the engine so that the fold
+/// of a manager's `seat.spent` can call it too (wsp-1171).
+pub use crate::fold::learn_sessions;
+#[cfg(test)]
+use crate::fold::sessions_learned;
 
 /// Rebuild bindings from claims and whatever is open now.
 ///
@@ -6802,6 +6701,9 @@ pub fn doctor(store: &Store, args: &Args) -> i32 {
     ) {
         crate::place_compound::wire_health(&mut problems, &mut notes);
     }
+    // And the daemon's run dir against the manager's: a daemon that looks in
+    // another one cannot end the manager's seats (wsp-704).
+    crate::manager::daemon_health(&store.state, &mut problems);
     // And the same wire, asked of every machine the seat drives: one line each
     // (`docs/remote-agents.md` section 2), so a far compound-sup that is behind
     // is said before a spawn is refused on it.
@@ -7377,6 +7279,52 @@ mod tests {
         assert!(!bare.contains("reply:"));
         // A sentence that ends in a newline does not leave the footer on its own line.
         assert!(!dressed("primary", "m-1", "go on\n", true).contains('\n'));
+    }
+
+    /// `wsp-1158`: a tell from no seat and no terminal is a script's, named so
+    /// and asking no reply; a person piping a tell from their shell has a
+    /// terminal on the other two streams, and a seat is a seat.
+    #[test]
+    fn a_tell_from_no_seat_and_no_terminal_is_a_scripts() {
+        assert!(from_a_script(false, false, false));
+        assert!(!from_a_script(false, false, true), "a person piping from their shell");
+        assert!(!from_a_script(false, true, false), "a seat");
+        assert!(!from_a_script(true, false, false), "wsp's own sentence is signed by wsp");
+        let said = dressed_to(SCRIPT, None, "m-1", "the build is red");
+        assert_eq!(said, "script says: the build is red");
+        assert_eq!(speaker(&said), Some("script"));
+    }
+
+    /// `wsp-1158`: the fan-out honours the reply address it is given: a script's
+    /// `list:` tell is typed as `script says: …` with no footer, and one from a
+    /// seat still asks for a reply to that seat.
+    #[test]
+    fn a_scripts_tell_to_a_list_asks_for_no_reply_either() {
+        let (_env, store) = scratch("tell-list-script");
+        let compound = crate::place_compound::Compound::new();
+        let seat = compound.open(&crate::place::Order::default()).expect("a compound seat");
+        let record = compound.dir_of(&seat).unwrap().join("seat.json");
+        let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let _ends = crate::place_compound::EndsOnDrop(rec["pid"].as_u64().expect("a live pid") as u32);
+        rec["pid"] = json!(std::process::id());
+        rec["agent"] = json!({ "kind": "claude", "name": "t-1", "args": [] });
+        std::fs::write(&record, rec.to_string()).unwrap();
+        compound.heard(&seat, "UserPromptSubmit", State::Working, &json!({}));
+        let mut list = crate::model::Worklist::new("tonight", "the list");
+        list.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&list).unwrap();
+        let governors = json!({ "tonight": { "workspace": "w9", "pane": seat.as_str(), "since": "2026-12-02" } });
+        std::fs::write(store.state_file("governors.json"), governors.to_string()).unwrap();
+
+        let args = Args::synth("tell", &["list:tonight", "the build is red"], &[]);
+        let fan = |from: &str, reply_to: Option<&str>| {
+            let code = tell_list(&store, &args, from, reply_to, None, "the build is red", "list:tonight", "tonight");
+            assert_eq!(code, 0);
+            crate::wake::held_tells(&store, seat.as_str()).pop().expect("a held tell").1
+        };
+        assert_eq!(fan(SCRIPT, None), "script says: the build is red");
+        let said = fan("seat:wsp-9", Some("seat:wsp-9"));
+        assert!(said.starts_with("seat:wsp-9 says: the build is red [from seat:wsp-9 · reply: wsp tell seat:wsp-9 --re "), "{said}");
     }
 
     /// `wsp-1107`: wsp's own sentence run by a person logged in, with no seat,

@@ -296,14 +296,42 @@ pub fn fresh_verdict(store: &Store, key: &str, kind: Kind, start: Option<i64>) -
 pub struct Verdict {
     /// `holds`, `go`, …: the first line, for a kind that has one.
     pub word: Option<String>,
-    /// The line a glance reads: the first line of the body, cut to fit.
+    /// The line a glance reads, from the body, cut to fit: for a kind with a
+    /// word, to what its verb accepts ([`crate::caption::LIMIT`]).
     pub caption: String,
     /// The verdict itself, without the word.
     pub body: String,
 }
 
+/// A verdict's body without its `checked:` and `cause:` lines, which are the
+/// record's and no caption; the whole of it where there is nothing else.
+fn prose_of(body: &str) -> String {
+    let of_record = |l: &str| {
+        let l = l.trim().trim_start_matches(['#', '-', '*', '>', ' ']);
+        l.starts_with("checked:") || l.starts_with("cause:")
+    };
+    let prose = body.lines().filter(|l| !of_record(l)).collect::<Vec<_>>().join("\n");
+    match prose.trim().is_empty() {
+        true => body.to_string(),
+        false => prose,
+    }
+}
+
+/// The word of a first line written as a sentence, `verdict on <row> at <sha>:
+/// <word>` (`wsp-1151`): what follows the commit, whole, so two words or a
+/// qualified one are none of a kind's. `line` is lowercased.
+fn after_row_and_commit(line: &str) -> Option<&str> {
+    let (row, rest) = line.strip_prefix("verdict on ")?.split_once(" at ")?;
+    let (sha, word) = rest.split_once(": ")?;
+    let commit = sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    (commit && !row.is_empty() && !row.contains(char::is_whitespace)).then_some(word.trim())
+}
+
 /// What a verdict file parses to, or `None`: empty, or (for a verifier and a
-/// check) not opening with one of the kind's words. Nothing is guessed.
+/// check) a first line that is not one of the kind's words, bare, after
+/// `verdict:` or after the row and commit ([`after_row_and_commit`]). A
+/// template that shows the form does not stop a seat writing the sentence, so
+/// the sentence is read. Nothing is guessed.
 pub fn parse_verdict(kind: Kind, text: &str) -> Option<Verdict> {
     if kind.words().is_empty() {
         let body = text.trim().to_string();
@@ -314,12 +342,16 @@ pub fn parse_verdict(kind: Kind, text: &str) -> Option<Verdict> {
     let word = first.trim().trim_start_matches(['#', '*', '-', ' ']);
     let word = word.strip_prefix("verdict:").or_else(|| word.strip_prefix("Verdict:")).unwrap_or(word);
     let word = word.trim().trim_end_matches(['.', ':', '*']).to_lowercase();
+    let word = after_row_and_commit(&word).unwrap_or(&word).to_string();
     let body = rest.trim().to_string();
     // Written as an exit (`wsp-614`), its summary is the line a glance reads.
     let caption = match body.lines().find_map(|l| l.strip_prefix("summary:")).map(str::trim).filter(|s| !s.is_empty()) {
-        Some(summary) if crate::cmd_submit::looks_like_exit(&body) => util::truncate(&crate::util::fold(summary), 100),
-        _ => caption_of(&body),
+        Some(summary) if crate::cmd_submit::looks_like_exit(&body) => crate::util::fold(summary),
+        _ => caption_of(&prose_of(&body)),
     };
+    // The verbs refuse a longer caption rather than cut it, and nobody typed
+    // this one: cut here, or a written verdict is not recorded (`wsp-1151`).
+    let caption = util::truncate(&caption, crate::caption::LIMIT);
     (kind.words().contains(&word.as_str()) && !body.is_empty()).then_some(Verdict { word: Some(word), caption, body })
 }
 
@@ -1219,7 +1251,7 @@ fn settle_check(store: &Store, w: &Worklist, at: usize, seat: &str, start: Optio
     let a = crate::base::args::Args::synth("worklist", &[word.as_str(), &w.id], &[("from", &from), ("caption", &v.caption)]);
     let code = match word.as_str() {
         "go" => crate::cmd_worklist::go(store, &a),
-        _ => crate::cmd_worklist::hold(store, &a),
+        _ => crate::cmd_worklist::hold_for(store, &a, seat),
     };
     if code == 0 {
         note_close(store, &w.id, &format!("barrier {at} {word}"), at_written, Some(&why.words()));
@@ -2116,6 +2148,13 @@ mod tests {
         store.worklist("run").unwrap().status() == WorklistStatus::Held
     }
 
+    /// Who the last `worklist-held` event names.
+    fn held_by(store: &Store) -> Option<String> {
+        let log = std::fs::read_to_string(store.state_file("events.jsonl")).ok()?;
+        let last = log.lines().rfind(|l| l.contains("\"worklist-held\""))?;
+        serde_json::from_str::<serde_json::Value>(last).ok()?["data"]["by"].as_str().map(str::to_string)
+    }
+
     fn submit_check(env: &util::Isolated, store: &Store, text: &str) -> i32 {
         let file = env.path("exit.md");
         std::fs::write(&file, text).unwrap();
@@ -2159,10 +2198,27 @@ mod tests {
         assert!(!held(&store));
         tick_at(&store, &fake, t0 + TELL_AFTER + SECOND_WINDOW);
         assert!(held(&store), "wsp ran the hold for the seat");
+        assert_eq!(held_by(&store).as_deref(), Some("cpd-4"), "the hold is the check's, not the ticking process's");
         let log = store.worklist("run").unwrap().section("Log").unwrap_or_default();
         assert!(log.contains("The replay covers one of three cases"), "{log}");
         let cycle = std::fs::read_to_string(store.state.join("cycle.log")).unwrap_or_default();
         assert!(cycle.contains("closed by wsp: seat idle") && cycle.contains(&format!("verdict written at {}", clock(wrote))), "{cycle}");
+    }
+
+    /// `wsp-1140`: the exit file is submitted for the seat, not held as prose,
+    /// and its hold names the seat too.
+    #[test]
+    fn a_check_seat_idle_with_an_exit_written_is_held_in_its_own_name() {
+        let env = util::isolated("closing-c-idle-exit");
+        let store = staged_check(&env);
+        let fake = Fake(RefCell::new(Some(State::Idle)), false);
+        let exit = "verdict: hold\nsummary: the barrier's suite is red\n\nTwo tests fail after the group landed.\n\nchecked:\n- suite (20m): cargo nextest run --workspace — fail\n\ncause: check — the suite fails at two tests\n";
+        let t0 = put(&store, &check_key(), Kind::Check, exit) + 10;
+        tick_at(&store, &fake, t0);
+        tick_at(&store, &fake, t0 + TELL_AFTER);
+        tick_at(&store, &fake, t0 + TELL_AFTER + SECOND_WINDOW);
+        assert!(held(&store), "wsp submitted the exit for the seat");
+        assert_eq!(held_by(&store).as_deref(), Some("cpd-4"));
     }
 
     #[test]
@@ -2427,5 +2483,65 @@ mod tests {
         assert!(parse_verdict(Kind::Check, "followup\nx").is_some());
         assert!(parse_verdict(Kind::Member, "  \n").is_none());
         assert_eq!(parse_verdict(Kind::Member, "# Did it\nmore").unwrap().caption, "Did it");
+    }
+
+    #[test]
+    fn a_first_line_naming_the_row_and_commit_before_its_one_word_parses() {
+        let word = |first: &str| parse_verdict(Kind::Verifier, &format!("{first}\nbody")).and_then(|v| v.word);
+        assert_eq!(word("Verdict on wsp-1147 at ee27ccd7b944: holds.").as_deref(), Some("holds"));
+        assert_eq!(word("**Verdict on wsp-1147 at ee27ccd7b944: Blocks.**").as_deref(), Some("blocks"));
+        for first in [
+            "Verdict on wsp-1147 at ee27ccd7b944.",
+            "Verdict on wsp-1147 at ee27ccd7b944: unclear.",
+            "Verdict on wsp-1147 at ee27ccd7b944: holds or blocks.",
+            "Verdict on wsp-1147 at ee27ccd7b944: blocks, holds.",
+            "Verdict on wsp-1147 at ee27ccd7b944: does not hold, so not holds.",
+            "Verdict on wsp-1147 blocks at ee27ccd7b944: holds.",
+            "Verdict on wsp-1147 at noon: holds.",
+            "wsp-961 holds at 0ed39a7abf10.",
+        ] {
+            assert_eq!(word(first), None, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_verifier_verdict_written_as_a_sentence_is_recorded() {
+        let env = util::isolated("closing-v-sentence");
+        let store = staged_verifier(&env, 3600);
+        put(&store, "v-1", Kind::Verifier, "Verdict on v-1 at ee27ccd7b944: holds.\nIt holds.\n");
+        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs());
+        assert_eq!(pass_state(&store), PassState::Holds);
+    }
+
+    /// The shape of the file `wsp-1151` was filed for: a first body line past
+    /// what a caption may be, and `checked:` lines.
+    #[test]
+    fn a_verifier_verdict_with_a_long_first_line_and_checked_lines_is_recorded() {
+        let env = util::isolated("closing-v-long");
+        let store = staged_verifier(&env, 3600);
+        let text = "Verdict on v-1 at ee27ccd7b944: holds.\n\n\
+            - **checked:** the member's own tests, run again on the tree it submitted · held\n\n\
+            The despawn is now refused to every caller that a plain despawn of the same seat is refused to.\n";
+        put(&store, "v-1", Kind::Verifier, text);
+        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs());
+        assert_eq!(pass_state(&store), PassState::Holds);
+        let pass = crate::verification::passes(&store.find_task("v-1").unwrap()).remove(0);
+        let caption = pass.caption.unwrap();
+        assert!(caption.starts_with("The despawn is now refused"), "{caption}");
+        assert!(caption.chars().count() <= crate::caption::LIMIT, "{caption}");
+    }
+
+    #[test]
+    fn a_derived_verdict_caption_fits_what_the_verb_accepts() {
+        let long = "x".repeat(90);
+        let exit = format!("verdict: holds\nsummary: {long}\n\nprose\n\ndone-when:\n- held: a — b\n\nowed: nothing\n");
+        for (kind, text) in [(Kind::Verifier, exit), (Kind::Check, format!("go\n{long}"))] {
+            let caption = parse_verdict(kind, &text).unwrap().caption;
+            assert!(crate::caption::check(&caption).is_ok(), "{caption}");
+        }
+        let after = parse_verdict(Kind::Verifier, "blocks\n- cause: work — a gap\nThe gap is here.").unwrap();
+        assert_eq!(after.caption, "The gap is here.", "a record line is no caption");
+        let only = parse_verdict(Kind::Verifier, "holds\nchecked: a test — pass").unwrap();
+        assert_eq!(only.caption, "checked: a test — pass", "nothing else to say it with");
     }
 }

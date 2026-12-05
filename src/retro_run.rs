@@ -30,14 +30,22 @@ pub fn html(_store: &Store, w: &Worklist, s: &Value) -> String {
     b.push_str("<p class=\"dim\">Time and cost are in <a href=\"effort.html\">effort.html</a>; the work in <a href=\"work.html\">work.html</a>.</p>");
     // A baseline list with no bucket figures (an older `effort.json`) has no figure.
     let base: Vec<&Value> = arr(s, "baseline").iter().filter(|f| f["buckets"].as_object().is_some_and(|o| o.values().filter_map(Value::as_i64).sum::<i64>() > 0)).collect();
-    // Where a person parked the whole list, the wall without the park beside the
-    // full one: a retro attributes the working wall, not a night off (`compounding-464`).
+    // Where a person parked or held the list, the wall without the park and the
+    // hold beside the full one: a retro attributes that, not a night off
+    // (`compounding-464`, `wsp-925`).
     if let Some(cut) = s["cut_at"].as_str().filter(|_| s["still_running"] == true) {
         b.push_str(&format!("<p>Still running, cut at {}: the wall is partial, from the list's start (the first spawn where none is recorded) to the cut, not to a last pass.</p>", esc(cut)));
     }
-    if let Some(wall) = s["wall"].as_i64().filter(|_| s["parked"].as_i64().unwrap_or(0) > 0) {
-        let parked = s["parked"].as_i64().unwrap_or(0);
-        b.push_str(&format!("<p>Wall {}; without the {} a person parked the list, {}.</p>", mins(wall), mins(parked), mins((wall - parked).max(0))));
+    let (parked, held) = (s["parked"].as_i64().unwrap_or(0), s["held"].as_i64().unwrap_or(0));
+    if let Some(wall) = s["wall"].as_i64().filter(|_| parked > 0 || held > 0) {
+        let less = match (parked > 0, held > 0) {
+            (true, true) => format!("the {} a person parked the list and the {} a person held it", mins(parked), mins(held)),
+            (true, false) => format!("the {} a person parked the list", mins(parked)),
+            _ => format!("the {} a person held the list", mins(held)),
+        };
+        let holds: Vec<String> = arr(s, "held_by").iter().map(|h| format!("{} ({})", esc(h["why"].as_str().unwrap_or("")), mins(h["seconds"].as_i64().unwrap_or(0)))).collect();
+        let by = if holds.is_empty() { String::new() } else { format!(" Held: {}.", holds.join("; ")) };
+        b.push_str(&format!("<p>Wall {}; without {less}, {}.{by}</p>", mins(wall), mins((wall - parked - held).max(0))));
     }
     b.push_str("<h2>Where the time went</h2><table><thead><tr><th>bucket</th><th>this list</th><th>baseline</th><th>ratio</th></tr></thead><tbody>");
     for (name, secs) in s["buckets"].as_object().into_iter().flatten() {
@@ -98,9 +106,31 @@ pub fn html(_store: &Store, w: &Worklist, s: &Value) -> String {
     b
 }
 
+/// The project a retro of `w` is filed under: the list's home, and for a list
+/// whose members share no project (rows in `wsp` and `wsp-hub`, so no home) the
+/// project most of its members stand in — the first member's on a tie. A row
+/// with no project is in the inbox, where no seat can start (`wsp-1174`).
+fn filing_project(store: &Store, w: &Worklist) -> Option<String> {
+    if let Some(h) = crate::worklist::home(store, w) {
+        return Some(h.project);
+    }
+    let archive = std::cell::OnceCell::new();
+    let mut count: Vec<(String, usize)> = Vec::new();
+    for m in w.groups().iter().flat_map(|g| g.members.clone()) {
+        let t = store.task(&m).or_else(|| archive.get_or_init(|| store.archived_tasks()).iter().rev().find(|t| t.id == m).cloned());
+        let Some(p) = t.and_then(|t| t.project) else { continue };
+        match count.iter_mut().find(|(q, _)| *q == p) {
+            Some((_, n)) => *n += 1,
+            None => count.push((p, 1)),
+        }
+    }
+    let top = count.iter().map(|(_, n)| *n).max()?;
+    count.into_iter().find(|(_, n)| *n == top).map(|(p, _)| p)
+}
+
 /// A row for the retro seat to sit on: its packet is the row's overview.
 fn seat_row(store: &Store, w: &Worklist, effort: &Value) -> Result<Task, String> {
-    let project = crate::worklist::home(store, w).map(|h| h.project).or_else(|| w.project.clone());
+    let project = filing_project(store, w);
     let id = store.alloc_task_id(project.as_deref()).map_err(|e| format!("cannot allocate id: {e}"))?;
     let mut t = Task::new(&format!("Timing retro of {}", w.id), &id);
     t.project = project.clone();
@@ -113,6 +143,14 @@ fn seat_row(store: &Store, w: &Worklist, effort: &Value) -> Result<Task, String>
     store.save_task(&t).map_err(|e| format!("write failed: {e}"))?;
     store.log_event("task-added", json!({ "id": t.id, "project": t.project, "title": t.title }));
     Ok(t)
+}
+
+/// The wall figures `retro.html`'s wall line reads back from `retro.json`.
+fn set_wall(s: &mut Value, f: &Figures) {
+    s["wall"] = json!(f.wall);
+    s["parked"] = json!(f.parked);
+    s["held"] = json!(f.held);
+    s["held_by"] = json!(f.held_by.iter().map(|(why, secs)| json!({ "why": why, "seconds": secs })).collect::<Vec<_>>());
 }
 
 /// Start a retro seat over `w`: a row carrying the packet, a record on the
@@ -148,8 +186,7 @@ pub fn start(store: &Store, w: &Worklist, by_hand: bool) -> Result<String, Strin
     s["row"] = json!(t.id);
     s["retros"] = json!(on);
     s["started"] = json!(util::now_iso());
-    s["wall"] = json!(f.wall);
-    s["parked"] = json!(f.parked);
+    set_wall(&mut s, &f);
     // A list still running has a partial wall, to the cut (`wsp-628`).
     s["still_running"] = json!(f.cut_at.is_some());
     s["cut_at"] = json!(f.cut_at);
@@ -409,7 +446,7 @@ pub fn file(store: &Store, args: &Args) -> i32 {
         let p = args.get(flag).ok_or_else(|| fail(&format!("--{flag} FILE is needed")))?;
         read(&p).map_err(|e| fail(&e))
     };
-    let project = crate::worklist::home(store, &w).map(|h| h.project).or_else(|| w.project.clone());
+    let project = filing_project(store, &w);
     let made = if defect {
         let (e, f, d) = match (get("evidence"), get("fix"), get("done-when")) {
             (Ok(e), Ok(f), Ok(d)) => (e, f, d),
@@ -938,6 +975,27 @@ mod tests {
     }
 
     #[test]
+    fn retro_html_shows_the_wall_without_a_hold_and_names_it() {
+        let w = Worklist::new("h", "A list");
+        let (_env, store) = crate::testkit::isolated_store("retro-html-held");
+        let why = "the list held — since 10:03: the runbook needs <a person>";
+        let page = |parked: i64| {
+            let e = json!({ "totals": { "wall_buckets": {
+                "attributed_seconds": 7200, "parked_seconds": parked,
+                "held_seconds": 1700, "held_by": [{ "why": why, "seconds": 1700 }],
+            }}});
+            let mut s = json!({ "buckets": {}, "baseline": [] });
+            set_wall(&mut s, &Figures::of(&e));
+            html(&store, &w, &s)
+        };
+        let named = "Held: the list held — since 10:03: the runbook needs &lt;a person&gt; (28m).</p>";
+        let held = page(0);
+        assert!(held.contains(&format!("Wall 120m; without the 28m a person held the list, 92m. {named}")), "{held}");
+        let both = page(4000);
+        assert!(both.contains(&format!("Wall 120m; without the 67m a person parked the list and the 28m a person held it, 25m. {named}")), "{both}");
+    }
+
+    #[test]
     fn a_retro_verb_refuses_a_list_its_seat_is_not_the_retro_of() {
         let (env, store) = crate::testkit::isolated_store("retro-wrong-seat");
         let mut rows = Vec::new();
@@ -991,6 +1049,35 @@ mod tests {
 mod renumbered {
     use super::*;
     use crate::cmd_report::dir;
+
+    /// wsp-1174: a list whose members stand in two unrelated projects has no
+    /// home, and its retro went to the inbox where no seat can start; it is
+    /// filed under the project most of the members are in.
+    #[test]
+    fn a_retro_of_a_list_across_two_projects_is_filed_under_the_one_most_members_are_in() {
+        let (_env, store) = crate::testkit::isolated_store("retro-two-projects");
+        for p in ["wsp", "wsp-hub"] {
+            store.save_project(&crate::model::Project::new(p)).unwrap();
+        }
+        for (id, p) in [("wsp-1", "wsp"), ("wsp-hub-1", "wsp-hub"), ("wsp-2", "wsp")] {
+            let mut t = Task::new("a row", id);
+            t.project = Some(p.into());
+            store.save_task(&t).unwrap();
+        }
+        let mut w = Worklist::new("mixed", "A list");
+        w.body = "## Groups\n\n- 1  wsp-hub-1 wsp-1 wsp-2\n".into();
+        store.save_worklist(&w).unwrap();
+        assert!(crate::worklist::home(&store, &w).is_none(), "the members share no project");
+        let id = start(&store, &w, true).unwrap();
+        assert!(id.starts_with("wsp-") && !id.starts_with("wsp-hub-"), "filed under wsp, not the inbox: {id}");
+        assert_eq!(store.task(&id).unwrap().project.as_deref(), Some("wsp"));
+        assert_eq!(store.worklist(&state("mixed")["retros"].as_str().unwrap().to_string()).unwrap().project.as_deref(), Some("wsp"));
+
+        let mut tie = Worklist::new("tied", "A list");
+        tie.body = "## Groups\n\n- 1  wsp-hub-1 wsp-1\n".into();
+        store.save_worklist(&tie).unwrap();
+        assert_eq!(filing_project(&store, &tie).as_deref(), Some("wsp-hub"), "a tie goes to the first member's");
+    }
 
     /// wsp-351: a retro row filed out of the inbox by `wsp mv` is the retro of
     /// record under its new id — the verbs accept its seat, and the list it sits

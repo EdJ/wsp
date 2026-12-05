@@ -632,7 +632,8 @@ Seat  { "role": "worker"|"rework"|"leg"|"verifier"|"barrier"|"governor",
         "tier": "sonnet/medium",
         "dropped": bool,               // the attempt was dropped
         "by_governor": bool,           // verifier pass by the governor's pane; counted there, not summed here
-        "shared": bool,                // pane served an earlier attempt; counted at the first, not summed here
+        "shared": bool,                // its session is counted at another entry (an earlier one, or a later check or pass), not summed here
+        "held_later": bool,            // these figures hold later turns too: a later seat is `shared` with this session, or a row was claimed on the pane inside it
         "through": int|null,           // governor only: the later group it sat through
         "measured": bool, "exact": bool,
         "input_tokens": int|null, "output_tokens": int|null,
@@ -747,11 +748,16 @@ then drives of it in parallel, then a report) are legs, added **at planning**:
   figure in minutes, or a `release build` or `cold build`) followed by a
   drive, run or measure;
 - **(c)** the planner's own exception wording: "exception to the small-row
-  size", "mostly the build".
+  size", "mostly the build";
+- **(d)** a done-when or stop that holds, waits or stops `--until` a span of
+  hours or more (`wsp-778`): a figure over a span is a `wsp measure`, never a
+  held list or a seat left waiting. A row that names `wsp measure` or its ledger
+  does not trip it, and legs, pieces and sub-tasks do not pass it; `--whole
+  --why` does.
 
 Each hit names what tripped and points by shape: (b) is legs, (a) is pieces
 when the observations are of separate parts and legs when of one built thing,
-(c) is either. To pass, the row carries one of: `## Legs` (planner legs),
+(c) is either, (d) is a `wsp measure`. To pass, the row carries one of: `## Legs` (planner legs),
 `## Pieces`, open sub-tasks (`wsp add --parent`, `worklist add --sub`), or
 `--whole --why "…"`, which writes `## Whole` on the row and is shown to its
 verifier in the order.
@@ -1123,6 +1129,6 @@ on 2. 5 and 6 come after them, and 7 comes last.
 
 ## Where a row's time goes: `wsp timeline <row>`
 
-`wsp timeline <row> [--json]` reads `events.jsonl`, `cycle.log`, the row's legs and the first prompt in its seat's transcript, and prints one line per phase from the spawn that was asked for to the barrier that passed it: seat start, warm-up, each leg with the gap before it, review, verifier spawn, verdict, barrier. A **gap** is a phase where nothing was running, named for what it waited on — a hand-off (a few seconds: a poke and a spawn), the daemon's tick, the seat's cap, or nothing the logs name.
+`wsp timeline <row> [--json]` reads `events.jsonl`, `cycle.log`, the row's legs and the first prompt in its seat's transcript, and prints one line per phase from the spawn that was asked for to the barrier that passed it: seat start, warm-up, each leg with the gap before it, review, verifier spawn, verdict, barrier. A **gap** is a phase where nothing was running, named for what it waited on — a hand-off (a few seconds: a poke and a spawn), the daemon's tick, the seat's cap, or nothing the logs name. A barrier's wait for a member the governor or the person cut from the group (and perhaps removed) is not unnamed: from the moment that row blocked to the barrier's start it is booked as waiting on the row's person step, with the ask's id (`wsp-1161`).
 
 The hand-offs that are poked, not ticked: `leg done`, `review`, `verified` and `release` each start the next step as they return. A seat that ends frees a place under the cap, so the repair tick steps the running lists again after any ending it makes, rather than leaving a held start to the next tick (wsp-366).

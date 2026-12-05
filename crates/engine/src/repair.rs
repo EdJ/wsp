@@ -555,6 +555,13 @@ fn seat_scopes_owing(store: &Store, owed: Vec<(String, usize)>) -> Vec<(String, 
         (out, paused)
     });
     let (mut out, paused) = (lists_half.0.clone(), &lists_half.1);
+    // A running list standing only on collecting measures (`wsp-778`) has no
+    // next step for a governor: its post is not seated for it. Outside the
+    // remembered half, because the ledger is a file and not the store; the post
+    // is seated again once the measure is met and the row is startable.
+    for w in store.worklists().iter().filter(|w| w.status().is_running() && crate::measuring::standing_on(store, w)) {
+        out.retain(|(scope, why)| !(*scope == w.id && why == RUNNING));
+    }
     // A held list is in neither half, so one whose seat was ended for the hold
     // is added here once the hold expires (`wsp-618`). Outside the remembered
     // half: the clock moves it, not the store.
@@ -2800,7 +2807,7 @@ fn sha_after(line: &str, marker: &str) -> Option<String> {
 /// is not told at all: the seat hears what is owed instead.
 fn skipped(store: &Store, w: &Worklist, at: usize, pos: &Position) {
     let tasks = store.tasks_shared();
-    for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
+    for s in pos.members.iter().filter(|s| s.without_a_verifier()) {
         if let Some(by) = crate::lands::said(store, &s.id) {
             waiting_for_merge(store, w, s, &by, crate::cycle::verified(&tasks, &s.id));
             continue;
@@ -3194,7 +3201,7 @@ const LAND_TAKEN: &str = "wsp: the run is landing this member itself, after the 
 fn landed_for_an_idle_seat(store: &Store, seats: &dyn Seats, w: &Worklist, at: usize, pos: &Position) {
     let now = util::epoch_secs();
     let mut asks = None;
-    for s in pos.members.iter().filter(|s| s.settlement.settled() && !s.owes_a_verifier()) {
+    for s in pos.members.iter().filter(|s| s.without_a_verifier()) {
         // `wsp-350`: a row that lands by merge is the reviewer's to land, idle
         // seat or not.
         if crate::lands::by_merge(store, &s.id) {

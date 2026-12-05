@@ -60,9 +60,11 @@
 //! `effort.json`, so a retro can tell a cold start from a slow machine. The
 //! cold build (`cold.rs`) is cold by design and takes no seed.
 //!
-//! The commands run with every `WSP_*` and `backend` variable removed. A test
-//! suite that finds `WSP_HOME` set fails four store tests and reads as the
-//! change under check being wrong.
+//! The commands run with every `WSP_*` and `backend` variable removed, save
+//! `WSP_JOBS`: a test suite that finds `WSP_HOME` set fails four store tests
+//! and reads as the change under check being wrong, but the cargo a step runs
+//! reads `WSP_JOBS` in the shim, and under `inproc` (M3's rollback) it builds
+//! in this process, not as a job at the manager (wsp-774).
 //!
 //! # The result, on the row
 //!
@@ -670,9 +672,19 @@ pub struct Plan {
     pub narrowed: Vec<String>,
 }
 
-/// The member's steps, then the project's rules the changed paths call for,
-/// then its every-landing steps; a command named twice runs once, and a barrier
-/// step is not a row's.
+/// Steps by declared limit, shortest first (decision d1 of `wsp-1162`): a check
+/// stops at its first red, so a short step that is red should not sit behind a
+/// long one that is green (`wsp-1060`: a seconds-long guard test in a 5 min step
+/// behind a 10 min green one, red at 15 min instead of 5). The sort is stable:
+/// steps of one limit keep the order they were declared and found in.
+pub fn shortest_first(steps: &mut [Step]) {
+    steps.sort_by_key(|s| s.limit);
+}
+
+/// The steps a landing is checked by, shortest declared limit first (the
+/// member's, then the project's rules the changed paths call for, then its
+/// every-landing steps, within one limit); a command named twice runs once, and
+/// a barrier step is not a row's.
 pub fn plan(store: &Store, t: &Task, tg: &Target, at: Option<&str>) -> Plan {
     let mut steps = task_steps(t);
     // The done pieces' own lines follow the row's, labelled `<n>.<label>`.
@@ -718,7 +730,8 @@ pub fn plan(store: &Store, t: &Task, tg: &Target, at: Option<&str>) -> Plan {
         }
     }
     let in_tests = |word: &str| git(&tg.repo, &["grep", "-q", "-F", "-e", word, &tg.sha, "--", "tests"]).is_some();
-    let (steps, narrowed) = crate::affected::narrow_steps(steps, &changed, &at_sha, &in_tests);
+    let (mut steps, narrowed) = crate::affected::narrow_steps(steps, &changed, &at_sha, &in_tests);
+    shortest_first(&mut steps);
     Plan { steps, changed, narrowed }
 }
 
@@ -1525,7 +1538,7 @@ impl<'a> Jobs<'a> {
         let job = format!("{}:{name}@{}.{n}", self.place.kind.word(), self.run);
         let mut argv = vec!["env".to_string()];
         for (k, _) in std::env::vars() {
-            if k.starts_with("WSP_") || k == "GIT_INDEX_FILE" {
+            if util::is_wsp_own_var(&k) {
                 argv.extend(["-u".to_string(), k]);
             }
         }
@@ -5365,6 +5378,24 @@ mod tests {
         std::env::remove_var("WSP_CHECK_PROBE");
     }
 
+    /// wsp-774: `WSP_JOBS=inproc` reaches the cargo a step runs. The shim in
+    /// the step reads it as `inproc` and builds here, where an unset one is
+    /// `manager` and sends the build to the manager; and the store's own
+    /// variables are still off, which is why the others are stripped.
+    #[test]
+    fn a_step_keeps_wsp_jobs_and_no_other_wsp_variable() {
+        let _env = util::isolated("check-jobs-kept");
+        let (dir, log) = scratch_log("jobs-kept");
+        std::env::set_var(crate::host_tcp::JOBS_ENV, "inproc");
+        std::env::set_var("WSP_HOME", "/nowhere");
+        for (how, runner) in both(&dir) {
+            let r = run_step(&dir, &sh(r#"test "$WSP_JOBS" = inproc && test -z "$WSP_HOME""#, 10), &log, &runner);
+            assert_eq!(r.done, Done::Passed, "{how}: {}", r.tail);
+        }
+        std::env::remove_var("WSP_HOME");
+        std::env::remove_var(crate::host_tcp::JOBS_ENV);
+    }
+
     // ---- what a row's step leaves in its tree (wsp-848) ----
 
     /// A row's own tree, made by wsp, with one commit of the member's on it.
@@ -6266,7 +6297,7 @@ exit 101
     }
 
     #[test]
-    fn a_rows_plan_lists_every_done_pieces_check_lines_after_its_own_labelled_by_number() {
+    fn a_rows_plan_lists_every_done_pieces_check_lines_labelled_by_number_and_not_a_pending_ones() {
         let (_env, store, _) = world("pieces", "", "exit 0\n");
         let mut t = store.find_task("pj-001").unwrap();
         t.body.push_str("\n## Checks\n- own: true own\n");
@@ -6284,7 +6315,18 @@ exit 101
         crate::pieces::write(&mut t, &rec);
         let tg = target(&store, &t, None).unwrap();
         let names: Vec<_> = plan(&store, &t, &tg, None).steps.into_iter().map(|s| s.name).collect();
-        assert_eq!(names, ["own", "1.types", "2.board"], "a pending piece's lines and a command the row ran already are not added");
+        // The pieces' lines declare 1m and the row's own the default, so they run first.
+        assert_eq!(names, ["1.types", "2.board", "own"], "a pending piece's lines and a command the row ran already are not added");
+    }
+
+    #[test]
+    fn a_plan_runs_the_shortest_declared_limit_first_and_keeps_declared_order_within_a_limit() {
+        let (_env, store, _) = world("shortest", "- rule-long (20m): true rule-long\n- rule-short (1m): true rule-short", "exit 0\n");
+        let mut t = store.find_task("pj-001").unwrap();
+        t.body.push_str("\n## Checks\n- long (10m): true long\n- mid-a (5m): true mid-a\n- short (30s): true short\n- mid-b (5m): true mid-b\n");
+        let tg = target(&store, &t, None).unwrap();
+        let names: Vec<_> = plan(&store, &t, &tg, None).steps.into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["short", "rule-short", "mid-a", "mid-b", "long", "rule-long"], "a red short step is not behind a long green one (wsp-1060)");
     }
 
     /// A commit on the test repo that writes `files` and returns its sha.

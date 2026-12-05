@@ -18,6 +18,13 @@
 //!   where the seat ends first, and typed by the idle retry where the order
 //!   dies and the seat lives.
 //!
+//! - `a_tell_queued_as_an_order_for_a_seat_that_ends_…` (`wsp-1121`): any
+//!   other tell queued as an order is cancelled and said back where the seat
+//!   ends first.
+//!
+//! - `a_hub_message_handed_as_an_order_for_a_seat_that_ends_…` (`wsp-1139`):
+//!   the same for a message the hub delivered, which is then not told.
+//!
 //! The answer's half (an answer to a busy asker is one order, its `Sent` hop
 //! written once the order is acknowledged) is `cmd_message::tests`, against
 //! the same orders machine and the daemon's own delivery worker.
@@ -29,9 +36,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use wsp_client::Client;
+use wsp_engine::addon::Incoming;
+use wsp_engine::store::Store;
 use wsp_host_api::{At, Epoch, Message, Role, SeatId as HostSeat, Token, Turn, TurnEdge};
 use wsp_manager::{Config, Manager, TOKEN_FILE};
-use wsp_store_contract::{Command as StoreCommand, OrderState, Principal, SeatState};
+use wsp_store_contract::{AskKind, Command as StoreCommand, Deliver, Leg, OrderState, Principal, SeatState};
 use wsp_wire::host::{InProcess, Tcp};
 use wsp_wire::manager::{install_record, Local};
 use wsp_wire::place::{new_order_id, Agent, FirstOrder, Heard, Order, Place};
@@ -568,6 +577,97 @@ fn a_send_back_queued_as_an_order_and_typed_anyway_is_typed_once() {
 #[test]
 fn a_send_back_queued_as_an_order_that_dies_is_typed_by_the_idle_retry() {
     a_queued_send_back_comes_to("ordereddead", Then::Dies);
+}
+
+/// `wsp-1121`: a tell that is no send-back, queued as an order for a seat
+/// mid-turn that then ends: the order is cancelled, nothing is typed, and the
+/// sender is told.
+#[test]
+fn a_tell_queued_as_an_order_for_a_seat_that_ends_is_cancelled_and_said_back() {
+    let rig = Rig::up("toldgone", Some("store"));
+    let mut ed = rig.client(Principal::Person("ed".into()));
+    let (tcp, seat) = idle_seat(&rig, &mut ed);
+    let s = seat.as_str();
+    turn_started(&rig, &seat);
+    let end = Instant::now() + BUDGET;
+    while seat_state(&mut ed, s) != Some(SeatState::Working) {
+        assert!(Instant::now() < end, "the seat never read working: {}", rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, out, err) = tell(&rig, s, "rebase first", Some("store"), &[]);
+    assert_eq!(code, 0, "{out}{err}\n{}", rig.cycle_log());
+    assert!(out.contains("queued as order"), "{out}");
+
+    Compound { host: &tcp, ..Compound::at(rig.state.join(wsp_wire::place_compound::SEATS)) }.end(&seat).expect("the seat ends");
+    let end = Instant::now() + BUDGET;
+    while !rig.cycle_log().contains("said back to") {
+        assert!(Instant::now() < end, "never said back:\n{}", rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = tells_ordered(&mut rig.client(Principal::Person("ed".into())), s);
+    assert_eq!(after.iter().map(|o| o.state).collect::<Vec<_>>(), [OrderState::Cancelled], "{}", rig.cycle_log());
+    assert!(!rig.typed().iter().any(|t| t.contains("rebase first")), "{:?}", rig.typed());
+    let log = wsp(&rig.state).args(["tell", "--log", s, "--json"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    assert!(log.contains("held, then dropped"), "{log}");
+}
+
+/// `wsp-1139`: a hub message handed as an order to a seat mid-turn that then
+/// ends: the order is cancelled, nothing is typed, and it is not left told. No
+/// hub is logged in here, so it is the person here who is told.
+#[test]
+fn a_hub_message_handed_as_an_order_for_a_seat_that_ends_is_said_back_and_not_told() {
+    let rig = Rig::up("hubgone", Some("store"));
+    let mut ed = rig.client(Principal::Person("ed".into()));
+    let (tcp, seat) = idle_seat(&rig, &mut ed);
+    let s = seat.as_str();
+    turn_started(&rig, &seat);
+    let end = Instant::now() + BUDGET;
+    while seat_state(&mut ed, s) != Some(SeatState::Working) {
+        assert!(Instant::now() < end, "the seat never read working: {}", rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let store = Store::at(rig.dir.join("home"), rig.state.clone());
+    wsp_engine::cmd_message::tests_govern(&store, "primary", s);
+    let m = Incoming {
+        id: "h-1".into(),
+        to: "primary".into(),
+        user: "ed".into(),
+        from_user: "ed".into(),
+        from: "primary:ed".into(),
+        seat: None,
+        text: "rebase first".into(),
+        re: None,
+        by: None,
+        kind: AskKind::Tell,
+        deliver: Deliver::WhenActive,
+        leg: Leg::Delivered,
+        answered_by: None,
+        why: None,
+        corrects: None,
+    };
+    // As the daemon's own hand does it, through the API.
+    let hand = |to: &wsp_store_contract::SeatId, text: &str, _: &Principal, key: &str| {
+        wsp_engine::orders::send_keyed(&store, to, text, &Principal::Person("ed".into()), false, key).map(|o| o.0).map_err(|e| e.to_string())
+    };
+    assert_eq!(wsp_engine::cmd_message::receive(&store, &m, &hand), Ok(true), "{}", rig.cycle_log());
+    let queued = tells_ordered(&mut ed, s);
+    assert_eq!(queued.iter().map(|o| o.state).collect::<Vec<_>>(), [OrderState::Queued], "{}", rig.cycle_log());
+
+    Compound { host: &tcp, ..Compound::at(rig.state.join(wsp_wire::place_compound::SEATS)) }.end(&seat).expect("the seat ends");
+    let end = Instant::now() + BUDGET;
+    while !rig.cycle_log().contains("said back to the person here") {
+        assert!(Instant::now() < end, "never said back:\n{}", rig.cycle_log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = tells_ordered(&mut rig.client(Principal::Person("ed".into())), s);
+    assert_eq!(after.iter().map(|o| o.state).collect::<Vec<_>>(), [OrderState::Cancelled], "{}", rig.cycle_log());
+    assert!(!rig.typed().iter().any(|t| t.contains("rebase first")), "{:?}", rig.typed());
+    let record = wsp_engine::cmd_message::received(&store, "h-1").expect("recorded");
+    assert!(record["undelivered"].is_string(), "{record}");
+    let log = wsp(&rig.state).args(["tell", "--log", s, "--json"]).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    assert!(log.contains("held, then dropped"), "{log}");
 }
 
 /// `wsp-1107`: a send-back run from a shell with no seat (as a check or a

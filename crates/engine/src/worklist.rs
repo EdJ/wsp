@@ -230,6 +230,13 @@ pub struct Standing {
     /// **Not [`Standing::finished`]** — the work is not on the trunk, so the
     /// barrier still waits.
     pub ready: bool,
+    /// The member's newest pass is running in a seat wsp has not ended: its
+    /// verifier has been started and has not given a verdict (`wsp-1169`).
+    /// Read from the verification record, not from [`Standing::ready`], which
+    /// goes false while the verifier's hold rebases the tree: the tip is then
+    /// no longer the commit the ready line names, and the row reads as one with
+    /// no verifier although the verifier is the one moving it.
+    pub verifying: bool,
 }
 
 impl Standing {
@@ -254,6 +261,13 @@ impl Standing {
     /// Finished, or ready and owed a verifier: the members a pass may open on.
     pub fn owes_a_verifier(&self) -> bool {
         self.finished() || self.ready
+    }
+
+    /// Reviewed, not on the trunk, and nothing is going to start or land it:
+    /// no verifier is owed and none is running. The member the "no verifier
+    /// yet" sentence is true of, and the only one it may be said to.
+    pub fn without_a_verifier(&self) -> bool {
+        self.settlement.settled() && !self.owes_a_verifier() && !self.verifying
     }
 
     /// Why it is not finished, in the words a reader can act on, and empty
@@ -655,8 +669,11 @@ pub fn member(store: &Store, repos: &mut Repos, id: &str, reading: Reading) -> S
         }
         _ => false,
     };
+    let verifying = task.as_ref().is_some_and(|t| {
+        crate::verification::passes(t).last().is_some_and(|p| p.state == crate::verification::State::Running && p.standing())
+    });
     let id = task.map_or_else(|| id.to_string(), |t| t.id);
-    Standing { id, settlement, landing, ready }
+    Standing { id, settlement, landing, ready, verifying }
 }
 
 /// The members no task answers to, across the whole list rather than only the
@@ -809,6 +826,9 @@ pub struct Flags {
     pub waiting_on_ed: bool,
     /// A person paused it; only `resume` moves it.
     pub parked: bool,
+    /// Every unfinished member is a row a collecting measure holds
+    /// (`wsp-778`): the list stands on data, not on a seat.
+    pub collecting: bool,
 }
 
 impl Flags {
@@ -823,6 +843,9 @@ impl Flags {
         }
         if self.parked {
             out.push("parked");
+        }
+        if self.collecting {
+            out.push("collecting");
         }
         out
     }
@@ -881,6 +904,7 @@ pub fn phase_of(store: &Store, w: &Worklist, segment: Segment, at: Option<usize>
         flags.held = w.status() == WorklistStatus::Held;
         flags.parked = w.status() == WorklistStatus::Parked;
         flags.waiting_on_ed = waiting_on_ed(store, w, at);
+        flags.collecting = !flags.held && !flags.parked && crate::measuring::standing_on(store, w);
     }
     Phase { status, flags }
 }

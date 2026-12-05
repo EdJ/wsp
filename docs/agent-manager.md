@@ -1484,6 +1484,11 @@ How each was taken, and the cause of each miss:
   with exit 126, since the shared check tree is outside the root (wsp-361; `check-inproc-wsp-058.txt`). A
   rollback taken because the manager is down would still send every check's build to it. Filed as wsp-362.
 
+  *Fixed by wsp-774:* a step's environment, and an in-process job's (verify's cargo, a barrier's steps), now
+  keep `WSP_JOBS` and no other `WSP_*` variable (`util::is_wsp_own_var`), so under `WSP_JOBS=inproc` the shim in
+  the step builds in this process. Tests: `check::tests::a_step_keeps_wsp_jobs_and_no_other_wsp_variable`,
+  `jobs::tests::a_job_keeps_wsp_jobs_and_loses_the_stores_variables`.
+
 **Against the done-when line** (window 2026-11-20T12:08:12Z, 0.14 h, on the M3 trunk's `wsp` and a stale
 manager):
 - **`lsof` → 0 on the wsp side: met in the window.** It is 0 per tick and in every verb, down from 0.34 per

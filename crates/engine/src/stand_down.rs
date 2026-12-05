@@ -99,6 +99,7 @@ pub fn tick(store: &Store, seats: &dyn Seats) {
 fn tick_at(store: &Store, seats: &dyn Seats, now: i64, idle_minutes: u64) {
     stand_down_done_lists(store);
     end_held_seats(store, now);
+    end_collecting_seats(store);
     if idle_minutes > 0 {
         stand_down_idle_projects(store, seats, now, idle_minutes as i64 * 60);
     }
@@ -171,6 +172,38 @@ fn end_held_seats(store: &Store, now: i64) {
     if after != before {
         let _ = std::fs::create_dir_all(&store.state);
         let _ = std::fs::write(&path, serde_json::Value::Object(after).to_string());
+    }
+}
+
+/// A running list standing only on collecting measures keeps no governor
+/// (`wsp-778`): the seat is vacated and marked [`AWAY`], as a long hold's is,
+/// and the reconciler seats a successor once the measure is met
+/// ([`crate::repair`] reads the same [`crate::measuring::standing_on`]).
+fn end_collecting_seats(store: &Store) {
+    for w in store.worklists().iter().filter(|w| w.status().is_running() && w.runs_itself()) {
+        let Some(seat) = crate::governors::seat_of_scope(&w.id, &store.governors()) else { continue };
+        if rotating(store, &w.id)
+            || Seats::owed_to(crate::cycle::seats(), store, &w.id) != 0
+            || member_asks(store, w)
+            || !crate::measuring::standing_on(store, w)
+        {
+            continue;
+        }
+        let sitting = crate::cycle::occupied(store, &seat);
+        crate::governors::vacate(store, &w.id);
+        store.edit_governor(&w.id, |rec| {
+            rec.as_object_mut().map(|o| o.insert(AWAY.into(), serde_json::json!(util::now_iso()))).is_some()
+        });
+        let said = |tail: &str| {
+            crate::store::log_line(store, &format!("{} stands on a measure that is collecting — vacated its seat{tail}", w.id))
+        };
+        match sitting {
+            None => said("; nobody was sitting in it"),
+            Some(pane) => match crate::cycle::end_seat_when_idle(store, &pane) {
+                Ok(()) => said(&format!("; {pane} is ended once it is not mid-turn, and a successor is seated when the measure is met")),
+                Err(why) => said(&format!(", but could not arrange {pane}'s ending: {why}. `wsp despawn --pane {pane} --keep-tree` ends it")),
+            },
+        }
     }
 }
 
@@ -448,6 +481,29 @@ mod tests {
         assert!(crate::governors::stood_at(&store.governors(), "run").is_some(), "stood down, so the reconciler does not refill it");
         tick_at(&store, &idle(), T0, 0);
         assert!(ended().is_empty(), "once");
+    }
+
+    /// wsp-778: a running list standing only on a collecting measure keeps no
+    /// governor; one whose measure is met does.
+    #[test]
+    fn a_running_list_standing_on_a_collecting_measure_gives_up_its_seat_until_it_is_met() {
+        use wsp_store::measure as m;
+        let (_env, store) = world("collecting");
+        a_list(&store, "run", WorklistStatus::Running, "m-1");
+        let mut t = store.find_task("m-1").unwrap();
+        t.set_status(Status::Todo);
+        store.save_task(&t).unwrap();
+        store.set_governor(
+            "run",
+            serde_json::json!({ "workspace": "cpd-2", "pane": "cpd-2", "host": util::hostname(), "kind": "claude" }),
+        );
+        let v = serde_json::json!({"name": "mm", "for": "1h", "reader": "m-1", "from": "m-1",
+            "metrics": [{"name": "c", "source": "cycle", "contains": "x"}]});
+        m::save(&m::dir_of(&store.root), &m::Measure::from_json(&v, 0).unwrap(), &v["metrics"]).unwrap();
+        tick_at(&store, &idle(), T0, 0);
+        assert!(!seated(&store, "run"), "vacated while the measure collects");
+        assert!(store.governors()["run"].get(AWAY).is_some(), "marked away, so the successor is a reseat");
+        assert!(crate::stand_down::expired_holds(&store, T0).is_empty());
     }
 
     #[test]

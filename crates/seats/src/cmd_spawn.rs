@@ -2494,6 +2494,32 @@ fn primary_root(index: &Index) -> Option<String> {
     index.root_of(PRIMARY_STANDS_IN)
 }
 
+/// Where a list's own seat starts: the root of the list's home project, the
+/// one its governor answers for (`worklist::home`: stated, then the members'
+/// shared one, then the one that made it), and only when that project has no
+/// root, the root its members stand in most ([`crate::resolve::list_root`]).
+///
+/// **Never a member's first** (`wsp-767`). The list's seat is the list's, not
+/// a member's: `retro-8` began with `inbox-001`, a project with no root, and
+/// its reseat failed with "no directory to start the agent in" there and after
+/// that row moved, though the list's own project had a root all along.
+fn list_seat_root(store: &Store, index: &Index, list: &str) -> Option<String> {
+    store
+        .worklist(list)
+        .and_then(|w| crate::worklist::home(store, &w))
+        .and_then(|h| index.root_of(&h.project))
+        .or_else(|| crate::resolve::list_root(store, index, list))
+}
+
+/// What to say when [`list_seat_root`] finds nothing: which project lacks a
+/// root, rather than the bare "no directory".
+fn list_has_no_root(store: &Store, list: &str) -> String {
+    match store.worklist(list).and_then(|w| crate::worklist::home(store, &w)) {
+        Some(h) => format!("the list {list}'s project {} has no root, and none of its members' projects has one", h.project),
+        None => format!("the list {list} has no project (give it one with `wsp worklist edit {list} --project`), and none of its members' projects has a root"),
+    }
+}
+
 /// `wsp spawn --primary`: fill the primary interface's seat if nobody is in it,
 /// and say who is if somebody is (`wsp-279`).
 ///
@@ -2959,7 +2985,7 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     let cwd = args
         .get("cwd")
         .or(project_root)
-        .or_else(|| work.list.as_deref().and_then(|l| crate::resolve::list_root(store, &index, l)))
+        .or_else(|| work.list.as_deref().and_then(|l| list_seat_root(store, &index, l)))
         .or_else(|| work.primary.then(|| primary_root(&index)).flatten());
 
     // One tree per agent, which is the whole of robustness-010 and is done here
@@ -3812,9 +3838,11 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     // the value is cheapest: the backend has just been asked whether the agent
     // is ready, so it plainly has an opinion about what is in the seat.
     //
-    // Best-effort, and silent. A backend that cannot say yet — backend's detection
-    // lags a launch by a second or so — leaves the field empty and the daemon's
-    // next `sync` fills it, which is why nothing here waits or complains.
+    // Best-effort, and silent. A backend that cannot say yet leaves the field
+    // empty. Under a manager it always does here (wsp-1171): the census reads
+    // `said.json`, which holds no session, and the session arrives in the
+    // `seat.spent` the fold learns it from (`fold::learn_sessions`), which is
+    // why nothing here waits or complains.
     if started.is_some() {
         if let Ok(rows) = place.census() {
             cmd_agent::learn_sessions(
@@ -4430,6 +4458,20 @@ fn rotate_as(
     end: &dyn Fn(&str) -> Result<(), String>,
     turn: Hand,
 ) -> i32 {
+    rotate_through(place, store, args, wait, end, turn, &Stored::new(store))
+}
+
+/// [`rotate_as`] with the orders door the handover goes through under
+/// `WSP_ORDERS=store` handed in, as [`start_stored`] takes one.
+fn rotate_through(
+    place: &dyn Place,
+    store: &Store,
+    args: &Args,
+    wait: &Patience,
+    end: &dyn Fn(&str) -> Result<(), String>,
+    turn: Hand,
+    door: &dyn FirstOrders,
+) -> i32 {
     let p = Paint::new();
     let Some(needle) = args.rest.first().cloned() else {
         eprintln!("usage: wsp govern <project|worklist> --rotate");
@@ -4588,11 +4630,15 @@ fn rotate_as(
         .project
         .as_deref()
         .and_then(|proj| index.root_of(proj))
-        .or_else(|| work.list.as_deref().and_then(|l| crate::resolve::list_root(store, &index, l)))
+        .or_else(|| work.list.as_deref().and_then(|l| list_seat_root(store, &index, l)))
         .or_else(|| work.primary.then(|| primary_root(&index)).flatten());
     let cwd = match grounded(&index, cwd.as_deref()) {
         Ok(c) => Some(c),
         Err(e) => {
+            let e = match (&cwd, work.list.as_deref()) {
+                (None, Some(l)) => format!("{e} ({})", list_has_no_root(store, l)),
+                _ => e,
+            };
             eprintln!("wsp: {e}");
             if vacant {
                 cmd_govern::reseat_failed(store, &scope, &e);
@@ -4735,7 +4781,19 @@ fn rotate_as(
     // that the handover was taken, and everything after this point depends on
     // it having been. Under a host with events the order goes in the
     // `seat.spawn` and both are heard rather than polled for (4.3).
+    //
+    // Under `WSP_ORDERS=store` the handover is an order in the store, as the
+    // spawn's first order is (wsp-762, [`start_stored`]): the seat is started,
+    // `order.send { first: true }` goes once the store holds it, and the answer
+    // is the order's. `acknowledged` is taken; `failed` is the handover not
+    // taken, and the unanswered is the delivery worker's.
+    let stored = !in_args && crate::orders::mode() == crate::orders::Mode::Store;
     let (started, handed) = match in_args {
+        false if stored => match start_stored(place, how, &spawn, &agent, &kind, &text, wait, door) {
+            Ok(()) => (Ok(()), Some(Ok(()))),
+            Err(Unordered::Start(e) | Unordered::Denied(e)) => (Err(e), None),
+            Err(Unordered::Refused(e) | Unordered::Unanswered(e)) => (Ok(()), Some(Err(e))),
+        },
         false => match start_ordered(place, &spawn, &agent, &kind, &text, wait) {
             Some(Ok(())) => (Ok(()), Some(Ok(()))),
             Some(Err(Unordered::Start(e) | Unordered::Denied(e))) => (Err(e), None),
@@ -5241,7 +5299,10 @@ fn end_owed(
 /// layer (the binds note on robustness-061), and is not decided here.
 pub fn despawn(store: &Store, args: &Args) -> i32 {
     if args.has("lost") {
-        return despawn_lost(store, args);
+        let pane = cmd_agent::my_pane();
+        let (governs, bound) = standing_of(store, pane.as_deref());
+        let me = Caller { pane: pane.as_deref(), governs: governs.as_deref(), bound, ..Caller::default() };
+        return despawn_lost(store, args, me);
     }
     let keep = args.has("keep-tree");
     // [`end_seat_when_idle`]'s wait. Empty is unset, as in [`carry_out_ending`].
@@ -5252,14 +5313,7 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
     }
     let tidy = |seat: &Seat, task: Option<&str>, ws: Option<&str>| swept_up(store, seat, task, ws, keep);
     let pane = cmd_agent::my_pane();
-    // What this pane holds the slot of *now*, read here for the same reason the
-    // pane is: it is the one thing about the caller that comes out of the
-    // environment, and `end_work` is tested without one.
-    // Off `pane` and not `WSP_BACKEND_WORKSPACE_ID` (`compound-105`): a
-    // compound-hosted seat has no workspace to read, only the pane already
-    // read above, and `governs` matches an exact pane on its own.
-    let governs = pane.as_deref().and_then(|p| crate::room::governs_now(store, p));
-    let bound = crate::cmd_role::bound_here(store, pane.as_deref());
+    let (governs, bound) = standing_of(store, pane.as_deref());
     let me = Caller { pane: pane.as_deref(), governs: governs.as_deref(), bound, live: Some(seat_is_live) };
     // Under `WSP_HOST=manager` the stop goes to the manager, which names what
     // it ended; one that does not answer is the despawn's error, "host silent".
@@ -5271,6 +5325,16 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
         }
     };
     end_work(place.as_ref(), store, args, me, &tidy)
+}
+
+/// What `pane` holds the slot of *now*, and whether it is a bound seat. Read by
+/// [`despawn`] for the same reason the pane is: it is the one thing about the
+/// caller that comes out of the environment, and [`end_work`] is tested without
+/// one. Off the pane and not `WSP_BACKEND_WORKSPACE_ID` (`compound-105`): a
+/// compound-hosted seat has no workspace to read, and `governs` matches an exact
+/// pane on its own.
+fn standing_of(store: &Store, pane: Option<&str>) -> (Option<String>, bool) {
+    (pane.and_then(|p| crate::room::governs_now(store, p)), crate::cmd_role::bound_here(store, pane))
 }
 
 /// `wsp despawn <row> --lost`: let go of a row held on a machine that is not
@@ -5285,7 +5349,23 @@ pub fn despawn(store: &Store, args: &Args) -> i32 {
 /// Refused for a local seat, which has a stop that can be asked and a plain
 /// `wsp despawn` that does it; "lost" is a claim about a machine, and a verb
 /// that let it be made of one that is answering would release live work.
-fn despawn_lost(store: &Store, args: &Args) -> i32 {
+///
+/// Who may run it is who may end that seat with a plain despawn
+/// ([`gate_caller`], `wsp-1147`), and a seat holding a governor slot wants
+/// `--force` as it does there ([`gate_slot`], `wsp-1149`). Forced, the slot is
+/// vacated and the scope's brief removed, so it is seated again (`wsp-1152`).
+///
+/// What else [`end_work`] lets go of goes here too, once the release has
+/// succeeded ([`forget_seat`], `wsp-1154`). What differs, on purpose:
+///
+/// - Nothing is stopped, waited on or typed: the seat cannot be reached.
+/// - Every tree is kept (the row's, its legs', a check's, the far copy), and
+///   nothing in one is stopped: nothing came home, so none is judged finished.
+/// - The row goes to todo, so no [`crate::cycle::RESEAT_ASKED`] is written:
+///   the run starts a todo row as new, and reads that line on a doing one.
+/// - A closed row is not resolved to its last seat, since whether that seat
+///   stands cannot be asked: `--pane` names it.
+fn despawn_lost(store: &Store, args: &Args, me: Caller) -> i32 {
     let p = Paint::new();
     let index = Index::new(store.projects());
     let (seat, task) = match seat_of(store, args, &index, None) {
@@ -5295,22 +5375,28 @@ fn despawn_lost(store: &Store, args: &Args) -> i32 {
             return 2;
         }
     };
+    let line = match gate_caller(store, args, me, &seat, task.as_deref()) {
+        Ok(line) => line,
+        Err(code) => return code,
+    };
     // A far seat is the one whose record names a machine (`place_compound`).
     let machine = crate::place_compound::seat_machine(store, seat.as_str());
     if machine.is_empty() {
         eprintln!("wsp: {seat} is on this seat, not on a machine that is gone — `wsp despawn` ends it; --lost is for a far seat");
         return 2;
     }
+    let held = match gate_slot(store, args, &seat, "--lost --force", "release") {
+        Ok(held) => held,
+        Err(code) => return code,
+    };
     let why = format!("lost with {machine} (seat {seat}) — the last checkpoint is in the seat's worktree");
-    let lost = match &task {
-        Some(row) => match release_lost(store, row, &why) {
-            Ok(lost) => Some(lost),
-            Err(e) => {
-                eprintln!("wsp: {e}");
-                return 1;
-            }
-        },
-        // A seat bound to no row: its record and what it asked go, and nothing else.
+    // A row whose claim is another seat's stays that seat's, as it does under
+    // [`end_work`] (`wsp-603`). Read before the release, which clears the binding.
+    let claim_is = task.as_deref().and_then(|t| cmd_agent::claim_elsewhere(store, t, seat.as_str()));
+    let lost = match task.as_deref().filter(|_| claim_is.is_none()) {
+        // The seat named, which on a row with two is not always the first bound.
+        Some(row) => Some(release_lost_from(store, row, seat.as_str(), &why)),
+        // A seat holding no claim: its binding and what it asked go.
         None => {
             let _ = cmd_agent::release_pane(store, seat.as_str());
             crate::lapse::seat_ended(store, seat.as_str());
@@ -5318,13 +5404,31 @@ fn despawn_lost(store: &Store, args: &Args) -> i32 {
             None
         }
     };
+    // No backend will report this seat ending, so its record is told here.
+    store.end_spawned(seat.as_str(), util::epoch_secs());
+    let own_task = task.as_deref().filter(|_| claim_is.is_none());
+    forget_seat(store, &seat, task.as_deref(), own_task, &held, reason_given(args).as_deref(), true);
+    // The slots the seat held. A plain despawn leaves the record naming the
+    // seat, which the reconciler then reads as gone; a lost seat reads as
+    // unreachable, which is somebody there. So the slot is emptied, and the
+    // pane it remembers with it: a vacated record is still read through `last`.
+    for scope in &held {
+        cmd_govern::vacate(store, scope);
+        store.edit_governor(scope, |rec| {
+            rec.pointer_mut("/last/pane").map(|pane| *pane = json!("")).is_some()
+        });
+    }
+    // The claim is let go of, so the despawn has happened: its line, as
+    // [`end_work`] writes one.
+    crate::store::log_line(store, &format!("{line} [--lost, with {machine}]"));
     let far = lost.as_ref().and_then(|l| l.far.clone());
     if args.json() {
         println!("{}", json!({ "seat": seat.as_str(), "machine": machine, "task": task, "far_copy": far, "tree": "kept" }));
     } else {
-        match &task {
-            Some(t) => println!("  {}", p.dim(&format!("released {t} — back to todo; its worktree on the seat is kept as it was"))),
-            None => println!("  {}", p.dim("it was holding nothing")),
+        match (&task, &claim_is) {
+            (Some(t), Some((_, holder))) => println!("  {}", p.dim(&format!("{t} stays claimed: {holder} holds it"))),
+            (Some(t), None) => println!("  {}", p.dim(&format!("released {t} — back to todo; its worktree on the seat is kept as it was"))),
+            (None, _) => println!("  {}", p.dim("it was holding nothing")),
         }
         if let Some(at) = far {
             println!("  {}", p.dim(&format!("{machine}'s copy ({at}) is named in its notes, and is not read")));
@@ -5363,6 +5467,12 @@ pub fn release_lost(store: &Store, row: &str, why: &str) -> Result<Lost, String>
         .cloned()
         .or_else(|| claim.as_ref().and_then(|c| ["workspace_id", "workspace", "workspace_label"].iter().find_map(|k| c.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(String::from))))
         .ok_or_else(|| format!("nothing holds {row}"))?;
+    Ok(release_lost_from(store, row, &seat, why))
+}
+
+/// [`release_lost`] for a seat already named.
+fn release_lost_from(store: &Store, row: &str, seat: &str, why: &str) -> Lost {
+    let seat = seat.to_string();
     let machine = crate::place_compound::seat_machine(store, &seat);
     cmd_agent::release_pane_because(store, &seat, why);
     // A claim no binding stood for — what a backend restart leaves — is still a claim.
@@ -5398,7 +5508,7 @@ pub fn release_lost(store: &Store, row: &str, why: &str) -> Result<Lost, String>
     }
     store.log_event("task-lost", json!({ "id": row, "seat": seat, "machine": machine, "why": why }));
     store.git_commit(&format!("wsp: release {row} (lost)"));
-    Ok(Lost { seat, machine, far })
+    Lost { seat, machine, far }
 }
 
 /// Let go of `row`'s claim held by `seat`, which every backend has reported
@@ -5748,41 +5858,15 @@ pub fn seat_is_live(seat: &str) -> bool {
     cmd_agent::locate_seat(&crate::place::local_backends(), seat).is_some()
 }
 
-/// `me` is which seat this process is standing in, passed in rather than read
-/// here: the refusal below is the one behaviour of this verb that depends on the
-/// environment, and a test that had to export `WSP_BACKEND_PANE_ID` to reach it would
-/// be changing a process-wide variable every other test can see — which is a
-/// flake somebody else's test pays for. It has already happened once in this
-/// tree, to `cmd_install`'s lock test, from the first draft of these tests.
-fn end_work(
-    place: &dyn Place,
-    store: &Store,
-    args: &Args,
-    me: Caller,
-    tidy: &dyn Fn(&Seat, Option<&str>, Option<&str>) -> Leftovers,
-) -> i32 {
+/// What a despawn refuses for who is asking, in one body for the plain verb
+/// and `--lost` (`wsp-1147`). `Ok` carries the `cycle.log` line to write once
+/// the ending has happened; `Err` the exit code, the refusal already said.
+fn gate_caller(store: &Store, args: &Args, me: Caller, seat: &Seat, task: Option<&str>) -> Result<String, i32> {
     let p = Paint::new();
-    let index = Index::new(store.projects());
-    let (seat, task) = match seat_of(store, args, &index, me.live) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("wsp: {e}");
-            return 2;
-        }
-    };
-
-    // Read for every caller, and not only the ones the gate below asks: `wsp
-    // done` passes one from outside any seat too, and a reason nothing read is
-    // reported as a flag `despawn` does not have (`wsp-930`). A bare `--why`
-    // is no reason.
-    let why = args.get("why").map(|w| util::fold(&w)).filter(|w| !w.is_empty() && w != "true");
-
     // Who is asking decides how far this reaches (`wsp-473`): the primary seat
     // any seat, with a why and not mid-turn; a governor the seats of rows on
     // its own list. A caller in no seat is as free as ever.
-    if let Err(code) = crate::cmd_role::gate_despawn(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref()) {
-        return code;
-    }
+    let line = crate::cmd_role::gate_despawn(store, args, (me.pane, me.governs, me.bound), seat.as_str(), task.as_deref())?;
 
     // Ending the seat you are standing in kills this process partway through,
     // which is the one case where stopping first cannot work: there would be
@@ -5791,7 +5875,7 @@ fn end_work(
     // a loop that has resolved its own seat by accident wants to be told.
     if me.pane == Some(seat.as_str()) {
         eprintln!("wsp: {seat} is this pane — `wsp release`, then leave");
-        return 2;
+        return Err(2);
     }
 
     // Not yours, and not yet. Since `wsp-128` the successor is never told to
@@ -5824,37 +5908,177 @@ fn end_work(
             eprintln!("{} {seat} is still the {scope} seat — the rotation has not landed", p.yellow("✗"));
             eprintln!("  {}", p.dim("it is running `wsp govern --rotate`, which moves the slot to you once your first turn is confirmed"));
             eprintln!("  {}", p.dim(&format!("and then ends {from} itself - it is not yours to end")));
-            return 1;
+            return Err(1);
         }
     }
 
-    // A governing pane is the one agent that cannot be restarted. Everything
-    // else here is replaceable — despawn and respawn is the ordinary way to
-    // clear a stuck agent — but a seat's whole value is the thread it has been
-    // holding all session, and there is no verb that puts that back.
-    //
-    // A guard on this verb rather than a gate in front of the agents: nothing
-    // under a seat waits on it, and this refusal costs only whoever pointed
-    // despawn at the seat. Fail-open by construction — the record names the
-    // pane the seat started in, so a seat whose agent has already been replaced
-    // stops matching and this says nothing.
-    // What this seat is the custodian of, if anything. Read once and used
-    // twice: the refusal below, and the brief this seat was started with, which
-    // for a custodial spawn is named for the scope rather than for a task.
+    Ok(line)
+}
+
+/// A governing pane is the one agent that cannot be restarted. Everything else
+/// is replaceable — despawn and respawn is the ordinary way to clear a stuck
+/// agent — but a seat's whole value is the thread it has been holding all
+/// session, and there is no verb that puts that back. So the plain verb and
+/// `--lost` (`wsp-1149`) both want `--force` for it.
+///
+/// A guard on this verb rather than a gate in front of the agents: nothing
+/// under a seat waits on it, and this refusal costs only whoever pointed
+/// despawn at the seat. Fail-open by construction — the record names the pane
+/// the seat started in, so a seat whose agent has already been replaced stops
+/// matching and this says nothing.
+///
+/// `Ok` carries what the seat is the custodian of, if anything; `Err` the exit
+/// code, the refusal already said. `again` and `act` are the caller's own
+/// flags and word for the way past it.
+fn gate_slot(store: &Store, args: &Args, seat: &Seat, again: &str, act: &str) -> Result<Vec<String>, i32> {
+    let p = Paint::new();
     let held: Vec<String> = store
         .governors()
         .iter()
         .filter(|(_, rec)| rec.get("pane").and_then(|x| x.as_str()) == Some(seat.as_str()))
         .map(|(proj, _)| proj.clone())
         .collect();
-    if !args.has("force") {
-        if !held.is_empty() {
-            eprintln!("{} {seat} is the seat for {}", p.yellow("✗"), held.join(" "));
-            eprintln!("  {}", p.dim("the thread it is holding does not come back — `wsp govern --clear` there first"));
-            eprintln!("  {}", p.dim(&format!("wsp despawn --pane {seat} --force   to end it anyway")));
-            return 1;
+    if !args.has("force") && !held.is_empty() {
+        eprintln!("{} {seat} is the seat for {}", p.yellow("✗"), held.join(" "));
+        eprintln!("  {}", p.dim("the thread it is holding does not come back — `wsp govern --clear` there first"));
+        eprintln!("  {}", p.dim(&format!("wsp despawn --pane {seat} {again}   to {act} it anyway")));
+        return Err(1);
+    }
+    Ok(held)
+}
+
+/// The `--why` a despawn was given. Read for every caller, and not only the
+/// ones the gate asks: `wsp done` passes one from outside any seat too, and a
+/// reason nothing read is reported as a flag `despawn` does not have
+/// (`wsp-930`). A bare `--why` is no reason.
+fn reason_given(args: &Args) -> Option<String> {
+    args.get("why").map(|w| util::fold(&w)).filter(|w| !w.is_empty() && w != "true")
+}
+
+/// What a seat's ending lets go of besides its claim and its tree: one body for
+/// the plain verb and `--lost` (`wsp-1154`), run once the release has happened.
+/// `task` is the row the seat was on, `own_task` that row when the claim was not
+/// another seat's, `held` the scopes it governed, `lost` which verb the row's
+/// log names. Returns the subject of the barrier check the seat ran.
+fn forget_seat(
+    store: &Store,
+    seat: &Seat,
+    task: Option<&str>,
+    own_task: Option<&str>,
+    held: &[String],
+    why: Option<&str>,
+    lost: bool,
+) -> Option<String> {
+    // The seat's agent record gets its end, and the pass stops saying anything
+    // about the seat or its row (`wsp-649`) — what a despawn leaves behind is
+    // exactly what a governor was being woken about.
+    store.end_agents_in(seat.as_str());
+    crate::attention::seat_gone(store, task, Some(seat.as_str()));
+
+    // The reason, on the log of the row the seat was on. A verifier's seat
+    // holds no claim, so its row is the member it read.
+    if let Some(why) = why {
+        let row = task.map(str::to_string).or_else(|| crate::verification::seats(&store.tasks()).get(seat.as_str()).cloned());
+        if let Some(mut t) = row.and_then(|id| store.task(&id)) {
+            let verb = if lost { "lost" } else { "ended" };
+            let _ = crate::log::note(store, &mut t, &format!("{verb} {seat}: {why}"));
         }
     }
+
+    // A seat ended after its row closed: the row's log names it (`wsp-582`).
+    if let Some(mut t) = task.and_then(|id| store.task(id)).filter(|t| t.status() == crate::model::Status::Done) {
+        let said = match lost {
+            true => format!("lost {seat}, which still held the row after it closed"),
+            false => format!("ended {seat}, which was still running after the row closed"),
+        };
+        let _ = crate::log::note(store, &mut t, &said);
+    }
+
+    // An inherited ending is consumed by being done. A rotation leaves a record
+    // telling the successor to end exactly this pane; once it has — or once the
+    // pane was already gone, which is the same fact to this verb — the record
+    // has said its whole say, and leaving it would make every later brief of
+    // that pane's successor order an ending that already happened.
+    for (scope, rec) in store.handovers() {
+        if rec.get("from").and_then(|v| v.as_str()) == Some(seat.as_str()) {
+            store.clear_handover(&scope);
+        }
+    }
+
+    // The brief this seat was started with, if it had one. Removed here because
+    // this is the verb that ends a seat, and a brief left behind is a stale
+    // answer sitting on disk waiting to be handed to whoever is spawned onto
+    // the task next — the file is named for the subject, so the next spawn
+    // would read it before writing its own only if the write failed, which is
+    // exactly the case where a stale one is worst.
+    //
+    // Best effort and silent. There is nothing a person does about it, an
+    // absent file is the ordinary answer for every kind that never had one, and
+    // a line here would be printed on every despawn in the fleet for the
+    // benefit of none.
+    for subject in own_task.into_iter().chain(held.iter().map(String::as_str)) {
+        let _ = std::fs::remove_file(brief_path(store, subject));
+    }
+    // A verifier's, named after the member it verified (`wsp-188`): the seat
+    // holds no task, so the line above never names it.
+    if let Some(member) = crate::verification::seats(&store.tasks()).get(seat.as_str()) {
+        let _ = std::fs::remove_file(brief_path(store, &format!("{member}-verify")));
+    }
+    // A leg's, named for the row and the leg: it holds no claim, so the seat's
+    // entry on the row is what names it.
+    for t in store.tasks() {
+        if let Some(leg) = crate::legs::legs(&t).into_iter().find(|l| l.pane.as_deref() == Some(seat.as_str())) {
+            let _ = std::fs::remove_file(brief_path(store, &format!("{}-{}", t.id, leg.name)));
+        }
+        if let Some(p) = crate::pieces::record(&t).pieces.into_iter().find(|p| p.pane.as_deref() == Some(seat.as_str())) {
+            let _ = std::fs::remove_file(brief_path(store, &format!("{}-{}", t.id, p.n)));
+        }
+    }
+    // A barrier check's (`wsp-230`): no task either, so its brief and its tree
+    // are named for the check — and its entry on the group says it was ended,
+    // however this despawn came to be run.
+    let check = crate::barrier::seat_of(store, seat.as_str()).map(|(l, at)| crate::barrier::subject(&l, at));
+    if let Some(subject) = &check {
+        let _ = std::fs::remove_file(brief_path(store, subject));
+        crate::barrier::mark_ended(store, seat.as_str(), true);
+    }
+    check
+}
+
+/// `me` is which seat this process is standing in, passed in rather than read
+/// here: the refusal below is the one behaviour of this verb that depends on the
+/// environment, and a test that had to export `WSP_BACKEND_PANE_ID` to reach it would
+/// be changing a process-wide variable every other test can see — which is a
+/// flake somebody else's test pays for. It has already happened once in this
+/// tree, to `cmd_install`'s lock test, from the first draft of these tests.
+fn end_work(
+    place: &dyn Place,
+    store: &Store,
+    args: &Args,
+    me: Caller,
+    tidy: &dyn Fn(&Seat, Option<&str>, Option<&str>) -> Leftovers,
+) -> i32 {
+    let p = Paint::new();
+    let index = Index::new(store.projects());
+    let (seat, task) = match seat_of(store, args, &index, me.live) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("wsp: {e}");
+            return 2;
+        }
+    };
+
+    let why = reason_given(args);
+
+    let line = match gate_caller(store, args, me, &seat, task.as_deref()) {
+        Ok(line) => line,
+        Err(code) => return code,
+    };
+
+    let held = match gate_slot(store, args, &seat, "--force", "end") {
+        Ok(held) => held,
+        Err(code) => return code,
+    };
 
     // Asked before the seat is closed, because after it there is nothing left
     // to ask: the workspace is the id a build tree is keyed on, and a pane that
@@ -5898,6 +6122,9 @@ fn end_work(
             return 1;
         }
     };
+    // The seat has ended, and only now is it said to have: every refusal and a
+    // failed stop have returned above (`wsp-1144`).
+    crate::store::log_line(store, &line);
 
     // The claim, through the one implementation of ending one. `release` writes
     // the `worked` record, the line in the task's log and the commit; a second
@@ -5918,28 +6145,12 @@ fn end_work(
     // is closed here as well (`wsp-308`). For a bound seat this is a second
     // look that finds nothing.
     crate::lapse::seat_ended(store, seat.as_str());
-    // The seat's agent record gets its end, and the pass stops saying anything
-    // about the seat or its row (`wsp-649`) — what a despawn leaves behind is
-    // exactly what a governor was being woken about.
-    store.end_agents_in(seat.as_str());
-    crate::attention::seat_gone(store, ended.as_deref().or(task.as_deref()), Some(seat.as_str()));
     // What the binding said, unless the release found something else there —
     // which it will not, and if it ever does, the release is the later reading.
     let task = ended.or(task);
-
-    // The reason, on the log of the row the seat was on. A verifier's seat
-    // holds no claim, so its row is the member it read.
-    if let Some(why) = &why {
-        let row = task.clone().or_else(|| crate::verification::seats(&store.tasks()).get(seat.as_str()).cloned());
-        if let Some(mut t) = row.and_then(|id| store.task(&id)) {
-            let _ = crate::log::note(store, &mut t, &format!("ended {seat}: {why}"));
-        }
-    }
-
-    // A seat ended after its row closed: the row's log names it (`wsp-582`).
-    if let Some(mut t) = task.as_deref().and_then(|id| store.task(id)).filter(|t| t.status() == crate::model::Status::Done) {
-        let _ = crate::log::note(store, &mut t, &format!("ended {seat}, which was still running after the row closed"));
-    }
+    // The row's own tree and brief are the claim holder's, and stay when it is.
+    let own_task = task.clone().filter(|_| claim_is.is_none());
+    let check = forget_seat(store, &seat, task.as_deref(), own_task.as_deref(), &held, why.as_deref(), false);
 
     // A governor's (or the primary seat's) despawn of a member is "free the seat
     // so the run reseats", and this is the word the run reads for it
@@ -5950,57 +6161,6 @@ fn end_work(
                 let _ = crate::log::note(store, &mut t, crate::cycle::RESEAT_ASKED);
             }
         }
-    }
-
-    // An inherited ending is consumed by being done. A rotation leaves a record
-    // telling the successor to end exactly this pane; once it has — or once the
-    // pane was already gone, which is the same fact to this verb — the record
-    // has said its whole say, and leaving it would make every later brief of
-    // that pane's successor order an ending that already happened.
-    for (scope, rec) in store.handovers() {
-        if rec.get("from").and_then(|v| v.as_str()) == Some(seat.as_str()) {
-            store.clear_handover(&scope);
-        }
-    }
-
-    // The brief this seat was started with, if it had one. Removed here because
-    // this is the verb that ends a seat, and a brief left behind is a stale
-    // answer sitting on disk waiting to be handed to whoever is spawned onto
-    // the task next — the file is named for the subject, so the next spawn
-    // would read it before writing its own only if the write failed, which is
-    // exactly the case where a stale one is worst.
-    //
-    // Best effort and silent. There is nothing a person does about it, an
-    // absent file is the ordinary answer for every kind that never had one, and
-    // a line here would be printed on every despawn in the fleet for the
-    // benefit of none.
-    // The row's own tree and brief are the claim holder's, and stay when it is.
-    let own_task = task.clone().filter(|_| claim_is.is_none());
-    for subject in own_task.iter().map(String::as_str).chain(held.iter().map(String::as_str)) {
-        let _ = std::fs::remove_file(brief_path(store, subject));
-    }
-    // A verifier's, named after the member it verified (`wsp-188`): the seat
-    // holds no task, so the line above never names it.
-    if let Some(member) = crate::verification::seats(&store.tasks()).get(seat.as_str()) {
-        let _ = std::fs::remove_file(brief_path(store, &format!("{member}-verify")));
-    }
-    // A leg's, named for the row and the leg: it holds no claim, so the seat's
-    // entry on the row is what names it.
-    for t in store.tasks() {
-        if let Some(leg) = crate::legs::legs(&t).into_iter().find(|l| l.pane.as_deref() == Some(seat.as_str())) {
-            let _ = std::fs::remove_file(brief_path(store, &format!("{}-{}", t.id, leg.name)));
-        }
-        if let Some(p) = crate::pieces::record(&t).pieces.into_iter().find(|p| p.pane.as_deref() == Some(seat.as_str())) {
-            let _ = std::fs::remove_file(brief_path(store, &format!("{}-{}", t.id, p.n)));
-        }
-    }
-    // A barrier check's (`wsp-230`): no task either, so its brief and its tree
-    // are named for the check — and its entry on the group says it was ended,
-    // however this despawn came to be run.
-    let check = crate::barrier::seat_of(store, seat.as_str()).map(|(l, at)| crate::barrier::subject(&l, at));
-    if let Some(subject) = &check {
-        let _ = std::fs::remove_file(brief_path(store, subject));
-        crate::barrier::mark_ended(store, seat.as_str(), true);
     }
 
     // Last, and only now: the tree is the one step a person can still do by
@@ -7448,6 +7608,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
+    /// `wsp-767`: a list's own seat stands in its list's project root, never a
+    /// member's. `retro-8` began with a row in a project with no root, and the
+    /// seat could not be reseated for want of a directory.
+    #[test]
+    fn a_list_seat_stands_in_its_projects_root_when_its_first_member_has_none() {
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("list-seat-home-root");
+        let (home, other) = (rooted(&store, "home"), rooted(&store, "other"));
+        store.save_project(&Project::new("bare")).unwrap();
+        list_of(&store, "batch", &[("t-1", "bare"), ("t-2", "other"), ("t-3", "other")]);
+        let mut w = store.worklist("batch").unwrap();
+        w.project = Some("home".into());
+        store.save_worklist(&w).unwrap();
+        let index = Index::new(store.projects());
+        assert_eq!(list_seat_root(&store, &index, "batch"), Some(home.clone()), "the list's own project, not {other}");
+
+        // With no root there, the members' is still the answer it was.
+        let mut w = store.worklist("batch").unwrap();
+        w.project = Some("bare".into());
+        store.save_worklist(&w).unwrap();
+        assert_eq!(list_seat_root(&store, &index, "batch"), Some(other.clone()));
+        assert!(list_has_no_root(&store, "batch").contains("project bare has no root"));
+
+        // And it is what the spawn opens the seat in.
+        let mut w = store.worklist("batch").unwrap();
+        w.project = Some("home".into());
+        store.save_worklist(&w).unwrap();
+        let place = Started(std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let flags = [("project", "batch"), ("govern", "true"), ("kind", "opencode")];
+        place_work(&place, &store, &Args::synth("spawn", &[], &flags));
+        let cwd = place.1.borrow().first().and_then(|o| o.cwd.clone());
+        assert_eq!(cwd.as_deref(), Some(home.as_str()));
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
     /// `wsp-935`: a spawn handed an id an earlier seat had drops the ending
     /// still owed to that one, which would otherwise despawn this one.
     #[test]
@@ -8888,6 +9085,88 @@ mod tests {
         }
         let failed = crate::orders::orders_of_in(&db, &SeatId("cpd-83".into()), &[OrderState::Failed]).unwrap();
         assert_eq!(failed.len(), 1, "failed at the cap");
+    }
+
+    /// A reseat under `WSP_ORDERS=store`, its handover going through `db`: the
+    /// seat the successor opens (`w9:p2`) is in the store when the order goes
+    /// (`ask` answers for the delivery worker), and the rotation's own path
+    /// runs ([`rotate_through`], as [`reseat_on`] does).
+    fn reseated_under_store(
+        tag: &str,
+        ask: Box<crate::deliver::Ask>,
+    ) -> (i32, wsp_server::SharedStore, Seats, Store, Vec<u8>, util::Isolated) {
+        crate::install_db();
+        let (env, store) = vacated_seat(tag, "opus", "high");
+        let sock = env.path("backend.sock");
+        backend_stand_in(&sock, 24, successor_pane());
+        std::env::set_var("WSP_BACKEND_SOCKET_PATH", &sock);
+        std::env::set_var("WSP_HOST", "manager");
+        std::env::set_var("WSP_ORDERS", "store");
+        let db = crate::orders::tests::db(&env.state().join("db"), wsp_server::Mode::Owned);
+        crate::orders::tests::seat(&db, "w9:p2", wsp_store_contract::SeatState::Started);
+        let (worker, stop) = delivering(&db, ask);
+        let place = Seats::of(vec![Ok(State::Idle)]);
+        // A kind that is told its order: one that takes it in argv (claude)
+        // never reaches the orders door, here or in a spawn.
+        let mut rec = store.governors()["core"].clone();
+        rec["last"]["kind"] = json!("codex");
+        store.set_governor("core", rec);
+        let before = governors_bytes(&store);
+        let args = reseat_args(&store.governors(), "core");
+        let code = rotate_through(&place, &store, &args, &stored_wait(), &|_| Ok(()), Hand::Vacant, &OpenDoor(db.clone()));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::orders::tests::seat(&db, "w9:p2", wsp_store_contract::SeatState::Working);
+        worker.join().unwrap();
+        std::env::remove_var("WSP_ORDERS");
+        stop_being_a_seat();
+        (code, db, place, store, before, env)
+    }
+
+    /// **Under `WSP_ORDERS=store` a rotation's handover is one order in the
+    /// store, acknowledged, under the id the seat was asked under** (wsp-762):
+    /// not the manager's `seat.spawn` carrying it, and not a `confirm_turn`.
+    #[test]
+    fn under_store_a_rotations_acked_handover_is_one_acknowledged_order_under_the_id_the_seat_was_asked() {
+        use wsp_store_contract::{OrderState, SeatId};
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let heard = asked.clone();
+        let (code, db, place, _store, _before, _env) = reseated_under_store(
+            "rotate-stored-acked",
+            Box::new(move |seat, id, _text| {
+                heard.lock().unwrap().push((seat.0.clone(), id.0.clone()));
+                Ok(Delivery::Acked)
+            }),
+        );
+        assert_eq!(code, 0, "the handover was taken");
+        assert_eq!(place.started.get(), 1, "one successor, started with no order in the start");
+        assert!(place.told.borrow().is_empty(), "nothing typed by the rotation itself: {:?}", place.told.borrow());
+        let orders = crate::orders::orders_of_in(&db, &SeatId("w9:p2".into()), &[]).unwrap();
+        assert_eq!(orders.len(), 1, "one order: {orders:?}");
+        assert_eq!((orders[0].state, orders[0].first), (OrderState::Acknowledged, true));
+        assert_eq!(*asked.lock().unwrap(), [("w9:p2".to_string(), orders[0].id.0.clone())], "asked once, under the store's id");
+    }
+
+    /// **A handover order that fails is said as not taken, and the seat is put
+    /// back as a rotation does** (wsp-762): the order is `failed` at the cap,
+    /// the pane the successor was in is closed, and the record is as it was.
+    #[test]
+    fn under_store_a_rotations_failed_handover_is_not_taken_and_the_seat_is_put_back() {
+        use crate::place::Refusal as Said;
+        use wsp_store_contract::{OrderState, SeatId};
+        let (code, db, place, store, before, _env) =
+            reseated_under_store("rotate-stored-failed", Box::new(|_, _, _| Err(Said::Failed("no".into()))));
+        assert_eq!(code, 1, "the handover was not taken");
+        let failed = crate::orders::orders_of_in(&db, &SeatId("w9:p2".into()), &[OrderState::Failed]).unwrap();
+        assert_eq!(failed.len(), 1, "failed at the cap");
+        assert_eq!(place.stopped.get(), 1, "the pane it opened is closed again");
+        let mut rec = store.governors()["core"].clone();
+        let why = rec.as_object_mut().and_then(|o| {
+            o.remove("reseating_failed");
+            o.remove("reseat_why")
+        });
+        assert!(why.as_ref().and_then(Value::as_str).is_some_and(|w| w.contains("order not received") && w.contains("failed after 3 attempts")), "{why:?}");
+        let was: Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(rec, was["core"], "and nothing else on the seat moved");
     }
 
     /// **Where the order is, said where it can be read** (`wsp-252`). Ten
@@ -10448,6 +10727,12 @@ mod tests {
         }
     }
 
+    /// The `despawn … by` lines in `cycle.log`, without their stamps.
+    fn despawn_lines(store: &Store) -> Vec<String> {
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        log.lines().map(|l| l[21..].to_string()).filter(|l| l.starts_with("despawn ") && l.contains(" by ")).collect()
+    }
+
     /// **The decision this task was opened for.** A seat that will not close
     /// keeps its claim.
     ///
@@ -10472,6 +10757,7 @@ mod tests {
         assert!(store.claims().contains_key("t-260816-095"), "the claim went with the agent still there");
         assert!(store.bindings().contains_key("w1:p1"), "and so did the binding");
         assert!(tidied.0.borrow().is_empty(), "a seat still standing keeps its tree too");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new(), "a failed stop is no ending");
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -10776,6 +11062,28 @@ mod tests {
         assert_eq!(code, 2);
         assert!(place.asked.borrow().is_empty(), "it asked the backend to end this pane");
         assert!(store.claims().contains_key("t-260816-095"), "and it dropped its own claim");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new(), "a refusal is no ending");
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1144`: a governing seat is refused without `--force` and leaves no
+    /// line; the ending that goes through leaves one.
+    #[test]
+    fn only_a_despawn_that_happened_writes_its_line() {
+        let _env = no_backend();
+        let store = seat("despawn-line");
+        working(&store, "t-260816-095", "w1:p1");
+        cmd_govern::take(&store, "core", "w1", "w1:p1").unwrap();
+        let place = Ends::ok();
+        let tidied = Tidied::default();
+        let ending = Args::synth("despawn", &[], &[("pane", "w1:p1")]);
+        assert_eq!(end_work(&place, &store, &ending, Caller::default(), &tidied.f()), 1);
+        assert_eq!(despawn_lines(&store), Vec::<String>::new());
+
+        let forced = Args::synth("despawn", &[], &[("pane", "w1:p1"), ("force", "true")]);
+        assert_eq!(end_work(&place, &store, &forced, Caller::default(), &tidied.f()), 0);
+        assert_eq!(despawn_lines(&store), ["despawn w1:p1 (t-260816-095) by a caller outside any seat"]);
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -10787,10 +11095,11 @@ mod tests {
         let store = seat("despawn-lost");
         working(&store, "t-260816-096", "w1:p2");
 
-        let local = despawn_lost(&store, &Args::synth("despawn", &["096"], &[("lost", "true")]));
+        let local = despawn_lost(&store, &Args::synth("despawn", &["096"], &[("lost", "true")]), Caller::default());
         assert_eq!(local, 2, "a local seat is refused");
         assert!(store.claims().contains_key("t-260816-096"), "and its claim stays");
         assert!(store.bindings().contains_key("w1:p2"));
+        assert_eq!(despawn_lines(&store), Vec::<String>::new());
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -10814,8 +11123,9 @@ mod tests {
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::write(tree.join("checkpoint"), "x").unwrap();
 
-        let far = despawn_lost(&store, &Args::synth("despawn", &["095"], &[("lost", "true")]));
+        let far = despawn_lost(&store, &Args::synth("despawn", &["095"], &[("lost", "true")]), Caller::default());
         assert_eq!(far, 0);
+        assert_eq!(despawn_lines(&store), ["despawn cpd-far (t-260816-095) by a caller outside any seat [--lost, with mb2]"]);
         assert!(!store.claims().contains_key("t-260816-095"), "the claim is released");
         assert!(store.panes_for_task("t-260816-095").is_empty());
         let row = store.task("t-260816-095").unwrap();
@@ -10828,6 +11138,332 @@ mod tests {
 
         assert!(release_lost(&store, "t-260816-095", "again").is_err(), "nothing holds it now");
 
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// A seat on a machine, working `task`.
+    fn working_far(store: &Store, task: &str, seat: &str) {
+        let dir = store.state.join("compound-seats").join(seat);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seat.json"), json!({ "machine": "mb2" }).to_string()).unwrap();
+        working(store, task, seat);
+    }
+
+    /// `wsp-1147`: `--lost` is refused to whoever a plain despawn of that seat
+    /// is refused to, and the claim stays; the governor of the row's list
+    /// releases it.
+    #[test]
+    fn despawn_lost_passes_the_gate_a_plain_despawn_does() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-gate");
+        working_far(&store, "t-260816-095", "cpd-far");
+        let mut w = crate::model::Worklist::new("run", "r");
+        w.set_groups(&[crate::model::Group { members: vec!["t-260816-095".into()], ..Default::default() }]);
+        w.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        let args = Args::synth("despawn", &["095"], &[("lost", "true")]);
+        let kept = |who: &str| {
+            assert!(store.claims().contains_key("t-260816-095"), "{who}: the claim was released");
+            assert!(store.bindings().contains_key("cpd-far"), "{who}: the binding was released");
+            assert_eq!(despawn_lines(&store), Vec::<String>::new(), "{who}");
+        };
+
+        let member = Caller { pane: Some("w9:p1"), bound: true, ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, member), 2);
+        kept("a member");
+        let elsewhere = Caller { pane: Some("w9:p3"), governs: Some("other"), ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, elsewhere), 2);
+        kept("another list's governor");
+        // A successor whose slot has not moved yet.
+        store.set_handover("core", json!({ "from": "cpd-far", "to": "w9:p2" }));
+        let early = Caller { pane: Some("w9:p2"), bound: true, ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, early), 1);
+        kept("an early successor");
+
+        let governor = Caller { pane: Some("w9:p4"), governs: Some("run"), ..Caller::default() };
+        assert_eq!(despawn_lost(&store, &args, governor), 0);
+        assert!(!store.claims().contains_key("t-260816-095"), "the claim is released");
+        assert!(store.panes_for_task("t-260816-095").is_empty());
+        let lines = despawn_lines(&store);
+        assert!(lines.len() == 1 && lines[0].ends_with("[--lost, with mb2]"), "{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1149`: `--lost` wants `--force` for a far seat holding a governor
+    /// slot, as a plain despawn does, and the claim stays until it is given.
+    #[test]
+    fn despawn_lost_wants_force_for_a_seat_holding_a_governor_slot() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-slot");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.set_governor("core", json!({ "workspace": "cpd-far", "pane": "cpd-far" }));
+
+        let args = Args::synth("despawn", &["095"], &[("lost", "true")]);
+        assert_eq!(despawn_lost(&store, &args, Caller::default()), 1);
+        assert!(store.claims().contains_key("t-260816-095"), "the claim was released");
+        assert!(store.bindings().contains_key("cpd-far"), "the binding was released");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new());
+
+        let forced = Args::synth("despawn", &["095"], &[("lost", "true"), ("force", "true")]);
+        assert_eq!(despawn_lost(&store, &forced, Caller::default()), 0);
+        assert!(!store.claims().contains_key("t-260816-095"), "the claim is released");
+        assert!(store.panes_for_task("t-260816-095").is_empty());
+        assert_eq!(despawn_lines(&store), ["despawn cpd-far (t-260816-095) by a caller outside any seat [--lost, with mb2]"]);
+
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1152`: a forced `--lost` on a governing seat, holding a row or
+    /// none, vacates the slot and removes the scope's brief, and the slot reads
+    /// as nobody's: the lost pane is not one the reconciler asks after.
+    #[test]
+    fn despawn_lost_vacates_the_governor_slot_and_removes_its_brief() {
+        let _env = no_backend();
+        for (tag, row) in [("despawn-lost-vacate", true), ("despawn-lost-vacate-bare", false)] {
+            let store = seat(tag);
+            working_far(&store, "t-260816-095", "cpd-far");
+            if !row {
+                store.clear_binding("cpd-far");
+            }
+            store.set_governor("core", json!({ "workspace": "cpd-far", "pane": "cpd-far", "model": "opus" }));
+            let brief = brief_path(&store, "core");
+            std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+            std::fs::write(&brief, "govern core").unwrap();
+
+            let refused = Args::synth("despawn", &[], &[("pane", "cpd-far"), ("lost", "true")]);
+            assert_eq!(despawn_lost(&store, &refused, Caller::default()), 1);
+            assert!(cmd_govern::seat_held("core", &store.governors()).is_some(), "{tag}");
+            assert!(brief.exists(), "{tag}");
+
+            let forced = Args::synth("despawn", &[], &[("pane", "cpd-far"), ("lost", "true"), ("force", "true")]);
+            assert_eq!(despawn_lost(&store, &forced, Caller::default()), 0);
+            let rec = store.governors().get("core").cloned().expect("the post stays");
+            assert!(rec.get("vacated").is_some(), "{tag}: {rec}");
+            assert!(rec.get("pane").is_none() && rec.get("workspace").is_none(), "{tag}: {rec}");
+            assert_eq!(rec["last"]["model"], "opus", "{tag}: the successor's tier is kept");
+            assert!(cmd_govern::seat_held("core", &store.governors()).is_none(), "{tag}: {rec}");
+            assert!(cmd_govern::stood_at(&store.governors(), "core").is_none(), "{tag}: {rec}");
+            assert!(!brief.exists(), "{tag}: the scope brief is removed");
+
+            let _ = std::fs::remove_dir_all(&store.root);
+        }
+    }
+
+    fn lose(store: &Store, why: Option<&str>) {
+        let mut flags = vec![("pane", "cpd-far"), ("lost", "true"), ("force", "true")];
+        flags.extend(why.map(|w| ("why", w)));
+        assert_eq!(despawn_lost(store, &Args::synth("despawn", &[], &flags), Caller::default()), 0);
+    }
+
+    /// `wsp-1154`: a lost seat's ending is consumed, as a plain despawn's is.
+    #[test]
+    fn despawn_lost_clears_the_handover_naming_the_seat_and_no_other() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-handover");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.set_handover("core", json!({ "from": "cpd-far" }));
+        store.set_handover("other", json!({ "from": "cpd-else" }));
+
+        lose(&store, None);
+        let left = store.handovers();
+        assert!(!left.contains_key("core"), "{left:?}");
+        assert_eq!(left["other"]["from"], "cpd-else", "{left:?}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: the agent and seat records get their end, and `--why` is on
+    /// the row's log.
+    #[test]
+    fn despawn_lost_ends_the_seats_records_and_logs_the_reason() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-records");
+        working_far(&store, "t-260816-095", "cpd-far");
+        let agent = store.agent_for_seat("cpd-far");
+        assert_eq!(store.agent_in_seat("cpd-far"), Some(agent));
+
+        lose(&store, Some("the box burned"));
+        assert_eq!(store.agent_in_seat("cpd-far"), None);
+        let spawned = store.spawned();
+        assert!(spawned["cpd-far"].get("ended").is_some(), "{spawned:?}");
+        let log = store.task("t-260816-095").unwrap().section("Log").unwrap_or_default().to_string();
+        assert!(log.contains("lost cpd-far: the box burned"), "{log}");
+        assert!(!log.contains(crate::cycle::RESEAT_ASKED), "{log}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: a seat that held no claim has its leg's brief removed.
+    #[test]
+    fn despawn_lost_removes_the_briefs_of_a_leg_it_ran() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-leg-brief");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.clear_binding("cpd-far");
+        let mut t = store.task("t-260816-095").unwrap();
+        let leg = crate::legs::Leg { pane: Some("cpd-far".into()), ..crate::legs::Leg::pending("scout", "look") };
+        crate::legs::write(&mut t, &[leg]);
+        store.save_task(&t).unwrap();
+        let brief = brief_path(&store, "t-260816-095-scout");
+        std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+        std::fs::write(&brief, "scout").unwrap();
+
+        lose(&store, None);
+        assert!(!brief.exists());
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: a second seat on a row that does not hold its claim is let
+    /// go of alone, as under plain despawn: the row stays the holder's.
+    #[test]
+    fn despawn_lost_of_a_seat_without_the_claim_leaves_the_holder_its_row() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-not-holder");
+        working_far(&store, "t-260816-095", "cpd-far");
+        // A second start of 095: `cpd-holds` has the claim, `cpd-far` does not.
+        store.set_binding("cpd-holds", json!({ "task_id": "t-260816-095", "pane_id": "cpd-holds" }));
+        let mut claim = store.claims()["t-260816-095"].clone();
+        claim["agent_id"] = json!(store.agent_for_seat("cpd-holds"));
+        store.set_claim("t-260816-095", claim);
+        assert!(cmd_agent::claim_elsewhere(&store, "t-260816-095", "cpd-far").is_some(), "{:?}", store.claims());
+        let brief = brief_path(&store, "t-260816-095");
+        std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+        std::fs::write(&brief, "work 095").unwrap();
+
+        lose(&store, None);
+        assert!(!store.bindings().contains_key("cpd-far"));
+        assert!(store.bindings().contains_key("cpd-holds"));
+        assert!(store.claims().contains_key("t-260816-095"));
+        assert_eq!(store.task("t-260816-095").unwrap().status(), crate::model::Status::Doing);
+        assert!(brief.exists(), "the holder's brief stays");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: the claim holder lost, with another seat bound to its row
+    /// ahead of it: the claim goes with the seat named, not with the first.
+    #[test]
+    fn despawn_lost_releases_the_seat_named_not_the_first_bound() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-named");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.set_binding("cpd-also", json!({ "task_id": "t-260816-095", "pane_id": "cpd-also" }));
+        let mut claim = store.claims()["t-260816-095"].clone();
+        claim["agent_id"] = json!(store.agent_for_seat("cpd-far"));
+        store.set_claim("t-260816-095", claim);
+
+        lose(&store, None);
+        assert!(!store.bindings().contains_key("cpd-far"), "{:?}", store.bindings());
+        assert!(store.bindings().contains_key("cpd-also"), "{:?}", store.bindings());
+        assert!(!store.claims().contains_key("t-260816-095"));
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: what the pass was saying about the lost seat is dropped.
+    #[test]
+    fn despawn_lost_drops_the_levels_about_the_seat() {
+        use crate::attention::KEY;
+        use crate::watch_levels::{Kind, Signal};
+        let _env = no_backend();
+        let store = seat("despawn-lost-levels");
+        working_far(&store, "t-260816-095", "cpd-far");
+        let stall = |row: &str, seat: &str| Signal::new(Kind::NeedsAPerson, row, &format!("{seat} · no turn running"));
+        let mut ledger = serde_json::Map::new();
+        for s in [stall("t-260816-095", "cpd-far"), stall("t-260816-096", "cpd-else")] {
+            ledger.insert(s.key(), s.json());
+        }
+        store.set_watch(KEY, json!({ "ledger": ledger }));
+
+        lose(&store, None);
+        let left = store.watches()[KEY]["ledger"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(left, [stall("t-260816-096", "cpd-else").key()]);
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: a lost verifier's or piece's brief goes, and a verifier's
+    /// reason is logged on the member it read.
+    #[test]
+    fn despawn_lost_removes_a_verifiers_and_a_pieces_brief() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-verify-brief");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.clear_binding("cpd-far");
+        let mut t = store.task("t-260816-095").unwrap();
+        let pass = crate::verification::Pass { pane: Some("cpd-far".into()), ..crate::verification::Pass::opened(None, None) };
+        crate::verification::write(&mut t, &[pass]);
+        let piece = crate::pieces::Piece { pane: Some("cpd-far".into()), ..crate::pieces::Piece::pending(1, "types", 1) };
+        crate::pieces::write(&mut t, &crate::pieces::Record { pieces: vec![piece], ..Default::default() });
+        store.save_task(&t).unwrap();
+        let briefs = ["t-260816-095-verify", "t-260816-095-1"].map(|s| brief_path(&store, s));
+        std::fs::create_dir_all(briefs[0].parent().unwrap()).unwrap();
+        for brief in &briefs {
+            std::fs::write(brief, "read it").unwrap();
+        }
+
+        lose(&store, Some("gone"));
+        assert!(briefs.iter().all(|b| !b.exists()), "{briefs:?}");
+        let log = store.task("t-260816-095").unwrap().section("Log").unwrap_or_default().to_string();
+        assert!(log.contains("lost cpd-far: gone"), "{log}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: what a lost seat holding no claim asked is closed.
+    #[test]
+    fn despawn_lost_closes_what_the_seat_asked() {
+        use crate::message::{self, Kind, Message, Party, Waiting};
+        let _env = no_backend();
+        let store = seat("despawn-lost-asked");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.clear_binding("cpd-far");
+        let q = Message::question(Party::pane("cpd-far", ""), Kind::Note, "keep it?", Waiting::new("cpd-far", ""));
+        message::raise(&store, &q).unwrap();
+
+        lose(&store, None);
+        let state = store.messages()[&q.id].state_raw.clone();
+        assert_ne!(state, message::State::Open.as_str(), "{state}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: a lost barrier check's brief goes and its entry says ended.
+    #[test]
+    fn despawn_lost_ends_the_barrier_check_it_ran() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-check");
+        working_far(&store, "t-260816-095", "cpd-far");
+        store.clear_binding("cpd-far");
+        let mut w = crate::model::Worklist::new("run", "r");
+        w.set_groups(&[crate::model::Group { members: vec!["t-260816-095".into()], stop: "it builds".into(), ..Default::default() }]);
+        w.set_status(crate::model::WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        assert!(crate::barrier::open(&store, &w, 1, None, None, &|_| false).is_some());
+        let mut w = store.worklist(&w.id).unwrap();
+        let mut groups = w.groups();
+        groups[0].checks[0].pane = Some("cpd-far".into());
+        w.set_groups(&groups);
+        store.save_worklist(&w).unwrap();
+        let brief = brief_path(&store, &crate::barrier::subject("run", 1));
+        std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+        std::fs::write(&brief, "check it").unwrap();
+
+        lose(&store, None);
+        assert!(!brief.exists());
+        let check = store.worklist(&w.id).unwrap().groups()[0].checks[0].clone();
+        assert!(check.standing().is_none(), "{:?}", check.ending);
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1154`: a row closed with the lost seat still bound names it.
+    #[test]
+    fn despawn_lost_logs_a_closed_row_it_still_held() {
+        let _env = no_backend();
+        let store = seat("despawn-lost-closed");
+        working_far(&store, "t-260816-095", "cpd-far");
+        let mut t = store.task("t-260816-095").unwrap();
+        t.set_status(crate::model::Status::Done);
+        store.save_task(&t).unwrap();
+
+        lose(&store, None);
+        let t = store.task("t-260816-095").unwrap();
+        assert_eq!(t.status(), crate::model::Status::Done);
+        assert!(t.body.contains("lost cpd-far, which still held the row after it closed"), "{}", t.body);
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
@@ -11824,6 +12460,7 @@ mod tests {
         let forced = Args::synth("despawn", &[], &[("pane", "w1:p1"), ("force", "true")]);
         assert_eq!(end_work(&place, &store, &forced, early, &tidied.f()), 1);
         assert!(place.asked.borrow().is_empty(), "--force is not the way out of this one");
+        assert_eq!(despawn_lines(&store), Vec::<String>::new(), "neither refusal is an ending");
 
         // Once the slot has moved the guard stands aside. That is the state
         // `--ending` runs in, and a person's despawn after it goes through too.
@@ -11832,6 +12469,7 @@ mod tests {
         assert_eq!(end_work(&place, &store, &ending, now, &tidied.f()), 0);
         assert_eq!(place.asked.borrow().len(), 1, "the predecessor was ended");
         assert!(!store.handovers().contains_key("core"), "and the record is consumed");
+        assert_eq!(despawn_lines(&store).len(), 1, "{:?}", despawn_lines(&store));
 
         let _ = std::fs::remove_dir_all(&store.root);
     }
@@ -12577,6 +13215,14 @@ mod tests {
         store.ensure_dirs().unwrap();
         let _inproc = Inproc;
         rooted(&store, "p");
+        // `wsp-1064`: one open row's title names the scope, so a row lookup on
+        // it would find that row. pa1-tell's rotations were keyed `wsp-993/0..2`
+        // that way and every one after was refused `Duplicate key`; each
+        // rotation here must be a new seat, and the manager must take both.
+        let mut titled = Task::new("p's gate also proves the safeguards", "t-993");
+        titled.project = Some("p".into());
+        store.save_task(&titled).unwrap();
+        assert_eq!(store.find_task("p").map(|t| t.id), Some("t-993".to_string()), "the premise: the scope's name finds the row");
 
         let ended = std::cell::RefCell::new(Vec::<String>::new());
         let end = |scope: &str| -> Result<(), String> {
@@ -12612,6 +13258,8 @@ mod tests {
         assert_eq!(behalf.0, 0, "the run's rotation seated a successor: {}", said());
         assert_eq!(own.0, 0, "the verb's rotation seated a successor: {}", said());
         assert!(first.1 != behalf.1 && behalf.1 != own.1, "each rotation moved the seat: {first:?} {behalf:?} {own:?}");
+        let row = store.task("t-993").unwrap();
+        assert!(!row.render().contains("claimed by pane"), "no rotation seated itself on the titled row:\n{}", row.render());
         assert_eq!(*ended.borrow(), vec!["p".to_string(), "p".to_string()], "each predecessor's ending was arranged");
 
         let spawns = std::fs::read_to_string(exec.join(wsp_manager::seats::RUN_DIR).join("spawns")).unwrap_or_default();

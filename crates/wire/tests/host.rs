@@ -294,6 +294,71 @@ fn a_manager_deliver_waits_its_wait_and_a_quarter_second_more_not_five() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// wsp-696 (wsp-687 row A): a daemon tick of six asks to a stuck seat, under
+/// the manager, takes no more than the in-process figure (each ask its own
+/// wait) plus 250 ms an ask, not 5 s an ask (43 s, not 16.5 s). The answers
+/// that land late are kept by the manager: the next tick's ask under the same
+/// id is answered at once with the kept answer, and typed once.
+#[test]
+fn a_tick_of_six_stuck_asks_under_the_manager_takes_the_waits_and_a_quarter_second_each() {
+    let (dir, sup) = place("dtick");
+    let sweep = Sweep::default();
+    let m = manager(&dir, &sup, 0);
+    let tcp = Tcp::with_local(m.addrs()[0], token(&dir), Role::Cli, "test", InProcess::with_sup(&sup));
+    let seat = Seat::new(format!("cpd-k{}", std::process::id()));
+    let args = vec!["-c".to_string(), "true".to_string()];
+    let spawn = Spawn {
+        key: Key { row: RowId("wsp-696".into()), attempt: 0 },
+        seat: seat.as_str(),
+        kind: Some("claude".into()),
+        cwd: dir.display().to_string(),
+        env: BTreeMap::new(),
+        program: "sh",
+        args: &args,
+    };
+    let session = tcp.spawn_session(&spawn).expect("the seat starts");
+    sweep.add(session.pid);
+
+    // The tick: six asks, each left pending at its wait and 250 ms.
+    let wait = Duration::from_millis(500);
+    let asks: u32 = 6;
+    let ids: Vec<String> = (0..asks).map(|i| format!("o-tick{i}")).collect();
+    let tick = Instant::now();
+    for id in &ids {
+        match tcp.deliver(&session.socket, id, "slow work", wait, &seat) {
+            Err(Refusal::Backend(why)) => assert!(why.contains(wsp_wire::place_compound::DELIVERY_PENDING), "{id}: {why}"),
+            other => panic!("{id}: expected the delivery left pending, got {other:?}"),
+        }
+    }
+    let took = tick.elapsed();
+    // The in-process figure is each ask's wait; the manager adds 250 ms an ask
+    // (and a little for the round trips), never the old 5 s.
+    let in_process = wait * asks;
+    let allowed = in_process + Duration::from_millis(250) * asks + Duration::from_millis(750);
+    assert!(took >= in_process, "each ask waited its wait: {took:?}");
+    assert!(took < allowed, "{asks} stuck asks took {took:?}, in-process {in_process:?} and 0.25 s an ask allows {allowed:?}");
+
+    // The fake answers each order late; the next tick's ask is answered at once.
+    let orders = session.socket.with_extension("sock.orders");
+    for id in &ids {
+        wait_until("the fake answered the order", || orders.join(id).exists());
+    }
+    let replay = Instant::now();
+    for id in &ids {
+        assert_eq!(tcp.deliver(&session.socket, id, "slow work", wait, &seat), Ok(Delivery::Acked), "{id}");
+    }
+    assert!(replay.elapsed() < Duration::from_secs(3), "the kept answers, at once: {:?}", replay.elapsed());
+    let typed = fs::read_to_string(orders.join("typed")).unwrap();
+    for id in &ids {
+        assert_eq!(typed.lines().filter(|l| l.starts_with(&format!("{id} "))).count(), 1, "{id} typed once: {typed}");
+    }
+
+    drop(tcp);
+    m.stop();
+    drop(sweep);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The key is the caller's (row, attempt), not the seat: the same key twice is
 /// one seat, and the next attempt is another.
 #[test]

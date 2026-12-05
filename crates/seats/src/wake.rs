@@ -787,14 +787,7 @@ pub fn flush_held_tells(
                         crate::store::log_line(store, &format!("told {seat}: the seat ended with {}'s send-back held — still owed on the row", h.row));
                         continue;
                     }
-                    if let Some(next) = &next {
-                        hold_tell_for(store, next, text, row.as_deref());
-                    }
-                    store.log_event(
-                        "agent-told-settled",
-                        json!({ "pane": seat, "how": "dropped", "offered": next, "at": util::epoch_secs() }),
-                    );
-                    undelivered(store, &seat, row.as_deref(), next.as_deref(), text);
+                    lost(store, &seat, row.as_deref(), next.as_deref(), text, None);
                 }
                 dropped += held.len();
             }
@@ -813,6 +806,89 @@ pub fn flush_held_tells(
         }
     }
     (sent, dropped)
+}
+
+/// A tell nobody will type to `seat`: offered to `next`, settled on the event
+/// log, and said back to its sender. `why` is what became of its order where
+/// the seat did not end with it unread.
+fn lost(store: &Store, seat: &str, row: Option<&str>, next: Option<&str>, text: &str, why: Option<&str>) {
+    if let Some(next) = next {
+        hold_tell_for(store, next, text, row);
+    }
+    store.log_event("agent-told-settled", json!({ "pane": seat, "how": "dropped", "offered": next, "at": util::epoch_secs() }));
+    undelivered(store, seat, row, next, text, why);
+}
+
+pub use crate::sent::note_ordered_tell;
+use crate::sent::{keep_ordered_tells, ordered_tells, ordered_tells_of, ORDERED_TELL};
+
+/// Takes `order`'s record off `seat`. `false` where another pass already had,
+/// so what follows from it happens once.
+fn forget_ordered_tell(store: &Store, seat: &str, order: &str) -> bool {
+    store.locked(|| {
+        let key = format!("{ORDERED_TELL}{seat}");
+        let (was, left) = store.update_watch(&key, |rec| {
+            let mut tells = ordered_tells_of(rec);
+            let n = tells.len();
+            tells.retain(|t| t.order != order);
+            keep_ordered_tells(rec, &tells);
+            (tells.len() < n, tells.len())
+        });
+        if left == 0 {
+            store.clear_watch(&key);
+        }
+        was
+    })
+}
+
+/// The other tells orders carry, settled by what became of each (`wsp-1121`):
+///
+/// - typed: settled on the event log as delivered;
+/// - still `queued` or `typed` for a seat that has ended (as
+///   [`settle_ordered_send_backs`] reads one): the order is cancelled, and the
+///   tell is offered to the row's next seat and said back to its sender;
+/// - `failed`, `cancelled`, or held by no store: said back too, and offered on
+///   only where the seat has ended.
+///
+/// `read`, `order` and `cancel` are [`settle_ordered_send_backs`]'s seams.
+pub fn settle_ordered_tells(
+    store: &Store,
+    read: &dyn Fn(&str) -> Seen,
+    order: &dyn Fn(&str) -> Result<Option<wsp_store_contract::OrderState>, ()>,
+    cancel: &dyn Fn(&str) -> bool,
+) {
+    use crate::place::State as Seat;
+    use wsp_store_contract::OrderState as S;
+    for key in store.watch_keys(ORDERED_TELL) {
+        let seat = key[ORDERED_TELL.len()..].to_string();
+        let ended = || matches!(read(&seat), Seen::Missing | Seen::Is(Seat::Gone | Seat::Empty));
+        for t in ordered_tells(store, &seat) {
+            let id = &t.order;
+            let (ended, why) = match order(id) {
+                Err(()) => continue,
+                Ok(Some(S::Delivered | S::Acknowledged | S::Done)) => {
+                    if forget_ordered_tell(store, &seat, id) {
+                        store.log_event("agent-told-settled", json!({ "pane": seat, "how": "delivered", "at": util::epoch_secs() }));
+                    }
+                    continue;
+                }
+                Ok(Some(S::Queued | S::Typed)) => {
+                    if !(ended() && cancel(id)) {
+                        continue;
+                    }
+                    (true, None)
+                }
+                Ok(Some(S::Failed)) => (ended(), Some(format!("order {id} failed"))),
+                Ok(Some(S::Cancelled)) => (ended(), Some(format!("order {id} was cancelled"))),
+                Ok(None) => (ended(), Some(format!("no store holds order {id}"))),
+            };
+            if !forget_ordered_tell(store, &seat, id) {
+                continue;
+            }
+            let next = t.row.as_deref().filter(|_| ended).and_then(|r| store.panes_for_task(r).into_iter().find(|p| *p != seat));
+            lost(store, &seat, t.row.as_deref(), next.as_deref(), &t.said, why.as_deref().filter(|_| !ended));
+        }
+    }
 }
 
 /// `said` has just been typed to `seat` past its held tells (`--anyway`): the
@@ -835,10 +911,17 @@ pub fn drop_held_typed(store: &Store, seat: &str, said: &str) {
     crate::repair::held_send_back_typed(store, seat, said);
 }
 
-/// [`drop_held_typed`] for a send-back an order carries: the order is
-/// cancelled, and the row has it delivered.
+/// [`drop_held_typed`] for what orders carry: each order of `said` is
+/// cancelled, and a send-back's row has it delivered.
 pub fn drop_ordered_typed(store: &Store, seat: &str, said: &str) {
     let said = said.trim_end();
+    for t in ordered_tells(store, seat).iter().filter(|t| crate::cmd_agent::undressed(&t.said).trim_end() == said) {
+        let id = wsp_store_contract::OrderId(t.order.clone());
+        // Refused where the order has settled, which the daemon then reads.
+        if crate::orders::cancel(store, &id, &crate::orders::principal("wsp")).is_ok() && forget_ordered_tell(store, seat, &t.order) {
+            store.log_event("agent-told-settled", json!({ "pane": seat, "how": "dropped", "at": util::epoch_secs() }));
+        }
+    }
     for h in crate::repair::held_send_backs(store, seat).iter().filter(|h| h.said == said) {
         let Some(order) = &h.order else { continue };
         let id = wsp_store_contract::OrderId(order.clone());
@@ -897,17 +980,26 @@ pub fn settle_ordered_send_backs(
 /// (`wsp-659`): a line in `cycle.log`, and the sentence to the sender's own
 /// post — the primary's or a governor's spool, a seat's held tells, or the
 /// person's list — so nothing the person's seat sends is lost without a word.
-fn undelivered(store: &Store, seat: &str, row: Option<&str>, next: Option<&str>, text: &str) {
+fn undelivered(store: &Store, seat: &str, row: Option<&str>, next: Option<&str>, text: &str, why: Option<&str>) {
+    // The sender of a hub message is on no address of this machine.
+    if crate::cmd_message::hub_undelivered(store, seat, next, text, why) {
+        return;
+    }
     let from = crate::cmd_agent::speaker(text).unwrap_or("person").to_string();
     let words = util::truncate(crate::cmd_agent::undressed(text), 120);
     let whose = row.map(|r| format!(" ({r})")).unwrap_or_default();
     let fate = match (next, row) {
+        _ if why.is_some() => format!("`wsp tell {seat} -` sends it again"),
         (Some(n), _) => format!("offered to the row's next seat {n}"),
         (None, Some(r)) => format!("no seat holds {r} now — `wsp tell seat:{r} -` sends it again"),
         (None, None) => "nobody is left to read it".to_string(),
     };
-    let said = format!("your tell to {seat}{whose} was not delivered — the seat ended with it unread; {fate}. It said: {words}");
-    crate::store::log_line(store, &format!("told {seat}: undelivered, the seat ended with it held — {fate}; said back to {from}"));
+    let (how, held) = match why {
+        Some(why) => (why, why),
+        None => ("the seat ended with it unread", "the seat ended with it held"),
+    };
+    let said = format!("your tell to {seat}{whose} was not delivered — {how}; {fate}. It said: {words}");
+    crate::store::log_line(store, &format!("told {seat}: undelivered, {held} — {fate}; said back to {from}"));
     let at = util::epoch_secs();
     let spool = |scope: &str| {
         store.update_watch(&key_for(scope), |rec| {
@@ -935,9 +1027,10 @@ fn settle_key(store: &Store, key: &str, seqs: &[u64]) {
 
 /// [`flush_held_tells`] against the machine's own backends: the daemon's call.
 pub fn flush_held_tells_now(store: &Store) -> (usize, usize) {
-    let ordered = crate::repair::seats_holding_send_backs(store)
-        .iter()
-        .any(|seat| crate::repair::held_send_backs(store, seat).iter().any(|h| h.order.is_some()));
+    let ordered = !store.watch_keys(ORDERED_TELL).is_empty()
+        || crate::repair::seats_holding_send_backs(store)
+            .iter()
+            .any(|seat| crate::repair::held_send_backs(store, seat).iter().any(|h| h.order.is_some()));
     if store.watch_keys(HELD_TELL).is_empty() && !ordered {
         return (0, 0);
     }
@@ -972,6 +1065,7 @@ pub fn flush_held_tells_now(store: &Store) -> (usize, usize) {
         let order = |o: &str| crate::orders::order(store, &id(o)).map(|o| o.map(|o| o.state)).map_err(|_| ());
         let cancel = |o: &str| crate::orders::cancel(store, &id(o), &crate::orders::principal("wsp")).is_ok();
         settle_ordered_send_backs(store, &read, &order, &cancel);
+        settle_ordered_tells(store, &read, &order, &cancel);
     }
     flush_held_tells(store, &read, &mut send)
 }
@@ -1102,6 +1196,12 @@ const NOT_FOUND: &str = "somebody is in the seat and wsp could not find them to 
 /// not read the sentence and the spool still owes it. The type stays owed, the
 /// stamp says when it was last typed, and the retry waits [`RETYPED`].
 const UNREAD: &str = "typed at the seat — no turn seen yet, and still owed";
+
+/// The `cycle.log` line (after `told <scope>: `) for a wake emit given up as
+/// unconfirmed past its wait (`wsp-1181`). `docs/measures/s2-fortnight.metrics.json`
+/// pins `wait-wake-unconfirmed` to the text up to the dash, so it is not reworded
+/// without that file.
+const WAKE_UNCONFIRMED: &str = "wake unconfirmed — typed at the seat and no turn seen within its wait; held as typed, not typed again for a while";
 
 /// Whether anybody is in this scope's seat, said as `--status` prints it —
 /// `None` where somebody is, and the sentence a wake is held under where nobody
@@ -1583,6 +1683,15 @@ impl Tell<'_> {
                 // Typed, and nothing read it. Returning false puts the whole
                 // batch back, and the stamp is what tells the next tick to look
                 // for a turn rather than to type again.
+                //
+                // **A wait-loop stall, said once per typing** (`wsp-1181`): the
+                // emit was given up as unconfirmed past its wait. The stamp
+                // keeps the next tick from typing it for [`RETYPED`], so this
+                // is one line per typing and not one per tick. An unsubmitted
+                // draft is its own count (`pressed submit in`), not this one.
+                if !matches!(outcome, Err(crate::place::Refusal::Unsubmitted(_))) {
+                    crate::store::log_line(self.store, &format!("told {}: {WAKE_UNCONFIRMED}", self.scope));
+                }
                 accepted(self.store, &self.scope);
                 self.why = UNREAD.into();
                 self.typed = true;
@@ -2244,6 +2353,16 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         assert!(!tell.typed && tell.typed_at.is_none());
         assert!(log().contains("told demo: delivered, acknowledged"), "and cycle.log says so: {}", log());
         assert_eq!(raised(), 0);
+
+        // wsp-1181: a wake given up as unconfirmed past its wait writes one line, the
+        // stall wsp-611 counts; a draft left unsubmitted is not that count.
+        let mut tell = Tell::new(&store, &Working, "stalled");
+        assert!(!tell.settle(Ok(Delivery::Unconfirmed), before));
+        assert!(tell.typed && tell.typed_at == Some(before), "held as typed");
+        assert_eq!(log().matches("told stalled: wake unconfirmed —").count(), 1, "{}", log());
+        let mut tell = Tell::new(&store, &Working, "drafted");
+        assert!(!tell.settle(Err(Refusal::Unsubmitted(crate::place::Seat::new("cpd-1"))), before));
+        assert!(!log().contains("told drafted: wake unconfirmed"), "{}", log());
 
         // A failed after the supervisor's own retries: raised, and held as typed.
         let mut tell = Tell::new(&store, &Working, "demo");
@@ -3094,6 +3213,130 @@ fn a_scope_whose_governor_vacated_keeps_what_is_said_to_it() {
         assert_eq!(flush_held_tells(&store, &still, &mut send), (0, 1));
         let items = crate::message::raised(&store);
         assert!(items.iter().any(|m| m.text.contains("cpd-5810") && m.text.contains("stop for the night")), "{items:?}");
+    }
+
+    /// `wsp-1121`: a tell an order carries is not lost with the order. Typed, it
+    /// is settled; queued for a seat that ends, cancelled, offered to the row's
+    /// next seat and said back; failed for a seat still there, said back and
+    /// offered to nobody; still queued, or unreadable, it is left alone.
+    #[test]
+    fn a_tell_an_order_carries_that_nothing_will_type_is_said_back() {
+        use wsp_store_contract::OrderState as S;
+        let env = util::isolated("wake-ordered-tell");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let told = |seat: &str, order: &str, words: &str| {
+            let said = crate::cmd_agent::dressed("primary", "m-1", words, true);
+            note_ordered_tell(&store, seat, order, &said, Some("wsp-900"));
+        };
+        told("cpd-1", "typed", "one");
+        told("cpd-2", "gone", "two");
+        told("cpd-3", "failed", "three");
+        told("cpd-4", "waiting", "four");
+        told("cpd-5", "silent", "five");
+        store.set_binding("cpd-9", json!({ "pane": "cpd-9", "task_id": "wsp-900" }));
+        let order = |id: &str| match id {
+            "typed" => Ok(Some(S::Delivered)),
+            "failed" => Ok(Some(S::Failed)),
+            "silent" => Err(()),
+            _ => Ok(Some(S::Queued)),
+        };
+        let read = |seat: &str| match seat {
+            "cpd-2" => Seen::Missing,
+            _ => Seen::Is(crate::place::State::Working),
+        };
+        let cancelled = std::cell::RefCell::new(Vec::new());
+        let cancel = |id: &str| {
+            cancelled.borrow_mut().push(id.to_string());
+            true
+        };
+        settle_ordered_tells(&store, &read, &order, &cancel);
+        settle_ordered_tells(&store, &read, &order, &cancel);
+
+        assert_eq!(*cancelled.borrow(), ["gone"]);
+        let back: Vec<String> = messages_held(&store, crate::governors::PRIMARY).into_iter().map(|(_, _, t)| t).collect();
+        assert_eq!(back.len(), 2, "each said back once: {back:?}");
+        assert!(back[0].contains("cpd-2") && back[0].contains("ended with it unread") && back[0].ends_with("It said: two"), "{back:?}");
+        assert!(back[1].contains("cpd-3") && back[1].contains("order failed failed") && back[1].contains("wsp tell cpd-3 -"), "{back:?}");
+        let offered = held_tells(&store, "cpd-9");
+        assert_eq!(offered.len(), 1, "only the ended seat's is offered on: {offered:?}");
+        assert!(offered[0].1.contains("two"), "{offered:?}");
+        let left: Vec<usize> = (1..=5).map(|n| ordered_tells(&store, &format!("cpd-{n}")).len()).collect();
+        assert_eq!(left, [0, 0, 0, 1, 1]);
+    }
+
+    /// `wsp-1139`: a hub message handed to a seat is settled as a tell is. Its
+    /// seat gone, it is offered to the row's next seat; that one gone too, its
+    /// record is not told. Each time its sender hears it through the hub, and
+    /// not by any address of this machine.
+    #[test]
+    fn a_hub_message_nothing_will_type_is_offered_on_and_said_back_through_the_hub() {
+        use crate::addon::{Incoming, Outgoing, SharedWork};
+        use wsp_store_contract::{AskKind, Deliver, Leg, OrderState, SeatId};
+        #[derive(Default)]
+        struct Hub(std::sync::Mutex<Vec<Outgoing>>);
+        impl SharedWork for Hub {
+            fn active(&self, _: &Store) -> bool {
+                true
+            }
+            fn send(&self, _: &Store, m: Outgoing) -> Result<(String, String), String> {
+                self.0.lock().unwrap().push(m);
+                Ok(("h-back".into(), "jesper".into()))
+            }
+        }
+        let env = util::isolated("wake-hub-undelivered");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let hub = std::sync::Arc::new(Hub::default());
+        let _hub = crate::addon::scoped(hub.clone());
+        crate::cmd_message::tests_govern(&store, "primary", "cpd-1");
+        store.set_binding("cpd-1", json!({ "pane": "cpd-1", "task_id": "wsp-900" }));
+        let m = Incoming {
+            id: "h-1".into(),
+            to: "primary".into(),
+            user: "ed".into(),
+            from_user: "jesper".into(),
+            from: "seat:wsp-7".into(),
+            seat: Some("cpd-j1".into()),
+            text: "rebase first".into(),
+            re: None,
+            by: None,
+            kind: AskKind::Tell,
+            deliver: Deliver::WhenActive,
+            leg: Leg::Delivered,
+            answered_by: None,
+            why: None,
+            corrects: None,
+        };
+        let handed = std::cell::RefCell::new(String::new());
+        let hand = |_: &SeatId, text: &str, _: &wsp_store_contract::Principal, _: &str| {
+            *handed.borrow_mut() = text.to_string();
+            Ok("o-1".to_string())
+        };
+        assert_eq!(crate::cmd_message::receive(&store, &m, &hand), Ok(true));
+        note_ordered_tell(&store, "cpd-1", "o-1", &handed.borrow(), Some("wsp-900"));
+        store.clear_binding("cpd-1");
+        store.set_binding("cpd-9", json!({ "pane": "cpd-9", "task_id": "wsp-900" }));
+        settle_ordered_tells(&store, &|_| Seen::Missing, &|_| Ok(Some(OrderState::Queued)), &|_| true);
+
+        assert_eq!(held_tells(&store, "cpd-9").len(), 1, "offered on");
+        let rec = crate::cmd_message::received(&store, "h-1").unwrap();
+        assert_eq!((rec["pane"].as_str(), rec.get("undelivered")), (Some("cpd-9"), None), "{rec}");
+        assert_eq!(crate::cmd_message::receive(&store, &m, &hand), Ok(false), "still on its way");
+
+        store.clear_binding("cpd-9");
+        flush_held_tells(&store, &|_| Seen::Missing, &mut |_, _| true);
+        let rec = crate::cmd_message::received(&store, "h-1").unwrap();
+        assert!(rec["undelivered"].is_string(), "{rec}");
+
+        let back = hub.0.lock().unwrap().clone();
+        assert_eq!(back.len(), 2, "{back:?}");
+        assert!(back.iter().all(|b| b.to == "seat:wsp-7" && b.re.as_deref() == Some("h-1") && b.kind == AskKind::Note), "{back:?}");
+        assert!(back[0].text.contains("offered to the next seat") && back[1].text.contains("`wsp tell primary -` sends it again"), "{back:?}");
+        assert!(messages_held(&store, crate::governors::PRIMARY).is_empty() && crate::message::raised(&store).is_empty(), "nothing said here");
+
+        crate::cmd_message::tests_govern(&store, "primary", "cpd-2");
+        assert_eq!(crate::cmd_message::receive(&store, &m, &hand), Ok(true), "not told, so it is handed again");
     }
 }
 

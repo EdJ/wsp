@@ -86,6 +86,16 @@ vitals)
 esac
 "#;
 
+/// How a process ended, for an assert: its exit code, or the signal that killed it.
+fn how_ended(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exited with status {code}"),
+        (None, Some(sig)) => format!("killed by signal {sig}{}", if status.core_dumped() { " (core dumped)" } else { "" }),
+        _ => format!("ended with {status:?}"),
+    }
+}
+
 // ─────────────────────────────── the hub ───────────────────────────────
 
 /// The hub over TLS, its users' tokens, the shared remote.
@@ -260,14 +270,21 @@ impl Spoke {
         c
     }
 
-    fn run(&self, args: &[&str]) -> (bool, String) {
+    fn exec(&self, args: &[&str]) -> (std::process::ExitStatus, String) {
         let o = self.cmd(args).output().unwrap();
-        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        (o.status, format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
     }
 
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let (status, out) = self.exec(args);
+        (status.success(), out)
+    }
+
+    /// Runs `wsp args`, and fails with its exit status or signal: a wsp that
+    /// dies without a word (wsp-1159) must still say how it ended.
     fn ok(&self, args: &[&str]) -> String {
-        let (ok, out) = self.run(args);
-        assert!(ok, "{}: wsp {}: {out}", self.user, args.join(" "));
+        let (status, out) = self.exec(args);
+        assert!(status.success(), "{}: wsp {}: {}: {out}", self.user, args.join(" "), how_ended(status));
         out
     }
 

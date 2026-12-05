@@ -337,6 +337,8 @@ back as events, never as a re-read of the OS.
 | `acknowledged` | seat `idle` after it → `done` | | the 6-minute wait loop: the waiter subscribes to `order.done` |
 | any | `cancel` → `cancelled` | not `done` | |
 
+**A queued order the worker never asks** (wsp-1065). The worker asks a seat's oldest `queued` order only where the fold reads the seat `idle`; a seat the fold reads `working` that the place reads idle (a turn's end the mirror never heard) left four tells to a verifier queued for 77 min with nothing in `cycle.log`. A seat's oldest queued order that has gone `deliver::STALL` (3 min) unasked is said in `cycle.log` with what holds it; for a seat the fold reads `working` the place is then asked anyway, once per stall (its own reading types an idle seat and answers busy, no attempt, for a busy one); for a seat the machine cannot deliver to (absent, `gone`, `lost`, `ending`, `requested`, `spawning`, `started` for a later order) the order is `cancelled` after `deliver::GIVE_UP` (15 min), which every sender reads as a failure (`orders::said`), with the reason in `cycle.log` and as a note on the row the seat is bound to. A seat the place itself reads busy or blocked stays queued: that is a person's or a turn's wait, not a lost order.
+
 The `first-orders.json` file (repair.rs:773) becomes "a `queued` order exists for a seat in `started`" and needs no
 file of its own.
 
@@ -830,6 +832,16 @@ with old seats shows the gap.
   installed app. The code says it works (feed.rs's `Mode::Poll`
   "runs host-core's poll as before and never dials"), but that is the code, not a call. Follow-up: one call on the
   Mac, below.
+
+#### Re-measure of the `wip --json` line (wsp-746, 2026-12-02)
+
+**Held on the trunk at `fbf28add`.** The cut the packet asked for is the `wip` read (wsp-695, in parts by wsp-783):
+`Client::wip` takes open rows whole and every other row, and every finished list no seat sits on, without its bodies, so
+`Wip::from_api` no longer decodes the 5.94 MB of prose of the 366 task rows. Release build, the same store, alternating,
+`WSP_NO_CALLS=1`, CPU by `wait4`, load 1.8–3.3 (32 CPUs): API wall p50 **78 ms**, CPU p50 **0.063 s** (n=20; an
+earlier n=16 run, 80 ms and 0.067 s). The files path in the same A/B was 1.59 s and 1.51 CPU-s on this tree, so the
+11× gap of the first measure has turned round. `tests/wip_api.rs` (12) and `tests/view_golden.rs` pass; the two paths'
+`wip --json` are 75 and 74 KB. No code was cut for this row.
 
 #### Follow-ups
 

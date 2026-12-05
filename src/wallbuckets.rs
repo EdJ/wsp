@@ -366,6 +366,20 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
             between -= got;
         }
     }
+    // A person's hold before the group's first start is the hold's, as a park
+    // is the list's: not the run's hand-off and not a person's wait for a hand
+    // (`wsp-1167`: kl1-files group 9, 2002 min held, 2042 min between_groups).
+    // What a park covers of it is the park's.
+    for (a, b, why) in holds {
+        let (lo, hi) = ((*a).max(open), (*b).min(first));
+        let got = (hi - lo - parks.iter().map(|(x, y, _)| ((*y).min(hi) - (*x).max(lo)).max(0)).sum::<i64>()).max(0);
+        if hi > lo && got > 0 {
+            add(&mut g, "waiting", got);
+            *g.held.entry(why.clone()).or_insert(0) += got;
+            *g.waits.entry((String::new(), why.clone())).or_insert(0) += got;
+            between -= got;
+        }
+    }
     if manual && between > 0 {
         add(&mut g, "waiting", between);
         *g.waits.entry((String::new(), START_WAIT_MANUAL.into())).or_insert(0) += between;
@@ -462,7 +476,14 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
         } else if let Some((_, row, cause)) = waiting {
             wait(&mut g, row, cause, a, b);
         } else if not_started {
-            add(&mut g, "serialised", b - a);
+            // Nobody started: a person's hold over it is the hold's wait, as
+            // any waiting second there is (`wsp-1167`), and only the rest is
+            // the cap or an `after`.
+            if held_at(a).is_some() {
+                wait(&mut g, "", String::new(), a, b);
+            } else {
+                add(&mut g, "serialised", b - a);
+            }
         } else {
             wait(&mut g, "", "every member done, the barrier not yet started".into(), a, b);
         }
@@ -592,6 +613,57 @@ mod tests {
         assert_eq!(g.seconds("between_groups"), 100);
         assert_eq!((g.open, g.close), (400, 720));
         assert_eq!(g.by.values().sum::<i64>(), 320);
+    }
+
+    /// `wsp-1167`, kl1-files group 9: the barrier passes at T0, a person holds
+    /// the list from T0+100 to T0+2000, the first member starts at T0+2100.
+    /// The hold is the hold's, not between_groups; the rest is.
+    #[test]
+    fn a_hold_between_a_pass_and_the_groups_first_start_is_held_and_not_between_groups() {
+        let words = "the list held — since 00:01: pause".to_string();
+        let mk = || {
+            let mut ms = vec![seat("r-1", 2100, 2200, &[(2110, 2200)], &[])];
+            barrier(&mut ms, (2200, 2300), (2300, 2320));
+            ms
+        };
+        let holds = vec![(100, 2000, words.clone())];
+        let g = group_wall_for(&mk(), Some(0), Some(2320), &[], &holds, false).unwrap();
+        assert_eq!(g.seconds("between_groups"), 200, "{g:?}");
+        assert_eq!(g.held_seconds(), 1900, "{g:?}");
+        assert_eq!(g.held.get(&words), Some(&1900));
+        assert_eq!(g.waits.get(&(String::new(), words.clone())), Some(&1900), "named by the hold's words");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the window tiles");
+        let plain = group_wall_for(&mk(), Some(0), Some(2320), &[], &[], false).unwrap();
+        assert_eq!((plain.seconds("between_groups"), plain.held_seconds()), (2100, 0));
+        // A manual group: the part outside the hold is still the wait for a hand.
+        let manual = group_wall_for(&mk(), Some(0), Some(2320), &[], &holds, true).unwrap();
+        assert_eq!((manual.seconds("between_groups"), manual.held_seconds()), (0, 1900), "{manual:?}");
+        assert_eq!(manual.waits.get(&(String::new(), START_WAIT_MANUAL.into())), Some(&200));
+        assert_eq!(manual.by.values().sum::<i64>(), manual.close - manual.open);
+    }
+
+    #[test]
+    fn a_park_inside_a_hold_before_the_first_start_is_parked_and_not_also_held() {
+        let m = seat("r-1", 1000, 1100, &[(1010, 1100)], &[]);
+        let parks = vec![(300, 500, "parked".to_string())];
+        let holds = vec![(100, 700, "held".to_string())];
+        let g = group_wall_for(&[m], Some(0), Some(1100), &parks, &holds, false).unwrap();
+        assert_eq!((g.seconds("parked"), g.held_seconds(), g.seconds("between_groups")), (200, 400, 400), "{g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), 1100);
+    }
+
+    #[test]
+    fn a_member_not_yet_started_while_the_list_is_held_is_held_and_not_serialised() {
+        let words = "the list held — since 00:02: pause".to_string();
+        let mut ms = vec![seat("r-1", 0, 100, &[(10, 100)], &[]), seat("r-2", 300, 400, &[(310, 400)], &[])];
+        barrier(&mut ms, (400, 450), (450, 460));
+        let holds = vec![(150, 250, words.clone())];
+        let g = group_wall_for(&ms, None, Some(460), &[], &holds, false).unwrap();
+        assert_eq!(g.seconds("serialised"), 100, "100-150 and 250-300 stay the cap's: {g:?}");
+        assert_eq!(g.held_seconds(), 100, "{g:?}");
+        assert_eq!(g.waits.get(&(String::new(), words)), Some(&100));
+        assert_eq!(g.seconds("waiting"), 10 + 10 + 100);
+        assert_eq!(g.by.values().sum::<i64>(), 460);
     }
 
     #[test]

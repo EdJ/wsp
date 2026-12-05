@@ -20,8 +20,9 @@ compare every row joining the group with every member already in it, and with
 each other. A pair that names a file in common gets:
 
 - a warning on stderr, naming the group, both rows and the file, with the
-  `wsp worklist mv <list> <row> --after N` that puts the second row in the
-  group after;
+  `wsp after <second> <first>` that chains the pair inside the group (wsp-1165,
+  below) and the `wsp worklist mv <list> <row> --after N` that puts the second
+  row in the group after;
 - a line in the list's log, `same file in group N: <a> ~ <b> both name <file>`,
   where the barrier and the governor read it.
 
@@ -45,6 +46,25 @@ trunk before the second starts.
 The check runs only when rows are put into a group. Rows that a running
 group's barrier attaches (`followup`) are checked by wsp-565's duplicate check
 instead.
+
+## Group caps: chain only the pairs (wsp-1165)
+
+Where the rows of a group overlap in files only in pairs, the group is not run
+`x1`. The rows that share nothing run beside each other, and each overlapping
+pair is ordered with `wsp after <second> <first>`: inside one group that holds
+only the second row, at `todo` and outside the cap, until the first has
+landed. The person's decision of 2026-12-02, from wsp-fixes-3's group 3: six
+rows planned `x1` ran one after another and the group took 1189 s against
+448 s for its longest row, about 12 min (4.6 % of the list's wall) for two
+pairs that shared a file (923/949 on `cmd_report.rs`, 924/927 on
+`timeline.rs`).
+
+- `x1` stays for a group whose rows really share a seam, or that loads the
+  machine (wsp-086).
+- The cost of the split is a rebase where a pair was mis-judged. A pair the
+  planner did not see (the check reads what a row names, not what it edits)
+  still lands with a rebase on the second row, as in any group.
+- A row after two others waits for both: `wsp after <row> <a> <b>`.
 
 ## Merge and hand-off rows: decisions first (wsp-866)
 
@@ -161,6 +181,25 @@ a member that did not hold still holds the barrier. A `manual` group whose stop
 states a default, and is not the last, gets a check agent even where the stop
 names the person.
 
+## A question to the person says whether it holds the group (wsp-1067)
+
+A question to the person about a group, or about one of its members, holds that
+group's barrier until they answer: `wsp worklist go` refuses it and no check is
+seated. That is right for a call the group's stop turns on, and wrong for a
+question whose answer changes nothing in the group. pa1-tell's group 3 stood 615
+minutes overnight on one, "should both repos add unicode-security?", which the
+check judged, eight minutes after it was asked, would be a later row in both
+repos and undo nothing in the group.
+
+The asker is the one who knows, and no seat may withdraw or re-file the item, so
+it says so when it files: `wsp ask <row> --person --no-hold "…"`. The item stays
+on the person's list and is answered as ever; it is written `"holds": false`,
+`wsp yours` says `holds nothing`, and the barrier does not wait for it. Without
+`--no-hold` it holds, as before. File it with `--no-hold` only when a no, or no
+answer at all, would leave the group's stop met; where the answer may change a
+later group's plan, say so in the question, since the answer lands as a decision
+on the row either way.
+
 ## A step only the person can do (wsp-920)
 
 A run, a click, an install: a step, not a decision.
@@ -196,17 +235,40 @@ With no allowance, the member asks the person as before.
 - Every other seat is refused, and each call is logged on the row moved.
 - Who holds the allowed slot is not a seat's to change, so the verb is not taken
   by taking the slot (wsp-1028), and not taken from its holder by replacing or
-  emptying it (wsp-1129). `wsp govern <slot> --take`, `wsp spawn --govern` (and
-  `wsp spawn --primary`) and `wsp govern <slot> --clear` (and `--remove`) of that
-  slot are refused to every other seat and agent process. They are left to you
-  from a shell of your own, to the seat already holding it, and to the successor a
-  rotation named; the last two from their own seat only, and `--take` writes that
-  seat only. A rotation and a reseat fill it as before, and every other slot is
-  filled and emptied as before.
-- wsp reads the seat from its own records. It refuses a grant, and those three,
+  emptying it (wsp-1129, wsp-1136). `wsp govern <slot> --take`, `wsp spawn
+  --govern` (and `wsp spawn --primary`), `wsp resume <slot>` and `wsp govern
+  <slot> --clear` (and `--remove`) of that slot are refused to every other seat
+  and agent process, and so is `wsp govern <other> --take -w` of the room holding
+  it, which would empty it. They are left to you from a shell of your own, to the
+  seat already holding it, and to the successor a rotation named; the last two
+  from their own seat only, and `--take` writes that seat only. A rotation and a
+  reseat fill it as before, and every other slot is filled and emptied as before.
+- wsp reads the seat from its own records. It refuses a grant, and those moves,
   from a seat or an agent's process, which guards against habit and not against a
   process that edits its environment. To have Claude Code refuse the grant too,
   add `Bash(wsp grant:*)` to your deny list.
+
+## A plan older than a decision is read again before it runs (wsp-1068)
+
+A list planned on the 19th was started on the 27th, and its groups 2-7 rested on
+a hub design re-scoped on the 23rd. Group 1 ran; its barrier found it; the answer
+took eleven hours.
+
+When wsp itself starts a planned list (the daemon's pickup, and the verbs that
+make a list startable, such as `wsp after`), it asks whether the list's project,
+or one above it, has recorded a decision (`wsp project show <p> --decisions`)
+since the list was last set `planned`. If so, the list starts and is parked
+before any seat, and the log, `cycle.log` and the list's seat name the decisions
+and how old the plan is.
+
+- Read the groups against the named decisions. If the plan holds,
+  `wsp worklist resume <list>` runs it. If it does not, edit it and set it
+  `planned` again: that dates it afresh.
+- It asks of decisions only, so a design change that is not written down as one
+  is not seen. Write it as one.
+- A decision that touches nothing of the list still parks it once. A list planned
+  after the last decision, or in a project with none, starts as before.
+- A person's own `wsp worklist go` is not asked: they have just looked at the list.
 
 ## A done-when that waits on another list's run (wsp-870)
 
@@ -253,9 +315,23 @@ green and stood held 115 minutes waiting for the install (Jesper, 2026-11-24).
 **At the barrier.** A check whose only miss is the install, with the code
 verified, holds with `cause: env`. Where the group changed wsp's own code, wsp
 then tells the governor to install at once (the standing approval of
-2026-11-24) and to have the barrier checked again: `wsp worklist park <list>
-"…"`, then `wsp worklist resume <list>`. The fresh check re-reads the figure.
-`go` is not used for it, since it passes the barrier unchecked.
+2026-11-24, unless the project holds installs, below) and to have the barrier
+checked again: `wsp worklist park <list> "…"`, then `wsp worklist resume
+<list>`. The fresh check re-reads the figure. `go` is not used for it, since it
+passes the barrier unchecked.
+
+**A hold on installs (wsp-1085).** A measure that must run on one install (a
+fortnight of the installed fleet's own records) is spoiled by every install
+before it ends, and the barrier notice, which knows nothing of the measure,
+told governors "install now" through it: wsp-611's earliest count moved from
+2026-12-11 to 2026-12-13 on four installs. The person's rulings (wsp-1085 d1,
+project d10) hold over the standing approval. They are recorded where the notice
+reads them: `wsp project set <project> install_hold=<UTC stamp>`. While the
+stamp is ahead, a pass over wsp's own code says **Install owed, and held** and
+names the date, with no install order; the governor acknowledges it and reports
+the install deferred, and one install at or after the stamp covers everything
+owed. `install_hold=off` lifts it; a stamp that has passed does nothing. The row
+that starts a measure sets the hold, and the row that ends it lifts it.
 
 ## A figure that needs a day (wsp-617)
 
@@ -277,6 +353,23 @@ Jesper's pick (2026-11-20): an interim read plus a follow-up row.
   and the earliest time it is due, and it is parked until then (`wsp park <row>
   "due <when>, a day after <the install>"`).
 
-This stands until `wsp measure` (wsp-778) is built. A measure is then declared,
-sampled while no seat is held, and `wsp measure report` is the interim read.
+**The convention (wsp-778).** Any measure over a span of time (hours, a day, a
+week, a fortnight) is a `wsp measure`: never a held list, a `--until` stop, a
+follow-up row parked until a date, or a seat left waiting. The span is a
+parameter, and a window of hours works as a window of weeks does.
 
+**At planning.**
+
+- Declare it with `wsp measure add <name> --for SPAN --metrics FILE --reads
+  <row>` (a paired window, such as a day before and a day after an install, is
+  `--spans before=24h,after=24h --split install`). The metrics file names each
+  count over wsp's own records; see `docs/measures/s2-fortnight.metrics.json`.
+- The reader row is a normal row with no stop and no hold. It stays unseated
+  while the measure is `collecting` and is made ready when the ledger covers the
+  span, and its list holds no governor seat and stands out of the queue.
+- Coverage is the sum of sampled intervals, so a restart or a day with the fleet
+  down does not count as quiet time: it is a gap line on the ledger.
+- The reader reads `wsp measure status|report <name> --json`, and calls an
+  interim read interim (`report` labels it) when it must read before the span.
+- The size check flags a done-when or stop that holds, waits or stops `--until`
+  a span of hours or more, signal (d), unless the row names `wsp measure`.

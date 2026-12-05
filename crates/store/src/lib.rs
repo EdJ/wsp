@@ -12,6 +12,7 @@ pub mod agent_seat;
 pub mod lands;
 pub mod lapse;
 pub mod lease;
+pub mod measure;
 pub mod log;
 pub mod message;
 pub mod model;
@@ -22,3 +23,5 @@ pub mod tags;
 pub mod verbs;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testkit;
+#[cfg(test)]
+mod measure_tests;

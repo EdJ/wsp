@@ -1138,6 +1138,22 @@ fn await_order_follows_the_events_of_a_queued_order_to_acknowledged() {
 }
 
 #[test]
+fn await_order_when_ends_on_a_refusal_the_order_carries_not_only_a_state() {
+    let (subscribed, from) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+    let mut refused = order("o-1", OrderState::Queued);
+    refused.why = Some("the manager closed the connection before it answered".into());
+    let server = orders_server("await-held", vec![refused.clone(), order("o-2", OrderState::Queued)], 5, no_events, subscribed.clone(), from);
+    let mut c = dial(&server.dir);
+    let held = |o: &wsp_store_contract::Order| o.state == OrderState::Queued && o.why.is_some();
+    let began = Instant::now();
+    assert_eq!(c.await_order_when(&OrderId("o-1".into()), &held, WAIT).unwrap(), Some(refused), "a refused, queued order ends it at once");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert_eq!(subscribed.load(Ordering::SeqCst), 0);
+    // One never asked keeps waiting.
+    assert_eq!(c.await_order_when(&OrderId("o-2".into()), &held, Duration::from_millis(300)).unwrap(), None);
+}
+
+#[test]
 fn await_order_is_none_past_wait() {
     let (subscribed, from) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
     let server = orders_server("await-none", vec![order("o-1", OrderState::Queued)], 5, no_events, subscribed, from);

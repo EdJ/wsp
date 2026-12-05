@@ -1,0 +1,10 @@
+[
+  {"name": "ticks", "source": "calls.jsonl", "stat": "count", "kind": "tick"},
+  {"name": "tick-wall-ms", "source": "calls.jsonl", "stat": "dist", "kind": "tick", "value": "wall_ms"},
+  {"name": "tick-ps", "source": "calls.jsonl", "stat": "count", "kind": "tick", "child": "ps"},
+  {"name": "tick-lsof", "source": "calls.jsonl", "stat": "count", "kind": "tick", "child": "lsof"},
+  {"name": "tick-kill", "source": "calls.jsonl", "stat": "count", "kind": "tick", "child": "kill"},
+  {"name": "tick-git", "source": "calls.jsonl", "stat": "count", "kind": "tick", "child": "git"},
+  {"name": "tick-cargo", "source": "calls.jsonl", "stat": "count", "kind": "tick", "child": "cargo"},
+  {"name": "throttle-wall-ms", "source": "calls.jsonl", "stat": "dist", "verb": "throttle", "value": "wall_ms"}
+]
