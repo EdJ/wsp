@@ -4666,7 +4666,7 @@ fn rotate_through(
     // Step 1. The seat exists before anything is recorded or started — its id
     // is half of the handover record, and the brief cannot name the ending
     // until there is a pane to address.
-    let seat = match place.open(&open_order) {
+    let seat = match open_unbarred(place, store, &scope, &open_order) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("wsp: {e}");
@@ -4679,7 +4679,6 @@ fn rotate_through(
             return 1;
         }
     };
-    crate::cycle::retire_endings(store, seat.as_str());
 
     // For a vacancy the slot moves *here* rather than at step 3, and the reason
     // is the two things the other two cases have and this one does not: no
@@ -4710,8 +4709,8 @@ fn rotate_through(
             put_back(store, place, &scope, &seat, vacated.as_ref(), &None, &why);
             return 1;
         };
-        // The reconciler's claim runs out on its own, and the next attempt
-        // opens a seat that has never verified anything.
+        // [`open_unbarred`] has passed over what it could, so a refusal here
+        // is a backend with no other pane to give, or a room that verified.
         if let Err(v) = cmd_govern::take(store, &scope, &ws_new, seat.as_str()) {
             eprintln!("{}", v.refusal(&scope));
             let why = format!("{} verified {} and may not hold a seat", seat.as_str(), v.member);
@@ -4926,6 +4925,50 @@ fn rotate_through(
         Ok(()) => 0,
         Err(_) => 1,
     }
+}
+
+/// How many panes [`open_unbarred`] opens before it gives up on finding one.
+const BARRED_TRIES: usize = 32;
+
+/// Open a custodian's successor on a pane that has not verified (`wsp-768`).
+///
+/// A backend can hand an id out again, and the passes recorded under it still
+/// bar it. **A barred pane is held open while the next one is opened**, so its
+/// id cannot be the answer again: ending it first got `cpd-186` back on every
+/// tick, and `s2-state-core` ran with no list seat. All of them are ended once
+/// the choice is made, and each choice goes in `cycle.log`.
+///
+/// A backend that repeats an id still held, or [`BARRED_TRIES`] barred panes,
+/// answers with the last of them, which the caller's own refusal ends.
+fn open_unbarred(place: &dyn Place, store: &Store, scope: &str, order: &Order) -> crate::place::Result<Seat> {
+    let mut barred: Vec<Seat> = Vec::new();
+    let opened = loop {
+        let seat = match place.open(order) {
+            Ok(seat) => seat,
+            Err(e) => break Err(e),
+        };
+        crate::cycle::retire_endings(store, seat.as_str());
+        let Some(v) = cmd_govern::ever_verified(store, "", seat.as_str()) else {
+            if !barred.is_empty() {
+                crate::store::log_line(store, &format!("{scope}: {seat} has verified nothing and is the pane chosen for the seat"));
+            }
+            break Ok(seat);
+        };
+        if barred.contains(&seat) || barred.len() + 1 >= BARRED_TRIES {
+            break Ok(seat);
+        }
+        crate::store::log_line(
+            store,
+            &format!("{scope}: {seat} verified {} and may not hold the seat - opening another pane", v.member),
+        );
+        barred.push(seat);
+    };
+    for held in barred.iter().filter(|held| opened.as_ref().ok() != Some(*held)) {
+        if let Err(e) = place.stop(held) {
+            crate::store::log_line(store, &format!("{scope}: {held} could not be ended ({e}): `wsp despawn --pane {held}`"));
+        }
+    }
+    opened
 }
 
 /// Undo a vacancy reseat that did not produce a seat, so the next pass sees a
@@ -11540,6 +11583,10 @@ mod tests {
         /// A backend that cannot say which room the seat is in at all —
         /// backend with its listing unanswered.
         lost: bool,
+        /// The ids handed out, lowest free first, so an ended pane's id is the
+        /// next answer (`wsp-768`). Empty is `w9:p2` every time.
+        ids: Vec<&'static str>,
+        held: std::cell::RefCell<Vec<String>>,
     }
 
     impl Seats {
@@ -11556,6 +11603,8 @@ mod tests {
                 states: std::cell::RefCell::new(script.into()),
                 rooms: true,
                 lost: false,
+                ids: Vec::new(),
+                held: std::cell::RefCell::new(Vec::new()),
             }
         }
         fn roomless(script: Vec<crate::place::Result<State>>) -> Seats {
@@ -11571,7 +11620,11 @@ mod tests {
     impl Place for Seats {
         fn open(&self, order: &Order) -> crate::place::Result<Seat> {
             self.opened.borrow_mut().push(order.clone());
-            Ok(Seat::new("w9:p2"))
+            let mut held = self.held.borrow_mut();
+            let free = self.ids.iter().find(|id| !held.iter().any(|h| h == *id));
+            let id = free.copied().unwrap_or("w9:p2");
+            held.push(id.to_string());
+            Ok(Seat::new(id))
         }
         fn start(&self, _: &Seat, agent: &Agent) -> crate::place::Result<()> {
             self.agents.borrow_mut().push(agent.args.join(" "));
@@ -11592,8 +11645,9 @@ mod tests {
                 None => self.last.clone(),
             }
         }
-        fn stop(&self, _: &Seat) -> crate::place::Result<()> {
+        fn stop(&self, seat: &Seat) -> crate::place::Result<()> {
             self.stopped.set(self.stopped.get() + 1);
+            self.held.borrow_mut().retain(|h| h != seat.as_str());
             Ok(())
         }
         fn census(&self) -> crate::place::Result<crate::place::Census> {
@@ -11797,6 +11851,38 @@ mod tests {
             assert_eq!(rec, was["core"], "{tag}: and nothing else on the seat moved");
             let _ = std::fs::remove_dir_all(&store.root);
         }
+    }
+
+    /// `wsp-768`: the pane the list's seat recorded has verified, and the
+    /// backend hands the lowest free id out first. The reseat holds that one
+    /// open, takes a fresh pane, seats the list's governor there and says both.
+    #[test]
+    fn a_reseat_whose_recorded_pane_is_barred_seats_the_list_on_a_fresh_one() {
+        let (env, store) = rotating_as("reseat-barred-fresh", "w1", "w1:p9");
+        rooted(&store, "core");
+        list_of(&store, "batch", &[("t-2", "core")]);
+        cmd_govern::take(&store, "batch", "w9", "w9:p1").unwrap();
+        cmd_govern::note_started(&store, "batch", "claude", Some("opus"), Some("high"));
+        cmd_govern::vacate(&store, "batch");
+        stop_being_a_seat();
+        crate::cmd_govern::tests::verified_by(&store, "t-1", "w9:p1", true);
+        let sock = env.path("backend.sock");
+        backend_stand_in(&sock, 24, successor_pane());
+        std::env::set_var("WSP_BACKEND_SOCKET_PATH", &sock);
+
+        let dial = util::Dial::new();
+        let place = Seats { ids: vec!["w9:p1", "w9:p2"], ..Seats::of(vec![Ok(State::Idle), Ok(State::Working)]) };
+        let args = reseat_args(&store.governors(), "batch");
+        let code = reseat_on(&place, &store, &args, &handover_wait(&dial));
+        stop_being_a_seat();
+
+        assert_eq!(code, 0);
+        assert_eq!(store.governors()["batch"]["pane"], "w9:p2", "the list has its governor");
+        assert_eq!(place.started.get(), 1);
+        assert_eq!(*place.held.borrow(), vec!["w9:p2".to_string()], "the barred pane is ended, the chosen one is not");
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        assert!(log.contains("w9:p1 verified t-1") && log.contains("w9:p2 has verified nothing"), "{log}");
+        let _ = std::fs::remove_dir_all(&store.root);
     }
 
     /// **And a kind compound cannot run is refused before anything is opened**,
