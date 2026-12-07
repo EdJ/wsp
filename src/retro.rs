@@ -140,10 +140,98 @@ fn log_lines(log: &str) -> impl Iterator<Item = (i64, &str)> {
     })
 }
 
-/// The list's first start and its end, as its log and its rows' logs record
-/// them: the start is the first `started` line; the end the last pass, or where
-/// the list has none, the last landing of a member after the start.
-fn wall_in_logs(store: &Store, w: &Worklist) -> Option<(i64, i64)> {
+/// Stretches of time, `(from, to)`.
+type Spans = Vec<(i64, i64)>;
+
+/// From each line `opens` matches to the next one `closes` matches; one never
+/// closed runs to `end`.
+fn spans_in(log: &str, end: i64, opens: impl Fn(&str) -> bool, closes: impl Fn(&str) -> bool) -> Spans {
+    let mut out = Vec::new();
+    let mut from = None;
+    for (t, words) in log_lines(log) {
+        match from {
+            None if opens(words) => from = Some(t),
+            Some(f) if closes(words) => {
+                out.push((f, t));
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    out.extend(from.map(|f| (f, end)));
+    out
+}
+
+/// `spans` without what `cut` covers.
+fn minus(mut spans: Spans, cut: &[(i64, i64)]) -> Spans {
+    for &(c, d) in cut {
+        spans = spans.into_iter().flat_map(|(a, b)| [(a, b.min(c)), (a.max(d), b)]).filter(|(a, b)| b > a).collect();
+    }
+    spans
+}
+
+/// The seconds of `from..to` that `spans` cover, an overlap counted once.
+fn covered_seconds(mut spans: Spans, from: i64, to: i64) -> i64 {
+    spans.sort_unstable();
+    let (mut at, mut sum) = (from, 0);
+    for (a, b) in spans {
+        let (a, b) = (a.max(at), b.min(to));
+        if b > a {
+            sum += b - a;
+            at = b;
+        }
+    }
+    sum
+}
+
+/// The seconds of `from..to` the logs say stood parked or held (`wsp-1196`).
+/// A park of the list counts whole. A hold of the list, and a park of one row,
+/// count only where no other member was under way: the rest was worked.
+fn stood_seconds(list: &str, rows: &[String], from: i64, to: i64) -> i64 {
+    let under_way: Vec<Spans> = rows
+        .iter()
+        .map(|r| {
+            spans_in(
+                r,
+                to,
+                |l| l.starts_with("started by wsp: ") || l.starts_with("claimed by ") || l.starts_with("→ doing"),
+                |l| ["→ ", "parked: ", "released", "wsp: landed "].iter().any(|k| l.starts_with(k)) && !l.starts_with("→ doing"),
+            )
+        })
+        .collect();
+    let mut stood = spans_in(list, to, |l| l.starts_with("parked — "), |l| l == "resumed" || l.starts_with("resumed · "));
+    let held = spans_in(
+        list,
+        to,
+        |l| l.starts_with("held — "),
+        |l| ["resumed", "go", "started", "passed "].iter().any(|k| l.starts_with(k)),
+    );
+    stood.extend(minus(held, &under_way.concat()));
+    for (i, r) in rows.iter().enumerate() {
+        let parked = spans_in(
+            r,
+            to,
+            |l| l.starts_with("parked: ") || l.starts_with("→ parked"),
+            |l| l.starts_with("claimed by ") || l.starts_with("started by wsp: ") || (l.starts_with("→ ") && !l.starts_with("→ parked")),
+        );
+        let others: Spans = under_way.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, s)| s.clone()).collect();
+        stood.extend(minus(parked, &others));
+    }
+    covered_seconds(stood, from, to)
+}
+
+/// The list's run as its log and its rows' logs record it.
+struct LogWall {
+    /// The first `started` line.
+    start: i64,
+    /// The last pass, or where the list has none, the last landing of a member
+    /// after the start.
+    end: i64,
+    /// Of `start..end`, the seconds parked or held ([`stood_seconds`]).
+    stood: i64,
+}
+
+fn wall_in_logs(store: &Store, w: &Worklist) -> Option<LogWall> {
     let list = w.section("Log").unwrap_or_default();
     // Archived rows too: a cleared list's rows are mostly gone from `tasks/`.
     let rows: Vec<String> = w.groups().iter().flat_map(|g| g.members.clone()).filter_map(|m| crate::timeline::read_row(store, &m).ok()?.section("Log")).collect();
@@ -155,30 +243,56 @@ fn wall_in_logs(store: &Store, w: &Worklist) -> Option<(i64, i64)> {
         .min()?;
     let pass = log_lines(&list).filter(|(_, l)| l.starts_with("passed ")).map(|(t, _)| t).max();
     let end = pass.or_else(|| rows.iter().flat_map(|r| log_lines(r)).filter(|(t, l)| *t > start && l.starts_with("wsp: landed ")).map(|(t, _)| t).max())?;
-    (end > start).then_some((start, end))
+    (end > start).then(|| LogWall { start, end, stood: stood_seconds(&list, &rows, start, end) })
 }
 
 /// `effort` as a retro reads it (`wsp-781`). Where it has no wall — the event
 /// and cycle logs it is computed from do not reach back to the list — the wall
-/// is rebuilt from the list's and rows' logs, and the bucket and per-row zeros
-/// go, since nothing measured them. `totals.wall_note` says which happened.
+/// is rebuilt from the list's and rows' logs, less what they say stood parked or
+/// held, and the bucket and per-row zeros go, since nothing measured them. A
+/// wall of a finished list whose effort data has seconds for only some of its
+/// rows is checked against the logs, and rebuilt where they run over a tenth
+/// longer (`wsp-1196`). `totals.wall_note` says which happened.
 pub fn with_log_wall(store: &Store, w: &Worklist, effort: &Value) -> Value {
     let mut v = effort.clone();
-    if Figures::of(effort).wall > 0 || !v["totals"]["wall_note"].is_null() {
+    if !v["totals"]["wall_note"].is_null() {
+        return v;
+    }
+    let read = Figures::of(effort).wall;
+    let members: Vec<String> = w.groups().iter().flat_map(|g| g.members.clone()).collect();
+    let timed = members
+        .iter()
+        .filter(|id| effort["groups"].as_array().into_iter().flatten().flat_map(|g| g["members"].as_array().into_iter().flatten()).any(|m| m["task"] == id.as_str() && m["wall_seconds"].as_i64().unwrap_or(0) > 0))
+        .count();
+    if read > 0 && (timed == members.len() || effort["totals"]["still_running"] == true) {
         return v;
     }
     let found = wall_in_logs(store, w);
-    let wall = found.map(|(a, b)| b - a);
-    v["totals"]["wall_seconds"] = serde_json::json!(wall);
+    let has = if read > 0 { format!("had seconds for only {timed} of the list's {} rows", members.len()) } else { "had none".to_string() };
+    if read > 0 {
+        match &found {
+            // The logs bear the read wall out.
+            Some(l) if l.end - l.start <= read + read / 10 => return v,
+            Some(_) => {}
+            None => {
+                v["totals"]["wall_note"] = serde_json::json!(format!("The effort data {has}, and the logs record no start and end to check its wall against: it may be under-counted."));
+                return v;
+            }
+        }
+    }
+    v["totals"]["wall_seconds"] = serde_json::json!(found.as_ref().map(|l| l.end - l.start - l.stood));
     v["totals"]["wall_buckets"] = Value::Null;
-    v["totals"]["wall_note"] = serde_json::json!(match found {
-        Some((a, b)) => format!("The wall was rebuilt from the list's and its rows' logs, {} to {}: the effort data had none. There are no bucket, wait or per-row figures, no park or hold is taken out of it, and any zero in effort.json below is unread, not measured. Attribute it from the logs below.", util::iso_at(a), util::iso_at(b)),
+    v["totals"]["wall_note"] = serde_json::json!(match &found {
+        Some(l) => format!("The wall was rebuilt from the list's and its rows' logs, {} to {}, less {} they record as parked or held: the effort data {has}. There are no bucket or wait figures, and any zero or missing figure in effort.json below is unread, not measured. Attribute it from the logs below.", util::iso_at(l.start), util::iso_at(l.end), mins(l.stood)),
         None => "The wall figure is missing: the effort data has none, and the list's and its rows' logs record no start and end to rebuild it from. Any zero in effort.json below is unread, not measured. Attribute no wall figure; say in `done` that it is missing.".to_string(),
     });
     for g in v["groups"].as_array_mut().into_iter().flatten() {
         g["wall_seconds"] = Value::Null;
         for m in g["members"].as_array_mut().into_iter().flatten() {
-            m["wall_seconds"] = Value::Null;
+            // A row that was timed keeps its figure.
+            if read <= 0 || m["wall_seconds"].as_i64().unwrap_or(0) <= 0 {
+                m["wall_seconds"] = Value::Null;
+            }
         }
     }
     v
@@ -608,6 +722,66 @@ mod tests {
         assert_eq!(eligible_by(&store, &w, &zero), Ok(()));
         // A wall that was read stands.
         assert_eq!(with_log_wall(&store, &w, &effort("l")), effort("l"));
+    }
+
+    /// `wsp-1196`: seconds for one row of three give a nonzero wall that is only
+    /// that row's: the logs' wall replaces it.
+    #[test]
+    fn a_partial_wall_is_rebuilt_from_the_logs() {
+        let (_env, store) = crate::testkit::isolated_store("retro-partial-wall");
+        let mut w = list(&store, "l");
+        w.body = "## Groups\n\n- 1  a-1  a-2  a-3\n".into();
+        let mut part = effort("l");
+        part["totals"] = json!({ "wall_seconds": 900, "wall_buckets": { "wall_seconds": 900, "working_seconds": 900, "attributed_seconds": 900 } });
+        for m in [1, 2] {
+            part["groups"][0]["members"][m]["wall_seconds"] = json!(0);
+        }
+        // No logs to check it against: it stands, and is said to be partial.
+        let p = packet_from(&store, &w, &part, &[], "");
+        assert!(p.contains("## The wall: 15m\n") && p.contains("only 1 of the list's 3 rows"), "{p}");
+
+        w.body.push_str("\n## Log\n\n- 2026-11-18T10:00:00Z started\n- 2026-11-18T12:00:00Z passed a-1 a-2 a-3 · go\n");
+        let v = with_log_wall(&store, &w, &part);
+        assert_eq!(Figures::of(&v).wall, 7200);
+        assert_eq!(v["groups"][0]["members"][0]["wall_seconds"], 900, "a timed row keeps its figure");
+        assert!(v["groups"][0]["members"][1]["wall_seconds"].is_null());
+        assert!(packet_from(&store, &w, &part, &[], "").contains("## The wall: 120m\n"));
+
+        // Logs that bear the wall out, and a list still running, leave it as read.
+        let mut near = part.clone();
+        near["totals"] = json!({ "wall_seconds": 7000 });
+        assert_eq!(with_log_wall(&store, &w, &near), near);
+        part["totals"]["still_running"] = json!(true);
+        assert_eq!(with_log_wall(&store, &w, &part), part);
+    }
+
+    /// `wsp-1196`: parks and holds in the logs come out of a rebuilt wall, but
+    /// not where another row was working.
+    #[test]
+    fn a_rebuilt_wall_leaves_out_what_stood_parked_or_held() {
+        let (_env, store) = crate::testkit::isolated_store("retro-parked-wall");
+        let mut w = list(&store, "l");
+        w.body = "## Groups\n\n- 1  a-1  a-2  a-3\n\n## Log\n\n- 2026-11-18T10:00:00Z started\n- 2026-11-18T14:00:00Z passed a-1 a-2 a-3 · go\n".into();
+        let mut zero = effort("l");
+        zero["totals"] = json!({ "wall_seconds": 0 });
+        let row = |id: &str, log: &str| {
+            let mut t = crate::model::Task::new("a row", id);
+            t.body = format!("## Log\n\n{log}");
+            store.save_task(&t).unwrap();
+        };
+        let wall = |w: &Worklist| Figures::of(&with_log_wall(&store, w, &zero)).wall;
+
+        row("a-1", "- 2026-11-18T10:00:00Z started by wsp: l group 1\n- 2026-11-18T11:00:00Z parked: later\n- 2026-11-18T12:00:00Z → todo\n");
+        assert_eq!(wall(&w), 3 * 3600, "the hour the row stood parked is out");
+
+        // Another row works the second half of the park: only the first goes.
+        row("a-2", "- 2026-11-18T11:30:00Z claimed by pane x\n- 2026-11-18T13:00:00Z → review\n");
+        assert_eq!(wall(&w), 4 * 3600 - 1800);
+
+        // A hold, less what a-2 worked under it, and a park of the list, whole.
+        w.body.push_str("- 2026-11-18T12:30:00Z held — a person\n- 2026-11-18T13:10:00Z resumed\n- 2026-11-18T13:30:00Z parked — night\n- 2026-11-18T13:50:00Z resumed · morning\n");
+        assert_eq!(wall(&w), 4 * 3600 - 1800 - 600 - 1200);
+        assert!(packet_from(&store, &w, &zero, &[], "").contains("less 60m they record as parked or held"));
     }
 
     #[test]
