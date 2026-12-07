@@ -595,7 +595,7 @@ pub fn brief_lines(tasks: &[Task], pane: &str) -> Option<Vec<String>> {
         count(State::Done),
         all.len()
     )];
-    out.extend(legs::table(&all).lines().map(str::to_string));
+    out.extend(legs::table(&all, &[]).lines().map(str::to_string));
     out.push(format!("your order: {}", me.order));
     if let Some(tree) = &me.tree {
         out.push(format!(

@@ -3367,6 +3367,26 @@ fn take_legs(
     opened
 }
 
+/// What a list's run says of a row whose ready legs `after` holds, so
+/// [`take_legs`] opened none: the legs, and what they wait on (`wsp-836`).
+/// `None` when nothing of the row is held that way.
+fn legs_wait(store: &Store, row: &str, rows: Rows) -> Option<String> {
+    let t = store.find_task(row)?;
+    let at = match rows {
+        Rows::Started => Status::Doing,
+        Rows::New => Status::Todo,
+    };
+    if t.status() != at || store.claims().contains_key(row) {
+        return None;
+    }
+    let ready = crate::legs::ready(&crate::legs::legs(&t));
+    if ready.is_empty() {
+        return None;
+    }
+    let on = crate::after::open_on(store, &t);
+    (!on.is_empty()).then(|| format!("{row} leg {} waits on {} — after: it has not landed", ready.join(", "), on.join(" ")))
+}
+
 /// [`take_legs`], and a seat started on each leg it opened. `at` is the list and
 /// group these starts belong to, when there is one. Returns the labels started.
 fn run_legs(
@@ -3379,6 +3399,12 @@ fn run_legs(
 ) -> Vec<String> {
     let mut started = Vec::new();
     let mut openings = take_legs(store, row, rows, within, gate).into_iter();
+    // Said every pass, as a member `after` holds is.
+    if let Some((w, n)) = at {
+        if let Some(line) = legs_wait(store, row, rows) {
+            log_line(store, &format!("{} group {n}: {line}", w.id));
+        }
+    }
     for o in openings.by_ref() {
         let label = crate::legs::label(row, &o.name);
         let by = at.map(|(w, n)| format!("{} group {n}: ", w.id)).unwrap_or_default();
@@ -5030,7 +5056,7 @@ fn legs_line(member: &Task) -> String {
          If it does not hold, **name the leg whose work fails** in your verdict, by its name from the table. \
          wsp appends one `rework` leg after the last, with your verdict as its order, and runs it on that \
          leg's tier. A verdict that names no leg sends it back on the default.",
-        crate::legs::table(&all)
+        crate::legs::table(&all, &[])
     )
 }
 
@@ -12944,6 +12970,42 @@ fn only_a_working_screen_is_ever_overruled() {
         set(&store, "held", Status::Done);
         step(&store, &w, &Blind);
         assert_eq!(ids(spawned()), ["m-1 · a".to_string(), "m-1 · b".to_string()]);
+    }
+
+    /// `wsp-836`: `wsp leg reset` on a row that rests on an open row leaves the
+    /// leg pending and not ready, the list's run says what it waits on and
+    /// seats nothing, and it is ready and seated once that row has finished.
+    #[test]
+    fn a_leg_reset_while_its_row_rests_on_an_open_row_stays_pending_and_is_not_reseated() {
+        let (_env, store) = scratch("legs-reset-after");
+        staged(&store, "m-1", Status::Doing);
+        task(&store, "held", Status::Todo);
+        let mut other = Worklist::new("elsewhere", "elsewhere");
+        other.set_groups(&[Group { members: vec!["held".into()], agent: "claude".into(), ..Group::default() }]);
+        store.save_worklist(&other).unwrap();
+        crate::leg_seat::open(&store, "m-1", "plan").unwrap();
+        assert_eq!(crate::after::run(&store, &Args::synth("after", &["m-1", "held"], &[])), 0);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        let _ = (spawned(), drained(&SAID));
+
+        assert_eq!(crate::legs::run(&store, &Args::synth("leg", &["reset", "m-1", "plan", "why"], &[]), None), 0);
+        let shown = |store: &Store| {
+            let t = store.find_task("m-1").unwrap();
+            (crate::legs::section_for_show(store, &t).unwrap(), crate::legs::view_in(store, &t)[0].ready)
+        };
+        let (table, ready) = shown(&store);
+        assert!(table.contains(" · pending · ") && table.ends_with("waits on held") && !ready, "{table}");
+
+        step(&store, &w, &Blind);
+        assert!(spawned().is_empty(), "the reset leg is not reseated");
+        let said = drained(&SAID);
+        assert!(said.iter().any(|l| l.ends_with("m-1 leg plan waits on held — after: it has not landed")), "{said:?}");
+
+        set(&store, "held", Status::Done);
+        let (table, ready) = shown(&store);
+        assert!(table.contains(" · ready · ") && ready, "{table}");
+        step(&store, &w, &Blind);
+        assert_eq!(ids(spawned()), ["m-1 · plan".to_string()]);
     }
 
     /// With the seat capped at two and a second member ready, the siblings take

@@ -1082,6 +1082,16 @@ pub fn json(t: &Task) -> serde_json::Value {
     wsp_view::task::legs_json(&view(t))
 }
 
+/// [`view`] with the row's own `after` read: while anything it names is open
+/// no leg is ready, since the run starts none (`wsp-836`).
+pub fn view_in(store: &Store, t: &Task) -> Vec<wsp_view::task::Leg> {
+    let mut out = view(t);
+    if out.iter().any(|l| l.ready) && !crate::after::open_on(store, t).is_empty() {
+        out.iter_mut().for_each(|l| l.ready = false);
+    }
+    out
+}
+
 /// The legs as `wsp-view` takes them.
 pub fn view(t: &Task) -> Vec<wsp_view::task::Leg> {
     let ls = legs(t);
@@ -1113,15 +1123,21 @@ pub fn view(t: &Task) -> Vec<wsp_view::task::Leg> {
 }
 
 /// One line a leg, for `wsp show` and `wsp leg show`: every tier printed, the
-/// default's too, and what each waits on spelled out.
-pub fn table(legs: &[Leg]) -> String {
+/// default's too, and what each waits on spelled out. `resting` is what the row
+/// itself waits on (`wsp after`): while there is any, a leg that would be ready
+/// stays pending and says so (`wsp-836`).
+pub fn table(legs: &[Leg], resting: &[String]) -> String {
     let w = waits(legs);
     let ready = ready(legs);
     let mut out = Vec::new();
     for (l, w) in legs.iter().zip(w) {
-        let state = if ready.contains(&l.name) { "ready" } else { l.state.as_str() };
+        let ready = ready.contains(&l.name);
+        let state = if ready && resting.is_empty() { "ready" } else { l.state.as_str() };
         let after = if w.is_empty() { "-".to_string() } else { w.join(", ") };
         let mut line = format!("- {} · {} · {state} · after {after}", l.name, policy_line(&l.policy));
+        if ready && !resting.is_empty() {
+            line.push_str(&format!(" · waits on {}", resting.join(" ")));
+        }
         if let Some(why) = &l.why {
             line.push_str(&format!(" · why {}", util::truncate(&crate::util::fold(why), 80)));
         }
@@ -1134,9 +1150,9 @@ pub fn table(legs: &[Leg]) -> String {
 }
 
 /// `wsp show`'s `## Legs`, with the tier and the waits printed in full.
-pub fn section_for_show(t: &Task) -> Option<String> {
+pub fn section_for_show(store: &Store, t: &Task) -> Option<String> {
     let ls = legs(t);
-    (!ls.is_empty()).then(|| table(&ls))
+    (!ls.is_empty()).then(|| table(&ls, &crate::after::open_on(store, t)))
 }
 
 // ---- the verbs ------------------------------------------------------------------
@@ -1433,7 +1449,12 @@ fn cmd_reset(store: &Store, args: &Args, pane: Option<&str>) -> i32 {
     });
     store.git_commit(&format!("wsp: {} leg {name} reset by hand", t.id));
     crate::cycle::poke_task(store, &t.id, "leg-reset");
-    println!("{} {}  leg {name} is pending again", Paint::new().green("✓"), t.id);
+    let resting = store.find_task(&t.id).map(|row| crate::after::open_on(store, &row)).unwrap_or_default();
+    let held = match resting.is_empty() {
+        true => String::new(),
+        false => format!(", not ready: {} waits on {}, which has not landed or finished", t.id, resting.join(" ")),
+    };
+    println!("{} {}  leg {name} is pending again{held}", Paint::new().green("✓"), t.id);
     0
 }
 
@@ -1456,7 +1477,7 @@ fn cmd_show(store: &Store, args: &Args) -> i32 {
         return 0;
     }
     let Some(name) = args.rest.get(2) else {
-        println!("{}", table(&ls));
+        println!("{}", table(&ls, &crate::after::open_on(store, &t)));
         return 0;
     };
     let Some(leg) = ls.iter().find(|l| &l.name == name) else {
@@ -1955,7 +1976,7 @@ pub mod tests {
     #[test]
     fn show_prints_the_tier_the_default_included_and_what_each_leg_waits_on() {
         let ls = vec![leg("scout"), opus("plan"), with("b", &[])];
-        let t = table(&ls);
+        let t = table(&ls, &[]);
         assert!(t.contains("- scout · claude sonnet medium · ready · after -"), "{t}");
         assert!(t.contains("- plan · claude opus high · pending · after scout · why decides which layer owns it"), "{t}");
         let mut row = row("");

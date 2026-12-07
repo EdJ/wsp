@@ -864,7 +864,7 @@ pub fn show_json(store: &Store, needle: &str) -> Result<Value, String> {
         list: running.of(&t.id).map(|l| wsp_view::task::Running { list: l.list.clone(), group: l.group, of: l.of }),
         raised: raised_about(store, &t.id).iter().map(|m| m.to_json()).collect(),
         verification: crate::verification::view(&t),
-        legs: crate::legs::view(&t),
+        legs: crate::legs::view_in(store, &t),
         pieces: crate::pieces::view(&t),
         stage: staged.get(&t.id).map(|(s, h)| crate::stage::view(s, h)),
     };
@@ -1093,7 +1093,7 @@ pub fn show(store: &Store, args: &Args) -> i32 {
     crate::model::set_section_in(&mut rest, "Decisions", "");
     // The legs as a table, the tier and what each waits on printed in full — the
     // entry on disk leaves both implicit (`docs/legs.md`, *The record*).
-    if let Some(table) = crate::legs::section_for_show(&t) {
+    if let Some(table) = crate::legs::section_for_show(store, &t) {
         crate::model::set_section_in(&mut rest, crate::legs::SECTION, &table);
     }
     // The pieces the same way: a table, or every entry whole with `--pieces`.
@@ -4584,7 +4584,7 @@ fn ls_reading(store: &Store, tasks: &[Task]) -> wsp_view::reading::Tasks {
         legs: tasks
             .iter()
             .filter(|t| t.body.contains(&format!("## {}", crate::legs::SECTION)) && !crate::legs::legs(t).is_empty())
-            .map(|t| (t.id.clone(), crate::legs::view(t)))
+            .map(|t| (t.id.clone(), crate::legs::view_in(store, t)))
             .collect(),
     }
 }
