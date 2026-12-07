@@ -3284,7 +3284,10 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                                     touched one file. --caption "…" is required
                                     on a verdict, unless it is one sentence
                                     under 60 and so its own; hold and followup
-                                    take it the same way"##,
+                                    take it the same way. --keep leaves the
+                                    trees standing for this barrier, and the
+                                    next one takes them; -n is a dry run, with
+                                    nothing written or removed"##,
             },
             crate::verbs::Help {
                 section: crate::verbs::Section::Worklists,
