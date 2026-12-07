@@ -561,6 +561,10 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
     }
     // A verifier whose pass is still reading: its verdict is the close.
     for t in store.tasks_shared().iter().filter(|t| t.body.contains("## Verification")) {
+        // A verdict held for the check is given: nothing is owed (`wsp-815`).
+        if crate::verification::held(store, t) {
+            continue;
+        }
         for p in crate::verification::passes(t).into_iter().filter(|p| p.state == PassState::Running) {
             let Some(seat) = p.pane.clone().filter(|_| p.standing()) else { continue };
             let start = Some(util::epoch_of(&p.at));

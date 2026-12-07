@@ -3532,6 +3532,7 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
                 );
             }
             v::send_back(&mut t, util::now_iso(), "wsp check failed", read.as_deref(), &owes, Some(CHECK_HEAD));
+            spend_verifier(store, &mut t, read.as_deref().unwrap_or_default());
             out = Settled::SentBack;
         }
         if v::save_runs(store, &mut t, &runs).is_err() {
@@ -3558,6 +3559,27 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
     store.log_event("task-checked", event);
     store.git_commit(&format!("wsp: checked {id} {word}"));
     settled
+}
+
+/// A failed check ends the verifier started beside it (`wsp-815`): its pass is
+/// superseded, so no verdict is recorded and the tick ends its seat
+/// ([`crate::cycle::passes_finished`]).
+fn spend_verifier(store: &Store, t: &mut Task, read: &str) {
+    let mut passes = v::passes(t);
+    let mut spent = Vec::new();
+    for p in passes.iter_mut().filter(|p| p.state == v::State::Running) {
+        p.state = v::State::Superseded;
+        let seat = p.pane.as_deref().map(|s| format!(" in {s}")).unwrap_or_default();
+        spent.push(format!("wsp: the verifier{seat}, started beside the check, is spent: the check failed at {read}, no verdict is recorded and its seat is ended"));
+    }
+    if spent.is_empty() {
+        return;
+    }
+    v::write(t, &passes);
+    for line in spent {
+        t.log(&line);
+        crate::store::log_line(store, &format!("{}: {}", t.id, line.trim_start_matches("wsp: ")));
+    }
 }
 
 /// What an entry's line says when it timed out under load.
@@ -3833,6 +3855,11 @@ pub fn check(store: &Store, args: &Args) -> i32 {
         crate::cmd_task::deliver_notice(store, &t.id, &ask);
     }
     if record {
+        // A verdict that came in first is recorded now. Under `--json` it is
+        // left to the run's step, whose lines are not this command's output.
+        if !args.json() {
+            crate::verification::release_held(store, &t.id);
+        }
         crate::cycle::poke_task(store, &t.id, "checked");
     }
     i32::from(!ok)
@@ -4727,7 +4754,7 @@ fn gave_up(store: &Store, id: &str, entry: Option<&str>, why: &str) -> i32 {
 
 // ---- the triggers ---------------------------------------------------------------
 
-/// Whether the verifier may start.
+/// Whether a run is still owed for the member's landing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Gate {
     Clear,
@@ -4735,8 +4762,9 @@ pub enum Gate {
     Wait,
 }
 
-/// The gate in front of a member's verifier, starting the run it is waiting on
-/// when none is.
+/// Start the run a member's landing is owed when none is under way. The run's
+/// step does not wait on it: the verifier starts beside it (`wsp-815`), and
+/// [`pending`] holds its verdict.
 ///
 /// Clear for a member with nothing to run, no landing, or no root to run in —
 /// none of those is a reason to hold work — and for a landing whose run has
@@ -4773,6 +4801,14 @@ pub fn gate(store: &Store, member: &Task) -> Gate {
         crate::cycle::launch_out(store, &["check", &member.id, "--auto", "--run", &at]);
     }
     Gate::Wait
+}
+
+/// Whether a run of the member's commit is under way or owed a rerun: its
+/// result is not in.
+pub fn pending(member: &Task) -> bool {
+    let Some(sha) = crate::repair::commit_of(member) else { return false };
+    let mine = v::runs(member).into_iter().rev().find(|r| r.read.as_deref().is_some_and(|x| v::same_commit(x, &sha)));
+    mine.is_some_and(|r| matches!(r.state, RunState::Running | RunState::Waiting))
 }
 
 /// Is a check of this commit under way for the member, within its budget? The

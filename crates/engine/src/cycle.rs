@@ -1505,10 +1505,13 @@ fn step_in(store: &Store, w: &Worklist, seats: &dyn Seats, starts: Starts) -> Ve
             continue;
         }
         let member = store.find_task(&member.id).unwrap_or(member);
-        // Before any agent reads it: the mechanical checks, which need none.
-        if crate::check::gate(store, &member) == crate::check::Gate::Wait {
+        // The mechanical checks start beside the verifier (`wsp-815`): a
+        // failed one ends it, and its verdict waits for their result.
+        let _ = crate::check::gate(store, &member);
+        if crate::verification::release_held(store, &member.id) {
             continue;
         }
+        let member = store.find_task(&member.id).unwrap_or(member);
         if let Some(opened) = open_verifier(store, &member, &on, &gone, &absent, &|| gate.admits(&label)) {
             // A member split into sub-tasks no run started (`wsp-311`): its
             // governor hears it once for each landing, as the pass opens.
@@ -4391,6 +4394,11 @@ pub fn open_verifier(
             // A Verify row still open is the old shape's own to finish.
             Some(p) if p.state == State::Running && p.was.is_some() => return None,
             Some(p) if p.state == State::Running => {
+                // Its verdict is in and waits for the check (`wsp-815`): its
+                // seat having gone is no reason for another.
+                if v::held(store, &m) && !landed_again(p) {
+                    return None;
+                }
                 let i = own.len().checked_sub(1)?;
                 let ended = own[i].ending != Ending::Standing;
                 if own[i].pane.is_none() && util::epoch_secs() - util::epoch_of(&own[i].at) > WEDGED_AFTER {
@@ -9293,12 +9301,12 @@ fn only_a_working_screen_is_ever_overruled() {
         assert!(drained(&ENDED).contains(&"b-1".to_string()), "reviewed, and nothing left for it to decide");
     }
 
-    /// `wsp-324`. A landed member whose project declares checks gets no verifier
-    /// until a check run for that landing has passed: the step writes the run's
-    /// entry and waits, the same step again waits on it, and the pass opens the
-    /// way. A project with no checks — every other test here — is untouched.
+    /// `wsp-815`. A landed member whose project declares checks gets its
+    /// verifier at review, beside the check and before its result: the step
+    /// writes the run's entry and opens the pass, and the same step again starts
+    /// neither twice.
     #[test]
-    fn a_member_with_checks_gets_its_verifier_only_after_the_run_has_passed() {
+    fn a_member_with_checks_gets_its_verifier_at_review_before_the_check_result() {
         let (_env, store) = scratch("checks-gate");
         let repo = _env.path("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -9325,18 +9333,12 @@ fn only_a_working_screen_is_ever_overruled() {
         let w = list(&store, &[(&["m-1"], "claude")]);
 
         step(&store, &w, &Blind);
-        assert!(spawned().is_empty(), "no verifier while the check is owed");
+        assert_eq!(spawned(), vec![("m-1 · verifying".into(), "claude".into())], "the verifier starts at review");
         let runs = crate::verification::runs(&store.find_task("m-1").unwrap());
         assert_eq!(runs.len(), 1, "the step wrote the run that keeps a second trigger from starting another");
+        assert_eq!(runs[0].state, crate::verification::RunState::Running, "and it has no result yet");
         step(&store, &w, &Blind);
         assert!(spawned().is_empty() && crate::verification::runs(&store.find_task("m-1").unwrap()).len() == 1);
-
-        let mut t = store.find_task("m-1").unwrap();
-        let mut done = crate::verification::runs(&t);
-        done[0].state = crate::verification::RunState::Passed;
-        crate::verification::save_runs(&store, &mut t, &done).unwrap();
-        step(&store, &w, &Blind);
-        assert_eq!(spawned(), vec![("m-1 · verifying".into(), "claude".into())], "the check passed, and now the verifier");
     }
 
     /// `wsp-341`: a member reviewed ready is owed a verifier whose pass reads
@@ -9627,6 +9629,70 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(m.section("Log").unwrap().matches(SENT_BACK).count(), 1, "only the one before the hold: {}", m.body);
         let seats = spawned();
         assert!(!seats.iter().any(|(id, _)| id == "m-1"), "no seat for nothing to land: {seats:?}");
+    }
+
+    /// The gate's run of m-1's check, in line; its exit code.
+    fn run_the_check(store: &Store) -> i32 {
+        let run = crate::verification::runs(&store.find_task("m-1").unwrap()).pop().unwrap();
+        crate::check::check(store, &crate::base::args::Args::synth("check", &["m-1"], &[("auto", "true"), ("run", &run.at)]))
+    }
+
+    /// `wsp-815`: a failed check ends the verifier started beside it. Its pass
+    /// is superseded with no verdict, the row says the seat was spent, the next
+    /// tick ends the seat, and a hold it had already given is dropped.
+    #[test]
+    fn a_failing_check_ends_the_early_verifiers_seat_and_records_no_verdict() {
+        use crate::verification::{Ending, State};
+        for gave_a_hold in [false, true] {
+            let r = run_ready("early-red", "- web: test ! -f g", "g", "h");
+            step(&r.store, &r.w, &Blind);
+            assert!(crate::verification::name_seat(&r.store, "m-1", "cpd-9"), "a pass is open before the check ran");
+            let before = r.trunk();
+            if gave_a_hold {
+                r.verdict("holds");
+            }
+            assert_eq!(run_the_check(&r.store), 1, "red");
+            let m = r.store.find_task("m-1").unwrap();
+            assert_eq!(m.status(), Status::Doing, "sent back as before");
+            assert_eq!(r.trunk(), before, "nothing landed");
+            let p = r.latest();
+            assert_eq!((p.state, p.decided.clone()), (State::Superseded, None), "no verdict");
+            assert!(m.section("Log").unwrap().contains("the verifier in cpd-9, started beside the check, is spent"), "{}", m.body);
+            assert!(!crate::verification::held(&r.store, &m));
+            let _ = drained(&ENDED);
+            passes_finished(&r.store, &Exits);
+            assert_eq!(r.latest().ending, Ending::Ended, "its seat is ended, not left running");
+            let _ = spawned();
+        }
+    }
+
+    /// `wsp-815`: a hold given before the check is in records and lands nothing,
+    /// buys no second verifier though its seat has gone, and is recorded and
+    /// landed once the check passes.
+    #[test]
+    fn a_hold_before_the_check_passes_only_once_the_check_does() {
+        use crate::verification::State;
+        let r = run_ready("early-hold", "- always: echo always >> RAN", "g", "h");
+        step(&r.store, &r.w, &Blind);
+        let before = r.trunk();
+        r.verdict("holds");
+        assert_eq!(r.latest().state, State::Running, "held, not recorded");
+        assert_eq!(r.trunk(), before);
+        let mut m = r.store.find_task("m-1").unwrap();
+        let mut ps = crate::verification::passes(&m);
+        ps[0].ending = crate::verification::Ending::Ended;
+        crate::verification::write(&mut m, &ps);
+        r.store.save_task(&m).unwrap();
+        step(&r.store, &r.w, &Blind);
+        assert_eq!(passes_on(&r.store, "m-1").len(), 1, "no second verifier");
+        assert_eq!((r.latest().state, r.trunk()), (State::Running, before.clone()));
+
+        assert_eq!(run_the_check(&r.store), 0);
+        assert_eq!(r.latest().state, State::Holds);
+        let m = r.store.find_task("m-1").unwrap();
+        assert_eq!(r.trunk(), crate::repair::landed(&m).unwrap());
+        assert_ne!(r.trunk(), before);
+        let _ = spawned();
     }
 
     /// Blocks: the verdict sends the row back and nothing reaches the trunk.

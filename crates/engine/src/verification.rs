@@ -854,9 +854,13 @@ pub fn name_seat(store: &Store, member: &str, seat: &str) -> bool {
     let wrote = store.locked(|| {
         let Some(mut t) = store.find_task(member) else { return false };
         let mut ps = passes(&t);
-        let Some(p) = ps.iter_mut().rev().find(|p| p.state == State::Running && p.pane.is_none()) else {
-            return false;
-        };
+        // The newest, superseded with no seat yet, is a pass a failed check
+        // spent before its seat existed (`wsp-815`): named, so it is ended.
+        let at = ps
+            .iter()
+            .rposition(|p| p.state == State::Running && p.pane.is_none())
+            .or_else(|| ps.len().checked_sub(1).filter(|&i| ps[i].state == State::Superseded && ps[i].pane.is_none()));
+        let Some(p) = at.map(|i| &mut ps[i]) else { return false };
         p.pane = Some(seat.to_string());
         // The load the verifier starts under (`compounding-104`): a timing is
         // read against it, and VS-c02 was a false block at load 108.
@@ -1014,9 +1018,95 @@ pub struct Judged {
     pub note: Option<String>,
 }
 
+fn held_path(store: &Store, member: &str) -> std::path::PathBuf {
+    store.state_file("held-verdicts").join(format!("{member}.json"))
+}
+
+/// The verdict kept for `member` while its check runs (`wsp-815`), when its pass
+/// is still the running one: the verdict and the seat that gave it.
+fn held_verdict(store: &Store, member: &Task) -> Option<(Judged, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(held_path(store, &member.id)).ok()?).ok()?;
+    let at = v["at"].as_str()?;
+    if !passes(member).iter().any(|p| p.state == State::Running && p.at == at) {
+        return None;
+    }
+    let word = |k: &str| v[k].as_str().map(str::to_string);
+    let judged = Judged {
+        state: State::parse(v["state"].as_str()?)?,
+        text: word("text")?,
+        caption: word("caption")?,
+        checked: v["checked"]
+            .as_array()?
+            .iter()
+            .filter_map(|c| Some(crate::did::Checked { item: c["item"].as_str()?.to_string(), held: c["held"].as_bool()? }))
+            .collect(),
+        owed: word("owed"),
+        note: word("note"),
+    };
+    Some((judged, word("pane")))
+}
+
+/// Whether `member`'s running pass has given its verdict, which waits for the
+/// check: nothing more is owed by its seat, and no second verifier is owed.
+pub fn held(store: &Store, member: &Task) -> bool {
+    held_verdict(store, member).is_some()
+}
+
+/// Keep a verifier's verdict while the check of the commit is not in
+/// (`wsp-815`: the two run side by side). `None` when there is nothing to wait
+/// for, or the caller has no running pass: the verdict is recorded now.
+fn hold_for_check(store: &Store, member: &Task, judged: &Judged, me: Option<&str>) -> Option<i32> {
+    if member.status() == Status::Doing || !crate::check::pending(member) {
+        return None;
+    }
+    let pass = passes(member).into_iter().rev().find(|p| p.state == State::Running && (me.is_none() || p.pane.as_deref() == me))?;
+    let checked: Vec<_> = judged.checked.iter().map(|c| serde_json::json!({ "item": c.item, "held": c.held })).collect();
+    let kept = serde_json::json!({
+        "at": pass.at, "pane": me, "state": judged.state.as_str(), "text": judged.text, "caption": judged.caption,
+        "checked": checked, "owed": judged.owed, "note": judged.note,
+    });
+    let path = held_path(store, &member.id);
+    let wrote = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, kept.to_string()));
+    if let Err(why) = wrote {
+        eprintln!("wsp: {}'s check is still running and the verdict could not be kept for it: {why} — give it again", member.id);
+        return Some(1);
+    }
+    crate::store::log_line(store, &format!("{}: the verifier's {} is held until its check is in", member.id, judged.state.as_str()));
+    println!(
+        "{} {}  {} — held: its check is still running. wsp records it when the check is in, and drops it if the check fails. Nothing more is owed",
+        Paint::new().yellow("■"),
+        member.id,
+        judged.state.as_str()
+    );
+    Some(0)
+}
+
+/// Record the verdict held for `id`, once its check is in. A verdict whose pass
+/// is gone (the check failed, a newer landing) is dropped. Whether it recorded.
+pub fn release_held(store: &Store, id: &str) -> bool {
+    let path = held_path(store, id);
+    if !path.exists() {
+        return false;
+    }
+    let member = store.find_task(id);
+    let Some((member, (judged, pane))) = member.and_then(|m| held_verdict(store, &m).map(|h| (m, h))) else {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    };
+    // Removing the file is the claim on it: one process records it.
+    if crate::check::pending(&member) || std::fs::remove_file(&path).is_err() {
+        return false;
+    }
+    verdict_core(store, member, judged, pane) == 0
+}
+
 /// A verdict once read and validated: the superseded case, the land a hold
-/// does, the pass written, the member sent back on a block.
+/// does, the pass written, the member sent back on a block. While the member's
+/// check is not in, it is held instead ([`release_held`]).
 pub fn verdict_core(store: &Store, member: Task, judged: Judged, me: Option<String>) -> i32 {
+    if let Some(code) = hold_for_check(store, &member, &judged, me.as_deref()) {
+        return code;
+    }
     let Judged { state, text, caption, checked, owed: owes, note } = judged;
     // A row sent back while this verifier read it (a failed check, a person) is
     // not landed by the hold: the send-back owns the row until it returns to
