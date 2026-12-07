@@ -3306,7 +3306,12 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
         crate::piece_seat::record_tree(store, task, pc.n, &piece_prepared);
     }
     let opened_at = util::now_iso();
-    let seat = match place.open(&order) {
+    // A custodian is not opened on a pane that has verified (`wsp-1195`).
+    let opened = match &governing {
+        Some(scope) => open_unbarred(place, store, scope, &order),
+        None => place.open(&order),
+    };
+    let seat = match opened {
         Ok(v) => v,
         Err(e) => {
             if let (Some(name), Some(task)) = (&leg_name, work.task.as_deref()) {
@@ -4945,7 +4950,8 @@ fn rotate_through(
 /// How many panes [`open_unbarred`] opens before it gives up on finding one.
 const BARRED_TRIES: usize = 32;
 
-/// Open a custodian's successor on a pane that has not verified (`wsp-768`).
+/// Open a custodian's pane on one that has not verified (`wsp-768`): a reseat's
+/// or a rotation's successor, and what `spawn --govern` seats (`wsp-1195`).
 ///
 /// A backend can hand an id out again, and the passes recorded under it still
 /// bar it. **A barred pane is held open while the next one is opened**, so its
@@ -11826,6 +11832,61 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&store.root);
         }
+    }
+
+    /// `wsp-1195`: the first pane `spawn --govern` is handed has verified, so
+    /// it takes a fresh one, seats the governor there and says both.
+    #[test]
+    fn a_govern_spawn_handed_a_barred_pane_seats_the_governor_on_a_fresh_one() {
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("govern-barred-fresh");
+        rooted(&store, "core");
+        crate::cmd_govern::tests::verified_by(&store, "t-1", "w9:p1", true);
+
+        let place = Seats { ids: vec!["w9:p1", "w9:p2"], ..Seats::of(vec![Ok(State::Idle), Ok(State::Working)]) };
+        let flags = [("project", "core"), ("govern", "true"), ("kind", "claude")];
+        let code = place_work(&place, &store, &Args::synth("spawn", &[], &flags));
+
+        assert_eq!(code, 0);
+        assert_eq!(store.governors()["core"]["pane"], "w9:p2", "the project has its governor");
+        assert_eq!(place.started.get(), 1);
+        assert_eq!(*place.held.borrow(), vec!["w9:p2".to_string()], "the barred pane is ended, the chosen one is not");
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        assert!(log.contains("w9:p1 verified t-1") && log.contains("w9:p2 has verified nothing"), "{log}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// `wsp-1195`: the same for a rotation, whose successor is refused the seat
+    /// without a fresh pane and the predecessor left in it.
+    #[test]
+    fn a_rotation_handed_a_barred_pane_seats_the_successor_on_a_fresh_one() {
+        let (env, store) = rotating_as("rotate-barred-fresh", "w1", "w1:p9");
+        rooted(&store, "core");
+        cmd_govern::take(&store, "core", "w1", "w1:p9").unwrap();
+        crate::cmd_govern::tests::verified_by(&store, "t-1", "w9:p1", true);
+        let sock = env.path("backend.sock");
+        backend_stand_in(&sock, 24, successor_pane());
+        std::env::set_var("WSP_BACKEND_SOCKET_PATH", &sock);
+
+        let dial = util::Dial::new();
+        let place = Seats { ids: vec!["w9:p1", "w9:p2"], ..Seats::of(vec![Ok(State::Idle), Ok(State::Working)]) };
+        let arranged = Arranged::default();
+        let args = Args::synth("govern", &["core"], &[("rotate", "true")]);
+        std::env::set_var("WSP_SEAT_ID", "w1:p9");
+        let code = rotate_on(&place, &store, &args, &handover_wait(&dial), &arranged.f());
+        std::env::remove_var("WSP_SEAT_ID");
+        stop_being_a_seat();
+
+        assert_eq!(code, 0);
+        assert_eq!(store.governors()["core"]["pane"], "w9:p2", "the successor holds the seat");
+        assert_eq!(place.started.get(), 1);
+        assert_eq!(*place.held.borrow(), vec!["w9:p2".to_string()], "the barred pane is ended, the chosen one is not");
+        assert_eq!(*arranged.0.borrow(), vec!["core".to_string()], "the predecessor's ending was arranged");
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap();
+        assert!(log.contains("w9:p1 verified t-1") && log.contains("w9:p2 has verified nothing"), "{log}");
+        let _ = std::fs::remove_dir_all(&store.root);
     }
 
     /// The reconciler's reseat: the successor's seat has verified, so it is
