@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::model::Worklist;
 use crate::store::Store;
 use crate::base::args::Args;
+use crate::util;
 
 /// A list under three rows, or under half an hour of wall, has nothing a
 /// retro would learn from.
@@ -86,9 +87,13 @@ impl Figures {
         (self.working_wall() - self.held).max(0)
     }
 
-    /// `1310m`, or `1310m (600m without a 668m park and a 42m hold)` where a
+    /// `missing` where no wall was read (`wsp-781`): a zero is no figure.
+    /// Else `1310m`, or `1310m (600m without a 668m park and a 42m hold)` where a
     /// person parked or held the list.
     pub fn wall_words(&self) -> String {
+        if self.wall <= 0 {
+            return "missing".to_string();
+        }
         let without: Vec<String> = [(self.parked, "park"), (self.held, "hold")].iter().filter(|(s, _)| *s > 0).map(|(s, what)| format!("a {} {what}", mins(*s))).collect();
         let w = if without.is_empty() {
             mins(self.wall)
@@ -126,6 +131,59 @@ fn project_off(store: &Store, w: &Worklist) -> bool {
     })
 }
 
+/// The timed lines of a `## Log` section, `(time, words)`.
+fn log_lines(log: &str) -> impl Iterator<Item = (i64, &str)> {
+    log.lines().filter_map(|l| {
+        let (at, words) = l.strip_prefix("- ")?.split_once(' ')?;
+        let t = at.contains('T').then(|| util::epoch_of(at)).filter(|t| *t > 0)?;
+        Some((t, words))
+    })
+}
+
+/// The list's first start and its end, as its log and its rows' logs record
+/// them: the start is the first `started` line; the end the last pass, or where
+/// the list has none, the last landing of a member after the start.
+fn wall_in_logs(store: &Store, w: &Worklist) -> Option<(i64, i64)> {
+    let list = w.section("Log").unwrap_or_default();
+    // Archived rows too: a cleared list's rows are mostly gone from `tasks/`.
+    let rows: Vec<String> = w.groups().iter().flat_map(|g| g.members.clone()).filter_map(|m| crate::timeline::read_row(store, &m).ok()?.section("Log")).collect();
+    let by_run = format!("started by wsp: {} group ", w.id);
+    let start = log_lines(&list)
+        .filter(|(_, l)| *l == "started" || l.starts_with("started · "))
+        .chain(rows.iter().flat_map(|r| log_lines(r)).filter(|(_, l)| l.starts_with(&by_run)))
+        .map(|(t, _)| t)
+        .min()?;
+    let pass = log_lines(&list).filter(|(_, l)| l.starts_with("passed ")).map(|(t, _)| t).max();
+    let end = pass.or_else(|| rows.iter().flat_map(|r| log_lines(r)).filter(|(t, l)| *t > start && l.starts_with("wsp: landed ")).map(|(t, _)| t).max())?;
+    (end > start).then_some((start, end))
+}
+
+/// `effort` as a retro reads it (`wsp-781`). Where it has no wall — the event
+/// and cycle logs it is computed from do not reach back to the list — the wall
+/// is rebuilt from the list's and rows' logs, and the bucket and per-row zeros
+/// go, since nothing measured them. `totals.wall_note` says which happened.
+pub fn with_log_wall(store: &Store, w: &Worklist, effort: &Value) -> Value {
+    let mut v = effort.clone();
+    if Figures::of(effort).wall > 0 || !v["totals"]["wall_note"].is_null() {
+        return v;
+    }
+    let found = wall_in_logs(store, w);
+    let wall = found.map(|(a, b)| b - a);
+    v["totals"]["wall_seconds"] = serde_json::json!(wall);
+    v["totals"]["wall_buckets"] = Value::Null;
+    v["totals"]["wall_note"] = serde_json::json!(match found {
+        Some((a, b)) => format!("The wall was rebuilt from the list's and its rows' logs, {} to {}: the effort data had none. There are no bucket, wait or per-row figures, no park or hold is taken out of it, and any zero in effort.json below is unread, not measured. Attribute it from the logs below.", util::iso_at(a), util::iso_at(b)),
+        None => "The wall figure is missing: the effort data has none, and the list's and its rows' logs record no start and end to rebuild it from. Any zero in effort.json below is unread, not measured. Attribute no wall figure; say in `done` that it is missing.".to_string(),
+    });
+    for g in v["groups"].as_array_mut().into_iter().flatten() {
+        g["wall_seconds"] = Value::Null;
+        for m in g["members"].as_array_mut().into_iter().flatten() {
+            m["wall_seconds"] = Value::Null;
+        }
+    }
+    v
+}
+
 /// The guards, given the figures the list has.
 pub fn eligible_with(store: &Store, w: &Worklist, rows: usize, wall: i64) -> Result<(), String> {
     if w.no_retro {
@@ -156,7 +214,7 @@ pub fn eligible(store: &Store, w: &Worklist) -> Result<(), String> {
 
 /// [`eligible`] off a reading already taken.
 pub fn eligible_by(store: &Store, w: &Worklist, effort: &Value) -> Result<(), String> {
-    let f = Figures::of(effort);
+    let f = Figures::of(&with_log_wall(store, w, effort));
     eligible_with(store, w, f.rows.max(w.groups().iter().map(|g| g.members.len()).sum()), f.working_wall())
 }
 
@@ -193,7 +251,7 @@ fn tail(text: &str, keep: usize) -> String {
 /// The row's own log lines about its life: started, claimed, first turn,
 /// landed, held by a verifier.
 fn row_life(store: &Store, id: &str) -> String {
-    let log = store.task(id).and_then(|t| t.section("Log")).unwrap_or_default();
+    let log = crate::timeline::read_row(store, id).ok().and_then(|t| t.section("Log")).unwrap_or_default();
     let keys = ["started", "claimed", "spawn", "first", "landed", "review", "verif", "released", "blocked"];
     let lines: Vec<&str> = log.lines().filter(|l| keys.iter().any(|k| l.to_lowercase().contains(k))).collect();
     tail(&lines.join("\n"), 8)
@@ -224,10 +282,13 @@ pub fn standing_questions(doc: &str) -> String {
 /// The packet for the retro seat, off the figures handed in.
 pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures], cycle: &str) -> String {
     let mut o = String::new();
+    let effort = &with_log_wall(store, w, effort);
     let f = Figures::of(effort);
     o.push_str(&format!("# Retro · {} · {}\n\n", w.id, w.title));
     if f.cut_at.is_some() {
         o.push_str(&format!("You are the retro seat of `{}`, a list still running: {} rows, {} of wall. The list has no pass yet, so the wall is partial — from the list's start (the first spawn where none is recorded) to the cut, not to a last pass; each group's window opens at the previous group's pass, group 1's at the list's start, as does one behind a group finished by then — and a retro row on the list counts in it. Read where the wall went so far, name the causes, and file what is worth filing. Nothing here is a task to implement.\n\n", w.id, f.rows, f.wall_words()));
+    } else if f.wall <= 0 {
+        o.push_str(&format!("You are the retro seat of `{}`, a cleared list: {} rows, wall missing. Name the causes the logs show, and file what is worth filing. Nothing here is a task to implement.\n\n", w.id, f.rows));
     } else {
         o.push_str(&format!("You are the retro seat of `{}`, a cleared list: {} rows, {} of wall. Read where the wall went, name the causes, and file what is worth filing. Nothing here is a task to implement.\n\n", w.id, f.rows, f.wall_words()));
     }
@@ -257,6 +318,9 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
     }
 
     o.push_str(&format!("## The wall: {}\n\n", f.wall_words()));
+    if let Some(note) = effort["totals"]["wall_note"].as_str() {
+        o.push_str(&format!("{note}\n"));
+    }
     for (b, s) in &f.buckets {
         let pct = if f.wall > 0 { *s as f64 * 100.0 / f.wall as f64 } else { 0.0 };
         o.push_str(&format!("- {b}: {} ({pct:.0} %)\n", mins(*s)));
@@ -507,6 +571,43 @@ mod tests {
         assert!(p.contains("Answer each standing question"), "{p}");
         assert!(p.contains("only when this list's evidence makes the case"), "{p}");
         assert!(p.find("## Standing questions") < p.find("## The wall"));
+    }
+
+    /// `wsp-781`: a list that ran before the event log's first line reads a zero
+    /// wall; its rows (archived ones too) and its own log still say when it ran.
+    #[test]
+    fn a_zero_wall_is_rebuilt_from_the_logs_or_said_to_be_missing() {
+        let (_env, store) = crate::testkit::isolated_store("retro-log-wall");
+        let mut w = list(&store, "l");
+        w.body = "## Groups\n\n- 1  a-1  a-2  a-3\n".into();
+        let mut zero = effort("l");
+        zero["totals"] = json!({ "wall_seconds": 0, "wall_buckets": { "wall_seconds": 0, "working_seconds": 0 } });
+
+        let p = packet_from(&store, &w, &zero, &[], "");
+        for want in ["3 rows, wall missing", "## The wall: missing\n", "The wall figure is missing", "This list: l · 3 rows · wall missing · no bucket figures"] {
+            assert!(p.contains(want), "packet lacks `{want}`:\n{p}");
+        }
+        assert!(!p.contains("0m") && !p.contains("- working:"), "{p}");
+
+        let mut t = crate::model::Task::new("a row", "a-1");
+        t.body = "## Log\n\n- 2026-11-18T17:12:02Z started by wsp: l group 1\n- 2026-11-18T20:30:00Z wsp: landed abc on a-1\n- 2026-11-19T10:00:00Z → done\n".into();
+        store.save_task(&t).unwrap();
+        // No pass on the list: the last landing ends it.
+        assert_eq!(Figures::of(&with_log_wall(&store, &w, &zero)).wall, 11878);
+
+        let from = store.task_path("a-1");
+        let to = store.archive_dir().join("2026-11").join("a-1.md");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::rename(from, to).unwrap();
+        w.body.push_str("\n## Log\n\n- 2026-11-18T17:12:02Z started\n- 2026-11-18T20:38:53Z passed a-1 a-2 a-3 · go\n- 2026-11-20T11:00:00Z timing retro — x by hand\n");
+        let p = packet_from(&store, &w, &zero, &[], "");
+        for want in ["3 rows, 207m of wall", "## The wall: 207m\n", "rebuilt from the list's and its rows' logs, 2026-11-18T17:12:02Z to 2026-11-18T20:38:53Z", "wsp: landed abc on a-1"] {
+            assert!(p.contains(want), "packet lacks `{want}`:\n{p}");
+        }
+        assert!(!p.contains("- working:"), "{p}");
+        assert_eq!(eligible_by(&store, &w, &zero), Ok(()));
+        // A wall that was read stands.
+        assert_eq!(with_log_wall(&store, &w, &effort("l")), effort("l"));
     }
 
     #[test]

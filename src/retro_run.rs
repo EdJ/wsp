@@ -177,7 +177,7 @@ pub fn start(store: &Store, w: &Worklist, by_hand: bool) -> Result<String, Strin
     w.retro = Some((util::now_iso(), t.id.clone()));
     w.log(&format!("timing retro — {} on {on} {}", t.id, if by_hand { "by hand" } else { "at the clear" }));
     store.save_worklist(&w).map_err(|e| format!("write failed: {e}"))?;
-    let f = Figures::of(&effort);
+    let f = Figures::of(&retro::with_log_wall(store, &w, &effort));
     let mut s = match state(&w.id) {
         Value::Object(o) => Value::Object(o),
         _ => json!({ "filed": [], "notes": [] }),
