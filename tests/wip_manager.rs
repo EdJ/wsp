@@ -7,6 +7,8 @@
 //!
 //! - under `WSP_HOST=manager` there is no `ps`, `lsof`, `compound-render` or
 //!   `df` among them, and the seat the manager runs is in the answer;
+//! - that seat holds no task and governs a list, and is listed as its
+//!   governor (wsp-701);
 //! - under `WSP_HOST=inproc` the manager is the `wsp` process's own, so the
 //!   log is seen to count the children its readings run, and still no `ps`
 //!   (wip has run no `ps` on any path since wsp-030), so a `ps` back in wip
@@ -131,7 +133,12 @@ fn wip_under_the_manager_runs_no_probe_and_a_stopped_manager_reads_silent() {
     let init = wsp(&state).arg("init").output().unwrap();
     assert!(init.status.success(), "wsp init: {}", String::from_utf8_lossy(&init.stderr));
 
-    // One seat the manager runs.
+    // One seat the manager runs: a custodian, governing a list and holding no
+    // task (wsp-701).
+    let list = wsp(&state).args(["worklist", "new", "m3-agent-manager", "the manager's list"]).output().unwrap();
+    assert!(list.status.success(), "wsp worklist new: {}", String::from_utf8_lossy(&list.stderr));
+    wsp_store::store::Store::at(dir.join("home"), state.clone())
+        .set_governor("m3-agent-manager", serde_json::json!({ "workspace": "cpd-wm1", "pane": "cpd-wm1" }));
     let tcp = Tcp::new(local.socket(), token, wsp_host_api::Role::Cli, "test");
     let args: Vec<String> = vec![];
     // The manager gives the fake sup `HANDSHAKE` (5 s) to announce its socket
@@ -164,7 +171,11 @@ fn wip_under_the_manager_runs_no_probe_and_a_stopped_manager_reads_silent() {
         assert!(Instant::now() < deadline, "wip never heard the manager within 120s: {}", got.0);
     };
     let agents = json["agents"].as_array().cloned().unwrap_or_default();
-    assert!(agents.iter().any(|a| a["pane"] == "cpd-wm1"), "the manager's seat is in wip: {json}");
+    let seat = agents.iter().find(|a| a["pane"] == "cpd-wm1").unwrap_or_else(|| panic!("the manager's seat is in wip: {json}"));
+    let governor = serde_json::json!({ "is": "governor", "of": "list", "id": "m3-agent-manager" });
+    assert_eq!(seat["role"], governor, "a seat holding no task is listed as the list's governor: {seat}");
+    assert_eq!(seat["seat"], "m3-agent-manager", "and says what it governs: {seat}");
+    assert_eq!(seat["task_id"], "", "{seat}");
     assert_eq!(ran(&children, PROBES), Vec::<&str>::new(), "wip under the manager ran {children}");
     assert!(json["unreachable"].is_null(), "the manager answered: {json}");
     assert!(took < Duration::from_secs(10), "{took:?}");
