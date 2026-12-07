@@ -46,7 +46,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -288,6 +288,8 @@ pub struct Manager {
     shared: Arc<Shared>,
     addrs: Vec<SocketAddr>,
     threads: Vec<JoinHandle<()>>,
+    /// Upgrades for as long as the beat thread has not ended.
+    beating: Weak<()>,
     /// The `<exec_dir>` lock, held for the manager's life.
     _lock: Lock,
 }
@@ -381,13 +383,24 @@ impl Manager {
             threads.push(std::thread::spawn(move || accept(s, l)));
         }
         let s = shared.clone();
-        threads.push(std::thread::spawn(move || beat(s)));
-        Ok(Manager { shared, addrs, threads, _lock: lock })
+        let alive = Arc::new(());
+        let beating = Arc::downgrade(&alive);
+        threads.push(std::thread::spawn(move || {
+            let _alive = alive;
+            beat(s)
+        }));
+        Ok(Manager { shared, addrs, threads, beating, _lock: lock })
     }
 
     /// The addresses it listens on, with the port it bound.
     pub fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
+    }
+
+    /// A watch on the beat thread, the only one that probes the host: it no
+    /// longer upgrades once that thread has ended. For tests.
+    pub fn beating(&self) -> Weak<()> {
+        self.beating.clone()
     }
 
     /// Journal an event and send it to every subscriber. The seat operations

@@ -230,6 +230,17 @@ pub struct Isolated {
     dir: PathBuf,
 }
 
+/// What [`when_isolation_ends`] was handed.
+static ISOLATION_ENDS: std::sync::Mutex<Vec<fn(&std::path::Path)>> = std::sync::Mutex::new(Vec::new());
+
+/// Have `stop` called with a test's directory when its [`Isolated`] drops, so
+/// what a crate above this one started for a state under it ends with the test
+/// (wsp-812). Register once. Compiled into every build, so the caller needs no
+/// feature of its own; only a test build has an `Isolated` to call it.
+pub fn when_isolation_ends(stop: fn(&std::path::Path)) {
+    ISOLATION_ENDS.lock().unwrap_or_else(|e| e.into_inner()).push(stop);
+}
+
 /// What a spawn puts in a seat's environment, which [`isolated`] clears: a
 /// `cargo test` run inside a check seat otherwise hands every test the seat's
 /// own values. `WSP_SEAT_KIND=check` sends every `worklist hold` a test runs
@@ -337,6 +348,11 @@ impl Isolated {
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for Isolated {
     fn drop(&mut self) {
+        // First, while the directory and the environment are still the test's.
+        let ends = ISOLATION_ENDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for stop in ends {
+            stop(&self.dir);
+        }
         for key in ["WSP_HOME", "WSP_STATE", "WSP_BACKEND_SOCKET_PATH", "WSP_HOST"] {
             std::env::remove_var(key);
         }

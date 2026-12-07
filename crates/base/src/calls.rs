@@ -229,8 +229,9 @@ pub fn note_child(program: &str, n: u64, wall: Duration) {
 /// `daemon::tests::tick_by_host::under_the_manager_the_tick_reads_the_folded_events_and_probes_nothing`
 /// read a `df` as its tick's probe under load. The `df` was the beat of an
 /// in-process manager (`host_inproc::reach`) that an earlier `WSP_HOST=inproc`
-/// test had started and forgotten, which beats every 10 s for the rest of
-/// the process whoever holds the env lock. In one run of the wsp bin 663 of
+/// test had started and forgotten, which then beat every 10 s for the rest of
+/// the process whoever held the env lock (since wsp-812 it stops when that
+/// test's isolation drops). In one run of the wsp bin 663 of
 /// its 710 `df`s came from such beats, the first while
 /// `barrier_run::tests::a_barrier_run_under_manager_probes_no_process_from_wsp`
 /// held the lock.

@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -57,10 +57,11 @@ pub fn host_id() -> String {
 /// (started here on the first call), or the one another wsp process runs and
 /// published. [`HostError::Inproc`] when neither can be had.
 pub fn reach(state: &Path) -> Result<(Local, Token), HostError> {
-    static RUNNING: OnceLock<Mutex<BTreeMap<PathBuf, (Local, Token)>>> = OnceLock::new();
-    let running = RUNNING.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut map = running.lock().unwrap_or_else(|e| e.into_inner());
-    prune_gone(&mut map);
+    static HOOKED: Once = Once::new();
+    HOOKED.call_once(|| util::when_isolation_ends(stop_under));
+    let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+    // Stop the managers of states that no longer exist.
+    stop_where(&mut map, |s| !s.exists());
     if let Some(had) = map.get(state) {
         return Ok(had.clone());
     }
@@ -76,7 +77,8 @@ pub fn reach(state: &Path) -> Result<(Local, Token), HostError> {
             publish(&exec, &local);
             m.note("started in-process (WSP_HOST=inproc)");
             // Served until this process ends, or until `state` is removed from
-            // under it ([`prune_gone`]); its lock ends with either.
+            // under it or the test isolation that owns it drops
+            // ([`stop_where`]); its lock ends with any of them.
             held().lock().unwrap_or_else(|e| e.into_inner()).insert(state.to_path_buf(), m);
             map.insert(state.to_path_buf(), (local.clone(), token.clone()));
             Ok((local, token))
@@ -89,18 +91,24 @@ pub fn reach(state: &Path) -> Result<(Local, Token), HostError> {
     }
 }
 
+/// What [`reach`] hands back for each state this process serves.
+fn running() -> &'static Mutex<BTreeMap<PathBuf, (Local, Token)>> {
+    static RUNNING: OnceLock<Mutex<BTreeMap<PathBuf, (Local, Token)>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 /// The managers this process runs, by the state dir they serve.
 fn held() -> &'static Mutex<BTreeMap<PathBuf, Manager>> {
     static HELD: OnceLock<Mutex<BTreeMap<PathBuf, Manager>>> = OnceLock::new();
     HELD.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Stop the managers of states that no longer exist. A test's state is removed
-/// when the test ends, and its manager held a lock, a log, a journal and a
-/// listener per address open for the rest of the process: ~10 fds a test,
-/// which ran a 256-fd seat out of them (wsp-770).
-fn prune_gone(map: &mut BTreeMap<PathBuf, (Local, Token)>) {
-    let gone: Vec<PathBuf> = map.keys().filter(|s| !s.exists()).cloned().collect();
+/// Stop the managers of the states `over` picks. A manager left running held a
+/// lock, a log, a journal and a listener per address open for the rest of the
+/// process: ~10 fds a test, which ran a 256-fd seat out of them (wsp-770). And
+/// it went on beating, probing the host beside every later test (wsp-812).
+fn stop_where(map: &mut BTreeMap<PathBuf, (Local, Token)>, over: impl Fn(&Path) -> bool) {
+    let gone: Vec<PathBuf> = map.keys().filter(|s| over(s)).cloned().collect();
     for state in gone {
         map.remove(&state);
         let m = held().lock().unwrap_or_else(|e| e.into_inner()).remove(&state);
@@ -108,6 +116,16 @@ fn prune_gone(map: &mut BTreeMap<PathBuf, (Local, Token)>) {
             m.stop();
         }
     }
+}
+
+/// A test's isolation of `dir` is over ([`util::when_isolation_ends`]).
+fn stop_under(dir: &Path) {
+    stop_where(&mut running().lock().unwrap_or_else(|e| e.into_inner()), |s| s.starts_with(dir));
+}
+
+/// [`Manager::beating`] of the manager this process runs for `state`.
+pub fn beating(state: &Path) -> Option<Weak<()>> {
+    held().lock().unwrap_or_else(|e| e.into_inner()).get(state).map(Manager::beating)
 }
 
 /// How many in-process managers this process still runs.
@@ -152,5 +170,24 @@ fn published(exec: &Path, holder: &str) -> Result<(Local, Token), HostError> {
             )));
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// wsp-812: the manager a test reached is stopped when its isolation
+    /// drops. The beat thread alone probes the host, so its end is the end of
+    /// the probes.
+    #[test]
+    fn a_test_states_manager_stops_beating_when_its_isolation_drops() {
+        let env = util::isolated("inproc-ends");
+        let state = env.state();
+        reach(&state).unwrap();
+        let beat = beating(&state).expect("this process runs it");
+        assert!(beat.upgrade().is_some(), "it beats while the test runs");
+        drop(env);
+        assert!(beat.upgrade().is_none(), "its beat thread outlived the isolation");
     }
 }
