@@ -1102,9 +1102,22 @@ pub fn recording(store: &Store, member: &str) -> bool {
         .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
+/// Whether the member has moved off the commit its running pass was opened at.
+/// The land of that commit is no move: a recorder that died after it left the
+/// row at the rebased commit, with the newest ready line still the one read.
+fn read_another_commit(member: &Task) -> bool {
+    let Some(then) = passes(member).into_iter().rev().find(|p| p.state == State::Running).and_then(|p| p.own().map(str::to_string)) else {
+        return false;
+    };
+    let moved = |sha: Option<String>| sha.is_some_and(|s| !same_commit(&s, &then));
+    let landed_what_was_read = crate::repair::ready(member).is_none() && crate::repair::submitted(member).is_some_and(|s| same_commit(&s, &then));
+    moved(crate::repair::commit_of(member)) && !landed_what_was_read
+}
+
 /// Record the verdict held for `id`, once its check is in. It reads as held
 /// ([`held`]) until it is recorded. A verdict whose pass is gone (the check
-/// failed, a newer landing) is dropped. Whether it recorded.
+/// failed) or read another commit than the member is at now (`wsp-1209`) is
+/// dropped. Whether it recorded.
 pub fn release_held(store: &Store, id: &str) -> bool {
     let path = held_path(store, id);
     if !path.exists() {
@@ -1116,6 +1129,13 @@ pub fn release_held(store: &Store, id: &str) -> bool {
         let _ = std::fs::remove_file(&path);
         return false;
     };
+    // Before the check is asked after: a newer commit's run is no reason to
+    // keep a verdict that never read it.
+    if read_another_commit(&member) {
+        let _ = std::fs::remove_file(&path);
+        crate::store::log_line(store, &format!("{id}: the held {} is dropped — it read another commit than the row is at", judged.state.as_str()));
+        return false;
+    }
     if crate::check::pending(&member) {
         return false;
     }

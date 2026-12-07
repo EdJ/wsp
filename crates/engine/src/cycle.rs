@@ -9763,6 +9763,55 @@ fn only_a_working_screen_is_ever_overruled() {
         let _ = spawned();
     }
 
+    /// `wsp-1209`: a hold held for one commit is not recorded for a re-review
+    /// at another, though that one has no check steps to wait on.
+    #[test]
+    fn a_held_verdict_is_dropped_when_the_member_has_moved_to_another_commit() {
+        use crate::verification::State;
+        let r = run_ready("early-moved", "- always: echo always >> RAN", "g", "h");
+        step(&r.store, &r.w, &Blind);
+        r.verdict("holds");
+        let before = r.trunk();
+        let mut p = r.store.project("p").unwrap();
+        p.body = String::new();
+        r.store.save_project(&p).unwrap();
+        let mut m = r.store.find_task("m-1").unwrap();
+        m.log(&format!("{} {} on m-1", crate::repair::READY, "b".repeat(40)));
+        r.store.save_task(&m).unwrap();
+
+        assert!(!crate::verification::release_held(&r.store, "m-1"), "the old read is not recorded");
+        let p = r.latest();
+        assert_eq!((p.state, p.decided.clone()), (State::Running, None), "no verdict");
+        assert!(!crate::verification::held(&r.store, &r.store.find_task("m-1").unwrap()));
+        assert_eq!(r.trunk(), before, "nothing landed");
+        let opened = open_verifier(&r.store, &r.store.find_task("m-1").unwrap(), &Policy { kind: "claude".into(), model: None, effort: None }, &|_| false, &|_| false, &|| true);
+        assert!(opened.is_some(), "the new commit is owed a read");
+        let passes = passes_on(&r.store, "m-1");
+        assert_eq!(passes.iter().map(|p| p.state).collect::<Vec<_>>(), [State::Superseded, State::Running]);
+        assert_eq!(passes[1].own(), Some("b".repeat(12).as_str()));
+        let _ = spawned();
+    }
+
+    /// A recorder that died after its land left the row at the rebased commit:
+    /// the hold read what was landed, and the next release records it.
+    #[test]
+    fn a_held_hold_whose_land_already_happened_is_still_recorded() {
+        let r = run_ready("early-died", "- always: echo always >> RAN", "g", "h");
+        step(&r.store, &r.w, &Blind);
+        r.verdict("holds");
+        let run = crate::verification::runs(&r.store.find_task("m-1").unwrap()).pop().unwrap();
+        // `--json` leaves the release to the caller.
+        let args = crate::base::args::Args::synth("check", &["m-1"], &[("auto", "true"), ("run", &run.at), ("json", "true")]);
+        assert_eq!(crate::check::check(&r.store, &args), 0);
+        let mut m = r.store.find_task("m-1").unwrap();
+        m.log(&format!("{} {} on master", crate::repair::LANDED, "f".repeat(40)));
+        r.store.save_task(&m).unwrap();
+
+        assert!(crate::verification::release_held(&r.store, "m-1"));
+        assert_eq!(r.latest().state, crate::verification::State::Holds);
+        let _ = spawned();
+    }
+
     /// Blocks: the verdict sends the row back and nothing reaches the trunk.
     #[test]
     fn a_block_on_a_ready_member_leaves_the_trunk_as_it_was() {

@@ -2746,6 +2746,11 @@ pub fn ready(t: &Task) -> Option<String> {
     (!on_trunk && crate::verification::same_commit(&newest, &sha)).then_some(sha)
 }
 
+/// The commit the member's newest ready line names, landed or not.
+pub fn submitted(t: &Task) -> Option<String> {
+    newest_commit(t, &[READY])
+}
+
 /// "The member's commit": the newest of its landed, ready and reading lines.
 /// What a verifier reads and what the checks run at, whichever route the row
 /// is on.
