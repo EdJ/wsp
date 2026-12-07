@@ -5332,7 +5332,7 @@ pub fn go(store: &Store, args: &Args) -> i32 {
     if said.trim().is_empty() {
         if let Some((from_file, written)) = crate::closing::check_args(store, args, "go", &w) {
             let code = go(store, &from_file);
-            if code == 0 {
+            if code == 0 && !args.has("dry-run") {
                 crate::closing::note_close(store, &w.id, "go", written, None);
             }
             return code;
@@ -6260,7 +6260,7 @@ fn hold_named(store: &Store, args: &Args, here: Option<&[String]>, by: Option<&s
             return 2;
         }
     };
-    if w.status() == WorklistStatus::Held && wait.given() {
+    if w.status() == WorklistStatus::Held && wait.given() && !args.has("dry-run") {
         return rewait(store, &mut w, wait);
     }
     // Given no reason: the verdict the check wrote at the place wsp keeps for it
@@ -6268,7 +6268,7 @@ fn hold_named(store: &Store, args: &Args, here: Option<&[String]>, by: Option<&s
     if said.trim().is_empty() {
         if let Some((from_file, written)) = crate::closing::check_args(store, args, "hold", &w) {
             let code = hold_named(store, &from_file, here, by);
-            if code == 0 {
+            if code == 0 && !args.has("dry-run") {
                 crate::closing::note_close(store, &w.id, "hold", written, None);
             }
             return code;
@@ -6340,6 +6340,10 @@ fn hold_named(store: &Store, args: &Args, here: Option<&[String]>, by: Option<&s
         Ok(c) => c,
         Err(code) => return code,
     };
+    // Every refusal is above: a dry run ends here, nothing written (`wsp-819`).
+    if args.has("dry-run") {
+        return 0;
+    }
 
     let pos = worklist::position(store, &w, Reading::Landed);
     let flight = front(store, w.groups().get(pos.at.unwrap_or(1) - 1), &pos.members, &BTreeMap::new());
@@ -12670,8 +12674,8 @@ mod tests {
         let out = crate::outputs::dir("run");
         assert_eq!(dispatch(&store, &Args::synth("worklist", &["output", "run", "add", "notes"], &[("kind", "md"), ("from", "wl-001")])), 0);
 
-        // a dry run passes nothing and writes nothing
-        assert_eq!(flagged(&store, &["go", "run", "it", "holds"], &[("dry-run", "true")]), 0);
+        // a dry run is refused as the real one is, and writes nothing
+        assert_eq!(flagged(&store, &["go", "run", "it", "holds"], &[("dry-run", "true")]), 1, "notes.md is owed");
         assert!(!out.join("effort.html").exists() && !out.join("work.html").exists());
 
         assert_eq!(run(&store, &["go", "run", "it", "holds"]), 1, "notes.md is owed");
@@ -13381,5 +13385,62 @@ mod tests {
         let flags = [("why", "x"), ("dry-run", "true")];
         assert_eq!(cut_by(&store, &Args::synth("worklist", &["cut", "cl", "c-2"], &flags), &[], None), 0);
         assert_eq!(groups_of(&store, "cl").len(), 3);
+    }
+
+    /// `wsp-819`: from a check seat, an exit and a `--from` file whose `cause:`
+    /// line is last both record the hold, and `submit --dry-run` refuses what
+    /// the submit refuses — here a reason naming a row left off the list.
+    #[test]
+    fn a_checks_hold_with_its_cause_last_is_recorded_both_ways_and_a_dry_run_refuses_as_the_real_one_does() {
+        let env = crate::util::isolated("check-hold-cause-last");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        task(&store, "h-1", "done");
+        task(&store, "h-2", "todo");
+        assert_eq!(run(&store, &["new", "run", "run"]), 0);
+        assert_eq!(run(&store, &["add", "run", "h-1"]), 0);
+        assert_eq!(run(&store, &["add", "run", "h-2"]), 0);
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        assert!(crate::barrier::open_within(&store, &w, 1, None, None, crate::barrier::Mechanical::No, &|_: &str| false, &|| true).is_some());
+        assert!(crate::barrier::name_seat(&store, "run", 1, "cpd-4"));
+        std::env::set_var(crate::throttle::SEAT_KIND, "check");
+
+        let file = env.path("exit.md");
+        let from = file.display().to_string();
+        let submit = |account: &str, dry: bool| {
+            std::fs::write(&file, format!("verdict: hold\nsummary: the suite is red\n\n{account}\n\nchecked:\n- suite (2m): cargo test — fail\n\ncause: work — a test fails\n")).unwrap();
+            let mut flags = vec![("from", from.as_str())];
+            if dry {
+                flags.push(("dry-run", "true"));
+            }
+            crate::cmd_submit::submit_from(&store, &Args::synth("submit", &["run"], &flags), Some("check"), Some("cpd-4".into()))
+        };
+        let before = store.worklist("run").unwrap().body;
+        assert_eq!(submit("It read group one.", true), 0);
+        assert_eq!(store.worklist("run").unwrap().body, before, "a dry run wrote");
+        assert_eq!(store.worklist("run").unwrap().status(), WorklistStatus::Running);
+
+        assert_eq!(submit("It read group one.", false), 0);
+        assert_eq!(store.worklist("run").unwrap().status(), WorklistStatus::Held);
+        assert!(list_log(&store, "run").contains("cause: work — a test fails"));
+
+        // The same file through `worklist hold --from`, on the list running again.
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Running);
+        store.save_worklist(&w).unwrap();
+        std::fs::write(&file, "It read group one.\nThe suite is red.\n\ncause: env — no toolchain\n").unwrap();
+        assert_eq!(flagged(&store, &["hold", "run"], &[("from", &from), ("caption", "No toolchain")]), 0);
+        assert_eq!(store.worklist("run").unwrap().status(), WorklistStatus::Held);
+        assert!(list_log(&store, "run").contains("It read group one. The suite is red. cause: env — no toolchain"));
+
+        // A parked list takes no hold: the dry run says so too.
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Parked);
+        store.save_worklist(&w).unwrap();
+        let refused = submit("It read group one.", false);
+        assert_ne!(refused, 0);
+        assert_eq!(submit("It read group one.", true), refused);
     }
 }

@@ -1230,7 +1230,13 @@ pub fn check_args(store: &Store, args: &crate::base::args::Args, verb: &str, w: 
     }
     let caption = args.get("caption").filter(|c| c != "true").unwrap_or(v.caption);
     let rest = [verb, w.id.as_str()];
-    let synth = crate::base::args::Args::synth(&args.cmd, &rest, &[("from", &body.display().to_string()), ("caption", &caption)]);
+    let from = body.display().to_string();
+    let mut flags = vec![("from", from.as_str()), ("caption", caption.as_str())];
+    // A `go -n` given no words stays a dry run (`wsp-819`).
+    if args.has("dry-run") {
+        flags.push(("dry-run", "true"));
+    }
+    let synth = crate::base::args::Args::synth(&args.cmd, &rest, &flags);
     Some((synth, written))
 }
 

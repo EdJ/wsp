@@ -1487,7 +1487,39 @@ fn submit_check(store: &Store, args: &Args, needle: &str, me: Option<&str>) -> i
         }
     };
     let verdict = e.verdict.unwrap_or(Verdict::Followup);
+    // The verb a `go` or `hold` runs, on the exit's account in `file`.
+    let run_verb = |file: &std::path::Path, dry: bool| -> i32 {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(why) = std::fs::write(file, check_body(&e)) {
+            eprintln!("wsp: cannot write {}: {why}", util::contract(file));
+            return 1;
+        }
+        let path = file.display().to_string();
+        let mut flags = vec![("from", path.as_str()), ("caption", e.summary.as_str())];
+        if dry {
+            flags.push(("dry-run", "true"));
+        }
+        let a = Args::synth("worklist", &[verdict.word(), w.id.as_str()], &flags);
+        match (verdict, me) {
+            (Verdict::Go, _) => crate::cmd_worklist::go(store, &a),
+            // wsp runs this for the seat too (`closing::submit_exit`), so the
+            // hold is `me`'s, not this process's.
+            (_, Some(me)) => crate::cmd_worklist::hold_for(store, &a, me),
+            (_, None) => crate::cmd_worklist::hold(store, &a),
+        }
+    };
     if args.has("dry-run") {
+        // `wsp-819`: the verb itself, run dry, so what refuses the submit refuses here.
+        if matches!(verdict, Verdict::Go | Verdict::Hold) && !decided {
+            let file = kept.with_extension("dry-body");
+            let code = run_verb(&file, true);
+            let _ = std::fs::remove_file(&file);
+            if code != 0 {
+                return code;
+            }
+        }
         let what = match verdict {
             Verdict::Go | Verdict::Hold if decided => "was already decided: the seat closed, nothing else moved",
             Verdict::Go => "passed: `wsp worklist go`",
@@ -1498,8 +1530,8 @@ fn submit_check(store: &Store, args: &Args, needle: &str, me: Option<&str>) -> i
         println!("wsp: {} would be submitted — dry run, nothing moved", w.id);
         return 0;
     }
-    let body = check_body(&e);
     if verdict == Verdict::Followup {
+        let body = check_body(&e);
         use crate::message::{Kind as MKind, Party};
         let said = format!("{} barrier {at}: the check asks for a follow-up — {}\n\n{body}\n\nThe rows a follow-up names are not ones wsp guesses: `wsp worklist followup {}` with them, or `go`/`hold`.", w.id, e.summary, w.id);
         let m = Message::new(Party::wsp(), MKind::Note, &said).about(About::Scope(w.id.clone())).for_the_person();
@@ -1526,29 +1558,10 @@ fn submit_check(store: &Store, args: &Args, needle: &str, me: Option<&str>) -> i
         println!("✓ {said}");
         return 0;
     }
-    let file = kept.with_extension("body");
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(why) = std::fs::write(&file, &body) {
-        eprintln!("wsp: cannot write {}: {why}", util::contract(&file));
-        return 1;
-    }
-    let path = file.display().to_string();
-    let verb = verdict.word();
-    let a = Args::synth("worklist", &[verb, w.id.as_str()], &[("from", &path), ("caption", &e.summary)]);
     // Recorded first: `go` arranges the ending of every check standing on the
     // barrier, and this one is its exit's to end.
     let seat = closing(store, &key, "check", me);
-    let code = match verdict {
-        Verdict::Go => crate::cmd_worklist::go(store, &a),
-        // wsp runs this for the seat too (`closing::submit_exit`), so the hold
-        // is `me`'s, not this process's.
-        _ => match me {
-            Some(me) => crate::cmd_worklist::hold_for(store, &a, me),
-            None => crate::cmd_worklist::hold(store, &a),
-        },
-    };
+    let code = run_verb(&kept.with_extension("body"), false);
     if code != 0 {
         refused(store, seat.as_deref());
     } else if let Some(line) = end_my_seat(store, &key, "check", seat.as_deref()) {
