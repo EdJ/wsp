@@ -24,7 +24,9 @@
 //!   idle Nm, baton written at HH:MMZ`. Nothing else is guessed: no baton, a
 //!   dirty tree, a refused close are all a flag to the person, at once.
 //! - **A session that ended with its leg open** is settled on the tick that
-//!   sees it, with no idle timer.
+//!   sees it, with no idle timer. A seat never seen with a session, that wrote
+//!   nothing, has not ended until [`START_WINDOW`] from the item's start
+//!   (`wsp-1199`): a verifier's and a check's too.
 //! - **A leg whose seat ended leaving no baton and no tree** (`wsp-850`) has
 //!   nothing to close or guess at: it is reset and started again, once
 //!   ([`ended_empty`]). The second time it is flagged and left. `wsp leg reset`
@@ -96,6 +98,11 @@ pub const SILENT_AFTER: i64 = 10 * 60;
 
 /// A close this long after the baton was written is called late.
 pub const LATE_AFTER: i64 = 2 * 60;
+
+/// How long after an item's start a seat with no session is read as starting
+/// and not as ended (`wsp-1199`): a claude start is given 60 s to be ready, and
+/// its seat is opened some time after the item is.
+pub const START_WINDOW: i64 = 2 * 60;
 
 /// Where leg `leg` of `row` writes its baton, and where `wsp leg done` reads it
 /// from when `--from` is not given. Under the state directory, keyed by row and
@@ -498,6 +505,16 @@ struct Seen {
     undelivered: bool,
     /// Held on a run of its own (`wsp-821`): logged once per spell.
     waiting: bool,
+    /// Its seat has been read with a live session (`wsp-1199`): one that reads
+    /// as none after that has ended.
+    live: bool,
+}
+
+impl Seen {
+    /// A new spell: all forgotten but that the session has been seen.
+    fn cleared(&self) -> Seen {
+        Seen { live: self.live, ..Seen::default() }
+    }
 }
 
 fn record_path(store: &Store) -> PathBuf {
@@ -518,6 +535,7 @@ fn read(store: &Store) -> std::collections::BTreeMap<String, Seen> {
                 prompted: e["prompted"].as_bool().unwrap_or(false),
                 undelivered: e["undelivered"].as_bool().unwrap_or(false),
                 waiting: e["waiting"].as_bool().unwrap_or(false),
+                live: e["live"].as_bool().unwrap_or(false),
             },
         );
     }
@@ -527,7 +545,7 @@ fn read(store: &Store) -> std::collections::BTreeMap<String, Seen> {
 fn write(store: &Store, seen: &std::collections::BTreeMap<String, Seen>) {
     let v: serde_json::Map<String, Value> = seen
         .iter()
-        .map(|(k, s)| (k.clone(), json!({ "idle_since": s.idle_since, "told": s.told, "flagged": s.flagged, "stop": s.stop, "prompted": s.prompted, "undelivered": s.undelivered, "waiting": s.waiting })))
+        .map(|(k, s)| (k.clone(), json!({ "idle_since": s.idle_since, "told": s.told, "flagged": s.flagged, "stop": s.stop, "prompted": s.prompted, "undelivered": s.undelivered, "waiting": s.waiting, "live": s.live })))
         .collect();
     let _ = std::fs::create_dir_all(&store.state);
     let _ = std::fs::write(record_path(store), Value::Object(v).to_string());
@@ -658,7 +676,8 @@ struct Raise {
 
 /// One step for one item: tell it once when its seat has sat idle (or has
 /// written and stopped), act a window later, and settle at once when the session
-/// has ended. `tell` is given the idle minutes; `close` is given why, and says
+/// has ended. A seat with no session that was never seen with one, and wrote
+/// nothing, is still starting until [`START_WINDOW`] is over. `tell` is given the idle minutes; `close` is given why, and says
 /// whether the item is dealt with (closed or flagged).
 #[allow(clippy::too_many_arguments)]
 fn advance(
@@ -677,11 +696,14 @@ fn advance(
     let state = seats.state(item.seat);
     // A session that ended with its item open is not waited on.
     if seats.absent(item.seat) || matches!(state, Some(State::Gone | State::Empty)) {
-        if !entry.flagged {
+        // A new seat reads this way too, before its agent is up (`wsp-1199`).
+        let starting = !entry.live && item.written.is_none() && item.start.is_some_and(|s| now - s < START_WINDOW);
+        if !starting && !entry.flagged {
             entry.flagged = close(Why::Ended);
         }
         return;
     }
+    entry.live |= matches!(state, Some(State::Idle | State::Working | State::Blocked));
     // **A run seat at an on-screen prompt is raised at once** (`wsp-616`,
     // compounding-449): an AskUserQuestion or a permission dialog is read by
     // nobody on a screen nobody watches. Through [`crate::waiting::route`],
@@ -691,7 +713,7 @@ fn advance(
         if !entry.prompted {
             let screen = seats.screen(item.seat);
             crate::waiting::raise_prompt(store, item.seat, raise.about.clone(), &raise.what, screen.as_deref(), raise.list.as_ref());
-            *entry = Seen { prompted: true, ..Seen::default() };
+            *entry = Seen { prompted: true, ..entry.cleared() };
         }
         return;
     }
@@ -702,7 +724,7 @@ fn advance(
             // answer for.
             let asks = asks.get_or_insert_with(|| crate::waiting::Asks::read(store));
             if crate::waiting::reading(Some(State::Idle), asks, &crate::waiting::Shells::default(), item.seat, item.row).is_some() {
-                *entry = Seen::default();
+                *entry = entry.cleared();
                 return;
             }
             // **And a run of its own still going** (`wsp-821`): not told, and
@@ -716,7 +738,7 @@ fn advance(
                         item.what, item.seat, wait.reason()
                     ));
                 }
-                *entry = Seen { waiting: true, stop: seats.turn_end(item.seat).map(|e| e.at), ..Seen::default() };
+                *entry = Seen { waiting: true, stop: seats.turn_end(item.seat).map(|e| e.at), ..entry.cleared() };
                 return;
             }
             entry.waiting = false;
@@ -745,7 +767,7 @@ fn advance(
         _ => None,
     };
     let Some(since) = since else {
-        *entry = Seen::default();
+        *entry = entry.cleared();
         return;
     };
     if since > now - TELL_AFTER {
@@ -2104,7 +2126,7 @@ mod tests {
         let store = staged_verifier(&env, -60);
         put(&store, "v-1", Kind::Verifier, "holds\nThe last pass's.\n");
         assert!(verifier_args(&store, &crate::base::args::Args::synth("verified", &["v-1"], &[]), Some("cpd-3")).is_none());
-        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs());
+        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs() + 60 + START_WINDOW);
         assert_eq!(pass_state(&store), PassState::Running, "an earlier run's verdict is not this one's");
         assert!(raised_texts(&store)[0].contains("no verdict at"));
     }
@@ -2118,6 +2140,61 @@ mod tests {
         let (a, _) = verifier_args(&store, &args, Some("cpd-3")).unwrap();
         assert!(a.has("blocks") && !a.has("holds"), "the word typed wins");
         assert_eq!(a.get("caption").as_deref(), Some("a gap"));
+    }
+
+    // -- a seat still starting (`wsp-1199`)
+
+    /// `staged_verifier`'s pass, 5 s old, on a running list, so that a flag
+    /// has a governor to tell.
+    fn staged_starting(env: &util::Isolated) -> (Store, i64) {
+        let store = staged_verifier(env, 5);
+        let mut w = Worklist::new("run", "run");
+        w.set_status(WorklistStatus::Running);
+        w.set_groups(&[crate::model::Group { members: vec!["v-1".into()], agent: "claude".into(), ..Default::default() }]);
+        store.save_worklist(&w).unwrap();
+        clear_told();
+        let start = util::epoch_of(&crate::verification::passes(&store.find_task("v-1").unwrap())[0].at);
+        (store, start)
+    }
+
+    /// The three readings of a seat with no session.
+    fn no_session() -> [(Option<State>, bool); 3] {
+        [(Some(State::Empty), false), (None, true), (Some(State::Gone), false)]
+    }
+
+    #[test]
+    fn a_verifier_seat_still_starting_is_not_flagged_and_one_that_never_starts_is_flagged_once_after_the_window() {
+        for (state, absent) in no_session() {
+            let env = util::isolated("closing-v-starting");
+            let (store, start) = staged_starting(&env);
+            let fake = Fake(RefCell::new(state), absent);
+            tick_at(&store, &fake, start + 5);
+            tick_at(&store, &fake, start + START_WINDOW - 1);
+            assert!(raised_texts(&store).is_empty(), "{state:?} {absent}: {:?}", raised_texts(&store));
+            assert!(governor_told().is_empty(), "{state:?} {absent}: {:?}", governor_told());
+            tick_at(&store, &fake, start + START_WINDOW);
+            tick_at(&store, &fake, start + START_WINDOW + 600);
+            assert_eq!(raised_texts(&store).len(), 1, "{state:?} {absent}: {:?}", raised_texts(&store));
+            assert!(raised_texts(&store)[0].contains("session ended"), "{:?}", raised_texts(&store));
+            assert_eq!(governor_told().len(), 1, "{state:?} {absent}: {:?}", governor_told());
+        }
+    }
+
+    #[test]
+    fn a_verifier_seat_seen_live_and_then_gone_inside_the_start_window_is_flagged_at_once() {
+        // Working with nothing written clears the record, which keeps that it was live.
+        for live in [State::Working, State::Idle, State::Blocked] {
+            for (state, absent) in no_session() {
+                let env = util::isolated("closing-v-lived");
+                let (store, start) = staged_starting(&env);
+                tick_at(&store, &Fake(RefCell::new(Some(live)), false), start + 5);
+                let before = raised_texts(&store).len();
+                tick_at(&store, &Fake(RefCell::new(state), absent), start + 10);
+                let raised = raised_texts(&store);
+                assert_eq!(raised.len(), before + 1, "{live:?} then {state:?} {absent}: {raised:?}");
+                assert!(raised.iter().any(|t| t.contains("session ended")), "{raised:?}");
+            }
+        }
     }
 
     // -- the exit at a seat's stop, and a seat at a prompt (`wsp-616`)
@@ -2536,7 +2613,7 @@ mod tests {
         groups[0].checks.last_mut().unwrap().at = util::iso_at(util::epoch_secs() + 60);
         w.set_groups(&groups);
         store.save_worklist(&w).unwrap();
-        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs());
+        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs() + 60 + START_WINDOW);
         assert!(!held(&store), "an earlier run's verdict is not this one's");
         assert!(raised_texts(&store)[0].contains("no verdict at"));
     }
