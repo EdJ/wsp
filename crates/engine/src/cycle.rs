@@ -837,13 +837,13 @@ fn advance_in(store: &Store, args: &Args) -> i32 {
                 // `wsp-173`: a person's pause, said as one, and said as not a
                 // barrier — the sentence `hold` sent here told native-window's
                 // seat its barrier had been checked when nobody had.
-                "park" => tell(store, &w, &format!(
+                "park" => tell_news(store, &w, &format!(
                     "The {} run was parked by somebody: `wsp worklist show {}` has the reason. \
                      Nothing starts and no barrier is checked, and no verdict was recorded. \
                      `wsp worklist resume {}` takes it back to where it stood; `go` is refused on it.",
                     w.id, w.id, w.id
                 )),
-                "resume" => tell(store, &w, &format!(
+                "resume" => tell_news(store, &w, &format!(
                     "The {} run was resumed and stands where it was parked: `wsp worklist next {}` \
                      says where. A barrier it stood at is still owed and was not passed.",
                     w.id, w.id
@@ -870,7 +870,12 @@ fn advance_in(store: &Store, args: &Args) -> i32 {
                         after_pass(store, seats(), &w, n);
                     }
                     let _ = step(store, &w, seats());
-                    tell(store, &w, &passed_sentence(store, &w, passed));
+                    let (said, news) = passed_sentence(store, &w, passed);
+                    if news {
+                        tell_news(store, &w, &said);
+                    } else {
+                        tell(store, &w, &said);
+                    }
                     return 0;
                 }
                 _ => {}
@@ -963,7 +968,9 @@ fn ran_by_wsp(w: &Worklist, passed: Option<usize>) -> bool {
 }
 
 /// What the run looks like after a `go`, in the words a governor is told.
-fn passed_sentence(store: &Store, w: &Worklist, passed: Option<usize>) -> String {
+/// With it, whether it is news only ([`tell_news`]): nothing is owed by hand
+/// and wsp either closed the list or runs the next group itself.
+fn passed_sentence(store: &Store, w: &Worklist, passed: Option<usize>) -> (String, bool) {
     let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
     let groups = w.groups();
     let head = match passed {
@@ -989,7 +996,12 @@ fn passed_sentence(store: &Store, w: &Worklist, passed: Option<usize>) -> String
         ),
     };
     let owed: String = passed.map(|n| owed_after_pass(store, &w, n)).unwrap_or_default().iter().map(|o| format!("\n\n{o}")).collect();
-    format!("{head}{tail}{owed}")
+    let by_hand = match pos.at.and_then(|at| groups.get(at - 1)) {
+        Some(g) => g.policy().is_none(),
+        None => w.status() != WorklistStatus::Done,
+    };
+    let news = owed.is_empty() && !by_hand;
+    (format!("{head}{tail}{owed}"), news)
 }
 
 /// What passing barrier `n` leaves its governor to do by hand.
@@ -6945,6 +6957,35 @@ pub fn tell_logged(store: &Store, w: &Worklist, text: &str) {
     tell_now(store, w, text);
 }
 
+/// [`tell`], for a sentence that only says how the run is going: a seat is kept
+/// current with it, and **with no seat to take it, it is let go** rather than
+/// raised to the person (`wsp-702`). Needs-you means act (`wsp-095`), and
+/// `wsp-151` stopped only what was already held on a done list's post: the
+/// closing barrier's own sentence went on landing there.
+pub fn tell_news(store: &Store, w: &Worklist, text: &str) {
+    if cfg!(test) {
+        #[cfg(test)]
+        tests::TOLD.with(|s| s.borrow_mut().push(text.to_string()));
+        return;
+    }
+    told_in_a_dependents_test(text);
+    log_line(store, &format!("tell {}: {}", w.id, util::truncate(text, 120)));
+    tell_news_now(store, w, text);
+}
+
+/// [`tell_news`]'s delivery.
+pub fn tell_news_now(store: &Store, w: &Worklist, text: &str) {
+    if hand_it_to_the_governor(store, w, text) {
+        return;
+    }
+    let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
+    if notice_reaches_a_seat(store, &w) {
+        notice_on_a_member(store, &w, text);
+    } else {
+        log_line(store, &format!("{}: no seat to keep current, and it asks nothing — not raised to the person", w.id));
+    }
+}
+
 /// [`tell`] in a dependent's test (`wsp-seats`'), which takes the real path: recorded in `tests::TOLD` as well,
 /// so a seats test's "nobody was told" can fail (wsp-441). Nothing outside a test harness built with `test-support`.
 fn told_in_a_dependents_test(_text: &str) {
@@ -6966,7 +7007,13 @@ pub fn tell_now(store: &Store, w: &Worklist, text: &str) -> bool {
         return true;
     }
     let w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
-    let Some(first) = noticed_on(&w) else { return false };
+    notice_on_a_member(store, &w, text)
+}
+
+/// [`tell_now`]'s fallback where no post takes the sentence: wsp's notice on a
+/// member, saying whose it was.
+fn notice_on_a_member(store: &Store, w: &Worklist, text: &str) -> bool {
+    let Some(first) = noticed_on(w) else { return false };
     let text = match w.runs_itself().then(|| nobody_coming(store, &w.id)).flatten() {
         Some(why) => format!("Meant for the {} list's own seat, and nobody is coming to it: {why}.\n\n{text}", w.id),
         None => text.to_string(),
@@ -7011,9 +7058,16 @@ fn notice_reaches_a_seat(store: &Store, w: &Worklist) -> bool {
 }
 
 /// Whether a sentence asks anybody for anything, by the rule a turn's last
-/// words are read by ([`crate::waiting::last_words`]), asked of each paragraph.
+/// words are read by ([`crate::waiting::last_words`]), asked of each paragraph —
+/// or names a step owed by hand, which wsp's own sentences say without a
+/// question: [`push_owed`], [`install_owed`], and an ending's hand version.
 fn asks_anything(text: &str) -> bool {
-    text.split("\n\n").any(|p| crate::waiting::last_words(p).is_some_and(|w| w.asks))
+    text.contains("is the hand version")
+        || text.split("\n\n").any(|p| {
+            p.starts_with("Push owed:")
+                || p.starts_with("Install owed")
+                || crate::waiting::last_words(p).is_some_and(|w| w.asks)
+        })
 }
 
 /// Why nobody is coming to a list's own post, or `None` while somebody is in
@@ -9000,7 +9054,8 @@ fn only_a_working_screen_is_ever_overruled() {
 
         let mut m = store.find_task("m-1").unwrap();
         crate::log::note(&store, &mut m, &format!("{} 323faba83e4c on master", crate::repair::LANDED)).unwrap();
-        let said = passed_sentence(&store, &w, Some(1));
+        let (said, news) = passed_sentence(&store, &w, Some(1));
+        assert!(!news, "a step owed by hand is not news only (wsp-702): {said}");
         assert!(said.contains("Install owed") && said.contains("m-1 at 323faba83e4c"), "{said}");
         assert!(said.contains("build c9a5c581639b, the barrier-checked commit") && said.contains("`wsp install`"), "{said}");
         assert!(said.contains("install now"), "{said}");
@@ -9010,7 +9065,7 @@ fn only_a_working_screen_is_ever_overruled() {
         let mut p = store.project("p").unwrap();
         p.install_hold = "2999-12-11T16:29:00Z".into();
         store.save_project(&p).unwrap();
-        let said = passed_sentence(&store, &w, Some(1));
+        let (said, _) = passed_sentence(&store, &w, Some(1));
         assert!(said.contains("Install owed, and held") && said.contains("2999-12-11T16:29:00Z"), "{said}");
         assert!(!said.contains("install now") || said.contains("do not install now"), "{said}");
         assert!(!said.contains("`wsp install`"), "no install order while held: {said}");
@@ -9018,14 +9073,15 @@ fn only_a_working_screen_is_ever_overruled() {
         // A hold that has passed orders nothing special: the install is ordered again.
         p.install_hold = "2020-01-01T00:00:00Z".into();
         store.save_project(&p).unwrap();
-        let said = passed_sentence(&store, &w, Some(1));
+        let (said, _) = passed_sentence(&store, &w, Some(1));
         assert!(said.contains("You, the governor, install now") && !said.contains("held"), "{said}");
         p.install_hold.clear();
         store.save_project(&p).unwrap();
 
         std::fs::remove_file(&own).unwrap();
-        let said = passed_sentence(&store, &w, Some(1));
+        let (said, news) = passed_sentence(&store, &w, Some(1));
         assert!(!said.contains("Install owed"), "another project's code is not the daemon's: {said}");
+        assert!(news, "wsp runs the group it stands at, so there is nothing to do: {said}");
     }
 
     /// `wsp-1005`: the land pushes nothing for a private row, so a passed
@@ -9065,7 +9121,7 @@ fn only_a_working_screen_is_ever_overruled() {
 
         w.body = w.body.replace("Push: no", "Push: go (the person, today)");
         store.save_worklist(&w).unwrap();
-        let said = passed_sentence(&store, &w, Some(1));
+        let (said, _) = passed_sentence(&store, &w, Some(1));
         assert!(said.contains("Push owed") && said.contains("`Push: go (the person, today)`"), "{said}");
         assert!(said.contains("push origin master`") && said.contains(&format!("m-1 at {sha}")), "{said}");
 

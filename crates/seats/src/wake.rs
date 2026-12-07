@@ -3465,6 +3465,57 @@ mod from_cycle {
         hand_on_what_done_lists_held(&store);
         assert_eq!(crate::message::all(&store).len(), before.len() + 1, "once");
     }
+
+    /// `wsp-702`. The closing barrier's sentence is said after the close, not
+    /// held on the post, so `wsp-151`'s drop never saw it and each list with no
+    /// seat above flagged the person with it. News reaches a seat where there
+    /// is one and nobody where there is none; a sentence told the ordinary way
+    /// still reaches the person.
+    #[test]
+    fn news_of_a_closed_list_reaches_a_seat_or_nobody() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (_env, store, _w) = passed_with_seats("news");
+        a_failed_reseat(&store, "run");
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Done);
+        store.save_worklist(&w).unwrap();
+
+        tell_news(&store, &w, "Barrier 1 of run passed, and the project has a seat.");
+        let to_p = crate::wake::messages_held(&store, "p");
+        assert!(to_p.iter().any(|(_, _, t)| t.contains("and the project has a seat")), "{to_p:?}");
+
+        assert!(store.clear_governor("p"), "nobody above the list");
+        let before = crate::message::all(&store).len();
+        let _ = drained(&SAID);
+        tell_news(&store, &w, "Barrier 1 of run passed. Nothing is left in the run, so wsp closed it.");
+        assert_eq!(crate::message::all(&store).len(), before, "no flag for the person");
+        assert!(crate::wake::messages_held(&store, "run").is_empty(), "nor held on the done list's post");
+        let said = drained(&SAID);
+        assert!(said.iter().any(|l| l.contains("not raised to the person")), "{said:?}");
+
+        tell(&store, &w, "The verifier of m-1 is left running; `wsp despawn --pane cpd-3` is the hand version.");
+        assert_eq!(crate::message::all(&store).len(), before + 1, "a step owed by hand still reaches them");
+    }
+
+    /// An owed push or install asks without a question mark, and held on a
+    /// post that closed with no seat above it is not let go with the news.
+    #[test]
+    fn a_done_list_keeps_a_held_step_owed_by_hand() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (_env, store, _w) = passed_with_seats("owed");
+        a_failed_reseat(&store, "run");
+        assert!(store.clear_governor("p"), "nobody above the list");
+        crate::wake::say(&store, "run", "Barrier 1 of run passed.\n\nPush owed: barrier 1 of run passed.", None);
+        crate::wake::say(&store, "run", "Install owed: barrier 1 of run passed changes to wsp's own code.", None);
+        let mut w = store.worklist("run").unwrap();
+        w.set_status(WorklistStatus::Done);
+        store.save_worklist(&w).unwrap();
+        let before = crate::message::all(&store).len();
+
+        hand_on_what_done_lists_held(&store);
+
+        assert_eq!(crate::message::all(&store).len(), before + 2);
+    }
 }
 
 /// Moved from `repair`'s tests (wsp-543): they call seats code, above the engine.

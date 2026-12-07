@@ -1035,7 +1035,7 @@ fn say_left(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, why: 
     }
     crate::store::log_line(store, &format!("{} {member}: {}", w.map_or(member, |w| w.id.as_str()), line.trim_start_matches("wsp: ")));
     if let Some(w) = w {
-        crate::cycle::tell(store, w, &format!(
+        crate::cycle::tell_news(store, w, &format!(
             "{member}: {}, and its agent ({seat}) is left running: {}.",
             h.because(),
             why.sentence()
@@ -1057,7 +1057,7 @@ fn say_kept(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, h: &H
     }
     crate::store::log_line(store, &format!("{} {member}: {}", w.map_or(member, |w| w.id.as_str()), line.trim_start_matches("wsp: ")));
     if let Some(w) = w {
-        crate::cycle::tell(store, w, &format!(
+        crate::cycle::tell_news(store, w, &format!(
             "{member}: {}, and its agent ({seat}) is kept until {}: a turn began at it after the verdict.",
             h.because(),
             util::iso_at(until)
