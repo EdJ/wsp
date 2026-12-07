@@ -195,9 +195,10 @@ pub fn at_last_barrier(store: &Store, w: &Worklist, said: &str, dry: bool) -> Re
         return Ok(());
     }
     if dry {
-        // Writes nothing, and names what the pass would still be missing: wsp
-        // composes `effort` and `work` itself there (`wsp-819`).
-        let composed = |o: &&Output| reports().is_some() && (o.name == "effort" || o.name == "work");
+        // Writes nothing, and names what the pass would still be missing. Only
+        // the files the writers below produce count as composed there: a `work`
+        // declared `md` is one nobody writes (`wsp-819`).
+        let composed = |o: &&Output| reports().is_some() && matches!((o.name.as_str(), o.kind.as_str()), ("work", "html") | ("effort", "html" | "json"));
         let miss: Vec<String> = outs.iter().filter(|o| !composed(o) && !dir(&w.id).join(o.file()).is_file()).map(|o| o.file()).collect();
         return if miss.is_empty() { Ok(()) } else { Err(miss) };
     }

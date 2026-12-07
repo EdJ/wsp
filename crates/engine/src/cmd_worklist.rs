@@ -12689,6 +12689,40 @@ mod tests {
         assert!(store.worklist("run").unwrap().groups()[0].verdict.contains("it holds"), "passed, with its sentence on the group");
     }
 
+    /// `wsp-819`: a dry `go`, given no words, reads the check's verdict file and
+    /// stays dry, and it refuses an output named as wsp's own are but of a kind
+    /// no writer produces.
+    #[test]
+    fn a_dry_go_at_the_last_barrier_passes_nothing_and_refuses_an_output_no_writer_produces() {
+        let _env = util::isolated("last-dry");
+        let store = scratch("last-dry");
+        task(&store, "wl-001", "review");
+        run(&store, &["new", "run", "r"]);
+        run(&store, &["add", "run", "wl-001"]);
+        started(&store, "run");
+        let w = store.worklist("run").unwrap();
+        assert!(crate::barrier::open_within(&store, &w, 1, None, None, crate::barrier::Mechanical::No, &|_: &str| false, &|| true).is_some());
+        let file = crate::closing::verdict_path(&store, &crate::barrier::subject("run", 1), crate::closing::Kind::Check);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "go\nIt holds.\n").unwrap();
+        let dry = || flagged(&store, &["go", "run"], &[("dry-run", "true")]);
+        let output = |rest: &[&str], flags: &[(&str, &str)]| assert_eq!(dispatch(&store, &Args::synth("worklist", rest, flags)), 0);
+
+        // `effort.json` is one the writers leave, as `work.html` is.
+        output(&["output", "run", "add", "effort"], &[("kind", "json")]);
+        let before = store.worklist("run").unwrap().body;
+        assert_eq!(dry(), 0);
+        assert_eq!(store.worklist("run").unwrap().body, before, "a dry run passed the barrier");
+        assert!(!crate::outputs::dir("run").join("work.html").exists());
+
+        for (name, kind) in [("work", "md"), ("effort", "md")] {
+            output(&["output", "run", "add", name], &[("kind", kind)]);
+            assert_eq!(dry(), 1, "nobody writes {name}.{kind}");
+            assert_eq!(run(&store, &["go", "run", "it", "holds"]), 1, "{name}.{kind} is owed");
+            output(&["output", "run", "rm", name], &[]);
+        }
+    }
+
     // ---- wsp-382: the status field -----------------------------------------
 
     /// A list on disk as an older build wrote it: the old word, a log, and

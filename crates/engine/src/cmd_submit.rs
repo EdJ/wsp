@@ -349,7 +349,8 @@ pub fn refusal_lines(c: &Checked) -> Vec<String> {
 /// (the member's row, the verifier's member, or a check's barrier subject):
 /// `Ok` when it validates, else every refusal line (`wsp-616`). The tell at a
 /// seat's stop carries these, and so does the flag when wsp's own close of an
-/// exit is refused.
+/// exit is refused. A check's is read for its shape alone: what its `go` or
+/// `hold` refuses, only `wsp submit` finds (`wsp-819`).
 pub fn dry_run(store: &Store, kind: closing::Kind, key: &str, text: &str) -> Result<(), Vec<String>> {
     match kind {
         closing::Kind::Member => {
