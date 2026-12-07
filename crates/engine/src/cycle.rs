@@ -4439,7 +4439,7 @@ pub fn open_verifier(
                 // unanswered ([`answered_block`]).
                 // A member whose work is a record has no commit to change, so
                 // its return to review is the new attempt (`wsp-904`).
-                let at_blocked = !makes_no_commit(&m) && matches!((&now_landing, p.own()), (Some(n), Some(r)) if v::same_commit(n, r));
+                let at_blocked = !makes_no_commit(store, &m) && matches!((&now_landing, p.own()), (Some(n), Some(r)) if v::same_commit(n, r));
                 if at_blocked || (!moved_since(&now_landing, &member.updated, p) && !reviewed_since_sent_back(&m)) {
                     return None;
                 }
@@ -4624,15 +4624,15 @@ fn ready_the_early(store: &Store, w: &Worklist, pos: &worklist::Position, held_o
 }
 
 /// Whether the member's work is a record and not a commit (`wsp-904`): a retro
-/// row, or one whose newest submission said it lands nothing.
+/// run ([`crate::ending::retro_of`], not the tag), or one whose newest submission said it lands nothing.
 ///
 /// retro-17: wsp-558 was blocked at the trunk's HEAD, answered the verdict with
 /// retro verbs only and went back to review. HEAD read the commit the verifier
 /// had blocked, so [`blocked_at_tip`] refused the return and the barrier waited
 /// on a stale verdict until the custodian reopened the row. Such a member has
 /// no commit to move: a return to review after a block is its new attempt.
-pub(crate) fn makes_no_commit(t: &Task) -> bool {
-    t.tags.iter().any(|g| g == crate::ending::RETRO_TAG) || crate::repair::landed_nothing(t)
+pub(crate) fn makes_no_commit(store: &Store, t: &Task) -> bool {
+    crate::repair::landed_nothing(t) || crate::ending::retro_of(store, t).is_some()
 }
 
 /// Whether a member's block has been answered: it has landed something new
@@ -4642,12 +4642,12 @@ pub(crate) fn makes_no_commit(t: &Task) -> bool {
 ///
 /// **The commits only, never `updated`**: a governor's note moves the member
 /// and answers nothing.
-pub fn answered_block(t: &Task) -> bool {
+pub fn answered_block(store: &Store, t: &Task) -> bool {
     let landed_again = match (crate::repair::commit_of(t), crate::verification::passes(t).last().and_then(|p| p.own().map(str::to_string))) {
         (Some(now), Some(then)) => !crate::verification::same_commit(&now, &then),
         _ => false,
     };
-    landed_again || (reviewed_since_sent_back(t) && blocked_at_tip(t).is_none())
+    landed_again || (reviewed_since_sent_back(t) && blocked_at_tip(store, t).is_none())
 }
 
 /// The newest pass on the member when it is a block read at the commit the
@@ -4658,8 +4658,8 @@ pub fn answered_block(t: &Task) -> bool {
 /// `None` when either side has no commit (design-only work), which falls back
 /// to the older reading of a return to review. `None` too for a member that
 /// [`makes_no_commit`]: the commit it is "at" is the trunk's, not its work.
-pub fn blocked_at_tip(t: &Task) -> Option<crate::verification::Pass> {
-    if makes_no_commit(t) {
+pub fn blocked_at_tip(store: &Store, t: &Task) -> Option<crate::verification::Pass> {
+    if makes_no_commit(store, t) {
         return None;
     }
     let now = crate::repair::commit_of(t)?;
@@ -7930,15 +7930,15 @@ pub mod tests {
         step(&store, &w, &Blind);
         step(&store, &w, &Blind);
         assert_eq!(passes_on(&store, "m-1").len(), 1, "back at review at the commit it was blocked at: no verifier");
-        assert!(blocked_at_tip(&store.find_task("m-1").unwrap()).is_some());
-        assert!(!answered_block(&store.find_task("m-1").unwrap()), "and the block is not answered: the governor hears of it");
+        assert!(blocked_at_tip(&store, &store.find_task("m-1").unwrap()).is_some());
+        assert!(!answered_block(&store, &store.find_task("m-1").unwrap()), "and the block is not answered: the governor hears of it");
 
         let mut t = store.find_task("m-1").unwrap();
         t.log(&format!("{} c9a5c581639b54db01dbb88ff344c8892baca5e7", crate::repair::LANDED));
         t.log("review: a real fix");
         store.save_task(&t).unwrap();
-        assert!(blocked_at_tip(&store.find_task("m-1").unwrap()).is_none());
-        assert!(answered_block(&store.find_task("m-1").unwrap()));
+        assert!(blocked_at_tip(&store, &store.find_task("m-1").unwrap()).is_none());
+        assert!(answered_block(&store, &store.find_task("m-1").unwrap()));
         step(&store, &w, &Blind);
         let ps = passes_on(&store, "m-1");
         assert_eq!(ps.len(), 2, "a new commit is verified");
@@ -7963,6 +7963,9 @@ pub mod tests {
             let mut t = store.find_task("m-1").unwrap();
             if retro {
                 t.tags.push(crate::ending::RETRO_TAG.into());
+                let mut of = Worklist::new("of", "of");
+                of.retro = Some(("2026-11-23T10:00:00Z".into(), "m-1".into()));
+                store.save_worklist(&of).unwrap();
             } else {
                 t.log(crate::repair::NOTHING_TO_LAND);
             }
@@ -7985,8 +7988,8 @@ pub mod tests {
             store.save_task(&t).unwrap();
             let t = store.find_task("m-1").unwrap();
             assert_eq!(crate::repair::commit_of(&t).as_deref(), Some(head), "{tag}: HEAD unchanged");
-            assert!(blocked_at_tip(&t).is_none(), "{tag}: no commit of its own to be blocked at");
-            assert!(answered_block(&t), "{tag}: the return answers the block, and the governor is not told otherwise");
+            assert!(blocked_at_tip(&store, &t).is_none(), "{tag}: no commit of its own to be blocked at");
+            assert!(answered_block(&store, &t), "{tag}: the return answers the block, and the governor is not told otherwise");
 
             step(&store, &w, &Blind);
             let ps = passes_on(&store, "m-1");
@@ -7996,6 +7999,38 @@ pub mod tests {
             assert_eq!(passes_on(&store, "m-1").len(), 2, "{tag}: one verifier per return, not one per tick");
             let _ = spawned();
         }
+    }
+
+    /// `wsp-1200`: a code row about retros carries the tag, and no list's
+    /// `retro:` line names it, so its commit counts: back at review at the
+    /// blocked one, it is owed no verifier. Landing nothing still makes none.
+    #[test]
+    fn a_code_row_tagged_retro_that_no_list_names_makes_a_commit_unless_it_landed_nothing() {
+        let (_env, store) = scratch("tagged-code");
+        task(&store, "m-1", Status::Review);
+        let mut t = store.find_task("m-1").unwrap();
+        t.tags.push(crate::ending::RETRO_TAG.into());
+        crate::log::note(&store, &mut t, &format!("{} 323faba83e4ce0ea6ae7253674a1e919cee27f78", crate::repair::LANDED)).unwrap();
+        // Another row is the list's retro.
+        let mut of = Worklist::new("of", "of");
+        of.retro = Some(("2026-11-23T10:00:00Z".into(), "m-2".into()));
+        store.save_worklist(&of).unwrap();
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        verdict_all(&store, crate::verification::State::Blocks);
+        let mut t = store.find_task("m-1").unwrap();
+        t.log("review: nothing changed");
+        t.set_status(Status::Review);
+        store.save_task(&t).unwrap();
+        let mut t = store.find_task("m-1").unwrap();
+        assert!(!makes_no_commit(&store, &t));
+        assert!(blocked_at_tip(&store, &t).is_some());
+        assert!(!answered_block(&store, &t));
+        step(&store, &w, &Blind);
+        assert_eq!(passes_on(&store, "m-1").len(), 1, "no second verifier at the blocked commit");
+        t.log(crate::repair::NOTHING_TO_LAND);
+        assert!(makes_no_commit(&store, &t));
+        let _ = spawned();
     }
 
     /// `wsp-529`: a seat started on a sent-back row finds the reason and the
@@ -8046,14 +8081,14 @@ pub mod tests {
         verdict_all(&store, crate::verification::State::Blocks);
         assert_eq!(store.find_task("m-1").unwrap().status(), Status::Doing);
         assert!(crate::verification::blocked(&store.tasks_shared(), "m-1").is_some());
-        assert!(!answered_block(&store.find_task("m-1").unwrap()), "nothing has answered it yet");
+        assert!(!answered_block(&store, &store.find_task("m-1").unwrap()), "nothing has answered it yet");
 
         let mut t = store.find_task("m-1").unwrap();
         t.log(&format!("{} c9a5c581639b54db01dbb88ff344c8892baca5e7", crate::repair::LANDED));
         t.log("review: answered the finding");
         t.set_status(Status::Review);
         store.save_task(&t).unwrap();
-        assert!(answered_block(&store.find_task("m-1").unwrap()), "a landing and a return to review answer it");
+        assert!(answered_block(&store, &store.find_task("m-1").unwrap()), "a landing and a return to review answer it");
 
         let _ = spawned();
         step(&store, &w, &Blind);

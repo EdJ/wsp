@@ -2892,7 +2892,7 @@ fn skipped(store: &Store, w: &Worklist, at: usize, pos: &Position) {
             // `wsp-334`: a block the member has answered — landed again, back
             // at review — is owed a fresh verifier, which the step opens. It is
             // not "unanswered", and the governor is not told it is.
-            if tasks.iter().find(|t| t.id == m).is_some_and(crate::cycle::answered_block) {
+            if tasks.iter().find(|t| t.id == m).is_some_and(|t| crate::cycle::answered_block(store, t)) {
                 stamp(store, &format!(
                     "{} group {at}: the barrier waits on {m} — its verifier blocked{read}, {m} has answered it (landed again and \
                      returned to review), and a fresh verifier is owed on the new commit.",

@@ -2667,7 +2667,7 @@ pub mod tests {
             assert_eq!(t.status_raw, "review", "{tag}: not sent back");
             assert!(!t.section("Log").unwrap().contains(crate::cycle::SENT_BACK), "{tag}");
             assert!(land_owed(&t).is_some(), "{tag}");
-            assert!(crate::cycle::blocked_at_tip(&t).is_none(), "{tag}: no block for wsp-529 to refuse");
+            assert!(crate::cycle::blocked_at_tip(&g.store, &t).is_none(), "{tag}: no block for wsp-529 to refuse");
             let again = Pass::parse(p.line().lines().next().unwrap()).unwrap();
             assert_eq!(again.owed.as_deref(), Some(crate::util::fold(&owed).replace(" · ", " — ").as_str()), "{tag}: the clause reads back");
         }
@@ -2768,9 +2768,9 @@ pub mod tests {
         let t = g.member();
         assert!(land_owed(&t).is_none());
         assert_eq!(retry_owed(&g.store, "m-1", "reviewed again"), None);
-        let blocked = crate::cycle::blocked_at_tip(&t).expect("the block at the tip");
+        let blocked = crate::cycle::blocked_at_tip(&g.store, &t).expect("the block at the tip");
         assert!(same_commit(blocked.read.as_deref().unwrap(), &g.ready));
-        assert!(!crate::cycle::answered_block(&t), "unanswered, so no verifier is owed");
+        assert!(!crate::cycle::answered_block(&g.store, &t), "unanswered, so no verifier is owed");
     }
 
     #[test]

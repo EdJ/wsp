@@ -169,12 +169,13 @@ pub const HANDED_OVER: &str = "ended: handed to its verifier at";
 /// ended: the person's chance to type to it first.
 const SETTLE_GRACE_SECS: i64 = if cfg!(test) { 0 } else { 300 };
 
-/// The tag of a retro row: its seat's one job is a `wsp retro done`, and the
-/// verifier's hold closes it, so nobody is owed anything at it afterwards.
+/// The tag a retro row is filed with. It says what a row is about, not that it
+/// is a retro run: [`retro_of`] says that.
 pub(crate) const RETRO_TAG: &str = "retro";
 
 /// The list `t` is a retro run of, whose work is that retro record and no
-/// commit: the list's `retro:` line names it. The tag does not say it, since
+/// commit: the list's `retro:` line names it. A run's seat has one job, a
+/// `wsp retro done`, so nobody is owed anything at it afterwards. The tag does not say it, since
 /// code rows about retros carry it too (`wsp-781`). A run another replaced has
 /// lost that line, and is an ordinary row (`wsp-806` d1).
 pub(crate) fn retro_of(store: &Store, t: &Task) -> Option<String> {
@@ -765,8 +766,8 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
     // group signalled, and that kills the shell, which is the point. A question
     // it asked, a prompt, a turn and a person typing still hold it below.
     let shells = Default::default();
-    // A retro row's seat has an end with no verdict too.
-    let bounded = h.verdict || store.find_task(member).is_some_and(|t| t.tags.iter().any(|g| g == RETRO_TAG));
+    // A retro run's seat has an end with no verdict too.
+    let bounded = h.verdict || store.find_task(member).is_some_and(|t| retro_of(store, &t).is_some());
     let typing = Typing::read(store, seats, seat, h.at, bounded);
     let reading = Reading {
         state,
@@ -1733,12 +1734,51 @@ pub mod tests {
         assert!(!member_ended(), "idle on screen, and waiting on an answer");
     }
 
-    /// `m-1` made a retro row, its pass decided `ago` seconds before now.
+    /// `m-1` made a retro run, its pass decided `ago` seconds before now.
     pub fn retro(store: &Store, ago: i64) {
+        name_retro(store);
+        decided_ago(store, ago);
+    }
+
+    fn tag_retro(store: &Store) {
         let mut m = store.find_task("m-1").unwrap();
         m.tags.push(RETRO_TAG.into());
         store.save_task(&m).unwrap();
-        decided_ago(store, ago);
+    }
+
+    /// `m-1` tagged `retro` and named as a list's retro.
+    fn name_retro(store: &Store) {
+        tag_retro(store);
+        let mut of = Worklist::new("of", "of");
+        of.retro = Some(("2026-11-23T10:00:00Z".into(), "m-1".into()));
+        store.save_worklist(&of).unwrap();
+    }
+
+    /// `wsp-1200`: at an ending with no verdict (handed to its verifier), a
+    /// seat somebody typed to is left like any member's where the row is only
+    /// tagged `retro`, and kept with a named end where a list names it as its
+    /// retro.
+    #[test]
+    fn only_a_row_a_list_names_as_its_retro_has_its_seat_ended_as_one() {
+        for named in [false, true] {
+            let (_env, store) = verified(&format!("tagged-{named}"));
+            set_pass(&store, crate::verification::State::Running);
+            match named {
+                true => name_retro(&store),
+                false => tag_retro(&store),
+            }
+            // A review now, so the hour a retro's seat is kept has not gone by.
+            let mut m = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut m, "review: done").unwrap();
+            let mut seats = Fake::at_rest();
+            seats.typed.insert("cpd-1".into(), true);
+            drain(&SAID);
+            pass(&store, &seats);
+            assert!(!member_ended(), "named {named}: typed to, so not ended now");
+            let said = drain(&SAID);
+            assert_eq!(said.iter().any(|l| l.contains("is kept")), named, "{said:?}");
+            assert_eq!(said.iter().any(|l| l.contains("left running")), !named, "{said:?}");
+        }
     }
 
     /// `wsp-799`: a row that is no retro, whose verifier holds, has its seat
