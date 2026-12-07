@@ -5836,16 +5836,44 @@ fn member_start_failed(store: &Store, list: &str, id: &str, why: &str) {
 /// pane gone: `unopen` took that for a leg somebody is running, `spawn --leg`
 /// refused it as not pending, and the seat cap counted it until a person edited
 /// the store (`compound-956`).
+///
+/// **Never a second seat beside a live one** (`wsp-1191`). The leg is left as it
+/// is when the refusal is that another start seated it, when its seat is in a
+/// turn (a slow start that came up after the wait for it ran out), or when its
+/// seat could not be ended and is not positively gone.
 pub fn leg_start_failed(store: &Store, w: Option<&Worklist>, row: &str, name: &str, why: &str) {
+    leg_start_failed_by(store, seats(), w, row, name, why)
+}
+
+/// [`leg_start_failed`], with the fleet the seat is read through.
+pub(crate) fn leg_start_failed_by(store: &Store, fleet: &dyn Seats, w: Option<&Worklist>, row: &str, name: &str, why: &str) {
     let label = crate::legs::label(row, name);
+    if why.contains(crate::legs::SEATED_ALREADY) {
+        log_line(store, &format!("{label}: another start seated it first, so its seat is left alone and nothing is started again"));
+        return;
+    }
     let seat = store
         .find_task(row)
         .and_then(|t| crate::legs::legs(&t).into_iter().find(|l| l.name == name))
         .and_then(|l| l.held_seat().map(str::to_string));
+    if let Some(seat) = seat.as_deref().filter(|s| fleet.state(s).is_some_and(|st| st.turn_in_flight())) {
+        let said = format!("leg {name}'s start was reported failed, but {seat} is at work, so it is kept and no second seat is started: {}", util::truncate(why, 300));
+        store.locked(|| {
+            if let Some(mut t) = store.find_task(row) {
+                let _ = crate::log::note(store, &mut t, &said);
+            }
+        });
+        log_line(store, &format!("{label}: {said}"));
+        return;
+    }
     let ended = match &seat {
         Some(seat) => match despawn_seat(seat) {
             Ok(()) => format!("{seat} was ended"),
-            Err(e) => format!("{seat} could not be ended ({e}): `wsp despawn --pane {seat}`"),
+            Err(e) if fleet.absent(seat) => format!("{seat} is gone ({e})"),
+            Err(e) => {
+                leg_seat_stuck(store, w, row, name, seat, &e);
+                return;
+            }
         },
         None => "it had no seat to end".to_string(),
     };
@@ -5872,6 +5900,27 @@ pub fn leg_start_failed(store: &Store, w: Option<&Worklist>, row: &str, name: &s
              wsp ended the seat it left and {wait}.",
             w.id, m.tries, crate::barrier::TRIES
         ));
+    }
+}
+
+/// A failed start's seat that would not end and may still be running: the leg
+/// stays on it, and the person is told once how to start it again.
+fn leg_seat_stuck(store: &Store, w: Option<&Worklist>, row: &str, name: &str, seat: &str, e: &str) {
+    use crate::message::{self, About, Kind, Message, Party};
+    let said = format!(
+        "leg {name} of {row} did not start, and its seat {seat} could not be ended ({}), so no second seat is started. \
+         `wsp leg reset {row} {name} \"why\" --force` ends it and starts the leg again.",
+        util::truncate(e, 300)
+    );
+    store.locked(|| {
+        if let Some(mut t) = store.find_task(row) {
+            let _ = crate::log::note(store, &mut t, &said);
+        }
+    });
+    log_line(store, &format!("{}: {said}", crate::legs::label(row, name)));
+    let _ = message::raise(store, &Message::new(Party::wsp(), Kind::Note, &said).about(About::Task(row.to_string())));
+    if let Some(w) = w {
+        tell(store, w, &said);
     }
 }
 
@@ -7506,7 +7555,7 @@ pub mod tests {
         /// `WSP_PACK_BIN` as every start in this thread reads it.
         pub(super) static PACK_BIN: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and every verifier seat this thread ends fails with it.
-        pub(super) static END_FAIL: RefCell<Option<String>> = const { RefCell::new(None) };
+        pub(crate) static END_FAIL: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Set, and it runs for each seat an end on this thread ends, standing
         /// in for what a real `wsp despawn` does in its own process — as its
         /// release writing on the row's log (`wsp-509`).

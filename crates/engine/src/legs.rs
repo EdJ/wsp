@@ -829,6 +829,10 @@ fn find<'a>(legs: &'a mut [Leg], name: &str) -> Result<&'a mut Leg, String> {
     legs.iter_mut().find(|l| l.name == name).ok_or_else(|| format!("no leg called {name}"))
 }
 
+/// What a start is refused with when the leg has its seat already. The run reads
+/// it off `wsp spawn`'s refusal and leaves that seat alone (`wsp-1191`).
+pub const SEATED_ALREADY: &str = "is already seated in";
+
 /// The record with `name` opened: `running`, stamped, no seat yet. Idempotent for
 /// a leg already running with no seat, which is the key a retried spawn finds.
 pub fn open(old: &[Leg], name: &str, at: &str) -> Result<Vec<Leg>, String> {
@@ -837,6 +841,10 @@ pub fn open(old: &[Leg], name: &str, at: &str) -> Result<Vec<Leg>, String> {
     match leg.state {
         State::Running if leg.pane.is_none() => return Ok(legs),
         State::Pending => {}
+        State::Running => {
+            let seat = leg.pane.as_deref().unwrap_or_default();
+            return Err(format!("{name} {SEATED_ALREADY} {seat}: it is running, and only a pending leg can be opened"));
+        }
         other => return Err(format!("{name} is {}, and only a pending leg can be opened", other.as_str())),
     }
     if !ready(old).iter().any(|r| r == name) {
@@ -889,12 +897,17 @@ pub fn reset(old: &[Leg], name: &str) -> Result<Vec<Leg>, String> {
     Ok(legs)
 }
 
-/// The seat written onto the entry, as a verifier's is onto its pass.
+/// The seat written onto the entry, as a verifier's is onto its pass. **Never
+/// over another seat** (`wsp-1191`): two starts of one leg both pass [`open`]
+/// while it has none, and the second to get here is refused.
 pub fn attach(old: &[Leg], name: &str, seat: &str) -> Result<Vec<Leg>, String> {
     let mut legs = old.to_vec();
     let leg = find(&mut legs, name)?;
     if leg.state != State::Running {
         return Err(format!("{name} is {}, not running", leg.state.as_str()));
+    }
+    if let Some(held) = leg.pane.as_deref().filter(|p| *p != seat) {
+        return Err(format!("{name} {SEATED_ALREADY} {held}, and a leg has one seat"));
     }
     leg.pane = Some(seat.to_string());
     Ok(legs)

@@ -3460,6 +3460,21 @@ fn place_work(place: &dyn Place, store: &Store, args: &Args) -> i32 {
     }
     if work.task.is_some() && !claimed {
         if let (Some(name), Some(task)) = (&leg_name, work.task.as_deref()) {
+            // Another start of this leg seated it first (`wsp-1191`): this
+            // terminal is the second, and is closed.
+            let twin = store
+                .find_task(task)
+                .and_then(|t| crate::legs::legs(&t).into_iter().find(|l| &l.name == name))
+                .and_then(|l| l.pane)
+                .filter(|held| held != seat.as_str());
+            if let Some(twin) = twin {
+                let _ = place.stop(&seat);
+                eprintln!(
+                    "wsp: leg {name} of {task} {} {twin}, so {seat} was ended and nothing was started in it",
+                    crate::legs::SEATED_ALREADY
+                );
+                return 1;
+            }
             leg_seat::unopen(store, task, name);
             eprintln!("wsp: opened {seat} — but leg {name} of {task} could not be seated, so no agent was started");
             return 1;

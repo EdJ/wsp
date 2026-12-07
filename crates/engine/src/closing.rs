@@ -1348,6 +1348,55 @@ mod tests {
         crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow().clone())
     }
 
+    fn pane(store: &Store) -> Option<String> {
+        legs::legs(&store.find_task("m-1").unwrap()).remove(0).pane
+    }
+
+    /// `wsp-1191`: two starts of one leg both opened a seat, and the later one
+    /// overwrote the first on the entry.
+    #[test]
+    fn a_second_start_of_a_seated_leg_is_refused_and_does_not_touch_the_first_seat() {
+        let env = util::isolated("closing-twice");
+        let (store, _tree) = staged(&env);
+        let stand = crate::leg_seat::Standing { room: None, cwd: None, kind: "claude" };
+        assert!(!crate::leg_seat::attach(&store, "m-1", "build", "cpd-2", &stand), "the second seat is not written");
+        assert_eq!(pane(&store).as_deref(), Some("cpd-1"));
+        let why = crate::leg_seat::open(&store, "m-1", "build").map(|_| ()).unwrap_err();
+        assert!(why.contains(legs::SEATED_ALREADY), "{why}");
+
+        // The run's own start was the one refused: it leaves the winner alone.
+        let idle = Fake(RefCell::new(Some(State::Idle)), false);
+        crate::cycle::leg_start_failed_by(&store, &idle, None, "m-1", "build", &format!("wsp: {why}"));
+        assert!(running(&store));
+        assert_eq!(pane(&store).as_deref(), Some("cpd-1"));
+    }
+
+    /// `wsp-1191`: a start slower than the wait for it was reset and started
+    /// again while its first seat was already at the work.
+    #[test]
+    fn a_failed_start_whose_seat_is_at_work_or_cannot_be_ended_is_not_started_again() {
+        let env = util::isolated("closing-slow");
+        let (store, _tree) = staged(&env);
+        let why = "claude started but never became ready for input within 60 s";
+        let working = Fake(RefCell::new(Some(State::Working)), false);
+        crate::cycle::leg_start_failed_by(&store, &working, None, "m-1", "build", why);
+        assert!(running(&store));
+        assert_eq!(pane(&store).as_deref(), Some("cpd-1"));
+
+        let unseen = Fake(RefCell::new(None), false);
+        crate::cycle::tests::END_FAIL.with(|f| *f.borrow_mut() = Some("no answer".into()));
+        crate::cycle::leg_start_failed_by(&store, &unseen, None, "m-1", "build", why);
+        assert!(running(&store), "a seat that may be standing keeps its leg");
+        assert_eq!(pane(&store).as_deref(), Some("cpd-1"));
+        let raised = crate::message::raised(&store);
+        assert!(raised.len() == 1 && raised[0].text.contains("wsp leg reset m-1 build"), "the person is told");
+
+        let gone = Fake(RefCell::new(None), true);
+        crate::cycle::leg_start_failed_by(&store, &gone, None, "m-1", "build", why);
+        crate::cycle::tests::END_FAIL.with(|f| *f.borrow_mut() = None);
+        assert!(!running(&store), "a seat positively gone is reset");
+    }
+
     #[test]
     fn an_idle_seat_with_its_leg_open_and_a_baton_written_is_told_then_closed_by_wsp_timed_to_the_baton() {
         let env = util::isolated("closing-baton");
