@@ -2081,8 +2081,7 @@ pub(crate) fn type_to_seat(store: &Store, to: &str, text: &str, once: Option<&st
         Ok(exe) => exe,
         Err(e) => return Typed::NoRun(e.to_string()),
     };
-    let child = wsp_base::calls::Command::new(exe)
-        .args(["tell", to, "-"])
+    let child = own_tell(exe.as_os_str(), to)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -2106,6 +2105,17 @@ pub(crate) fn type_to_seat(store: &Store, to: &str, text: &str, once: Option<&st
         }
         Err(e) => Typed::No(e.to_string()),
     }
+}
+
+/// The `wsp tell` [`type_to_seat`] runs. Its sentence is marked as wsp's own, so
+/// it is signed `wsp` and not `script` or the seat whose verb ran this, and a
+/// queued copy of it is known to be nobody typing (`wsp-1204`).
+pub fn own_tell(exe: &std::ffi::OsStr, to: &str) -> wsp_base::calls::Command {
+    let mut tell = wsp_base::calls::Command::new(exe);
+    tell.args(["tell", to, "-"])
+        .env(crate::cmd_task::OWN_SENTENCE, "1")
+        .env_remove(crate::cmd_task::SEND_BACK_THROUGH);
+    tell
 }
 
 /// The row and the list a tell to `to` is about: `to` is a row, or a seat bound

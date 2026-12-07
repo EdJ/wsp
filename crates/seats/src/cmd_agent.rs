@@ -7349,6 +7349,54 @@ mod tests {
         assert_eq!(speaker(&said), Some("script"));
     }
 
+    /// `wsp-1204`: the run's own note, told as the child `repair::type_to_seat`
+    /// spawns tells it (no seat, no terminal), is recorded as typed by wsp when
+    /// its queued copy is typed or an order carries it. A person's is not.
+    #[test]
+    fn the_runs_own_queued_note_is_recorded_as_typed_by_wsp() {
+        let (_env, store) = scratch("tell-own-typed");
+        let compound = crate::place_compound::Compound::new();
+        let seat = compound.open(&crate::place::Order::default()).expect("a compound seat");
+        let record = compound.dir_of(&seat).unwrap().join("seat.json");
+        let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let _ends = crate::place_compound::EndsOnDrop(rec["pid"].as_u64().expect("a live pid") as u32);
+        rec["pid"] = json!(std::process::id());
+        rec["agent"] = json!({ "kind": "claude", "name": "t-1", "args": [] });
+        std::fs::write(&record, rec.to_string()).unwrap();
+        compound.heard(&seat, "UserPromptSubmit", State::Working, &json!({}));
+
+        let queued_then_typed = |text: &str, typed_by_a_person: bool| {
+            let child = crate::repair::own_tell(std::ffi::OsStr::new("wsp"), seat.as_str());
+            let envs: Vec<_> = child.get_envs().filter(|_| !typed_by_a_person).collect();
+            std::env::remove_var(OWN_SENTENCE);
+            for (k, v) in &envs {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+            TYPED_HERE.with(|t| t.set(Some(typed_by_a_person)));
+            let code = tell(&store, &Args::synth("tell", &[seat.as_str(), text], &[]));
+            TYPED_HERE.with(|t| t.set(None));
+            std::env::remove_var(OWN_SENTENCE);
+            assert_eq!(code, 0);
+            let said = crate::wake::held_tells(&store, seat.as_str()).pop().expect("a held tell").1;
+            let (sent, _) = crate::wake::flush_held_tells(&store, &|_| crate::wake::Seen::Is(State::Idle), &mut |_, _| true);
+            assert_eq!(sent, 1);
+            said
+        };
+        let said = queued_then_typed("wsp: m-1 is landed. Nothing is owed.", false);
+        assert!(said.starts_with("wsp says: wsp: m-1 is landed."), "{said}");
+        assert_eq!(store.events_of("wsp-typed").len(), 1, "{said}");
+        crate::wake::note_ordered_tell(&store, seat.as_str(), "o-wsp", &said, None);
+        assert_eq!(store.events_of("wsp-typed").last().unwrap()["order"], json!("o-wsp"));
+
+        let said = queued_then_typed("look again", true);
+        assert!(said.starts_with("person"), "{said}");
+        crate::wake::note_ordered_tell(&store, seat.as_str(), "o-person", &said, None);
+        assert_eq!(store.events_of("wsp-typed").len(), 2, "a person's tell leaves no record: {said}");
+    }
+
     /// `wsp-1158`: the fan-out honours the reply address it is given: a script's
     /// `list:` tell is typed as `script says: …` with no footer, and one from a
     /// seat still asks for a reply to that seat.

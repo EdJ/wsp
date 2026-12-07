@@ -180,6 +180,10 @@ const TAKEN_WITHIN: i64 = 60;
 const SAME_TURN: i64 = 2;
 
 /// Whether a dressed sentence is wsp's own and no person's or agent's.
+///
+/// One of wsp's that a governor or the primary ran the verb for is signed by that
+/// post (`wsp-1107`) and is left out on purpose: it counts as the post's typing,
+/// and the seat is kept.
 pub fn wsps_own(said: &str) -> bool {
     said.starts_with("wsp says: ")
 }
