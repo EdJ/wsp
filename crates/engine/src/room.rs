@@ -596,6 +596,20 @@ pub fn working_now(store: &Store, seats: &dyn Seats) -> Vec<Counted> {
     working(&r, &|s| looks.get(s).copied().unwrap_or(Look::Unknown))
 }
 
+/// [`working_now`] as this machine's manager says the seats
+/// ([`crate::fold::heard_agents`]): one `seats` request and no `ps` or
+/// renderer, for the reads (wsp-748). A seat the manager does not list has no
+/// agent running in it and is gone; a silent manager says nothing of any seat.
+pub fn working_managed(store: &Store) -> Vec<Counted> {
+    let r = Records::read(store);
+    let heard = crate::fold::heard_agents(store);
+    let states: Option<BTreeMap<&str, State>> = heard.as_ref().map(|h| h.iter().map(|s| (s.seat.as_str(), s.state)).collect());
+    working(&r, &|seat| match &states {
+        Some(states) => states.get(seat).map_or(Look::Gone, |s| Look::of_state(Some(*s))),
+        None => Look::Unknown,
+    })
+}
+
 /// The working agents on this machine and its cap, when there is a cap and it
 /// is reached — what `wsp spawn` by hand says before it starts anyway.
 pub fn full(store: &Store, seats: &dyn Seats) -> Option<(usize, Vec<Counted>)> {

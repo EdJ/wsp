@@ -450,12 +450,14 @@ pub fn seats_of(store: &Store, host: &str) -> Vec<c::Seat> {
 /// (wsp-748). A seat whose record names no agent is a bare terminal and is
 /// left out; a silent manager names none.
 pub fn managed_agents(store: &Store) -> Vec<crate::place::Seated> {
-    crate::host_tcp::census(&store.state, env!("CARGO_PKG_VERSION"))
-        .census
-        .seats()
-        .filter(|s| s.state.is_running() && !s.agent.kind.is_empty())
-        .cloned()
-        .collect()
+    heard_agents(store).unwrap_or_default()
+}
+
+/// [`managed_agents`], with `None` for a silent manager: for a reader to whom
+/// "no seat" and "nobody can say" are different answers.
+pub fn heard_agents(store: &Store) -> Option<Vec<crate::place::Seated>> {
+    let reading = crate::host_tcp::census(&store.state, env!("CARGO_PKG_VERSION"));
+    reading.heard().then(|| reading.census.seats().filter(|s| s.state.is_running() && !s.agent.kind.is_empty()).cloned().collect())
 }
 
 /// [`managed_agents`] as the seat entities a row's stage reads.

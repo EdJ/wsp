@@ -80,7 +80,10 @@ fn every_json_projection_prints_the_recorded_bytes() {
 /// wsp-748: `ls --json` and `worklist show --json` read the seat's state from
 /// the manager's `seats` reply. With an agent on record for the seat, and
 /// `ps`, `lsof` and the renderer stubbed to write down that they ran, neither
-/// runs any of them, and the idle seat's row reads `wants you`.
+/// runs any of them, and the idle seat's row reads `wants you`. The store has a
+/// cap, a planned list and a held list with a seat on record, so the queue
+/// counts the working agents: the manager's seat takes the one place, and the
+/// held list's seat, which the manager does not list, takes none.
 #[test]
 fn ls_and_worklist_show_json_read_seats_from_the_manager_and_run_no_ps() {
     use std::os::unix::fs::PermissionsExt;
@@ -91,6 +94,29 @@ fn ls_and_worklist_show_json_read_seats_from_the_manager_and_run_no_ps() {
     let record = sb.state.join(wsp_wire::place_compound::SEATS).join(SEAT).join("seat.json");
     let agent = serde_json::json!({ "pid": std::process::id(), "agent": { "kind": "claude", "name": "a", "args": [] } });
     std::fs::write(record, agent.to_string()).unwrap();
+    {
+        use wsp_store::model::{Group, Worklist, WorklistStatus};
+        let store = sb.store();
+        for id in ["Held member", "Planned member"] {
+            sb.ok(&["add", id, "-p", "alpha"]);
+        }
+        let list = |id: &str, member: &str, status| {
+            let mut w = Worklist::new(id, id);
+            w.set_status(status);
+            w.set_groups(&[Group { members: vec![member.into()], agent: "claude sonnet high".into(), ..Group::default() }]);
+            w
+        };
+        store.save_worklist(&list("list-h", "alpha-004", WorklistStatus::Held)).unwrap();
+        let mut planned = list("list-p", "alpha-005", WorklistStatus::Draft);
+        planned.status_raw = "planned".into();
+        planned.planned = Some("2026-11-18T10:00:00Z".into());
+        store.save_worklist(&planned).unwrap();
+        let dir = sb.state.join(wsp_wire::place_compound::SEATS).join("cpd-8");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seat.json"), agent.to_string()).unwrap();
+        store.set_binding("cpd-8", serde_json::json!({ "pane": "cpd-8", "task_id": "alpha-004" }));
+        store.set_seat_cap(Some(2)).unwrap();
+    }
     let bin = sb.dir.join("stubs");
     let ran = sb.dir.join("ran");
     std::fs::create_dir_all(&bin).unwrap();
@@ -112,8 +138,20 @@ fn ls_and_worklist_show_json_read_seats_from_the_manager_and_run_no_ps() {
         let shown = json(args).to_string();
         assert!(shown.contains("wants you"), "wsp {}: {shown}", args.join(" "));
     }
+    // Two places, one taken: the planned list may start. One place: it may not.
+    let planned = || {
+        let ls = json(&["worklist", "ls", "--json"]);
+        json(&["worklist", "show", "list-p", "--json"]);
+        json(&["worklist", "show", "--all", "--json"]);
+        ls.as_array().unwrap().iter().find(|r| r["id"] == "list-p").unwrap_or_else(|| panic!("{ls}")).clone()
+    };
+    let two = planned();
+    sb.store().set_seat_cap(Some(1)).unwrap();
+    let one = planned();
     let ran = std::fs::read_to_string(&ran).unwrap_or_default();
     assert!(ran.is_empty(), "a read ran: {ran}");
+    assert_eq!(two["may_start"], true, "{two}");
+    assert!(one["waits"].as_str().is_some_and(|w| w.starts_with("room")), "{one}");
 }
 
 /// A `wsp daemon`, killed when dropped.

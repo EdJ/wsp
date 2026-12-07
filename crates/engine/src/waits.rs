@@ -346,15 +346,23 @@ pub struct Row {
 }
 
 /// The planned lists among `listed`, in queue order, each with what it waits
-/// on. Reads the seats only when there is a planned list to answer for.
+/// on. Reads the seats only when there is a planned list to answer for, and
+/// from this machine's manager ([`crate::room::working_managed`]): it is what
+/// the read verbs print, which run no `ps` or renderer (wsp-748).
 pub fn read(store: &Store, listed: &[Listed]) -> Vec<(String, Option<Wait>)> {
-    read_on(store, listed, None).into_iter().map(|r| (r.id, r.wait)).collect()
+    read_by(store, listed, None, &|| crate::room::working_managed(store)).into_iter().map(|r| (r.id, r.wait)).collect()
 }
 
-/// [`read`] with each list's need beside its answer, and the machine given
-/// where the caller has it already (`None` reads it). The daemon's pickup is
-/// the other caller, and it needs the need to say how much room there was.
+/// [`read`] with each list's need beside its answer, the machine given where
+/// the caller has it already (`None` reads it), and the seats asked of their
+/// backends. The daemon's pickup is the caller: it starts lists on the answer,
+/// and it needs the need to say how much room there was.
 pub fn read_on(store: &Store, listed: &[Listed], machine: Option<Machine>) -> Vec<Row> {
+    read_by(store, listed, machine, &|| crate::room::working_now(store, crate::cycle::seats()))
+}
+
+/// [`read_on`], with the working agents counted by `count`.
+fn read_by(store: &Store, listed: &[Listed], machine: Option<Machine>, count: &dyn Fn() -> Vec<crate::room::Counted>) -> Vec<Row> {
     let planned: Vec<&Listed> = listed.iter().filter(|l| l.phase(store).status == ListStatus::Planned).collect();
     if planned.is_empty() {
         return Vec::new();
@@ -364,7 +372,7 @@ pub fn read_on(store: &Store, listed: &[Listed], machine: Option<Machine>) -> Ve
     // One count of the working agents, taken when first asked, for the
     // room and for the lists waiting on a person.
     let counted: std::cell::OnceCell<Vec<crate::room::Counted>> = std::cell::OnceCell::new();
-    let working = || counted.get_or_init(|| crate::room::working_now(store, crate::cycle::seats())).clone();
+    let working = || counted.get_or_init(count).clone();
     let machine = machine.unwrap_or_else(|| Machine::counted(store, &working));
     let mut world = World { free: machine.free, throttled: machine.throttled, ..World::default() };
     for l in listed {
