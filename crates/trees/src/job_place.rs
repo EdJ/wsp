@@ -269,4 +269,27 @@ mod tests {
         set_tree_root(None);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// wsp-766 on omarchy: `~/src` is a link to another volume, so a worktree
+    /// resolves outside the path it is written under. The check follows links
+    /// on both sides, whichever of the two is written through the link.
+    #[test]
+    fn a_worktree_under_a_linked_root_is_under_the_tree_root() {
+        let d = std::env::temp_dir().join(format!("wsp-place-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (real, link) = (d.join("mnt/src"), d.join("home/src"));
+        std::fs::create_dir_all(real.join("wsp/.worktrees/pj-001")).unwrap();
+        std::fs::create_dir_all(d.join("home")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let tree = "wsp/.worktrees/pj-001";
+        for (root, dir) in [(&link, real.join(tree)), (&real, link.join(tree)), (&link, link.join(tree))] {
+            set_tree_root(Some(root.clone()));
+            let place = place_of(Whose::Row("pj-001"), TreeKind::Check, &dir).unwrap();
+            let JobAt::Dir(at) = &place.at else { panic!("{:?}", place.at) };
+            assert_eq!(at.path, tree, "{} under {}", dir.display(), root.display());
+            assert!(!outside_tree_root(&dir));
+        }
+        set_tree_root(None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

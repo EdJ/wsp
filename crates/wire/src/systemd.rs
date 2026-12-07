@@ -587,16 +587,28 @@ pub fn ensure_manager(bin: &Path, exec_dir: &Path, port: u16, jobs: &crate::mana
     if step == Step::Nothing {
         return Ok(Done { path, wrote: false, loaded: false, linger });
     }
-    if change == Plan::Write {
-        crate::store::write_atomic(&path, &want).map_err(|e| format!("cannot write {}: {e}", util::contract(&path)))?;
-        ctl(&["daemon-reload"])?;
-    }
-    ctl_start_unit(MANAGER_LABEL, &["enable", "--now", MANAGER_LABEL])?;
-    if step == Step::Restart {
-        ctl_start_unit(MANAGER_LABEL, &["restart", MANAGER_LABEL])?;
-    }
+    apply_unit(&path, &want, &change, &step, |a| match a[0] {
+        "daemon-reload" => ctl(a),
+        _ => ctl_start_unit(MANAGER_LABEL, a),
+    })?;
     settle(MANAGER_LABEL, Duration::from_secs(8))?;
     Ok(Done { path, wrote: change == Plan::Write, loaded: true, linger })
+}
+
+/// What [`ensure_manager`] does once [`manager_step`] says there is something
+/// to do, with `systemctl --user` passed in (`ctl`) so it is tested without a
+/// systemd: a changed unit is written and reloaded, then enabled, and a running
+/// one restarted so it runs with the new arguments.
+fn apply_unit(path: &Path, want: &str, change: &Plan, step: &Step, mut ctl: impl FnMut(&[&str]) -> Result<(), String>) -> Result<(), String> {
+    if *change == Plan::Write {
+        crate::store::write_atomic(path, want).map_err(|e| format!("cannot write {}: {e}", util::contract(path)))?;
+        ctl(&["daemon-reload"])?;
+    }
+    ctl(&["enable", "--now", MANAGER_LABEL])?;
+    if *step == Step::Restart {
+        ctl(&["restart", MANAGER_LABEL])?;
+    }
+    Ok(())
 }
 
 /// Stop and disable the manager's unit and remove its file, as
@@ -725,6 +737,36 @@ mod tests {
         assert_eq!(manager_step(&Unchanged, true, true, true), Step::Nothing, "a sandbox does nothing");
         assert_eq!(manager_step(&Write, true, false, false), Step::Restart);
         assert_eq!(manager_step(&Unchanged, false, false, true), Step::Start, "a stopped unit starts, not restarts");
+    }
+
+    /// wsp-766: a loaded unit written before the job flags gains them, and is
+    /// reloaded and restarted to run with them.
+    #[test]
+    fn installing_over_a_loaded_manager_unit_without_the_job_flags_gives_it_them() {
+        let dir = std::env::temp_dir().join(format!("wsp-systemd-766-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = manager_unit_path_in(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let jobs = crate::manager::Jobs { build: 3, check: 6, tree_root: "/mnt/data/src".into() };
+        let want = manager_definition(Path::new("/b/wsp-manager"), Path::new("/e"), 7487, &jobs, "/usr/bin");
+        let flags = " --build \"3\" --check \"6\" --tree-root \"/mnt/data/src\"";
+        let old = want.replace(flags, "");
+        assert!(!old.contains("--tree-root"), "{old}");
+        std::fs::write(&path, &old).unwrap();
+
+        let change = plan(&want, &path);
+        let step = manager_step(&change, true, false, false);
+        let mut calls = Vec::new();
+        apply_unit(&path, &want, &change, &step, |a| {
+            // systemd reads the file at the reload, so it is written by then.
+            assert!(std::fs::read_to_string(&path).unwrap().contains(flags));
+            calls.push(a.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        assert_eq!(calls, ["daemon-reload", "enable --now wsp-manager", "restart wsp-manager"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
