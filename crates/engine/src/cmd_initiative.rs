@@ -2633,7 +2633,8 @@ mod tests {
     /// `--dry-run` prints it, filing and seating nothing.
     #[test]
     fn plan_assembles_the_order_from_the_doc_and_a_dry_run_seats_nothing() {
-        let store = crate::testkit::store("initiative-planner");
+        // The order names the artefacts folder, read from the environment: hold its lock (wsp-800).
+        let (_env, store) = crate::testkit::isolated_store("initiative-planner");
         let mut prod = Project::new("compound");
         prod.kind = "product".into();
         store.save_project(&prod).unwrap();
