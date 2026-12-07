@@ -4394,9 +4394,9 @@ pub fn open_verifier(
             // A Verify row still open is the old shape's own to finish.
             Some(p) if p.state == State::Running && p.was.is_some() => return None,
             Some(p) if p.state == State::Running => {
-                // Its verdict is in and waits for the check (`wsp-815`): its
-                // seat having gone is no reason for another.
-                if v::held(store, &m) && !landed_again(p) {
+                // Its verdict is in (`wsp-815`): its seat having gone is no
+                // reason for another, nor is the commit its own land moves.
+                if v::held(store, &m) && (v::recording(store, &m.id) || !landed_again(p)) {
                     return None;
                 }
                 let i = own.len().checked_sub(1)?;
@@ -9692,6 +9692,74 @@ fn only_a_working_screen_is_ever_overruled() {
         let m = r.store.find_task("m-1").unwrap();
         assert_eq!(r.trunk(), crate::repair::landed(&m).unwrap());
         assert_ne!(r.trunk(), before);
+        let _ = spawned();
+    }
+
+    /// A seat idle since a turn it ended, which the closing tick tells at once.
+    struct Stopped(i64);
+
+    impl Seats for Stopped {
+        fn state(&self, _seat: &str) -> Option<State> {
+            Some(State::Idle)
+        }
+        fn turn_end(&self, _seat: &str) -> Option<crate::waiting::TurnEnd> {
+            Some(crate::waiting::TurnEnd { at: self.0, words: None, denied: false })
+        }
+    }
+
+    /// `wsp-815`: a released hold reads as held while its land runs. The closing
+    /// tick tells the idle verifier nothing, no step opens a second pass though
+    /// the seat has ended and the commit reads moved, and neither a second
+    /// release nor a second verdict is taken.
+    #[test]
+    fn a_released_hold_stays_held_while_it_lands() {
+        use crate::verification::State;
+        // The check blocks only while `RAN.block` stands: in the land's rerun.
+        let r = run_ready("early-landing", "- always: test ! -f RAN.block || { touch RAN.in; while test -f RAN.block; do sleep 0.05; done; }", "g", "h");
+        step(&r.store, &r.w, &Blind);
+        assert!(crate::verification::name_seat(&r.store, "m-1", "cpd-9"));
+        r.verdict("holds");
+        let run = crate::verification::runs(&r.store.find_task("m-1").unwrap()).pop().unwrap();
+        // `--json` leaves the release to the caller.
+        let args = crate::base::args::Args::synth("check", &["m-1"], &[("auto", "true"), ("run", &run.at), ("json", "true")]);
+        assert_eq!(crate::check::check(&r.store, &args), 0);
+        r.commit_on_trunk("i", "the trunk moved\n");
+        let marker = |end: &str| std::path::PathBuf::from(format!("{}.{end}", r.ran.display()));
+        std::fs::write(marker("block"), "").unwrap();
+        let (home, state) = (r.store.root.clone(), r.store.state.clone());
+        let landing = std::thread::spawn(move || crate::verification::release_held(&Store::at(home, state), "m-1"));
+        let began = std::time::Instant::now();
+        while !marker("in").exists() {
+            assert!(!landing.is_finished() && began.elapsed().as_secs() < 60, "the land never reached its rerun");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let m = r.store.find_task("m-1").unwrap();
+        assert!(crate::verification::held(&r.store, &m), "held until recorded");
+        crate::closing::tick_at(&r.store, &Stopped(util::epoch_secs()), util::epoch_secs());
+        let said = std::fs::read_to_string(r.store.state_file("cycle.log")).unwrap_or_default();
+        assert!(!said.contains("told to close it"), "{said}");
+        assert!(!crate::verification::release_held(&r.store, "m-1"), "one process records it");
+        let from = r.store.root.join("verdict.md").display().to_string();
+        let again = crate::base::args::Args::synth("verified", &["m-1", "--from", &from], &[("holds", "true"), ("caption", "again")]);
+        assert_eq!(crate::verification::cmd_verified(&r.store, &again), 1, "a second verdict is not taken");
+        let mut m = r.store.find_task("m-1").unwrap();
+        let mut ps = crate::verification::passes(&m);
+        ps[0].ending = crate::verification::Ending::Ended;
+        crate::verification::write(&mut m, &ps);
+        r.store.save_task(&m).unwrap();
+        step(&r.store, &r.w, &Blind);
+        assert_eq!(passes_on(&r.store, "m-1").len(), 1, "no second pass");
+        // As between the land and the record: landed, at the rebased commit.
+        m.log(&format!("{} {} on master", crate::repair::LANDED, "f".repeat(40)));
+        r.store.save_task(&m).unwrap();
+        assert!(open_verifier(&r.store, &m, &Policy { kind: "claude".into(), model: None, effort: None }, &|_| true, &|_| true, &|| true).is_none(), "its own land is no new landing");
+        assert_eq!(r.latest().state, State::Running);
+
+        std::fs::remove_file(marker("block")).unwrap();
+        assert!(landing.join().unwrap(), "the hold is recorded");
+        assert_eq!(r.latest().state, State::Holds);
+        assert!(!crate::verification::held(&r.store, &r.store.find_task("m-1").unwrap()));
         let _ = spawned();
     }
 

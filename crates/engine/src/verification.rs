@@ -1047,7 +1047,8 @@ fn held_verdict(store: &Store, member: &Task) -> Option<(Judged, Option<String>)
 }
 
 /// Whether `member`'s running pass has given its verdict, which waits for the
-/// check: nothing more is owed by its seat, and no second verifier is owed.
+/// check or is being recorded: nothing more is owed by its seat, and no second
+/// verifier is owed.
 pub fn held(store: &Store, member: &Task) -> bool {
     held_verdict(store, member).is_some()
 }
@@ -1081,32 +1082,65 @@ fn hold_for_check(store: &Store, member: &Task, judged: &Judged, me: Option<&str
     Some(0)
 }
 
-/// Record the verdict held for `id`, once its check is in. A verdict whose pass
-/// is gone (the check failed, a newer landing) is dropped. Whether it recorded.
+fn claim_path(store: &Store, member: &str) -> std::path::PathBuf {
+    store.state_file("held-verdicts").join(format!("{member}.lock"))
+}
+
+/// The claim on a held verdict, kept while it is recorded: one process records
+/// it. A lock on a file, so a recorder that dies lets go of it and the next
+/// release takes the verdict up again.
+fn claim_held(store: &Store, member: &str) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(claim_path(store, member)).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Whether a held verdict of `member` is being recorded now: its land is under
+/// way, so the member's commit moving is no reason for another pass.
+pub fn recording(store: &Store, member: &str) -> bool {
+    std::fs::File::open(claim_path(store, member))
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Record the verdict held for `id`, once its check is in. It reads as held
+/// ([`held`]) until it is recorded. A verdict whose pass is gone (the check
+/// failed, a newer landing) is dropped. Whether it recorded.
 pub fn release_held(store: &Store, id: &str) -> bool {
     let path = held_path(store, id);
     if !path.exists() {
         return false;
     }
+    let Some(_claim) = claim_held(store, id) else { return false };
     let member = store.find_task(id);
     let Some((member, (judged, pane))) = member.and_then(|m| held_verdict(store, &m).map(|h| (m, h))) else {
         let _ = std::fs::remove_file(&path);
         return false;
     };
-    // Removing the file is the claim on it: one process records it.
-    if crate::check::pending(&member) || std::fs::remove_file(&path).is_err() {
+    if crate::check::pending(&member) {
         return false;
     }
-    verdict_core(store, member, judged, pane) == 0
+    let recorded = record_verdict(store, member, judged, pane) == 0;
+    let _ = std::fs::remove_file(&path);
+    recorded
 }
 
-/// A verdict once read and validated: the superseded case, the land a hold
-/// does, the pass written, the member sent back on a block. While the member's
-/// check is not in, it is held instead ([`release_held`]).
+/// A verdict once read and validated. While the member's check is not in, it
+/// is held ([`release_held`]); while a held one is being recorded, a second is
+/// refused, so the tree is not landed twice at once.
 pub fn verdict_core(store: &Store, member: Task, judged: Judged, me: Option<String>) -> i32 {
+    if recording(store, &member.id) {
+        eprintln!("wsp: {}'s held verdict is being recorded now, so this one is not taken. Nothing more is owed", member.id);
+        return 1;
+    }
     if let Some(code) = hold_for_check(store, &member, &judged, me.as_deref()) {
         return code;
     }
+    record_verdict(store, member, judged, me)
+}
+
+/// The verdict recorded: the superseded case, the land a hold does, the pass
+/// written, the member sent back on a block.
+fn record_verdict(store: &Store, member: Task, judged: Judged, me: Option<String>) -> i32 {
     let Judged { state, text, caption, checked, owed: owes, note } = judged;
     // A row sent back while this verifier read it (a failed check, a person) is
     // not landed by the hold: the send-back owns the row until it returns to
