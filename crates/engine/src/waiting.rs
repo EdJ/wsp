@@ -641,6 +641,14 @@ impl Asks {
 ///   sees it. CPU is read as the tree's total cputime against the last
 ///   reading, kept with the held shells in `shell-cpu.json` in the state dir.
 ///
+/// **A run detached from its shell counts too** (`wsp-821`): restarted with
+/// `nohup … &`, it outlives the shell, is adopted by pid 1 or a subreaper
+/// ([`crate::check_tree::orphaned`]) and is under no seat's root. It still
+/// carries the seat's id in its environment ([`crate::check_tree::seat_ids`]),
+/// so it counts as one more shell, under the same bounds. Not [`SERVERS`], nor
+/// the seat's own root and what is above it. Any other daemon a seat's command
+/// left running holds it until [`LEFT_RUNNING`].
+///
 /// The seat whose shells have all ended reads idle on that pass, and the normal
 /// path applies: told to finish, then ended and reseated.
 ///
@@ -679,6 +687,9 @@ const GAP: i64 = 120;
 
 /// The shells that run a command.
 const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "fish"];
+
+/// Processes that detach to serve, not to finish: never a run a seat waits on.
+const SERVERS: [&str; 6] = ["compound-sup", "ssh-agent", "gpg-agent", "sccache", "tmux", "screen"];
 
 /// Programs that wait or look and do no work: what a `while`/`until` loop is
 /// made of. A tree of only these holds nothing.
@@ -815,7 +826,7 @@ impl Shells {
             Some(ps) => {
                 let now = util::epoch_secs();
                 let mut memory = Memory::load();
-                let shells = Shells::of(&ps, &roots, now, &mut memory, self_wait);
+                let shells = Shells::of(&ps, &roots, now, &mut memory, self_wait, &crate::check_tree::seat_ids);
                 memory.save(now);
                 shells
             }
@@ -826,7 +837,15 @@ impl Shells {
     }
 
     /// The reading over a `ps -o pid=,ppid=,etime=,time=,command=` table.
-    fn of(ps: &str, roots: &[(String, u32)], now: i64, memory: &mut Memory, self_wait: &dyn Fn(&str) -> bool) -> Shells {
+    /// `seat_ids` is asked the seat each orphan's environment names.
+    fn of(
+        ps: &str,
+        roots: &[(String, u32)],
+        now: i64,
+        memory: &mut Memory,
+        self_wait: &dyn Fn(&str) -> bool,
+        seat_ids: &dyn Fn(&[u32]) -> BTreeMap<u32, String>,
+    ) -> Shells {
         struct Row {
             pid: u32,
             ppid: u32,
@@ -858,21 +877,42 @@ impl Shells {
             }
             tree
         };
+        let exes: Vec<(u32, u32, String)> =
+            rows.iter().map(|r| (r.pid, r.ppid, r.command.split_whitespace().next().unwrap_or_default().to_string())).collect();
+        let orphans: Vec<u32> = rows
+            .iter()
+            .filter(|r| (SETTLED..LEFT_RUNNING).contains(&r.age) && !SERVERS.contains(&program(&r.command).trim_end_matches(':')))
+            .filter(|r| crate::check_tree::orphaned(r.ppid, &exes))
+            .map(|r| r.pid)
+            .collect();
+        let marked = seat_ids(&orphans);
         let mut by_seat = BTreeMap::new();
         for (seat, root) in roots {
             let tree = below(*root);
             let mine: Vec<&Row> = rows.iter().filter(|r| r.pid != *root && tree.contains(&r.pid)).collect();
             let (mut n, mut age, mut cpu, mut work) = (0, 0, 0, String::new());
             let mut holding: Vec<(u32, i64, String)> = Vec::new();
-            for sh in mine.iter().filter(|r| r.shell && !shell.contains(&r.ppid)).filter(|r| (SETTLED..LEFT_RUNNING).contains(&r.age)) {
+            // The root and what is above it carry the seat's id and are the
+            // seat, not a run it started.
+            let mut above = vec![*root];
+            while let Some(r) = rows.iter().find(|r| Some(&r.pid) == above.last()) {
+                if above.contains(&r.ppid) {
+                    break;
+                }
+                above.push(r.ppid);
+            }
+            let shells = mine.iter().copied().filter(|r| r.shell && !shell.contains(&r.ppid)).filter(|r| (SETTLED..LEFT_RUNNING).contains(&r.age));
+            let detached = rows.iter().filter(|r| marked.get(&r.pid) == Some(seat) && !tree.contains(&r.pid) && !above.contains(&r.pid));
+            for sh in shells.chain(detached) {
                 // A pgrep guard that matches itself ends only when the tool's
                 // limit ends it: it holds nothing (`stuck::waits_on_itself_line`, passed in: `waiting` sits below `stuck`).
                 if self_wait(&ran(&sh.command)) {
                     continue;
                 }
                 let under = below(sh.pid);
-                let doing: Vec<&&Row> = mine.iter().filter(|r| r.pid != sh.pid && under.contains(&r.pid) && !r.shell).collect();
-                let works: Vec<&&&Row> = doing.iter().filter(|r| !is_watcher(&r.command)).collect();
+                // A detached run that is no `-c` shell is itself work.
+                let doing: Vec<&Row> = rows.iter().filter(|r| under.contains(&r.pid) && !r.shell).collect();
+                let works: Vec<&&Row> = doing.iter().filter(|r| !is_watcher(&r.command)).collect();
                 // Seen working once, it holds until it ends (`compound-react-041`):
                 // a watcher alone under it now is a poll between its calls.
                 let start = now - sh.age;
@@ -1470,7 +1510,7 @@ mod tests {
 
     /// The reading at `now`, with nothing remembered.
     fn read(table: &str, roots: &[(String, u32)]) -> Shells {
-        Shells::of(table, roots, 1000, &mut Memory::default(), &crate::stuck::waits_on_itself_line)
+        Shells::of(table, roots, 1000, &mut Memory::default(), &crate::stuck::waits_on_itself_line, &|_| BTreeMap::new())
     }
 
     #[test]
@@ -1527,7 +1567,7 @@ mod tests {
     }
 
     fn held(table: &str, now: i64, memory: &mut Memory) -> Option<Wait> {
-        Shells::of(table, &[("cpd-1".into(), 100)], now, memory, &crate::stuck::waits_on_itself_line).of_seat("cpd-1")
+        Shells::of(table, &[("cpd-1".into(), 100)], now, memory, &crate::stuck::waits_on_itself_line, &|_| BTreeMap::new()).of_seat("cpd-1")
     }
 
     #[test]
@@ -1618,6 +1658,45 @@ mod tests {
         // The pid came back as another shell (started later): not the one held.
         let reused = sleeping.replace("02:30  0:00.10 /bin/zsh", "00:20  0:00.10 /bin/zsh");
         assert!(held(&reused, 1060, &mut memory).is_none(), "another shell under the same pid");
+    }
+
+    /// `wsp-821`: a timing run restarted with `nohup … &`. Its shell has
+    /// exited, `systemd --user` has adopted it, and only its environment says
+    /// whose it is.
+    #[test]
+    fn a_run_restarted_detached_from_its_shell_holds_the_seat_until_it_ends() {
+        let seat = "    1     0 02-00:00:00  0:09.00 /sbin/init
+   50     1 02-00:00:00  0:01.00 /usr/lib/systemd/systemd --user
+   90    50    01:00:00  0:01.00 /usr/local/bin/compound-sup
+  100    90    01:00:00  0:30.00 claude
+  110   100    59:00     0:01.00 node mcp-server.js
+";
+        let run = "  300    50    10:00     0:00.10 bash timing.sh
+  301   300    00:30     0:20.00 cargo bench
+";
+        // The supervisor, the agent and its server carry the id as the run does.
+        let ids = |pids: &[u32]| pids.iter().filter(|p| **p != 50).map(|p| (*p, "cpd-1".to_string())).collect::<BTreeMap<_, _>>();
+        let at = |table: &str, root: u32, now: i64, memory: &mut Memory| {
+            Shells::of(table, &[("cpd-1".into(), root)], now, memory, &crate::stuck::waits_on_itself_line, &ids).of_seat("cpd-1")
+        };
+        let running = format!("{seat}{run}");
+        for root in [90, 100] {
+            let mut memory = Memory::default();
+            let w = at(&running, root, 1000, &mut memory).unwrap_or_else(|| panic!("the run still lives, root {root}"));
+            assert_eq!((w.why.clone(), w.on.clone()), (Why::Shell(1), On::Itself));
+            assert!(w.reason().starts_with("waiting on itself: bash timing.sh (10m"), "{}", w.reason());
+            assert!(at(seat, root, 1060, &mut memory).is_none(), "the run ended, root {root}");
+        }
+        // The program itself, restarted with no script around it.
+        let bare = format!("{seat}  300    50    10:00     5:00.00 cargo bench\n");
+        assert!(at(&bare, 100, 1000, &mut Memory::default()).is_some());
+        // Somebody else's orphan, and one that only watches, hold nothing.
+        let roots = [("cpd-1".into(), 100)];
+        let other = |pids: &[u32]| pids.iter().map(|p| (*p, "cpd-2".to_string())).collect::<BTreeMap<_, _>>();
+        let theirs = Shells::of(&running, &roots, 1000, &mut Memory::default(), &crate::stuck::waits_on_itself_line, &other);
+        assert!(theirs.of_seat("cpd-1").is_none());
+        let watching = format!("{seat}  300    50    10:00     0:00.00 tail -f timing.log\n");
+        assert!(at(&watching, 100, 1000, &mut Memory::default()).is_none());
     }
 
     #[test]

@@ -496,6 +496,8 @@ struct Seen {
     /// A check's tell did not reach its seat (`wsp-903`), so its having taken
     /// no turn since says nothing.
     undelivered: bool,
+    /// Held on a run of its own (`wsp-821`): logged once per spell.
+    waiting: bool,
 }
 
 fn record_path(store: &Store) -> PathBuf {
@@ -515,6 +517,7 @@ fn read(store: &Store) -> std::collections::BTreeMap<String, Seen> {
                 stop: e["stop"].as_i64(),
                 prompted: e["prompted"].as_bool().unwrap_or(false),
                 undelivered: e["undelivered"].as_bool().unwrap_or(false),
+                waiting: e["waiting"].as_bool().unwrap_or(false),
             },
         );
     }
@@ -524,7 +527,7 @@ fn read(store: &Store) -> std::collections::BTreeMap<String, Seen> {
 fn write(store: &Store, seen: &std::collections::BTreeMap<String, Seen>) {
     let v: serde_json::Map<String, Value> = seen
         .iter()
-        .map(|(k, s)| (k.clone(), json!({ "idle_since": s.idle_since, "told": s.told, "flagged": s.flagged, "stop": s.stop, "prompted": s.prompted, "undelivered": s.undelivered })))
+        .map(|(k, s)| (k.clone(), json!({ "idle_since": s.idle_since, "told": s.told, "flagged": s.flagged, "stop": s.stop, "prompted": s.prompted, "undelivered": s.undelivered, "waiting": s.waiting })))
         .collect();
     let _ = std::fs::create_dir_all(&store.state);
     let _ = std::fs::write(record_path(store), Value::Object(v).to_string());
@@ -549,7 +552,8 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
             let baton = fresh_baton(store, &t.id, &l.name, l.started.as_deref());
             let start = l.started.as_deref().map(util::epoch_of);
             // Keyed by seat too: a leg started again is a new item, owed its own tell and flag.
-            let item = Item { key: format!("{}/{}/{seat}", t.id, l.name), row: &t.id, seat: &seat, written: baton, start, raise: None };
+            let what = format!("leg {} of {}", l.name, t.id);
+            let item = Item { key: format!("{}/{}/{seat}", t.id, l.name), what, row: &t.id, seat: &seat, written: baton, start, raise: None };
             let tell = |idle: i64| tell_to_close(store, &t.id, &l.name, &seat, idle);
             let close = |why: Why| settle(store, seats, &t.id, &l.name, &seat, baton, why, now);
             advance(store, seats, &mut asks, &mut seen, &mut open, &item, now, &tell, &close);
@@ -563,7 +567,7 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
             let written = fresh_verdict(store, &t.id, Kind::Verifier, start);
             let what = format!("the {} verifier's pass", t.id);
             let raise = Raise { about: crate::message::About::Task(t.id.clone()), what: what.clone(), list: crate::cycle::list_of(store, t) };
-            let item = Item { key: format!("verify/{}/{seat}", t.id), row: &t.id, seat: &seat, written, start, raise: Some(raise) };
+            let item = Item { key: format!("verify/{}/{seat}", t.id), what: what.clone(), row: &t.id, seat: &seat, written, start, raise: Some(raise) };
             let tell = |idle: i64| {
                 tell_verdict(store, Kind::Verifier, &t.id, &seat, idle, &what, start);
             };
@@ -594,7 +598,7 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
             // tell and flag.
             let item_key = format!("check/{key}/{seat}/{}", c.at);
             let told = seen.get(&item_key).filter(|s| !s.undelivered).and_then(|s| s.told);
-            let item = Item { key: item_key.clone(), row: &w.id, seat: &seat, written, start, raise: Some(raise) };
+            let item = Item { key: item_key.clone(), what: what.clone(), row: &w.id, seat: &seat, written, start, raise: Some(raise) };
             let undelivered = std::cell::Cell::new(false);
             let tell = |idle: i64| undelivered.set(!tell_verdict(store, Kind::Check, &key, &seat, idle, &what, start));
             let close = |why: Why| {
@@ -621,6 +625,8 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
 /// One open item the tick watches: a leg, a verifier or a check.
 struct Item<'a> {
     key: String,
+    /// How the log names it.
+    what: String,
     /// The row (or list) it is about, for what the seat is waiting on.
     row: &'a str,
     seat: &'a str,
@@ -684,13 +690,27 @@ fn advance(
     let since = match state {
         Some(State::Idle) => {
             // A question it asked, or a prompt, is a wait the item is owed an
-            // answer for; the shells it has running are not, because a stuck
-            // shell is the very thing this is for.
+            // answer for.
             let asks = asks.get_or_insert_with(|| crate::waiting::Asks::read(store));
             if crate::waiting::reading(Some(State::Idle), asks, &crate::waiting::Shells::default(), item.seat, item.row).is_some() {
                 *entry = Seen::default();
                 return;
             }
+            // **And a run of its own still going** (`wsp-821`): not told, and
+            // not closed. [`crate::waiting::Shells`] counts only work, so a
+            // stuck wait still gets told. The stop it made is spent here: once
+            // the run ends the seat has a whole window to wake and close.
+            if let Some(wait) = seats.shells(&[item.seat]).of_seat(item.seat) {
+                if !entry.waiting {
+                    crate::store::log_line(store, &format!(
+                        "{}: {} held while {} — not told to close it",
+                        item.what, item.seat, wait.reason()
+                    ));
+                }
+                *entry = Seen { waiting: true, stop: seats.turn_end(item.seat).map(|e| e.at), ..Seen::default() };
+                return;
+            }
+            entry.waiting = false;
             // **Told at its stop, not a window after** (`wsp-616`): a turn
             // that ended in this seat's run wanting nobody, with the item
             // still open, has stopped short of its exit. Once per stop; the
@@ -2353,16 +2373,28 @@ mod tests {
     }
 
     /// Its own shell will wake it: a suite it runs while its request hangs.
+    /// `wsp-821`: it is held, not told, and the cycle log says so once.
     #[test]
-    fn a_check_seat_with_a_shell_of_its_own_is_flagged_and_not_ended() {
+    fn a_check_seat_with_a_run_of_its_own_is_held_and_told_only_after_it_ends() {
         let env = util::isolated("closing-c-shell");
         let store = staged_check(&env);
         crate::cycle::tests::ENDED.with(|s| s.borrow_mut().clear());
-        left_idle(&store, &Hung(1), util::epoch_secs());
+        clear_told();
+        let t0 = util::epoch_secs();
+        left_idle(&store, &Hung(1), t0);
+        assert!(told().is_empty(), "{:?}", told());
         assert!(crate::cycle::tests::ENDED.with(|s| s.borrow().is_empty()));
-        assert_eq!(raised_texts(&store).len(), 1, "{:?}", raised_texts(&store));
+        assert!(raised_texts(&store).is_empty(), "{:?}", raised_texts(&store));
         let checks = store.worklist("run").unwrap().groups()[0].checks.clone();
         assert!(checks[0].open() && !checks[0].silent, "{checks:?}");
+        let log = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        assert_eq!(log.matches("cpd-4 held while waiting on itself").count(), 1, "{log}");
+        // The run ends: a whole window from then, and it is told.
+        let after = t0 + TELL_AFTER + SILENT_AFTER + 30;
+        tick_at(&store, &Hung(0), after);
+        assert!(told().is_empty(), "{:?}", told());
+        tick_at(&store, &Hung(0), after + TELL_AFTER);
+        assert_eq!(told().len(), 1, "{:?}", told());
     }
 
     /// A seat that never got the tell has not left it unread.
