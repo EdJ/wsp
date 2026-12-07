@@ -2852,6 +2852,35 @@ pub mod tests {
         assert_eq!(passes(&t).pop().unwrap().state, State::Superseded);
     }
 
+    /// `wsp-815`: a failed check can spend a pass before its seat exists. The
+    /// seat is still written onto it, so that it is ended; only onto the newest
+    /// pass, and only once.
+    #[test]
+    fn a_pass_spent_before_its_seat_existed_is_still_named() {
+        let (_env, store) = scratch("spentunseated");
+        let spent = |at: &str| Pass { at: at.into(), state: State::Superseded, ..Pass::opened(None, None) };
+        let panes = |id: &str| {
+            let ps = passes(&store.find_task(id).unwrap());
+            ps.into_iter().map(|p| (p.state, p.pane)).collect::<Vec<_>>()
+        };
+        let mut t = Task::new("a member", "m-1");
+        write(&mut t, &[spent("2026-10-06T10:00:00Z"), spent("2026-10-06T11:00:00Z")]);
+        store.save_task(&t).unwrap();
+
+        assert!(name_seat(&store, "m-1", "cpd-9"));
+        let want = vec![(State::Superseded, None), (State::Superseded, Some("cpd-9".to_string()))];
+        assert_eq!(panes("m-1"), want, "the newest is named and stays superseded");
+        assert!(!name_seat(&store, "m-1", "cpd-10"), "an older spent pass is not named in its place");
+        assert_eq!(panes("m-1"), want);
+
+        let mut t = Task::new("another member", "m-2");
+        let held = Pass { state: State::Holds, ..spent("2026-10-06T11:00:00Z") };
+        write(&mut t, &[spent("2026-10-06T10:00:00Z"), held]);
+        store.save_task(&t).unwrap();
+        assert!(!name_seat(&store, "m-2", "cpd-9"), "a newest pass that was not superseded takes no seat");
+        assert_eq!(panes("m-2"), vec![(State::Superseded, None), (State::Holds, None)]);
+    }
+
     #[test]
     fn a_hold_on_a_trunk_that_did_not_move_lands_with_no_landed_clause() {
         let g = ground("unmoved", "", &[("m.txt", "mine\n")], &[]);
