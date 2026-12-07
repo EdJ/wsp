@@ -3517,12 +3517,17 @@ pub fn start_inside(store: &Store, row: &str, seats: &dyn Seats) -> Vec<String> 
 /// ready that nothing is starting: the repair tick's catch for a launch that was
 /// lost, and for a leg that was held at the cap when its last neighbour ended.
 /// Rows nothing has begun are left alone: staging one is not starting it.
+///
+/// A row that rests on something (`wsp after`) and had a leg seated has started
+/// too, with none running or done: its only started leg, reset while the wait
+/// was open, is started here once the wait ends (`wsp-1203`).
 pub fn legs_owed(store: &Store, seats: &dyn Seats) -> Vec<String> {
     let lists = store.worklists();
     let mut out = Vec::new();
     for t in store.tasks_shared().iter().filter(|t| t.status() == Status::Doing && crate::legs::staged(t)) {
         let all = crate::legs::legs(t);
-        let begun = all.iter().any(|l| matches!(l.state, crate::legs::State::Done | crate::legs::State::Running));
+        let begun = all.iter().any(|l| matches!(l.state, crate::legs::State::Done | crate::legs::State::Running))
+            || (!t.after.is_empty() && crate::leg_seat::ever_seated(t));
         if !begun || worklist::open_list_of(&lists, &t.id).is_some() {
             continue;
         }
@@ -14648,6 +14653,29 @@ fn only_a_working_screen_is_ever_overruled() {
         let owed = legs_owed(&store, &Blind);
         assert_eq!(owed, ["begun · a".to_string(), "begun · b".to_string()]);
         assert_eq!(ids(spawned()), ["begun · a".to_string(), "begun · b".to_string()]);
+    }
+
+    /// `wsp-1203`: the only started leg of a hand-staged row, reset while the
+    /// row's `after` is open, leaves none running or done. The tick starts it once
+    /// the wait ends, and starts no row that waited with no leg ever seated.
+    #[test]
+    fn the_tick_starts_a_hand_staged_rows_reset_leg_once_its_after_lands() {
+        let (_env, store) = scratch("legs-owed-after-reset");
+        staged(&store, "begun", Status::Doing);
+        staged(&store, "fresh", Status::Doing);
+        task(&store, "pre", Status::Todo);
+        seat_leg_open(&store, "begun", "plan", "cpd-1");
+        for id in ["begun", "fresh"] {
+            assert_eq!(crate::after::run(&store, &Args::synth("after", &[id, "pre"], &[])), 0);
+        }
+        assert!(crate::leg_seat::reset(&store, "begun", "plan").is_some());
+        let _ = spawned();
+        assert!(legs_owed(&store, &Blind).is_empty(), "pre is open");
+        assert!(spawned().is_empty());
+
+        task(&store, "pre", Status::Done);
+        assert_eq!(legs_owed(&store, &Blind), ["begun · plan".to_string()]);
+        assert_eq!(ids(spawned()), ["begun · plan".to_string()]);
     }
 
     // ---- a member's prerequisite (wsp-495) ---------------------------------------

@@ -138,6 +138,18 @@ pub struct Standing<'a> {
     pub kind: &'a str,
 }
 
+/// What a leg's start line says before its pane.
+fn start_said(name: &str) -> String {
+    format!("leg {name} started by pane ")
+}
+
+/// Whether the row's log says a leg its record has was ever seated. A reset
+/// takes the seat and the start time off the entry; the line stays.
+pub fn ever_seated(t: &Task) -> bool {
+    let log = t.section("Log").unwrap_or_default();
+    legs::legs(t).iter().any(|l| log.contains(&start_said(&l.name)))
+}
+
 /// The seat onto the entry, the pane bound to the row, and the start line on the
 /// log — one section under the lock, so a reader never sees a leg with a seat and
 /// no binding. Whether it wrote.
@@ -149,7 +161,8 @@ pub fn attach(store: &Store, id: &str, name: &str, seat: &str, stand: &Standing)
         let Some(leg) = new.iter().find(|l| l.name == name) else { return false };
         let why = leg.why.as_deref().map(|w| format!(" · why {}", crate::util::fold(w))).unwrap_or_default();
         t.log(&format!(
-            "leg {name} started by pane {seat}{}{why}",
+            "{}{seat}{}{why}",
+            start_said(name),
             crate::claims::spawned_at(leg.policy.model.as_deref(), leg.policy.effort.as_deref())
         ));
         legs::write(&mut t, &new);

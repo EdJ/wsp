@@ -506,7 +506,10 @@ anything.
   step it. `wsp leg done` launches the ready legs itself, detached, as `poke`
   does, through the same gate: a launch is the run, not a person asking, so it
   waits for a place. The daemon tick's repair catches a lost launch, and a
-  leg held at the cap, in both cases.
+  leg held at the cap, in both cases. It reads rows with a leg running or
+  done, and rows with a `wsp after` whose log says a leg was seated, so an
+  only leg reset while the wait was open starts once the wait ends
+  (`wsp-1203`). A row no leg was ever seated on is not started.
 - **A start that does not take** (`wsp-335`). `wsp spawn --leg` writes the
   leg `running` and names the pane on the entry before its agent starts, so a
   start that then fails (`claude started but never became ready for input`,
