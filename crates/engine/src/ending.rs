@@ -88,7 +88,8 @@
 //! pane stayed, unbound. `wsp release` writes [`HANDED`] on the row before it
 //! drops the binding, and [`original_seats`] ends that pane once every leg is
 //! `done` or `skipped` and the row is landed — by the same rules and the same
-//! confirmation as a member's.
+//! confirmation as a member's, a verdict's end for a typed-to seat included
+//! (`wsp-1205`).
 //!
 //! # An accepted exit ends its seat in the same call (`wsp-615`, E4)
 //!
@@ -713,6 +714,46 @@ fn failed(m: &Task, commit: &str) -> bool {
     m.section("Log").is_some_and(|l| l.lines().any(|x| x.contains(&who) && x.contains(&at)))
 }
 
+/// What a seat's ending reads of whoever typed to it since `at`, for a
+/// member's seat and a staged row's first one alike.
+///
+/// **A verified seat is never left without an end** (`wsp-333`, `wsp-799`):
+/// where `bounded`, a backend that cannot say whether anybody typed to it does
+/// not hold it, and one a turn began at is kept [`VERDICT_KEPT_SECS`] past `at`
+/// — the line says until when — and then ended, by the guards that still stand:
+/// never mid-turn, never behind a prompt or its own ask, never a governor seat.
+struct Typing {
+    bounded: bool,
+    /// [`Reading::typed`].
+    typed: Option<bool>,
+    until: i64,
+    /// `until` has gone by.
+    due: bool,
+    /// Asked, and the backend could not say.
+    unknown: bool,
+}
+
+impl Typing {
+    fn read(store: &Store, seats: &dyn Seats, seat: &str, at: i64, bounded: bool) -> Typing {
+        let until = at + VERDICT_KEPT_SECS;
+        let due = bounded && util::epoch_secs() >= until;
+        let began = if due { None } else { seats.turn_began_since(store, seat, at) };
+        let typed = if bounded { began.or(Some(false)) } else { began };
+        Typing { bounded, typed, until, due, unknown: !due && began.is_none() }
+    }
+
+    /// What an ending's line adds about it.
+    fn said(&self) -> String {
+        if self.due {
+            format!(", a seat kept until {} at the latest for whoever was using it and ended then", util::iso_at(self.until))
+        } else if self.bounded && self.unknown {
+            ", where nobody could say whether a turn began".to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
 /// End the member's agent if nothing says leave it. `true` when it was ended
 /// and confirmed gone.
 fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str, seat: &str, h: &Holds, asks: &crate::waiting::Asks) -> bool {
@@ -724,29 +765,20 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
     // group signalled, and that kills the shell, which is the point. A question
     // it asked, a prompt, a turn and a person typing still hold it below.
     let shells = Default::default();
-    // **A verified seat is never left without an end** (`wsp-333`, `wsp-799`):
-    // a backend that cannot say whether anybody typed to it does not hold it,
-    // and one a turn began at is kept [`VERDICT_KEPT_SECS`] past the verdict —
-    // the line says until when — and then ended, by the guards that still
-    // stand: never mid-turn, never behind a prompt or its own ask, never a
-    // governor seat. A retro row's seat is ended so with no verdict too.
+    // A retro row's seat has an end with no verdict too.
     let bounded = h.verdict || store.find_task(member).is_some_and(|t| t.tags.iter().any(|g| g == RETRO_TAG));
-    let until = h.at + VERDICT_KEPT_SECS;
-    let due = bounded && util::epoch_secs() >= until;
-    let began = if due { None } else { seats.turn_began_since(store, seat, h.at) };
-    let typed_unknown = !due && began.is_none();
-    let typed = if bounded { began.or(Some(false)) } else { began };
+    let typing = Typing::read(store, seats, seat, h.at, bounded);
     let reading = Reading {
         state,
         wait: crate::waiting::reading(state, asks, &shells, seat, member),
         governs: crate::place::governs(&store.governors(), &crate::place::Seat::new(seat)),
-        typed,
+        typed: typing.typed,
         pids: seats.pids(seat),
     };
     let by = w.map_or(member, |w| w.id.as_str());
     match left(&reading) {
         Some(Left::Typed) if bounded => {
-            say_kept(store, w, member, seat, h, until);
+            say_kept(store, w, member, seat, h, typing.until);
             return false;
         }
         Some(why) => {
@@ -769,13 +801,7 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
     };
     match ending.and_then(|()| confirm_gone(seats, &pids)) {
         Ok(()) => {
-            let kept = if due {
-                format!(", a seat kept until {} at the latest for whoever was using it and ended then", util::iso_at(until))
-            } else if bounded && typed_unknown {
-                ", where nobody could say whether a turn began".to_string()
-            } else {
-                String::new()
-            };
+            let kept = typing.said();
             let tree = if keep && !h.handed { ", its tree kept: it holds commits the trunk has not got" } else { "" };
             crate::store::log_line(store, &format!("{by} {member} ({seat}) ended — {}{kept}{tree}, and no pid of it is running", h.because()));
             true
@@ -795,10 +821,13 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
 /// the line [`handed_to_legs`] wrote. Ended by the member's own rules — never in
 /// a turn, behind a prompt or an ask, typed to since it handed the row over, or
 /// holding a governor post — and confirmed by pid, once, a failure not retried.
+/// Where the row's verifier holds, the typing is read since the verdict and has
+/// an end ([`Typing`], `wsp-1205`).
 fn original_seats(store: &Store, seats: &dyn Seats) {
     let mut asks = None;
     let bindings = store.bindings();
-    for row in store.tasks_shared().iter().filter(|t| crate::inner::run_inside(t)) {
+    let tasks = store.tasks_shared();
+    for row in tasks.iter().filter(|t| crate::inner::run_inside(t)) {
         if !matches!(row.status(), Status::Review | Status::Done) || crate::repair::landed(row).is_none() {
             continue;
         }
@@ -809,6 +838,7 @@ fn original_seats(store: &Store, seats: &dyn Seats) {
         if !crate::pieces::record(row).pieces.iter().all(crate::pieces::settled) {
             continue;
         }
+        let verdict = holds(&tasks, row);
         for (seat, at) in handed_seats(row) {
             if original_recorded(row, &seat) || bindings.contains_key(&seat) {
                 continue;
@@ -817,26 +847,35 @@ fn original_seats(store: &Store, seats: &dyn Seats) {
             // As for a member: its work has landed, a shell of its own holds nothing (`wsp-428`).
             let shells = Default::default();
             let asks = asks.get_or_insert_with(|| crate::waiting::Asks::read(store));
+            let since = verdict.as_ref().map_or(at, |h| h.at);
+            let typing = Typing::read(store, seats, &seat, since, verdict.is_some());
             let reading = Reading {
                 state,
                 wait: crate::waiting::reading(state, asks, &shells, &seat, &row.id),
                 governs: crate::place::governs(&store.governors(), &crate::place::Seat::new(seat.as_str())),
-                typed: seats.turn_began_since(store, &seat, at),
+                typed: typing.typed,
                 pids: seats.pids(&seat),
             };
             if let Some(why) = left(&reading) {
-                if !why.passes() {
-                    let line = format!("wsp: original seat {seat} is left running: {}", why.sentence());
-                    if once(store, &row.id, &line) {
-                        crate::store::log_line(store, &format!("{}: {}", row.id, line.trim_start_matches("wsp: ")));
+                match &verdict {
+                    Some(h) if why == Left::Typed => {
+                        let lists = open_lists(store);
+                        say_kept(store, list_of_member(&lists, &row.id), &row.id, &seat, h, typing.until);
                     }
+                    _ if !why.passes() => {
+                        let line = format!("wsp: original seat {seat} is left running: {}", why.sentence());
+                        if once(store, &row.id, &line) {
+                            crate::store::log_line(store, &format!("{}: {}", row.id, line.trim_start_matches("wsp: ")));
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
             let pids = reading.pids.unwrap_or_default();
             let outcome = crate::cycle::despawn_seat(&seat).and_then(|()| confirm_gone(seats, &pids));
             let line = match &outcome {
-                Ok(()) => format!("{ORIGINAL_ENDED} {seat} {ORIGINAL_ENDED_TAIL}"),
+                Ok(()) => format!("{ORIGINAL_ENDED} {seat} {ORIGINAL_ENDED_TAIL}{}", typing.said()),
                 Err(why) => format!("{ORIGINAL_NOT_ENDED} {seat} — {}", util::truncate(&why_not_ended(why), 200)),
             };
             if once(store, &row.id, &line) {
@@ -2222,6 +2261,65 @@ pub mod tests {
         tick(&store, &typed);
         assert!(!seat_ended());
         assert!(log_of(&store, "s-1").contains("original seat cpd-7 is left running"));
+    }
+
+    /// `s-1` finished, with a verifier's hold decided `ago` seconds before now.
+    fn verified_staged(store: &Store, ago: i64) -> i64 {
+        finish_row(store);
+        let at = util::epoch_secs() - ago;
+        let mut t = store.find_task("s-1").unwrap();
+        let mut p = crate::verification::Pass::opened(Some("abc1234".into()), None);
+        p.state = crate::verification::State::Holds;
+        p.decided = Some(util::iso_at(at));
+        crate::verification::write(&mut t, &[p]);
+        store.save_task(&t).unwrap();
+        at
+    }
+
+    /// `wsp-1205`: `wsp-799`'s rule holds for a leg-run row's first seat — one
+    /// whose backend cannot say who typed is ended on the next tick.
+    #[test]
+    fn a_verified_leg_run_rows_first_seat_is_ended_on_the_next_tick() {
+        let (_env, store) = staged_row("orig-verified");
+        verified_staged(&store, 30);
+        let mut seats = lone().with("cpd-7", State::Working);
+        seats.typed.remove("cpd-7");
+        tick(&store, &seats);
+        assert!(!seat_ended(), "a turn in progress holds it");
+
+        let seats = seats.with("cpd-7", State::Idle);
+        drain(&SAID);
+        tick(&store, &seats);
+        assert!(seat_ended());
+        let log = log_of(&store, "s-1");
+        assert!(log.contains("original seat cpd-7 ended") && log.contains("nobody could say"), "{log}");
+        assert!(!log.contains("left running"), "{log}");
+    }
+
+    /// `wsp-1205`: and one typed to since the verdict is kept until the time it
+    /// names, said once, and ended then.
+    #[test]
+    fn a_verified_first_seat_typed_to_is_kept_until_a_time_it_names_and_ended_then() {
+        let (_env, store) = staged_row("orig-verified-typed");
+        let decided = verified_staged(&store, 60);
+        let mut seats = lone();
+        seats.typed.insert("cpd-7".into(), true);
+        drain(&SAID);
+        tick(&store, &seats);
+        tick(&store, &seats);
+        assert!(!seat_ended(), "kept for whoever is using it");
+        let until = util::iso_at(decided + VERDICT_KEPT_SECS);
+        let said = drain(&SAID);
+        let kept: Vec<_> = said.iter().filter(|l| l.contains("is kept")).collect();
+        assert_eq!(kept.len(), 1, "said once: {said:?}");
+        assert!(kept[0].contains("cpd-7") && kept[0].contains(&format!("until {until}")), "{}", kept[0]);
+        assert!(!log_of(&store, "s-1").contains("left running"));
+
+        verified_staged(&store, VERDICT_KEPT_SECS + 60);
+        tick(&store, &seats);
+        assert!(seat_ended(), "kept until a set time, not for ever");
+        let log = log_of(&store, "s-1");
+        assert!(log.contains("original seat cpd-7 ended") && log.contains("kept until"), "{log}");
     }
 
     #[test]
