@@ -4267,6 +4267,8 @@ pub fn verified(tasks: &[Task], member: &str) -> bool {
 /// `superseded`, its seat is handed back to be ended, and a fresh pass opens on
 /// the new landing — so there is never more than one verifier on a member, and
 /// a late verdict from the old one is refused rather than read as the newest.
+/// Where the cap refuses the fresh pass the old one is superseded alone, its
+/// seat ended on a tick ([`passes_finished`]).
 ///
 /// A `running` pass whose agent never arrived — no seat after
 /// [`WEDGED_AFTER`] — is taken again in place: its clock restarts so a second
@@ -4388,12 +4390,15 @@ pub fn open_verifier(
         (Some(now), Some(then)) => !v::same_commit(now, then) && !p.landed.as_deref().is_some_and(|l| v::same_commit(now, l)),
         _ => false,
     };
+    // The running pass was ended and the cap refused the one to follow it.
+    let mut ended_alone = false;
     let made = store.locked(|| {
         let tasks = store.tasks_shared();
         let mut m = store.find_task(&member.id)?;
         let mut own = v::passes(&m);
         let mut superseded = None;
         let mut lost = None;
+        let mut ending_one = false;
         match v::all(&tasks, &m).last() {
             None => {}
             // A Verify row still open is the old shape's own to finish.
@@ -4420,6 +4425,7 @@ pub fn open_verifier(
                     return None;
                 }
                 own[i].state = State::Superseded;
+                ending_one = true;
                 // A dead agent in a pane that still stands is ended like a
                 // superseded one; only a closed pane has nothing left to end.
                 let closed = dead && own[i].pane.as_deref().is_some_and(absent);
@@ -4459,15 +4465,25 @@ pub fn open_verifier(
         }
         // Owed, and only now asked whether the seat has room (`wsp-231`): a
         // pass the cap holds back is not written, so the next step finds it
-        // owed again rather than in flight.
+        // owed again rather than in flight. The one it was to supersede is
+        // ended all the same (`wsp-1218`): left running, its seat could be
+        // asked for a verdict that would be recorded against the new commit.
         if !admit() {
+            if ending_one {
+                v::write(&mut m, &own);
+                ended_alone = store.save_task(&m).is_ok();
+            }
             return None;
         }
         own.push(v::Pass::opened(now_landing.clone(), Some(on.label())));
         v::write(&mut m, &own);
         store.save_task(&m).ok()?;
         Some(Opened { superseded, again: false, lost })
-    })?;
+    });
+    if ended_alone {
+        store.git_commit(&format!("wsp: verify {} — the old pass is superseded, the next waits for a seat", member.id));
+    }
+    let made = made?;
     if !made.again {
         read_pr_head(store, &member.id);
     }
@@ -9641,18 +9657,23 @@ fn only_a_working_screen_is_ever_overruled() {
 
     impl Run {
         fn commit_on_trunk(&self, file: &str, text: &str) {
+            self.commit_in(&self.repo, file, text);
+        }
+        /// A commit in `dir`, and its sha.
+        fn commit_in(&self, dir: &std::path::Path, file: &str, text: &str) -> String {
             let git = |args: &[&str]| {
-                let out = wsp_base::calls::Command::new("git").arg("-C").arg(&self.repo).args(args).env_remove("GIT_INDEX_FILE")
+                let out = wsp_base::calls::Command::new("git").arg("-C").arg(dir).args(args).env_remove("GIT_INDEX_FILE")
                     .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
                     .output().unwrap();
                 assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
                 String::from_utf8(out.stdout).unwrap().trim().to_string()
             };
-            let at = self.repo.join(file);
+            let at = dir.join(file);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(&at, text).unwrap();
             git(&["add", file]);
-            git(&["commit", "-q", "-m", "the trunk moved again"]);
+            git(&["commit", "-q", "-m", "moved again"]);
+            git(&["rev-parse", "HEAD"])
         }
         fn trunk(&self) -> String {
             let out = wsp_base::calls::Command::new("git").arg("-C").arg(&self.repo).args(["rev-parse", "master"]).output().unwrap();
@@ -9927,6 +9948,45 @@ fn only_a_working_screen_is_ever_overruled() {
         let passes = passes_on(&r.store, "m-1");
         assert_eq!(passes.iter().map(|p| p.state).collect::<Vec<_>>(), [State::Superseded, State::Running]);
         assert_eq!(passes[1].own(), Some("b".repeat(12).as_str()));
+        let _ = spawned();
+    }
+
+    /// `wsp-1218`: a dropped hold whose replacement the seat's cap refuses ends
+    /// the old pass all the same, so its seat is asked for nothing.
+    #[test]
+    fn a_dropped_hold_at_a_full_seat_cap_leaves_no_pass_reading_the_old_commit() {
+        use crate::verification::{Ending, State};
+        let r = run_ready("early-moved-capped", "- always: echo always >> RAN", "g", "h");
+        step(&r.store, &r.w, &Blind);
+        assert!(crate::verification::name_seat(&r.store, "m-1", "cpd-9"));
+        r.verdict("holds");
+        // The old verifier's own place is the only one.
+        r.store.set_seat_cap(Some(1)).unwrap();
+        let before = r.trunk();
+        let mut p = r.store.project("p").unwrap();
+        p.body = String::new();
+        r.store.save_project(&p).unwrap();
+        let moved = r.commit_in(&r.tree, "i", "reworked\n");
+        let mut m = r.store.find_task("m-1").unwrap();
+        m.log(&format!("{} {moved} on m-1", crate::repair::READY));
+        r.store.save_task(&m).unwrap();
+        let _ = spawned();
+
+        step(&r.store, &r.w, &Blind);
+        assert!(spawned().is_empty(), "the cap refuses the new pass");
+        let p = r.latest();
+        assert_eq!((passes_on(&r.store, "m-1").len(), p.state, p.decided.clone()), (1, State::Superseded, None));
+        crate::closing::tick_at(&r.store, &Stopped(util::epoch_secs()), util::epoch_secs());
+        let said = std::fs::read_to_string(r.store.state_file("cycle.log")).unwrap_or_default();
+        assert!(!said.contains("told to close it"), "{said}");
+        assert_eq!((r.latest().decided, r.trunk()), (None, before), "no verdict, nothing landed");
+
+        passes_finished(&r.store, &Exits);
+        assert_eq!(r.latest().ending, Ending::Ended, "its seat is ended");
+        step(&r.store, &r.w, &Blind);
+        let passes = passes_on(&r.store, "m-1");
+        assert_eq!(passes.iter().map(|p| p.state).collect::<Vec<_>>(), [State::Superseded, State::Running]);
+        assert_eq!(passes[1].own(), Some(&moved[..12]));
         let _ = spawned();
     }
 
