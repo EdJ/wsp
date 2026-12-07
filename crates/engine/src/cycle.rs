@@ -9758,6 +9758,27 @@ fn only_a_working_screen_is_ever_overruled() {
         let _ = spawned();
     }
 
+    /// `wsp-1210`: a hold given after the check gave up, before the next gate,
+    /// is held, and lands only once a run has passed.
+    #[test]
+    fn a_hold_after_a_check_gave_up_waits_for_the_next_run() {
+        use crate::verification::State;
+        let r = run_ready("early-gave-up", "- always: echo always >> RAN", "g", "h");
+        step(&r.store, &r.w, &Blind);
+        let run = crate::verification::runs(&r.store.find_task("m-1").unwrap()).pop().unwrap();
+        crate::check::gave_up(&r.store, "m-1", Some(&run.at), "no tree lock");
+        let before = r.trunk();
+        r.verdict("holds");
+        assert!(!crate::verification::release_held(&r.store, "m-1"), "nothing to record on");
+        assert_eq!((r.latest().state, r.trunk()), (State::Running, before.clone()));
+
+        let args = crate::base::args::Args::synth("check", &["m-1"], &[("auto", "true")]);
+        assert_eq!(crate::check::check(&r.store, &args), 0);
+        assert_eq!(r.latest().state, State::Holds);
+        assert_ne!(r.trunk(), before);
+        let _ = spawned();
+    }
+
     /// A seat idle since a turn it ended, which the closing tick tells at once.
     struct Stopped(i64);
 

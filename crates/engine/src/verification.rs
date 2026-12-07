@@ -468,8 +468,8 @@ pub enum RunState {
     Running,
     Passed,
     Failed,
-    /// Timed out while the machine was over its load line: no verdict on the
-    /// change, and a rerun is owed once the load falls (`wsp-595`).
+    /// No verdict on the change (timed out under load, or never started), and a
+    /// rerun is owed once the load falls (`wsp-595`).
     Waiting,
 }
 

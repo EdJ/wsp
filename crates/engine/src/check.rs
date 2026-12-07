@@ -3345,6 +3345,11 @@ pub fn begin(store: &Store, id: &str, sha: &str, stale: i64, again: bool) -> Opt
                 RunState::Running => {
                     runs.remove(i);
                 }
+                // Never ran ([`abandon`]): the new entry takes its place, so
+                // retries do not pile up or read as an earlier timeout.
+                RunState::Waiting if r.took.is_none() => {
+                    runs.remove(i);
+                }
                 RunState::Waiting => {}
                 _ if !again => return None,
                 _ => {}
@@ -3364,12 +3369,21 @@ pub fn begin(store: &Store, id: &str, sha: &str, stale: i64, again: bool) -> Opt
     Some(made)
 }
 
-/// Take an entry back when its run could not start: nothing was run, so
-/// nothing is recorded, and the next trigger starts it again.
-fn abandon(store: &Store, id: &str, at: &str) {
+/// The entry of a run that could not start is left owed a rerun, so [`pending`]
+/// holds a verdict until one is in (`wsp-1210`). Where the commit already has a
+/// result, the entry is taken back instead and that result stands.
+fn abandon(store: &Store, id: &str, at: &str, why: &str) {
     store.locked(|| {
         let Some(mut t) = store.find_task(id) else { return };
-        let runs: Vec<Run> = v::runs(&t).into_iter().filter(|r| r.at != at).collect();
+        let mut runs = v::runs(&t);
+        let Some(i) = runs.iter().position(|r| r.at == at) else { return };
+        let judged = runs[..i].iter().rev().find(|r| r.read == runs[i].read).is_some_and(|r| matches!(r.state, RunState::Passed | RunState::Failed));
+        if judged {
+            runs.remove(i);
+        } else {
+            runs[i].state = RunState::Waiting;
+            runs[i].text = format!("not run — {why}");
+        }
         let _ = v::save_runs(store, &mut t, &runs);
     });
 }
@@ -4741,11 +4755,11 @@ pub fn changes_logged(t: &Task) -> Vec<String> {
     log.lines().filter_map(|l| l.split_once(CHECKS_CHANGED).map(|(_, rest)| rest.trim().to_string())).collect()
 }
 
-/// A run that could not start: its entry is taken back and the reason said
-/// where somebody looks.
-fn gave_up(store: &Store, id: &str, entry: Option<&str>, why: &str) -> i32 {
+/// A run that could not start: its entry is closed ([`abandon`]) and the reason
+/// said where somebody looks.
+pub(crate) fn gave_up(store: &Store, id: &str, entry: Option<&str>, why: &str) -> i32 {
     if let Some(at) = entry {
-        abandon(store, id, at);
+        abandon(store, id, at, why);
     }
     crate::store::log_line(store, &format!("check {id}: not run — {why}"));
     eprintln!("wsp: check {id}: not run — {why}");
@@ -4775,8 +4789,8 @@ pub fn gate(store: &Store, member: &Task) -> Gate {
     let same = |read: &Option<String>| read.as_deref().is_some_and(|x| v::same_commit(x, &sha));
     let mine = v::runs(member).into_iter().rev().find(|r| same(&r.read));
     if mine.as_ref().is_some_and(|r| r.state == RunState::Waiting) {
-        // Timed out under load, a tree missing or stopped by wsp: owed a
-        // rerun, and the rerun waits for the load.
+        // Timed out under load, a tree missing, stopped by wsp or never
+        // started: owed a rerun, and the rerun waits for the load.
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         if !crate::throttle::load1().is_none_or(|l| crate::throttle::load_released(l, cores)) {
             return Gate::Wait;
@@ -6618,6 +6632,31 @@ exit 101
         let ran = vec![Ran { step: sh("false", 10), done: Done::Failed { exit: Some(1), timed_out: false }, took: Duration::ZERO, tail: String::new(), first: None, reused: None, build: None, via: None }];
         assert_eq!(settle(&store, "pj-001", &at, &ran, Duration::ZERO), Settled::Failed);
         assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Doing);
+    }
+
+    /// `wsp-1210`: a run that could not start leaves its commit owed a result,
+    /// the next entry takes its place, and a result already in stands.
+    #[test]
+    fn a_run_that_gave_up_stays_pending_until_a_run_is_in() {
+        let (_env, store, sha) = world("gave-up", "- ok: true", "exit 0\n");
+        let task = || store.find_task("pj-001").unwrap();
+        for _ in 0..2 {
+            let at = begin(&store, "pj-001", &sha, 3600, false).unwrap();
+            assert_eq!(gave_up(&store, "pj-001", Some(&at), "no tree lock"), 1);
+            let runs = v::runs(&task());
+            assert_eq!(runs.len(), 1, "retries do not pile up");
+            assert_eq!((runs[0].state, runs[0].took), (RunState::Waiting, None));
+            assert!(runs[0].text.contains("no tree lock"), "{}", runs[0].text);
+            assert!(pending(&task()), "no result is in");
+        }
+
+        let at = begin(&store, "pj-001", &sha, 3600, false).unwrap();
+        let ran = vec![Ran { step: sh("true", 10), done: Done::Passed, took: Duration::ZERO, tail: String::new(), first: None, reused: None, build: None, via: None }];
+        assert_eq!(settle(&store, "pj-001", &at, &ran, Duration::ZERO), Settled::Passed);
+        let again = begin(&store, "pj-001", &sha, 3600, true).unwrap();
+        gave_up(&store, "pj-001", Some(&again), "no tree lock");
+        assert_eq!(v::runs(&task()).iter().map(|r| r.state).collect::<Vec<_>>(), [RunState::Passed]);
+        assert!(!pending(&task()), "the pass stands");
     }
 
     #[test]
