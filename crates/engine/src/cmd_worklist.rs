@@ -1445,7 +1445,12 @@ pub fn stop_checks(store: &Store, args: &Args) -> i32 {
     let code = save(store, &mut w, &groups, "stop-checks", &format!("group {ordinal} {said}"));
     if code == 0 {
         println!("{} group {ordinal}: {said}", w.id);
-        for line in crate::check::measurement_warnings(items.iter().map(String::as_str)) {
+        // The barrier runs a stop line in a member's project, or the list's.
+        let members = groups[ordinal - 1].members.iter().filter_map(|m| store.find_task(m));
+        let mut dirs: Vec<_> = members.flat_map(|t| crate::check::line_dirs(store, None, crate::check::project_of(&t).as_deref())).collect();
+        dirs.extend(crate::check::line_dirs(store, None, w.project.as_deref()));
+        let lines = || items.iter().map(String::as_str);
+        for line in crate::check::measurement_warnings(lines()).into_iter().chain(crate::check::line_warnings(lines(), &dirs)) {
             println!("  warning: {line}");
         }
     }

@@ -49,7 +49,7 @@ pub fn crates(tree: &Path) -> Option<Vec<Crate>> {
 }
 
 /// `cargo metadata --no-deps` in `tree`, run by the real cargo ([`cargo`]).
-fn metadata(tree: &Path) -> Option<serde_json::Value> {
+pub fn metadata(tree: &Path) -> Option<serde_json::Value> {
     if !tree.join("Cargo.toml").exists() {
         return None;
     }

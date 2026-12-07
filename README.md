@@ -4880,7 +4880,8 @@ lines, 14 minutes, 17 % of the list's wall.
 The verifier's order, the barrier check's order and the plan agent's order
 (`docs/initiative-plan.md`) say this to the seats they start. A line that looks
 like a measurement is warned of, never refused, where it is recorded
-(`wsp-804`; `docs/barrier.md` says which lines).
+(`wsp-804`; `docs/barrier.md` says which lines). So is a cargo target that does
+not exist and a `grep -c` used as pass/fail (`wsp-808`).
 
 ### Test tiers (`wsp-342`)
 

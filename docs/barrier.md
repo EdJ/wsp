@@ -68,6 +68,13 @@ warn, and never refuse, on a line whose command looks like a measurement
 limit past 120 s. Commit the figures instead, and check that they are valid with
 a cheap pass/fail step, such as web-chrome's `paths` stage.
 
+`wsp check --set` and `wsp worklist stop-checks` also warn, and never refuse, on
+a line that would fail at every commit (`wsp-808`): a cargo `-p`, `--test` or
+`--bin` that `cargo metadata` does not have (the warning lists those it has; it
+is read in the row's tree, else the project's roots, so a target the row is yet
+to add is named too), and a `grep -c` whose exit status is the step's, which is
+1 on a count of zero.
+
 ### Blame
 
 A failed step is attributed to a member:

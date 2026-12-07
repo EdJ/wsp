@@ -186,6 +186,220 @@ pub fn measurement_warnings<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec
         .collect()
 }
 
+/// A word of a command, or one of the operators that end a command (`true`).
+type Word = (String, bool);
+
+/// `command` as words and operators, quotes taken off. Enough of `sh` to say
+/// which program a word is an argument of, and no more.
+fn shell_words(command: &str) -> Vec<Word> {
+    let (mut out, mut word, mut quote) = (Vec::new(), String::new(), None);
+    let mut chars = command.chars().peekable();
+    let end = |word: &mut String, out: &mut Vec<Word>| {
+        if !word.is_empty() {
+            out.push((std::mem::take(word), false));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '\\') => word.extend(chars.next()),
+            // `2>&1` is a redirect, not an end of a command.
+            (None, '&') if word.ends_with('>') => word.push(c),
+            (None, '|' | '&' | ';' | '(' | ')' | '\n') => {
+                end(&mut word, &mut out);
+                let mut op = c.to_string();
+                if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
+                    op.extend(chars.next());
+                }
+                out.push((op, true));
+            }
+            (None, c) if c.is_whitespace() => end(&mut word, &mut out),
+            (None, c) => word.push(c),
+        }
+    }
+    end(&mut word, &mut out);
+    out
+}
+
+/// The simple commands of `command`, each with the operator that follows it.
+fn simple_commands(command: &str) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    let mut words = Vec::new();
+    for (w, operator) in shell_words(command) {
+        if operator {
+            out.push((std::mem::take(&mut words), w));
+        } else {
+            words.push(w);
+        }
+    }
+    out.push((words, String::new()));
+    out
+}
+
+/// Whether `command`'s exit status can be a `grep -c`'s: it ends the line, or
+/// an `&&` waits on it. In a pipe, before `;` or `||`, or inside `$(…)`, the
+/// count is read and the status is not.
+fn grep_count_decides(command: &str) -> bool {
+    simple_commands(command).iter().any(|(words, then)| {
+        matches!(then.as_str(), "" | "&&")
+            && words.first().is_some_and(|w| matches!(w.as_str(), "grep" | "egrep" | "fgrep"))
+            && words[1..].iter().take_while(|w| *w != "--").any(|w| {
+                w == "--count" || w.strip_prefix('-').is_some_and(|f| f.chars().all(|c| c.is_ascii_alphanumeric()) && f.contains('c'))
+            })
+    })
+}
+
+/// What a cargo command names: its `-p` packages, and its `--test` and `--bin`
+/// targets as (kind, name); and the directory a `cd` before it left it in.
+struct Named {
+    dir: String,
+    packages: Vec<String>,
+    targets: Vec<(&'static str, String)>,
+}
+
+/// Each cargo command of `command` that names something to resolve. A name that
+/// is a pattern or a variable, and a command under `--manifest-path`, are left.
+fn cargo_names(command: &str) -> Vec<Named> {
+    const BUILDS: &[&str] = &["b", "bench", "build", "c", "check", "clippy", "doc", "nextest", "r", "run", "rustc", "t", "test"];
+    let literal = |n: &str| !n.is_empty() && !n.starts_with('-') && !n.contains(['*', '?', '[', '$', '{', '@', ':', '/']);
+    let mut dir = String::new();
+    let mut out = Vec::new();
+    for (words, _) in simple_commands(command) {
+        if let [cd, to] = words.as_slice() {
+            if cd == "cd" {
+                dir = Path::new(&dir).join(to).display().to_string();
+            }
+        }
+        let Some(at) = words.iter().position(|w| w == "cargo") else { continue };
+        let args: Vec<&str> = words[at + 1..].iter().map(String::as_str).take_while(|w| *w != "--").collect();
+        let sub = args.iter().find(|w| !w.starts_with(['+', '-']));
+        if !sub.is_some_and(|s| BUILDS.contains(s)) || args.iter().any(|a| a.starts_with("--manifest-path")) {
+            continue;
+        }
+        let mut named = Named { dir: dir.clone(), packages: Vec::new(), targets: Vec::new() };
+        for (i, arg) in args.iter().enumerate() {
+            let (flag, value) = match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None if arg.len() > 2 && arg.starts_with("-p") => ("-p", Some(&arg[2..])),
+                None => (*arg, args.get(i + 1).copied()),
+            };
+            let Some(value) = value.filter(|v| literal(v)) else { continue };
+            match flag {
+                "-p" | "--package" => named.packages.push(value.to_string()),
+                "--test" => named.targets.push(("test", value.to_string())),
+                "--bin" => named.targets.push(("bin", value.to_string())),
+                _ => {}
+            }
+        }
+        if !named.packages.is_empty() || !named.targets.is_empty() {
+            out.push(named);
+        }
+    }
+    out
+}
+
+/// The packages of a `cargo metadata` answer, each with its targets as (kind,
+/// name).
+fn packages_of(meta: &serde_json::Value) -> Vec<(String, Vec<(String, String)>)> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    list(&meta["packages"])
+        .iter()
+        .map(|p| {
+            let targets = list(&p["targets"]).iter().flat_map(|t| list(&t["kind"]).iter().map(|k| (text(k), text(&t["name"]))).collect::<Vec<_>>()).collect();
+            (text(&p["name"]), targets)
+        })
+        .collect()
+}
+
+/// What `named` asks for that `packages` has not, each with what there is.
+fn missing_from(named: &Named, packages: &[(String, Vec<(String, String)>)]) -> Vec<String> {
+    let list = |mut names: Vec<&str>| {
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() { "none".to_string() } else { names.join(", ") }
+    };
+    let mut out: Vec<String> = named
+        .packages
+        .iter()
+        .filter(|p| !packages.iter().any(|(name, _)| name == *p))
+        .map(|p| format!("no package `{p}` in the workspace; packages: {}", list(packages.iter().map(|(n, _)| n.as_str()).collect())))
+        .collect();
+    // A package that is not there has no targets to speak of.
+    if !out.is_empty() {
+        return out;
+    }
+    let chosen: Vec<_> = packages.iter().filter(|(n, _)| named.packages.is_empty() || named.packages.contains(n)).collect();
+    for (kind, target) in &named.targets {
+        let have: Vec<&str> = chosen.iter().flat_map(|(_, t)| t.iter()).filter(|(k, _)| k == kind).map(|(_, n)| n.as_str()).collect();
+        if !have.contains(&target.as_str()) {
+            let within = if named.packages.is_empty() { "the workspace".to_string() } else { format!("package {}", named.packages.join(", ")) };
+            out.push(format!("no {kind} target `{target}` in {within}; {kind} targets: {}", list(have)));
+        }
+    }
+    out
+}
+
+/// The roots of `project`, or of the nearest parent that has any.
+fn roots_of(store: &Store, project: &str) -> Vec<String> {
+    let mut at = Some(project.to_string());
+    while let Some(found) = at.take().and_then(|p| store.project(&p)) {
+        if !found.roots.is_empty() {
+            return found.roots;
+        }
+        at = found.parent;
+    }
+    Vec::new()
+}
+
+/// Where a check line of `row`, or else of `project`, would be run from: the
+/// row's own tree when it has one, else the project's roots.
+pub fn line_dirs(store: &Store, row: Option<&Task>, project: Option<&str>) -> Vec<PathBuf> {
+    if let Some(tree) = row.and_then(|t| crate::cmd_checkout::member_tree(store, &t.id)) {
+        return vec![tree];
+    }
+    let project = row.and_then(project_of).or_else(|| project.map(str::to_string));
+    project.map(|p| roots_of(store, &p)).unwrap_or_default().iter().map(|r| util::expand(r)).collect()
+}
+
+/// `wsp-808`: a warning for each of `items` that would fail at every commit —
+/// a `-p`, `--test` or `--bin` that `cargo metadata` in none of `dirs` has, and
+/// a `grep -c` whose exit status is the step's, which is 1 on a count of zero.
+/// Never a refusal: the row may be about to add the target. Nothing is said of
+/// a line where no metadata can be read.
+pub fn line_warnings<'a>(items: impl IntoIterator<Item = &'a str>, dirs: &[PathBuf]) -> Vec<String> {
+    let mut read: std::collections::HashMap<PathBuf, Option<serde_json::Value>> = Default::default();
+    let mut out = Vec::new();
+    for step in items.into_iter().filter_map(|item| step_of(item, Of::Task)) {
+        if grep_count_decides(&step.command) {
+            out.push(format!(
+                "`{}` ends on `grep -c`, which exits 1 when the count is zero: to pass on no match write `! grep -q …`, to pass on any count add `|| true`",
+                step.name
+            ));
+        }
+        for named in cargo_names(&step.command) {
+            // Missing only where every directory that can be read lacks it.
+            let mut said: Option<Vec<String>> = None;
+            for dir in dirs {
+                let at = dir.join(&named.dir);
+                let meta = read.entry(at.clone()).or_insert_with(|| crate::affected::metadata(&at));
+                let Some(meta) = meta else { continue };
+                let missing = missing_from(&named, &packages_of(meta));
+                if said.is_none() || missing.is_empty() {
+                    said = Some(missing);
+                }
+                if said.as_ref().is_some_and(Vec::is_empty) {
+                    break;
+                }
+            }
+            out.extend(said.unwrap_or_default().into_iter().map(|m| format!("`{}`: {m} (ignore this if the row adds it)", step.name)));
+        }
+    }
+    out
+}
+
 /// What stands before the `: ` of a step.
 pub struct Head {
     name: String,
@@ -1116,16 +1330,7 @@ pub fn target(store: &Store, t: &Task, at: Option<&str>) -> Result<Target, Strin
         None => crate::repair::commit_of(t).ok_or_else(|| format!("{} has no landing recorded — `wsp check {} --at <commit>` names one", t.id, t.id))?,
     };
     let project = project_of(t).ok_or_else(|| format!("{} belongs to no project", t.id))?;
-    let mut roots = Vec::new();
-    let mut at_project = Some(project.clone());
-    while let Some(p) = at_project.take() {
-        let Some(found) = store.project(&p) else { break };
-        if !found.roots.is_empty() {
-            roots = found.roots.clone();
-            break;
-        }
-        at_project = found.parent.clone();
-    }
+    let roots = roots_of(store, &project);
     if roots.is_empty() {
         return Err(format!("project {project} has no roots to find {sha} in"));
     }
@@ -4157,8 +4362,10 @@ pub fn set_as(store: &Store, args: &Args, needle: &str, usage: &str, role: &Sett
     };
     store.git_commit(&format!("wsp: {what} declares {} check(s)", steps.len()));
     println!("{what}: {} check(s) — {}", steps.len(), steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "));
-    let under = store.find_task(&what).map(|t| under_measured(&t, &steps)).unwrap_or_default();
-    for line in under.into_iter().chain(measurement_warnings(list_items(&text))) {
+    let row = store.find_task(&what);
+    let under = row.as_ref().map(|t| under_measured(t, &steps)).unwrap_or_default();
+    let dirs = line_dirs(store, row.as_ref(), Some(needle));
+    for line in under.into_iter().chain(measurement_warnings(list_items(&text))).chain(line_warnings(list_items(&text), &dirs)) {
         println!("  warning: {line}");
     }
     0
@@ -7356,6 +7563,53 @@ exit 101
         }
         for item in ["tests: cargo test", "w: ls workbench", "p (2m): node probe/paths.mjs", "p: node probe/paths.mjs", "trial run (1m): true"] {
             assert_eq!(warned(item), 0, "{item}");
+        }
+    }
+
+    /// `wsp-808`: a recorded line naming a cargo target that is not there is
+    /// written and warned of with those that are; a line naming real ones is
+    /// not; a `grep -c` that decides the step is warned of its exit.
+    #[test]
+    fn a_set_line_is_warned_of_a_missing_cargo_target_and_a_deciding_grep_count() {
+        let (env, store, _) = world("set-targets", "", "exit 0\n");
+        let repo = env.path("repo");
+        for (path, body) in [
+            ("Cargo.toml", "[package]\nname = \"pj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"),
+            ("src/lib.rs", ""),
+            ("src/main.rs", "fn main() {}\n"),
+            ("tests/api.rs", ""),
+            ("tests/wire.rs", ""),
+        ] {
+            std::fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+            std::fs::write(repo.join(path), body).unwrap();
+        }
+        let text = "- door (5m): cargo test --test door\n";
+        assert_eq!(set_by(&store, &env, &Setter::Person, "pj-001", text, None), 0, "warned, never refused");
+        let row = store.find_task("pj-001").unwrap();
+        let dirs = line_dirs(&store, Some(&row), None);
+        let said = line_warnings(list_items(&declared(&store)), &dirs);
+        assert_eq!(said, ["`door`: no test target `door` in the workspace; test targets: api, wire (ignore this if the row adds it)"]);
+
+        let warned = |item: &str| line_warnings([item], &dirs);
+        for item in [
+            "cargo test -p pj --test api",
+            "cargo nextest run --package=pj --test=wire -- --test door",
+            "cargo build --bin pj 2>&1 | tee log",
+            "cargo test --test '*'",
+            "cargo install --bin door",
+            "n=$(grep -c x log); test $n = 0",
+            "! grep -q x log",
+            "grep -c x log || true",
+            "grep -c x log | grep -qx 0",
+            "grep -C 3 x log",
+        ] {
+            assert!(warned(item).is_empty(), "{item}: {:?}", warned(item));
+        }
+        assert!(warned("cargo test -p door --test api")[0].contains("no package `door` in the workspace; packages: pj"));
+        assert!(warned("cd . && cargo run --bin door")[0].contains("no bin target `door` in the workspace; bin targets: pj"));
+        for item in ["w: cargo build 2>&1 | grep -c '^warning: '", "grep -vc x log && true"] {
+            let said = warned(item);
+            assert!(said.len() == 1 && said[0].contains("exits 1 when the count is zero"), "{item}: {said:?}");
         }
     }
 
