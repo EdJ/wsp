@@ -23,6 +23,9 @@
 //!   baton's write ([`written_at`]), and the line says `closed by wsp: seat
 //!   idle Nm, baton written at HH:MMZ`. Nothing else is guessed: no baton, a
 //!   dirty tree, a refused close are all a flag to the person, at once.
+//! - **A leg's seat with work still running under its agent** (`wsp-1220`,
+//!   [`crate::waiting::child_of`]) is not idle: not told, flagged or closed
+//!   while that process lives.
 //! - **A session that ended with its leg open** is settled on the tick that
 //!   sees it, with no idle timer. A seat never seen with a session, that wrote
 //!   nothing, has not ended until [`START_WINDOW`] from the item's start
@@ -731,12 +734,15 @@ fn advance(
             // not closed. [`crate::waiting::Shells`] counts only work, so a
             // stuck wait still gets told. The stop it made is spent here: once
             // the run ends the seat has a whole window to wake and close.
-            if let Some(wait) = seats.shells(&[item.seat]).of_seat(item.seat) {
+            // A leg's seat is also held by any work under its agent, however
+            // long it has run (`wsp-1220`).
+            let held = seats.shells(&[item.seat]).of_seat(item.seat).map(|w| w.reason()).or_else(|| {
+                let child = seats.child(item.seat).filter(|_| item.raise.is_none())?;
+                Some(format!("`{child}` runs under it"))
+            });
+            if let Some(reason) = held {
                 if !entry.waiting {
-                    crate::store::log_line(store, &format!(
-                        "{}: {} held while {} — not told to close it",
-                        item.what, item.seat, wait.reason()
-                    ));
+                    crate::store::log_line(store, &format!("{}: {} held while {reason} — not told to close it", item.what, item.seat));
                 }
                 *entry = Seen { waiting: true, stop: seats.turn_end(item.seat).map(|e| e.at), ..entry.cleared() };
                 return;
@@ -1451,6 +1457,62 @@ mod tests {
         let log = t.section("Log").unwrap();
         assert!(log.contains("closed by wsp: seat idle") && log.contains("baton written at"), "{log}");
         assert!(told().len() == 2 && told()[1].1.contains("is closed"), "the seat hears it: {:?}", told());
+    }
+
+    /// An idle seat on a fake host: `compound-sup` (1) with its agent (2) and
+    /// reader (3), and whatever `ps` rows are added under them.
+    struct Hosted(&'static str);
+    impl Seats for Hosted {
+        fn state(&self, _seat: &str) -> Option<State> {
+            Some(State::Idle)
+        }
+        fn child(&self, _seat: &str) -> Option<String> {
+            let ps = format!(
+                "1 0 03:00:00 00:00:00 /bin/compound-sup spawn\n2 1 03:00:00 00:00:11 claude\n3 1 03:00:00 00:00:00 compound-reader serve\n\
+                 4 2 02:59:55 00:00:01 node mcp-server.js\n{}",
+                self.0
+            );
+            crate::waiting::child_under(&ps, 1, &|c| c.contains("pgrep -f"))
+        }
+    }
+
+    /// `wsp-1220`: a leg seat waiting 8 min at its prompt on a run of its own,
+    /// one past the hour a shell is otherwise waited on.
+    #[test]
+    fn a_leg_seat_with_a_live_child_process_is_not_told_flagged_or_closed() {
+        let env = util::isolated("closing-child");
+        let (store, _tree) = staged(&env);
+        let busy = Hosted("5 2 02:00:00 00:00:00 /usr/bin/zsh -c eval 'python run.py | tee log'\n6 5 02:00:00 02:15:15 python run.py\n7 5 02:00:00 00:00:00 tee log\n");
+        let t0 = util::epoch_secs();
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        for after in [0, TELL_AFTER, TELL_AFTER + SECOND_WINDOW] {
+            tick_at(&store, &busy, t0 + after);
+        }
+        assert!(told().is_empty(), "{:?}", told());
+        assert!(crate::message::raised(&store).is_empty(), "no person is flagged");
+        assert!(running(&store));
+        assert_eq!(pane(&store).as_deref(), Some("cpd-1"));
+    }
+
+    /// And with no work under its agent it is told, then flagged: helpers that
+    /// came up with the agent, a watcher, a self-wait and a zombie are none.
+    #[test]
+    fn a_leg_seat_with_no_working_child_is_told_then_flagged() {
+        let env = util::isolated("closing-nochild");
+        let (store, _tree) = staged(&env);
+        let idle = Hosted(
+            "5 2 20:00 00:00:00 zsh -c sleep 600\n6 5 20:00 00:00:00 sleep 600\n7 2 20:00 00:00:00 zsh -c until pgrep -f x; do make; done\n\
+             8 7 20:00 00:00:00 make\n9 2 20:00 00:00:00 [python] <defunct>\n",
+        );
+        let t0 = util::epoch_secs();
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        tick_at(&store, &idle, t0);
+        tick_at(&store, &idle, t0 + TELL_AFTER);
+        assert_eq!(told().len(), 1, "{:?}", told());
+        tick_at(&store, &idle, t0 + TELL_AFTER + SECOND_WINDOW);
+        let raised = crate::message::raised(&store);
+        assert!(raised.len() == 1 && raised[0].text.contains("wsp leg reset m-1 build"), "{}", raised.len());
+        assert!(running(&store));
     }
 
     #[test]

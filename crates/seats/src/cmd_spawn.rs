@@ -6510,6 +6510,10 @@ impl crate::cycle::Seats for Fleet {
         crate::waiting::Shells::read(seats.iter().copied(), &crate::stuck::waits_on_itself_line)
     }
 
+    fn child(&self, seat: &str) -> Option<String> {
+        crate::waiting::child_of(seat, &crate::stuck::waits_on_itself_line)
+    }
+
     fn screen(&self, seat: &str) -> Option<String> {
         let compound = crate::place_compound::Compound::new();
         let seat_id = Seat::new(seat);

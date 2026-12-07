@@ -1041,6 +1041,66 @@ impl Shells {
     }
 }
 
+/// How soon after its agent a direct child may have started and still be one of
+/// the helpers that came up with it (an MCP server), not a command it ran.
+const WITH_THE_AGENT: i64 = 30;
+
+/// **The work running under a seat's agent now** (`wsp-1220`), named, off the
+/// local backends' roots and one `ps`. [`Shells`] without its
+/// [`LEFT_RUNNING`] bound and without asking for a `-c` shell, for a leg seat
+/// waiting on a run of any length. `None` where the seat has no root here.
+pub fn child_of(seat: &str, self_wait: &dyn Fn(&str) -> bool) -> Option<String> {
+    if crate::base::under_test() {
+        return None;
+    }
+    let s = crate::place::Seat::new(seat);
+    let root = crate::place::local_backends().iter().find_map(|b| b.root(&s))?;
+    let ps = crate::host::Host::shells(&crate::host::LOCAL)?;
+    child_under(&ps, root, self_wait)
+}
+
+/// [`child_of`] over a `ps -o pid=,ppid=,etime=,time=,command=` table. The
+/// agent is `root`, or `root`'s children where `root` is `compound-sup`. Under
+/// it, a live process counts unless it only runs or watches (a shell,
+/// [`WATCHERS`]), serves ([`SERVERS`]), started with the agent
+/// ([`WITH_THE_AGENT`]) or is under a shell that waits on itself.
+pub(crate) fn child_under(ps: &str, root: u32, self_wait: &dyn Fn(&str) -> bool) -> Option<String> {
+    let rows: Vec<(u32, u32, i64, Vec<&str>)> = ps
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid = it.next()?.parse().ok()?;
+            let ppid = it.next()?.parse().ok()?;
+            let age = elapsed(it.next()?)?;
+            it.next()?;
+            Some((pid, ppid, age, it.collect()))
+        })
+        .collect();
+    let children = |parent: u32| rows.iter().filter(move |r| r.1 == parent && r.0 != parent);
+    let top = rows.iter().find(|r| r.0 == root)?;
+    let agents: Vec<_> = match program(&top.3.join(" ")) {
+        "compound-sup" => children(root).collect(),
+        _ => vec![top],
+    };
+    let mut under: Vec<_> = agents.iter().flat_map(|a| children(a.0).filter(|r| a.2 - r.2 > WITH_THE_AGENT)).collect();
+    let mut i = 0;
+    while i < under.len() {
+        let (pid, _, _, words) = under[i];
+        i += 1;
+        let command = words.join(" ");
+        let shell = runs_a_command(words);
+        let name = program(&command).trim_end_matches(':');
+        if words.last() == Some(&"<defunct>") || SERVERS.contains(&name) || (shell && self_wait(&ran(&command))) {
+            continue;
+        }
+        if !shell && !SHELLS.contains(&name) && !is_watcher(&command) {
+            return Some(name_of_work(&command));
+        }
+        under.extend(children(*pid));
+    }
+    None
+}
+
 /// **A seat's shells that wait on themselves, ended** (`wsp-611`): a told seat
 /// in a Bash call reads the telling only when the call returns, and a loop on
 /// `pgrep -f "<its own pattern>"` returns at the tool's 600 s limit. Ending that

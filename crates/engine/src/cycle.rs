@@ -261,6 +261,13 @@ pub trait Seats {
         crate::waiting::Shells::default()
     }
 
+    /// The work running under this seat's agent, named —
+    /// [`crate::waiting::child_of`]. `None` by default, for [`Seats::shells`]'s
+    /// reason.
+    fn child(&self, _seat: &str) -> Option<String> {
+        None
+    }
+
     /// The last paragraph on the seat's screen — what its turn ended on
     /// (`wsp-581`). `None` where nobody can read it, and the default, for
     /// [`Seats::absent`]'s reason: a fake that read a real screen would be
