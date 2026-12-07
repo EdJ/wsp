@@ -197,10 +197,14 @@ pub fn burn_of(store: &Store, seat: &str) -> Value {
     dir.map(|d| read(&d.join(crate::host::BURN_FILE))).unwrap_or(Value::Null)
 }
 
+/// How many of a seat's turn starts `turns.json` keeps.
+const STARTS_KEPT: usize = 16;
+
 /// `turns.json` with the seat's newest turn start, at `began_ms` (epoch ms) if
 /// that is newer than the one held; `None` makes the seat's entry and no more.
-/// The entry's other keys (its turn's `order`) stand.
-fn turned(state: &Path, host: &str, seat: &str, began_ms: Option<u64>) {
+/// `starts` lists the newest [`STARTS_KEPT`] of them, each with the `order` that
+/// began it. The entry's other keys (its turn's `order`) stand.
+fn turned(state: &Path, host: &str, seat: &str, began_ms: Option<u64>, order: Option<&str>) {
     let path = turns_path(state, host);
     let entry = read(&path)[seat].clone();
     let held = entry["began"].as_i64();
@@ -210,14 +214,59 @@ fn turned(state: &Path, host: &str, seat: &str, began_ms: Option<u64>) {
         (Some(h), None) => h,
         (None, a) => a.unwrap_or(0),
     };
-    if held != Some(next) {
+    // An entry from before `starts` was kept has the one start it holds.
+    let was = entry["starts"].as_array().cloned();
+    let mut starts = was.clone().unwrap_or_else(|| held.filter(|h| *h > 0).map(|h| json!({ "at": h })).into_iter().collect());
+    if let Some(a) = at {
+        let found = starts.iter().position(|s| s["at"].as_i64() == Some(a));
+        let i = found.unwrap_or_else(|| {
+            starts.push(json!({ "at": a }));
+            starts.len() - 1
+        });
+        if let Some(o) = order {
+            starts[i]["order"] = json!(o);
+        }
+        starts.sort_by_key(|s| s["at"].as_i64());
+        starts.drain(..starts.len().saturating_sub(STARTS_KEPT));
+    }
+    let listed = at.is_some() && was.as_ref() != Some(&starts);
+    if held != Some(next) || listed {
         let mut m = match entry {
             Value::Object(m) => m,
             _ => serde_json::Map::new(),
         };
         m.insert("began".into(), json!(next));
+        if at.is_some() {
+            m.insert("starts".into(), Value::Array(starts));
+        }
         put(&path, seat, Value::Object(m));
     }
+}
+
+/// The turns that began at `seat` at or after `since` (epoch seconds), each with
+/// the order that began it. `None` where the list cannot be whole: none is
+/// recorded, or an older one may have been dropped from it.
+pub fn turn_starts(store: &Store, seat: &str, since: i64) -> Option<Vec<(i64, Option<String>)>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(store.state.join("manager")).ok()?.flatten() {
+        if !e.file_name().to_string_lossy().ends_with(".turns.json") {
+            continue;
+        }
+        let entry = read(&e.path())[seat].clone();
+        if !entry["began"].as_i64().is_some_and(|b| b >= since) {
+            continue;
+        }
+        let starts = entry["starts"].as_array()?;
+        if starts.len() >= STARTS_KEPT && starts.first().and_then(|s| s["at"].as_i64()).is_some_and(|a| a >= since) {
+            return None;
+        }
+        out.extend(starts.iter().filter_map(|s| {
+            let at = s["at"].as_i64().filter(|a| *a >= since)?;
+            Some((at, s["order"].as_str().map(str::to_string)))
+        }));
+    }
+    out.sort();
+    (!out.is_empty()).then_some(out)
 }
 
 /// `turns.json`'s `order` for the seat: the order whose ack began its newest
@@ -828,7 +877,7 @@ fn apply(store: &Store, host: &str, msg: &Message) {
                     }
                 });
             }
-            turned(state, host, seat, None);
+            turned(state, host, seat, None, None);
         }
         Message::SeatRefused(r) => {
             let seat = r.seat.0.as_str();
@@ -860,7 +909,7 @@ fn apply(store: &Store, host: &str, msg: &Message) {
                     m.insert("turns".into(), json!(n + 1));
                 });
             }
-            turned(state, host, seat, (t.edge == TurnEdge::Began).then_some(t.at.0));
+            turned(state, host, seat, (t.edge == TurnEdge::Began).then_some(t.at.0), t.order.as_ref().map(|o| o.0.as_str()));
             if t.edge == TurnEdge::Began {
                 turn_order(state, host, seat, t.order.as_ref().map(|o| o.0.as_str()));
             }
@@ -910,7 +959,7 @@ fn apply(store: &Store, host: &str, msg: &Message) {
         Message::OrderDelivered(o) => put(&orders_path(state, host), &o.order.0, json!({ "seat": o.seat.0, "delivered": util::epoch_secs() })),
         Message::OrderAcked(o) => {
             put(&orders_path(state, host), &o.order.0, json!({ "seat": o.seat.0, "acked": o.turn_began.0 }));
-            turned(state, host, &o.seat.0, Some(o.turn_began.0));
+            turned(state, host, &o.seat.0, Some(o.turn_began.0), Some(&o.order.0));
         }
         Message::OrderRefused(o) => put(&orders_path(state, host), &o.order.0, json!({ "seat": o.seat.0, "refused": o.why })),
         _ => {}
@@ -1518,6 +1567,12 @@ pub mod tests {
         let acked = wsp_host_api::OrderAcked { order: OrderId("o".into()), seat: s.clone(), turn_began: At(300_000) };
         apply(&store, "h", &Message::OrderAcked(acked));
         assert_eq!(turn_began_since(&store, s.0.as_str(), 300), Some(true), "the acked turn counts");
+        let both = vec![(200, None), (300, Some("o".to_string()))];
+        assert_eq!(turn_starts(&store, s.0.as_str(), 100), Some(both), "each start is listed with its order");
+        for n in 0..STARTS_KEPT as u64 {
+            apply(&store, "h", &turn(400_000 + n * 1_000));
+        }
+        assert_eq!(turn_starts(&store, s.0.as_str(), 100), None, "older starts were dropped, so the list is not whole");
         drop(env);
     }
 

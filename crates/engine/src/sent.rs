@@ -155,6 +155,9 @@ pub struct OrderedTell {
 /// if nothing types it. A send-back is recorded on its row instead
 /// ([`crate::repair::note_ordered_send_back`]).
 pub fn note_ordered_tell(store: &Store, seat: &str, order: &str, said: &str, row: Option<&str>) {
+    if wsps_own(said) {
+        wsp_ordered(store, seat, order);
+    }
     store.update_watch(&format!("{ORDERED_TELL}{seat}"), |rec| {
         let mut tells = ordered_tells_of(rec);
         if !tells.iter().any(|t| t.order == order) {
@@ -162,6 +165,65 @@ pub fn note_ordered_tell(store: &Store, seat: &str, order: &str, said: &str, row
             keep_ordered_tells(rec, &tells);
         }
     });
+}
+
+/// The event of a sentence wsp queued and typed at a seat itself, its own note
+/// or an answer: `at` it was typed, or the `order` that carries it. What
+/// [`only_wsps_turns`] reads.
+const WSP_TYPED: &str = "wsp-typed";
+
+/// How long after wsp typed a sentence the turn it begins may start.
+const TAKEN_WITHIN: i64 = 60;
+
+/// How far apart two records of one turn's start may be: its `turn` edge and
+/// its `order.acked`.
+const SAME_TURN: i64 = 2;
+
+/// Whether a dressed sentence is wsp's own and no person's or agent's.
+pub fn wsps_own(said: &str) -> bool {
+    said.starts_with("wsp says: ")
+}
+
+/// wsp typed a queued sentence of its own at `pane`, `at` epoch seconds, read
+/// before the typing.
+pub fn wsp_typed(store: &Store, pane: &str, at: i64) {
+    store.log_event(WSP_TYPED, json!({ "pane": pane, "at": at }));
+}
+
+/// `order` carries a sentence of wsp's own to `pane`.
+pub fn wsp_ordered(store: &Store, pane: &str, order: &str) {
+    store.log_event(WSP_TYPED, json!({ "pane": pane, "order": order }));
+}
+
+/// Whether every turn that began at `seat` at or after `since` is one wsp's own
+/// queued sentence began, so none of them is a person typing (`wsp-1204`).
+/// `false` wherever that cannot be shown.
+///
+/// A turn is wsp's by the order that began it, or as the first one to start
+/// within [`TAKEN_WITHIN`] of a typing: one typing accounts for one turn.
+pub fn only_wsps_turns(store: &Store, seat: &str, since: i64) -> bool {
+    // From before `since`, so a typing whose turn began there is spent on it.
+    let Some(starts) = crate::fold::turn_starts(store, seat, since - TAKEN_WITHIN) else { return false };
+    let events = store.events_of(WSP_TYPED);
+    let here: Vec<&Value> = events.iter().filter(|e| e["pane"].as_str() == Some(seat)).collect();
+    let orders: Vec<&str> = here.iter().filter_map(|e| e["order"].as_str()).collect();
+    let mut wsps: Vec<i64> =
+        starts.iter().filter(|(_, o)| o.as_deref().is_some_and(|o| orders.contains(&o))).map(|(at, _)| *at).collect();
+    let mut typings: Vec<i64> = here.iter().filter_map(|e| e["at"].as_i64()).collect();
+    typings.sort_unstable();
+    for typed in typings {
+        let began = starts
+            .iter()
+            .filter(|(at, o)| o.is_none() && !wsps.contains(at))
+            .map(|(at, _)| *at)
+            .find(|at| (typed..=typed + TAKEN_WITHIN).contains(at));
+        wsps.extend(began);
+    }
+    let mut after = starts.iter().filter(|(at, _)| *at >= since).peekable();
+    after.peek().is_some()
+        && after.all(|(at, order)| {
+            order.as_deref().is_none_or(|o| orders.contains(&o)) && wsps.iter().any(|w| (at - w).abs() <= SAME_TURN)
+        })
 }
 
 pub fn ordered_tells(store: &Store, seat: &str) -> Vec<OrderedTell> {

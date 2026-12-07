@@ -739,6 +739,8 @@ impl Typing {
         let until = at + VERDICT_KEPT_SECS;
         let due = bounded && util::epoch_secs() >= until;
         let began = if due { None } else { seats.turn_began_since(store, seat, at) };
+        // wsp's own queued note or answer is nobody typing (`wsp-1204`).
+        let began = began.map(|b| b && !crate::sent::only_wsps_turns(store, seat, at));
         let typed = if bounded { began.or(Some(false)) } else { began };
         Typing { bounded, typed, until, due, unknown: !due && began.is_none() }
     }
@@ -1847,6 +1849,41 @@ pub mod tests {
         assert!(member_ended(), "kept until a set time, not for ever");
         let said = drain(&SAID);
         assert!(said.iter().any(|l| l.contains("m-1 (cpd-1) ended") && l.contains("kept until")), "{said:?}");
+    }
+
+    /// `wsp-1204`: a turn wsp's own queued sentence began is nobody typing, by
+    /// the time it was typed or by the order that carried it. A second turn
+    /// beside it is somebody's.
+    #[test]
+    fn a_turn_wsps_own_queued_sentence_began_does_not_keep_the_seat() {
+        for (name, starts, ends) in [
+            ("typed", vec![(10, None)], true),
+            ("ordered", vec![(500, Some("o-wsp")), (501, None)], true),
+            ("person-after", vec![(10, None), (30, None)], false),
+            ("person-before", vec![(-5, None), (4, None)], false),
+            ("person-late", vec![(300, None)], false),
+            ("another-order", vec![(500, Some("o-person"))], false),
+        ] {
+            let (_env, store) = verified(&format!("wsp-typed-{name}"));
+            decided_ago(&store, 900);
+            let m = store.find_task("m-1").unwrap();
+            let decided = holds(&store.tasks(), &m).unwrap().at;
+            let path = crate::fold::turns_path(&store.state, "h");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let list: Vec<_> = starts.iter().map(|(at, o)| serde_json::json!({ "at": decided + at, "order": o })).collect();
+            let began = decided + starts.last().unwrap().0;
+            std::fs::write(&path, serde_json::json!({ "cpd-1": { "began": began, "starts": list } }).to_string()).unwrap();
+            // "person-before": wsp's typing was spent on a turn before the verdict.
+            let typed = if name == "person-before" { -6 } else { 9 };
+            crate::sent::wsp_typed(&store, "cpd-1", decided + typed);
+            crate::sent::wsp_ordered(&store, "cpd-1", "o-wsp");
+            let mut seats = Fake::at_rest();
+            seats.typed.insert("cpd-1".into(), true);
+            drain(&DESPAWNED);
+            pass(&store, &seats);
+            pass(&store, &seats);
+            assert_eq!(member_ended(), ends, "{name}");
+        }
     }
 
     /// `wsp-344`: the seat ended on its verdict keeps its tree when the row's

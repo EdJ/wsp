@@ -793,8 +793,12 @@ pub fn flush_held_tells(
             }
             Seen::Is(state) if state.will_take_a_prompt() => {
                 for (seq, text) in &held {
+                    let at = util::epoch_secs();
                     if !send(&seat, text) {
                         break;
+                    }
+                    if crate::sent::wsps_own(text) {
+                        crate::sent::wsp_typed(store, &seat, at);
                     }
                     settle_key(store, &key, &[*seq]);
                     crate::repair::held_send_back_typed(store, &seat, crate::cmd_agent::undressed(text));
@@ -1903,6 +1907,21 @@ mod tests {
     /// do, so the two paths have to disagree, and this shows them disagreeing:
     /// the verb a person uses would refuse the second one, and the wake path
     /// never asks the question.
+    /// `wsp-1204`: a held tell of wsp's own is recorded as typed by wsp, and
+    /// anybody else's is not.
+    #[test]
+    fn only_wsps_own_held_tell_is_recorded_as_typed_by_wsp() {
+        let env = util::isolated("wake-wsp-typed");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        hold_tell(&store, "w1:p1", "person says: look again");
+        hold_tell(&store, "w1:p2", "wsp says: noted");
+        let (sent, _) = flush_held_tells(&store, &|_| Seen::Is(crate::place::State::Idle), &mut |_, _| true);
+        assert_eq!(sent, 2);
+        let typed: Vec<_> = store.events_of("wsp-typed").iter().map(|e| e["pane"].clone()).collect();
+        assert_eq!(typed, vec![json!("w1:p2")]);
+    }
+
     #[test]
     fn the_same_wake_twice_is_owed_twice_where_a_person_would_be_refused() {
         crate::cycle::install_seats(&crate::cmd_spawn::Fleet);

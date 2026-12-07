@@ -2134,6 +2134,7 @@ fn deliver_as_order(
 /// Write down that `closed`'s reply went to `pane` as order `id`: what
 /// [`settle_ordered_through`] reads. No hop: the reply holds nothing.
 fn note_ordered(store: &Store, closed: &message::Closed, id: &wsp_store_contract::OrderId, pane: &str) {
+    crate::sent::wsp_ordered(store, pane, &id.0);
     store.log_event(
         ANSWER_ORDERED,
         json!({ "reply": closed.reply.id, "question": closed.question.id, "order": id.0, "pane": pane, "at": util::epoch_secs() }),
@@ -2320,6 +2321,7 @@ fn deliver_held_through(store: &Store, seats: &dyn crate::cycle::Seats, type_at:
             None => Landed::RecordOnly(String::new()),
         };
         let closed = message::Closed { question: question.clone(), reply: reply.clone(), landed };
+        let at = util::epoch_secs();
         match type_at(&pane, &wire(&closed)) {
             // Nothing there to type at, or it turned busy between the reading
             // and the type: the hold stands, and the next tick asks again.
@@ -2330,6 +2332,7 @@ fn deliver_held_through(store: &Store, seats: &dyn crate::cycle::Seats, type_at:
                     crate::place::Delivery::Acked => "delivered, acknowledged by the seat",
                     crate::place::Delivery::Unconfirmed => "no turn seen yet",
                 };
+                crate::sent::wsp_typed(store, &pane, at);
                 end(message::Act::Sent, &format!("typed at {pane} — {turn}"));
                 said.push(format!(
                     "answer to {} held for {pane} since {since}, typed now it is idle — {turn}",
@@ -5225,6 +5228,7 @@ pub mod tests {
         assert!(text.contains("wsp-process seat") && text.contains(&closed.question.id), "the byline rides it: {text}");
         assert!(said[0].contains("typed now it is idle"), "and cycle.log is told: {said:?}");
         assert!(message::held_replies(&store).is_empty(), "the hold ends with the typing");
+        assert_eq!(store.events_of("wsp-typed").len(), 1, "typed by wsp, and nobody at the pane");
 
         assert!(deliver_held_through(&store, &pane, &type_at).is_empty());
         assert_eq!(typed.borrow().len(), 1, "a delivered answer is never typed twice");
