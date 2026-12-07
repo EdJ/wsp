@@ -167,20 +167,11 @@ const SETTLE_GRACE_SECS: i64 = if cfg!(test) { 0 } else { 300 };
 pub(crate) const RETRO_TAG: &str = "retro";
 
 /// The list `t` is a retro run of, whose work is that retro record and no
-/// commit. The tag alone does not say it: code rows about retros carry it too
-/// (`wsp-781`). `wsp retro start` names its row in the list's `retro:` line,
-/// and logs it on the list, which still says so once another run replaced it.
+/// commit: the list's `retro:` line names it. The tag does not say it, since
+/// code rows about retros carry it too (`wsp-781`). A run another replaced has
+/// lost that line, and is an ordinary row (`wsp-806` d1).
 pub(crate) fn retro_of(store: &Store, t: &Task) -> Option<String> {
-    if !t.tags.iter().any(|g| g == RETRO_TAG) {
-        return None;
-    }
-    let lists = store.worklists();
-    let started = format!("timing retro — {} on ", t.id);
-    lists
-        .iter()
-        .find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == t.id))
-        .or_else(|| lists.iter().find(|w| w.body.contains(&started)))
-        .map(|w| w.id.clone())
+    store.worklists().into_iter().find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == t.id)).map(|w| w.id)
 }
 
 /// How long after its verdict a retro row's seat that a turn began at is kept

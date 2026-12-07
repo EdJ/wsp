@@ -1891,18 +1891,17 @@ mod tests {
         assert!(crate::repair::ready(&t).is_some(), "{}: {}", git_at(&tree, &["log", "--oneline"]), log(&store));
     }
 
-    /// A retro run another replaced (`--replaces`) is a retro run still: the
-    /// list's `retro:` line names the new one, its log names both.
+    /// `wsp-806` d1: a retro run another replaced (`--replaces`) has lost the
+    /// list's `retro:` line, and fails open as an ordinary row.
     #[test]
-    fn a_replaced_retro_row_is_still_refused_its_commit() {
-        let (_env, store, tree) = member("submit-retro-replaced", ARTEFACTS);
+    fn a_replaced_retro_row_is_an_ordinary_row() {
+        let (_env, store, _tree) = member("submit-retro-replaced", ARTEFACTS);
         retro_row(&store);
         let mut w = store.worklist("cr-fixes").unwrap();
-        w.log("timing retro — wsp-101 on retro-1 at the clear");
         w.retro = Some(("2026-11-23T11:00:00Z".into(), "wsp-102".into()));
         store.save_worklist(&w).unwrap();
         let t = store.task("wsp-101").unwrap();
-        assert!(retro_commit_refusal(&store, &t).is_some(), "{}", git_at(&tree, &["log", "--oneline"]));
+        assert_eq!(retro_commit_refusal(&store, &t), None);
     }
 
     /// `wsp-011`, the wsp-001 shape: the last leg's seat submits with its kind
