@@ -954,6 +954,23 @@ fn the_api_links_the_contract_alone_and_does_no_io() {
     assert!(found.is_empty(), "wsp-api does no IO (R2):\n{}", found.join("\n"));
 }
 
+/// `wsp-objects`, the hashed object format (wsp-589), is a leaf above the contract: it links
+/// `wsp-store-contract` and nothing else of the workspace, directly or through it, its own tests
+/// included. Its only other dependencies are `sha2`, `serde` and `serde_json`
+/// (`crates/objects/MAP.md`; wsp-807).
+#[test]
+fn the_objects_link_the_contract_alone() {
+    const MAY: &[&str] = &["wsp-store-contract"];
+    let dir = root().join("crates/objects");
+    let bad = beyond(&reached_from(&dir, "wsp-objects"), MAY);
+    assert!(bad.is_empty(), "wsp-objects must link only {MAY:?} of the workspace (crates/objects/MAP.md):\n{bad}");
+
+    let named = deps_named(&fs::read_to_string(dir.join("Cargo.toml")).unwrap());
+    let extra: Vec<&String> =
+        named.iter().filter(|d| !["serde", "serde_json", "sha2", "wsp-store-contract"].contains(&d.as_str())).collect();
+    assert!(extra.is_empty(), "wsp-objects depends on serde, serde_json, sha2 and the contract alone, not {extra:?}");
+}
+
 /// `wsp-view`, the CLI's `--json` projections (wsp-305), is pure: it links `wsp-store-contract`
 /// and nothing else of the workspace, directly or through it, its own tests included, so
 /// web-chrome can link it and draw what the CLI prints from its own fold. Its only other
