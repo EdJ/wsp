@@ -2549,6 +2549,17 @@ has to answer. The run neither tells it to finish nor ends it while it waits.
 A shell running for under five seconds (a hook, the status line) or over an
 hour (a server left running) does not count, and `crates/engine/src/waiting.rs` says why.
 
+`why: reply` is an idle seat whose turn ended asking in prose, with nothing
+raised: `waiting: {why: "reply", on, text}`, `text` being the turn's last
+assistant message (its start and end where it is very long). It asks where its
+last paragraph has a question, "want me to", "needed from you", or a line that
+opens "Need", "What I need" or "Either … or". The message is the `Stop` hook's
+(`last_assistant_message`; pi's `agent_settled` sends the same), and the next
+prompt to the pane clears it. `on` is the governor that answers for the seat's
+row, else `person`; the person's also has `needs_you: true` and an
+`attention.needs_you` entry of kind `seat`. The run's own readings do not read
+it.
+
 ### Looking at a pane
 
 ```sh

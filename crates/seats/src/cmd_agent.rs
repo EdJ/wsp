@@ -3633,6 +3633,9 @@ pub struct Wip {
     /// The open questions, read once — the store half of [`crate::waiting`]'s
     /// reading, asked for every row.
     pub asks: crate::waiting::Asks,
+    /// seat -> the message its turn ended asking with, and whom that is to
+    /// ([`replies`], `wsp-1070`).
+    pub replies: BTreeMap<String, (String, crate::waiting::On)>,
     /// The idle members' own shells, read once — the seat's half
     /// (`wsp-214`), from [`idle_members_shells`].
     pub shells: crate::waiting::Shells,
@@ -4208,6 +4211,7 @@ impl Wip {
             .collect::<Vec<_>>();
         let Probed { shells, memory: idle_memory, daemon, disk, load, throttle } = probe(&agents, &bindings);
         let holders = crate::mirror::holders_of(store, &tasks);
+        let replies = replies(store, &agents, &bindings, &tasks, &governors);
         Wip {
             tasks,
             index: Index::new(store.projects()),
@@ -4225,6 +4229,7 @@ impl Wip {
             idle_memory,
             worked: store.worked(),
             asks: crate::waiting::Asks::of_messages(store, messages, &*alive),
+            replies,
             shells,
             mandates: store.mandates(),
             checking,
@@ -4243,6 +4248,35 @@ impl Wip {
             agent_seat,
         }
     }
+}
+
+/// The idle seats whose last turn ended asking ([`crate::waiting::asked`],
+/// off each one's `said.json`), and whom each asks: the governor that answers
+/// for its row, else the person. A governor's own question is the person's.
+fn replies(
+    store: &Store,
+    agents: &[crate::place::Seated],
+    bindings: &BTreeMap<String, Value>,
+    tasks: &[Task],
+    governors: &BTreeMap<String, Value>,
+) -> BTreeMap<String, (String, crate::waiting::On)> {
+    let seats = crate::place_compound::Compound::at(store.state.join(crate::place_compound::SEATS));
+    let verifying = crate::verification::seated(tasks);
+    agents
+        .iter()
+        .filter(|a| a.state == State::Idle)
+        .filter_map(|a| {
+            let seat = a.seat.as_str();
+            let said = seats.dir_of(&a.seat).ok()?.join(wsp_host::inproc::SAID_FILE);
+            let text = crate::waiting::asked(&crate::place_super::read_json(&said))?;
+            let task = bindings
+                .get(seat)
+                .and_then(|b| b.get("task_id").and_then(Value::as_str))
+                .or_else(|| verifying.get(seat).map(|(m, _)| m.as_str()))
+                .filter(|_| !governs_seat(governors, seat));
+            Some((seat.to_string(), (text, crate::waiting::route_of_task(store, task))))
+        })
+        .collect()
 }
 
 /// [`crate::throttle::status_line`] from the local manager's beat rather than
@@ -4810,6 +4844,7 @@ pub fn wip_rows(w: &Wip) -> Vec<WipRow> {
             false => (governs, None),
         };
         let waiting = crate::waiting::reading(Some(a.state), &w.asks, &w.shells, seat, bound.map(|t| t.id.as_str()).unwrap_or(""));
+        let waiting = crate::waiting::with_reply(waiting, a.state, w.replies.get(seat));
         // A member waiting on its own shell is stopped on live work and needs
         // nobody (`wsp-214`): the shell wakes it. Every other wait still
         // needs somebody — a prompt a person, a question whoever it went to.
@@ -4823,8 +4858,11 @@ pub fn wip_rows(w: &Wip) -> Vec<WipRow> {
         // is late is not known to have stopped, only not heard lately, and a
         // seat read `idle` off the last answer is not owed to anybody.
         let fresh = !w.silent.late.contains(seat);
+        // A turn that ended asking the person needs them whatever the seat
+        // holds: a governor's, or one on no row (`wsp-1070`).
+        let asks_person = waiting.as_ref().is_some_and(|w| w.asks_person());
         let needs_you = in_ask_wait
-            || fresh && cmd_govern::needs_a_person(stopped, doing, seat_of_project.is_some())
+            || fresh && (asks_person || cmd_govern::needs_a_person(stopped, doing, seat_of_project.is_some()))
                 && waiting.as_ref().is_none_or(|w| w.owed())
                 // A leg that has written its baton is finished: its seat stands
                 // until the tick ends it, and nobody is owed anything from it.
@@ -8730,6 +8768,7 @@ mod tests {
             idle_memory: Default::default(),
             worked: Default::default(),
             asks: Default::default(),
+            replies: Default::default(),
             shells: Default::default(),
             mandates: Default::default(),
             checking: Default::default(),
@@ -8967,6 +9006,7 @@ mod tests {
             idle_memory: Default::default(),
             worked: Default::default(),
             asks: Default::default(),
+            replies: Default::default(),
             shells: Default::default(),
             mandates: Default::default(),
             checking: Default::default(),
@@ -10309,6 +10349,61 @@ mod tests {
         assert_eq!(held["waiting"]["id"], "m-hold");
         assert_eq!(wip_json(&w)["needs_you"], 2, "it is counted beside the stopped member");
         assert_eq!(row(&w, "w3:p1")["needs_you"], false, "and another seat is not");
+    }
+
+    /// `wsp-1070`: a seat whose turn ended asking carries `waiting {why:
+    /// reply}` in `wip --json` and a Needs you entry of its seat, on a row or
+    /// not; a seat working again carries neither.
+    #[test]
+    fn wip_publishes_a_turn_that_ended_asking_and_lists_the_persons_in_needs_you() {
+        use crate::waiting::On;
+        for (name, pane, on, listed) in [
+            ("a seat on no row", "w3:p1", On::Person, true),
+            ("a member", "w2:p1", On::Person, true),
+            ("a working seat", "w1:p1", On::Person, false),
+        ] {
+            let mut w = wip_world();
+            if let Some(a) = w.agents.iter_mut().find(|a| a.seat.as_str() == "w3:p1") {
+                a.state = State::Idle;
+            }
+            w.replies.insert(pane.into(), ("Done.\n\nShall I land it?".into(), on));
+            let v = wip_json(&w);
+            let row = v["agents"].as_array().unwrap().iter().find(|a| a["pane"] == pane).unwrap().clone();
+            let entry = v["attention"]["needs_you"].as_array().unwrap().iter().find(|e| e["pane"] == pane && e["kind"] == "seat");
+            if !listed {
+                assert_eq!(row["waiting"], Value::Null, "{name}");
+                assert!(entry.is_none(), "{name}");
+                continue;
+            }
+            assert_eq!(row["waiting"]["why"], "reply", "{name}: {row}");
+            assert_eq!(row["waiting"]["on"], "person", "{name}");
+            assert_eq!(row["waiting"]["text"], "Done.\n\nShall I land it?", "{name}");
+            assert_eq!(row["needs_you"], true, "{name}");
+            assert_eq!(entry.map(|e| e["text"].clone()), Some(json!("ended its turn asking a person")), "{name}: {v}");
+        }
+    }
+
+    /// `wsp-1070`, off the record on disk: a `Stop` with its last message sets
+    /// the seat's reply, and the next prompt to the pane drops it.
+    #[test]
+    fn a_stop_that_asked_is_a_reply_until_the_next_prompt() {
+        let s = crate::testkit::store("wip-replies");
+        let seats = crate::place_compound::Compound::at(s.state.join(crate::place_compound::SEATS));
+        let seat = crate::place::Seat::new("cpd-7");
+        std::fs::create_dir_all(seats.dir_of(&seat).unwrap()).unwrap();
+        let agents = [seated_agent("cpd-7", "idle", "wsp")];
+        let asking = json!({ "last_assistant_message": "Want me to land it" });
+        let report = json!({ "last_assistant_message": "Landed." });
+        for (name, hook, state, payload, asks) in [
+            ("a turn that asked", "Stop", State::Idle, &asking, true),
+            ("the next prompt", "UserPromptSubmit", State::Working, &json!({}), false),
+            ("a turn that reported", "Stop", State::Idle, &report, false),
+        ] {
+            seats.heard(&seat, hook, state, payload);
+            let got = replies(&s, &agents, &BTreeMap::new(), &[], &BTreeMap::new());
+            let want = asks.then(|| ("Want me to land it".to_string(), crate::waiting::On::Person));
+            assert_eq!(got.get("cpd-7"), want.as_ref(), "{name}");
+        }
     }
 
     /// `wsp-105`, the governor's condition: `wip --json` prints the finished

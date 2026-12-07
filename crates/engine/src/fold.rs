@@ -1521,6 +1521,28 @@ pub mod tests {
         drop(env);
     }
 
+    /// `wsp-1070`: the manager's events set what [`crate::waiting::asked`]
+    /// reads, once the turn has ended, and the next prompt clears it.
+    #[test]
+    fn a_folded_turn_that_asked_is_read_until_the_next_prompt() {
+        let _env = util::isolated("fold-asked");
+        let store = Store::open();
+        let s = seat();
+        let turn = |edge, at: u64| Message::Turn(Turn { seat: s.clone(), epoch: Epoch(1), edge, at: At(at), order: None });
+        let said = |at: u64, text: &str| Message::SeatSaid(SeatSaid { seat: s.clone(), epoch: Epoch(1), at: At(at), text: text.into() });
+        let dir = seat_dir(&store, &s.0).unwrap();
+        for (name, event, want) in [
+            ("a prompt", turn(TurnEdge::Began, 1_000_000), None),
+            ("its last words, the turn still open", said(2_000_000, "Shall I land it?"), None),
+            ("the turn's end", turn(TurnEdge::Ended, 2_000_000), Some("Shall I land it?")),
+            ("the next prompt", turn(TurnEdge::Began, 3_000_000), None),
+            ("a turn that said nothing", turn(TurnEdge::Ended, 4_000_000), None),
+        ] {
+            apply(&store, "h", &event);
+            assert_eq!(crate::waiting::asked(&LOCAL.said(&dir)).as_deref(), want, "{name}");
+        }
+    }
+
     /// A beat's host facts are kept where `sweep:disk` and `sweep:throttle`
     /// read them; a beat without facts changes nothing, and is no event.
     #[test]

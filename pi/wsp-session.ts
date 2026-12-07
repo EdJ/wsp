@@ -124,6 +124,31 @@ function submitted(prompt: string) {
   } catch {}
 }
 
+// The text of the branch's last message, where that is the assistant's.
+function lastSaid(ctx: any): string | undefined {
+  try {
+    const branch = ctx?.sessionManager?.getBranch?.() ?? [];
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const message = branch[i]?.type === "message" ? branch[i].message : undefined;
+      if (!message || message.role === "toolResult") {
+        continue;
+      }
+      if (message.role !== "assistant" || !Array.isArray(message.content)) {
+        return undefined;
+      }
+      const text = message.content
+        .filter((part: any) => part?.type === "text" && typeof part.text === "string")
+        .map((part: any) => part.text)
+        .join("\n\n")
+        .trim();
+      if (text) {
+        return text;
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
 function report(hook: string, ctx: any): Promise<void> {
   // The session id is the one payload key wsp keeps from pi. Not
   // `transcript_path`: wsp reads that file as Claude Code's transcript to tally
@@ -134,7 +159,10 @@ function report(hook: string, ctx: any): Promise<void> {
     const id = ctx?.sessionManager?.getSessionId?.();
     session_id = typeof id === "string" && id.length > 0 ? id : undefined;
   } catch {}
-  const payload = { hook_event_name: hook, session_id };
+  // Claude Code's `Stop` carries this; wsp reads from it whether a turn ended
+  // asking the person. Read now, before the report queues.
+  const last_assistant_message = hook === "Stop" ? lastSaid(ctx) : undefined;
+  const payload = { hook_event_name: hook, session_id, last_assistant_message };
   queue = queue.then(() => run(hook, payload));
   return queue;
 }

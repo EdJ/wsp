@@ -619,17 +619,23 @@ impl Compound<'_> {
                 false => str_of(payload, key),
             }
         };
-        self.host.say(
-            &dir,
-            &json!({
-                "state": state.as_str(),
-                "hook": hook,
-                "needs": crate::place_super::needs_of(hook, payload),
-                "at": util::now_iso(),
-                "session_id": keep("session_id"),
-                "transcript_path": keep("transcript_path"),
-            }),
-        );
+        let at = util::now_iso();
+        let mut said = json!({
+            "state": state.as_str(),
+            "hook": hook,
+            "needs": crate::place_super::needs_of(hook, payload),
+            "at": at,
+            "session_id": keep("session_id"),
+            "transcript_path": keep("transcript_path"),
+        });
+        // The turn's last message, as the manager's `seat.said` keeps it: one
+        // time with the turn's end, so the next hook drops it (wsp-1070).
+        let last = str_of(payload, "last_assistant_message");
+        if hook == "Stop" && !last.trim().is_empty() {
+            said["said"] = json!(last.trim());
+            said["said_at"] = json!(at);
+        }
+        self.host.say(&dir, &said);
         self.append_hooks_log(&dir, hook, state);
         self.host.tally(&dir, payload);
         // `wsp-637`: an agent that has left for good takes its pane with it.

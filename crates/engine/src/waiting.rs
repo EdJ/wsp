@@ -9,7 +9,12 @@
 //! The one that acts was the one that was wrong, and eight hours of work
 //! survived only because nothing had committed it away.
 //!
-//! The two sources:
+//! The sources:
+//!
+//! - **Its last message.** A turn that ended asking, read off the seat's
+//!   `said.json` ([`asked`]): the agent raised nothing, and its question is
+//!   prose at its prompt until the next prompt reaches it (`wsp-1070`). Only
+//!   the published census reads it ([`with_reply`]), not [`reading`].
 //!
 //! - **The screen.** [`State::Blocked`] — a permission or trust prompt holding
 //!   the keyboard. That is the backend's reading and not this module's: backend
@@ -64,6 +69,9 @@ pub enum Why {
     /// this is the only reading that counts it, and it counts whatever the
     /// runner's word is.
     Question(String),
+    /// Its turn ended asking, in prose, with nothing raised (`wsp-1070`): the
+    /// turn's last assistant message.
+    Reply(String),
 }
 
 /// Whom it is waiting on.
@@ -124,6 +132,12 @@ impl Wait {
         self.on != On::Itself
     }
 
+    /// Whether its turn ended asking the person: nothing else says so, so the
+    /// person's Needs you does, whatever the seat holds (`wsp-1070`).
+    pub fn asks_person(&self) -> bool {
+        matches!(self.why, Why::Reply(_)) && self.on == On::Person
+    }
+
     /// The reason, as a clause a log line can carry.
     pub fn sentence(&self) -> String {
         let whom = match &self.on {
@@ -137,6 +151,7 @@ impl Wait {
             // In a tool call that waits on a person: `wsp ask --wait`, or a
             // dialog a hook holds for one (`wsp-301`).
             Why::Question(id) => format!("held in a tool call for {whom} to answer {id}"),
+            Why::Reply(_) => format!("ended its turn asking {whom}"),
             Why::Shell(n) => format!(
                 "waiting on {} of its own still running, which wakes it when {} ends",
                 if *n == 1 { "a shell".to_string() } else { format!("{n} shells") },
@@ -154,6 +169,7 @@ impl Wait {
             Why::Answer(id) => ("answer", Some(id.as_str()), None),
             Why::Question(id) => ("question", Some(id.as_str()), None),
             Why::Shell(n) => ("shell", None, Some(*n)),
+            Why::Reply(_) => ("reply", None, None),
         };
         let on = match &self.on {
             On::Person => "person",
@@ -170,6 +186,9 @@ impl Wait {
             v["quiet"] = o.quiet.into();
         }
         v["reason"] = self.reason().into();
+        if let Why::Reply(text) = &self.why {
+            v["text"] = text.as_str().into();
+        }
         // §26.8 D9 names it `id`; `question` stays beside it as `answer`'s.
         if let (Why::Question(id), Some(o)) = (&self.why, v.as_object_mut()) {
             o.insert("id".into(), id.as_str().into());
@@ -184,7 +203,8 @@ pub struct Words {
     /// The final paragraph, on one line and trimmed.
     pub text: String,
     /// Whether it carries a request: a line beginning "What I need", "Need" or
-    /// "Either … or", or a question. A prompt for a judge, never a block.
+    /// "Either … or", "needed from you", "want me to", or a question. A prompt
+    /// for a judge, never a block.
     pub asks: bool,
 }
 
@@ -224,8 +244,43 @@ pub fn last_words(screen: &str) -> Option<Words> {
         let b = bare(l);
         let word = |w: &str| b.strip_prefix(w).is_some_and(|r| r.chars().next().is_none_or(|c| !c.is_alphanumeric()));
         word("what i need") || word("need") || (word("either") && joined.to_lowercase().contains(" or "))
-    }) || joined.contains('?');
+    }) || joined.contains('?')
+        || asks_in_words(&joined.to_lowercase());
     Some(Words { text: util::truncate(&joined, WORDS_SHOWN), asks })
+}
+
+/// "want me to", or "needed from you" in a sentence that does not say there is
+/// nothing: the closing line of a report is often "nothing needed from you".
+fn asks_in_words(lower: &str) -> bool {
+    lower.split(['.', '!', ';']).any(|s| {
+        let none = s.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "nothing" | "no" | "not" | "none"));
+        s.contains("want me to") || (s.contains("needed from you") && !none)
+    })
+}
+
+/// The turn's last assistant message, where a seat's `said.json` says its
+/// turn ended asking (`wsp-1070`). The message and the turn's end carry one
+/// time: the next prompt moves the record to `working`, and a later turn that
+/// said nothing does not carry this one's words.
+pub fn asked(said: &serde_json::Value) -> Option<String> {
+    let s = |k: &str| said.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
+    if s("state") != "idle" || s("at").is_empty() || s("said_at") != s("at") {
+        return None;
+    }
+    let text = s("said").trim();
+    last_words(text).is_some_and(|w| w.asks).then(|| text.to_string())
+}
+
+/// `wait` ([`reading`]'s) with a turn that ended asking added to it, for the
+/// census a seat's row publishes. An idle seat only, and ahead of its own
+/// shell alone: a question it raised or a prompt on its screen is the truer
+/// story. [`reading`] leaves it out, so the run treats these seats as it did.
+pub fn with_reply(wait: Option<Wait>, state: State, reply: Option<&(String, On)>) -> Option<Wait> {
+    let free = wait.as_ref().is_none_or(|w| matches!(w.why, Why::Shell(_)));
+    match reply.filter(|_| state == State::Idle && free) {
+        Some((text, on)) => Some(Wait { why: Why::Reply(text.clone()), on: on.clone(), own: None }),
+        None => wait,
+    }
 }
 
 /// What Claude Code writes in a `tool_result` when a call was refused — by the
@@ -368,9 +423,24 @@ fn route_with(
     if hook_held(m) {
         return On::Person;
     }
-    m.about
-        .task()
-        .and_then(|id| store.find_task(id))
+    route_task(store, m.about.task(), index, lists, governors)
+}
+
+/// [`route`] for a seat that raised nothing, by the task it is on.
+pub fn route_of_task(store: &Store, task: Option<&str>) -> On {
+    let index = crate::resolve::Index::new(store.projects());
+    let lists = crate::worklist::Running::read(store);
+    route_task(store, task, &index, &lists, &store.governors())
+}
+
+fn route_task(
+    store: &Store,
+    task: Option<&str>,
+    index: &crate::resolve::Index,
+    lists: &crate::worklist::Running,
+    governors: &BTreeMap<String, serde_json::Value>,
+) -> On {
+    task.and_then(|id| store.find_task(id))
         .and_then(|t| {
             // The row's allocation too (`wsp-418`): past the project levels the
             // answer is its user's primary.
@@ -1297,6 +1367,7 @@ pub fn seat_wait(f: &Facts) -> Option<SeatWait> {
             Why::Answer(id) => format!("its question {id}"),
             Why::Question(id) => format!("held in a tool call for {id}"),
             Why::Shell(_) => String::new(),
+            Why::Reply(_) => "its last message asks".to_string(),
         };
         let question = match &w.why {
             Why::Answer(id) | Why::Question(id) => Some(id.clone()),
@@ -1861,4 +1932,62 @@ mod tests {
         assert!(words.is_some_and(|w| w.asks), "a question is a request");
     }
 
+    /// `wsp-1070`: a turn's last message that asks is `waiting {why: reply}`
+    /// with the message whole, and a Needs you entry of the seat; one that
+    /// only reports, or a record that has moved on, is neither.
+    #[test]
+    fn a_turn_that_ended_asking_waits_on_a_reply_and_needs_the_person() {
+        let said = |state: &str, said_at: &str, text: &str| serde_json::json!({ "state": state, "at": "t2", "said_at": said_at, "said": text });
+        for (name, record, asks) in [
+            ("a question", said("idle", "t2", "Done.\n\nShall I land it?"), true),
+            ("needed from you", said("idle", "t2", "Needed from you: the token."), true),
+            ("want me to", said("idle", "t2", "I can also tidy it. Say if you want me to."), true),
+            ("nothing needed", said("idle", "t2", "Landed. Nothing is needed from you."), false),
+            ("a report", said("idle", "t2", "Landed and verified."), false),
+            ("a question answered in passing", said("idle", "t2", "Why did it fail? The path.\n\nFixed."), false),
+            ("the next prompt", said("working", "t2", "Shall I land it?"), false),
+            ("an earlier turn's words", said("idle", "t1", "Shall I land it?"), false),
+            ("nothing recorded", serde_json::json!({}), false),
+        ] {
+            let text = asked(&record);
+            assert_eq!(text.as_deref(), record["said"].as_str().filter(|_| asks), "{name}");
+            let reply = text.map(|t| (t, On::Person));
+            let wait = with_reply(None, State::Idle, reply.as_ref());
+            if let Some(json) = wait.as_ref().map(Wait::json) {
+                assert_eq!((&json["why"], &json["on"]), (&"reply".into(), &"person".into()), "{name}");
+                assert_eq!(json["text"], record["said"], "{name}");
+            }
+            assert_eq!(wait.is_some(), asks, "{name}");
+            let why = wait.as_ref().map(|w| w.sentence());
+            let seat = crate::classify::Seat { needs_you: wait.as_ref().is_some_and(Wait::asks_person), task: "", waiting: why.as_deref() };
+            let entry = crate::classify::of(crate::classify::Item::Seat(seat));
+            assert_eq!(entry.map(|a| a.kind), asks.then_some(crate::classify::Kind::NeedsYou), "{name}");
+        }
+    }
+
+    /// A reply gives way to what is raised or on screen, and only a person's
+    /// is the person's.
+    #[test]
+    fn a_reply_is_read_on_an_idle_seat_with_nothing_truer_to_say() {
+        let reply = ("Shall I?".to_string(), On::Person);
+        let wait = |why: Why, on: On| Some(Wait { why, on, own: None });
+        let own = wait(Why::Shell(1), On::Itself);
+        let question = wait(Why::Answer("q-1".into()), On::Person);
+        for (name, before, state, replaced) in [
+            ("idle", None, State::Idle, true),
+            ("its own shell", own, State::Idle, true),
+            ("a raised question", question, State::Idle, false),
+            ("working", None, State::Working, false),
+            ("gone", None, State::Gone, false),
+        ] {
+            let got = with_reply(before.clone(), state, Some(&reply));
+            match replaced {
+                true => assert!(got.is_some_and(|w| w.asks_person()), "{name}"),
+                false => assert_eq!(got, before, "{name}"),
+            }
+        }
+        let governed = with_reply(None, State::Idle, Some(&("Shall I?".to_string(), On::Seat("wsp".into())))).unwrap();
+        assert!(!governed.asks_person() && governed.owed());
+        assert_eq!(governed.json()["on"], "wsp");
+    }
 }

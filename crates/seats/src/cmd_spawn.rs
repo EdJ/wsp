@@ -12646,6 +12646,7 @@ mod tests {
             idle_memory: Default::default(),
             worked: Default::default(),
             asks: Default::default(),
+            replies: Default::default(),
             shells: Default::default(),
             mandates: Default::default(),
             checking: Default::default(),

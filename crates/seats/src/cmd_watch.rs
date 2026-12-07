@@ -1518,6 +1518,7 @@ impl Source for Poll<'_> {
             // (c) asks every row whether it is waiting — the one reading the
             // reconciler and the barrier ask too.
             asks: crate::waiting::Asks::read(self.store),
+            replies: Default::default(),
             shells,
             // Nor a direction: rows here are read for state, never published.
             mandates: Default::default(),

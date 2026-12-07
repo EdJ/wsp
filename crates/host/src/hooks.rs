@@ -349,11 +349,18 @@ impl Fold {
                 let read = (!transcript.is_empty())
                     .then(|| self.inproc.transcript_tail(Path::new(&transcript), TAIL_BYTES))
                     .flatten();
-                if let Some(text) = read {
-                    let t = turn_of(&text);
-                    if let Some(said) = t.said {
-                        out.push(Message::SeatSaid(SeatSaid { seat: seat.clone(), epoch, at, text: said }));
-                    }
+                let t = read.map(|text| turn_of(&text));
+                // The hook's own copy of the last message first: the
+                // transcript may lag it, and pi names no transcript (wsp-1070).
+                let last = str_of(&post.payload, "last_assistant_message");
+                let said = match last.trim() {
+                    "" => t.as_ref().and_then(|t| t.said.clone()),
+                    last => Some(clip_middle(last, SAID_CHARS)),
+                };
+                if let Some(said) = said {
+                    out.push(Message::SeatSaid(SeatSaid { seat: seat.clone(), epoch, at, text: said }));
+                }
+                if let Some(t) = t {
                     out.push(Message::SeatDid(SeatDid {
                         seat: seat.clone(),
                         epoch,
@@ -451,7 +458,7 @@ pub fn turn_of(text: &str) -> TurnRead {
     if !edited.is_empty() {
         parts.push(format!("edited: {}", edited.join(", ")));
     }
-    TurnRead { said: said.map(|s| clip(&s, SAID_CHARS)), digest: parts.join("; ") }
+    TurnRead { said: said.map(|s| clip_middle(&s, SAID_CHARS)), digest: parts.join("; ") }
 }
 
 /// A `user` line that is a prompt rather than a tool's result or Claude
@@ -480,6 +487,18 @@ fn prompt_text(v: &Value) -> String {
 }
 
 /// At most `n` characters of `s`, with an ellipsis when cut.
+/// `s` in about `n` characters, its start and its end kept: a message that
+/// asks, asks in its last lines (wsp-1070).
+pub fn clip_middle(s: &str, n: usize) -> String {
+    let len = s.chars().count();
+    if len <= n {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(n / 2).collect();
+    let tail: String = s.chars().skip(len - n / 2).collect();
+    format!("{head}…\n{tail}")
+}
+
 fn clip(s: &str, n: usize) -> String {
     match s.char_indices().nth(n) {
         Some((at, _)) => format!("{}…", &s[..at]),
@@ -572,6 +591,25 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("wsp-hooks-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             (Fold::new(&dir, HostId("h".into())), dir)
+        }
+
+        /// wsp-1070: pi names no transcript, and the question is in the last
+        /// lines of a long message.
+        #[test]
+        fn a_stops_own_last_message_is_what_the_seat_said() {
+            let (mut f, _dir) = fold_in("last-message");
+            let long = format!("{}\nShall I?", "x".repeat(SAID_CHARS * 2));
+            for (name, last, ends) in [("short", "Shall I?", "Shall I?"), ("long", long.as_str(), "x\nShall I?")] {
+                let mut stop = post("cpd-245", 1, "Stop", "A");
+                stop.payload["last_assistant_message"] = last.into();
+                let made = f.fold(&stop, At(1)).unwrap();
+                let said = made.iter().find_map(|m| match m {
+                    Message::SeatSaid(s) => Some(s.text.clone()),
+                    _ => None,
+                });
+                let said = said.unwrap_or_else(|| panic!("{name}: nothing said"));
+                assert!(said.ends_with(ends) && said.chars().count() <= SAID_CHARS + 2, "{name}");
+            }
         }
 
         #[test]
