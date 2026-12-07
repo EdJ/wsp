@@ -480,7 +480,7 @@ fn main() {
     outputs::install(cmd_report::REPORTS);
     let _ = mirror::LIST_SHOW.set(cmd_worklist::show_facts);
     let _ = mirror::SEAT_WORKING.set(cmd_machine::seat_working_managed);
-    let _ = mirror::ROW_HOLDER.set(|store, id| cmd_task::holder_with(store, id, &cmd_spawn::seat_is_live, cycle::seats()));
+    let _ = mirror::ROW_HOLDER.set(cmd_task::holders_managed);
     cmd_checkout::install_engine(cmd_checkout::Engine {
         passed: worklist::passed_by_running,
         poke_task: cycle::poke_task,

@@ -480,21 +480,27 @@ pub fn finished_rows(
         .collect()
 }
 
-/// Who stands on a row as `wsp done` reads its seats (`wsp-315`). Installed
-/// by `main` (`cmd_task` reads the seats, and is above the mirror); unset,
-/// every row reads as held by nobody.
-pub static ROW_HOLDER: std::sync::OnceLock<fn(&Store, &str) -> crate::classify::Holder> = std::sync::OnceLock::new();
+/// Who stands on each of the rows named, judged as `wsp done` judges a row's
+/// seats (`wsp-315`) from the manager's one reading of them (`wsp-1190`).
+/// Installed by `main` (`cmd_task` is above the mirror); unset, every row reads
+/// as held by nobody.
+pub static ROW_HOLDER: std::sync::OnceLock<RowHolder> = std::sync::OnceLock::new();
+
+/// [`ROW_HOLDER`]'s shape.
+pub type RowHolder = fn(&Store, &[&str]) -> BTreeMap<String, crate::classify::Holder>;
 
 /// [`ROW_HOLDER`] for each row at review whose verification holds — the only
 /// rows [`finished_rows`] can offer — leaving out those held by nobody.
 pub fn holders_of(store: &Store, tasks: &[Task]) -> BTreeMap<String, crate::classify::Holder> {
     let Some(read) = ROW_HOLDER.get() else { return BTreeMap::new() };
-    tasks
+    let ids: Vec<&str> = tasks
         .iter()
         .filter(|t| Status::parse(&t.status_raw) == Some(Status::Review) && crate::verification::verified(tasks, &t.id))
-        .map(|t| (t.id.clone(), read(store, &t.id)))
-        .filter(|(_, h)| *h != crate::classify::Holder::Nobody)
-        .collect()
+        .map(|t| t.id.as_str())
+        .collect();
+    let mut holders = read(store, &ids);
+    holders.retain(|_, h| *h != crate::classify::Holder::Nobody);
+    holders
 }
 
 /// The finished rows as the one item the person reads, built by

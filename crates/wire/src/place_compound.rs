@@ -1680,6 +1680,12 @@ pub fn seat_machine(store: &Store, seat: &str) -> String {
     str_of(&read_json(&store.state.join(SEATS).join(seat).join(SEAT_FILE)), "machine")
 }
 
+/// Whether wsp has a record of the seat, running or gone: what a survey would
+/// list, read off the files alone (`wsp-1190`).
+pub fn recorded(store: &Store, seat: &str) -> bool {
+    store.state.join(SEATS).join(seat).is_dir()
+}
+
 /// Whether a compound seat still has a supervisor behind it (`wsp-649`): its
 /// record is there and the pid it names is alive. A seat on another machine is
 /// taken to have one — its link is the question, and that is not this one.

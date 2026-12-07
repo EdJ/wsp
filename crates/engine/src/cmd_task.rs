@@ -1,5 +1,7 @@
 //! Task commands.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use crate::claims::{claim_line, worked_line};
@@ -1497,9 +1499,55 @@ fn holder_from(read: &[(String, Standing)], far: &dyn Fn(&str) -> bool) -> crate
     }
 }
 
+/// This machine's manager's word on the seats, from the one `seats` request
+/// that built it, for the holder of a row on the read paths (`wsp-1190`).
+struct Heard<'a> {
+    store: &'a Store,
+    /// `None` where the manager is silent.
+    states: Option<BTreeMap<String, crate::place::State>>,
+    /// The far seats whose machine has gone silent.
+    silent: BTreeMap<String, String>,
+}
+
+impl crate::cycle::Seats for Heard<'_> {
+    /// A seat the manager lists reads as it says. A local one it does not list
+    /// is gone; under a silent manager nobody can say. A far seat is not the
+    /// local manager's to read (`wsp-792`): it is unreachable where its machine
+    /// is silent, and otherwise taken to be working, so nothing is offered
+    /// that would end it.
+    fn state(&self, seat: &str) -> Option<crate::place::State> {
+        use crate::place::State;
+        if let Some(s) = self.states.as_ref().and_then(|m| m.get(seat)) {
+            return Some(*s);
+        }
+        if far_seat(self.store, seat) {
+            return Some(if self.silent.contains_key(seat) { State::Unreachable } else { State::Working });
+        }
+        self.states.as_ref().map(|_| State::Gone)
+    }
+}
+
+/// [`holder_with`] for each of `ids` that has a seat standing on it, as the
+/// manager says the seats: one `seats` request for them all, none where no row
+/// has a seat, and no `ps` or renderer. A seat stands while wsp has its record,
+/// gone or not. main wires it into the mirror's [`crate::mirror::ROW_HOLDER`];
+/// `wsp done` reads the backend itself.
+pub fn holders_managed(store: &Store, ids: &[&str]) -> BTreeMap<String, crate::classify::Holder> {
+    let live = |seat: &str| crate::place_compound::recorded(store, seat);
+    let held: Vec<&str> = ids.iter().copied().filter(|id| !standing_on(store, id, &live).is_empty()).collect();
+    if held.is_empty() {
+        return BTreeMap::new();
+    }
+    let reader = Heard {
+        store,
+        states: crate::fold::heard_agents(store).map(|h| h.iter().map(|s| (s.seat.as_str().to_string(), s.state)).collect()),
+        silent: crate::far::Silence::read(store).seats,
+    };
+    held.into_iter().map(|id| (id.to_string(), holder_with(store, id, &live, &reader))).collect()
+}
+
 /// [`holder_from`] for `id`, its seats read through `live` and `reader` as
-/// `wsp done` reads them. main wires it, with the live-seat check from above
-/// this layer, into the mirror's [`crate::mirror::ROW_HOLDER`].
+/// `wsp done` judges them.
 pub fn holder_with(store: &Store, id: &str, live: &dyn Fn(&str) -> bool, reader: &dyn crate::cycle::Seats) -> crate::classify::Holder {
     let read: Vec<(String, Standing)> = standing_on(store, id, live).into_iter().map(|s| { let r = standing_as(reader, &s); (s, r) }).collect();
     holder_from(&read, &|s| far_seat(store, s))
@@ -6548,6 +6596,27 @@ pub mod tests {
         let members: Vec<&str> = group["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         assert_eq!(members, ["p-001", "p-002", "p-003", "p-005"]);
         assert_eq!(group["buttons"], json!([{ "label": "Mark all done", "verb": "done", "args": [], "sentence": "none", "each": [["p-005"]] }]));
+    }
+
+    /// `wsp-1190`. The holder as the read paths ask it, under a manager that is
+    /// silent: a seat with a record is unsettled and not nobody, a far one is
+    /// lost only where its machine is silent, and one with no record does not
+    /// stand.
+    #[test]
+    fn a_silent_manager_leaves_a_rows_holder_unsettled_and_not_nobody() {
+        use crate::classify::Holder;
+        let _env = util::isolated("holders-silent-manager");
+        // No manager on record, so the one asked says nothing.
+        std::env::set_var("WSP_HOST", "manager");
+        let store = Store::open();
+        store.ensure_dirs().unwrap();
+        for (id, seat) in [("p-001", "cpd-1"), ("p-002", "cpd-2"), ("p-003", "cpd-3")] {
+            store.set_binding(seat, json!({ "task_id": id, "pane_id": seat, "workspace_id": seat }));
+        }
+        std::fs::create_dir_all(store.state.join(crate::place_compound::SEATS).join("cpd-1")).unwrap();
+        far(&store, "cpd-2", "mb2");
+        let holders = holders_managed(&store, &["p-001", "p-002", "p-003", "p-004"]);
+        assert_eq!(holders, BTreeMap::from([("p-001".to_string(), Holder::Working), ("p-002".to_string(), Holder::Working)]));
     }
 
     /// `wsp-315`. Send back is `wsp reopen <id> "<what is owed>"`: pressed

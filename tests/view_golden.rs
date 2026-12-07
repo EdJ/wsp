@@ -172,6 +172,12 @@ fn read_running_no_ps(tag: &str, args: &[&str]) -> Value {
     }
     sb.store().set_binding("cpd-8", serde_json::json!({ "pane": "cpd-8", "task_id": "alpha-001" }));
     sb.store().set_seat_cap(Some(2)).unwrap();
+    // A verified row at review with a seat still bound to it: its holder is
+    // read too. The seed's pass on alpha-001 holds, and the manager does not
+    // list cpd-8.
+    let mut t = sb.store().task("alpha-001").unwrap();
+    t.set_status(wsp_store::model::Status::Review);
+    sb.store().save_task(&t).unwrap();
     let bin = sb.dir.join("stubs");
     let ran = sb.dir.join("ran");
     std::fs::create_dir_all(&bin).unwrap();
@@ -208,6 +214,9 @@ fn state_json_reads_seats_from_the_manager_and_runs_no_ps() {
     let state: wsp_store_contract::State = serde_json::from_value(v).unwrap();
     let seats: Vec<&str> = state.seats.keys().map(|s| s.0.as_str()).collect();
     assert_eq!(seats, [SEAT]);
+    // cpd-8 is gone and still stands on its verified row: finished, to release.
+    let action = state.rows.values().find(|r| r.id.0 == "alpha-001").and_then(|r| r.fields.get("action")).expect("the finished row's action");
+    assert!(action.contains("Release and mark done"), "{action}");
 }
 
 /// `WSP_READ=files` (`view_seed::bare`): the fallback where no API answers.
@@ -216,6 +225,8 @@ fn wip_json_off_the_files_reads_seats_from_the_manager_and_runs_no_ps() {
     let v = read_running_no_ps("w", &["wip", "--json"]);
     let panes: Vec<&str> = v["agents"].as_array().unwrap().iter().filter_map(|a| a["pane"].as_str()).collect();
     assert_eq!(panes, [SEAT], "{v}");
+    let finished = &v["attention"]["needs_you"][0];
+    assert_eq!((&finished["kind"], &finished["action"]["buttons"][0]["label"]), (&"finished".into(), &"Release and mark done".into()), "{v}");
 }
 
 /// A `wsp daemon`, killed when dropped.
