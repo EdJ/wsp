@@ -1315,12 +1315,13 @@ pub fn list_facts_of(store: &Store, lists: Vec<Worklist>, out: &mut [Entity], sh
 /// The whole [`c::State`] the files say, by the projections the mirror and
 /// the fold apply (wsp-308): rows, claims, lists and machines
 /// ([`read_rows_etc`]), asks ([`read_attention`]), and seats as the fold
-/// builds them (`fold::seat_of`), one per seat this machine's backend's census
-/// names, at its census word. What the CLI's `--json` paths hand `wsp-view`,
-/// so they print what web-chrome draws from the daemon's fold.
+/// builds them (`fold::seat_of`), one per seat the manager says runs an agent
+/// ([`crate::fold::managed_seats_of`], wsp-1190: no `ps` or renderer). What
+/// the CLI's `--json` paths hand `wsp-view`, so they print what web-chrome
+/// draws from the daemon's fold.
 pub fn state_of(store: &Store, local: &str) -> c::State {
     let mut s = c::State::default();
-    let seats = crate::fold::seats_of(store, local).into_iter().map(Entity::Seat);
+    let seats = crate::fold::managed_seats_of(store, local).into_iter().map(Entity::Seat);
     for e in read_rows_etc(store, local).into_iter().chain(read_attention(store)).chain(seats) {
         match e {
             Entity::Row(r) => {

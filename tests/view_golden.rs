@@ -154,6 +154,70 @@ fn ls_and_worklist_show_json_read_seats_from_the_manager_and_run_no_ps() {
     assert!(one["waits"].as_str().is_some_and(|w| w.starts_with("room")), "{one}");
 }
 
+/// wsp-1190: runs one `--json` read over the seeded store with an agent on
+/// record for the manager's seat and for one it does not list, under a seat cap
+/// (so the cap's working agents are counted), and with `ps`, `lsof` and the
+/// renderer stubbed to write down that they ran. Asserts none ran.
+fn read_running_no_ps(tag: &str, args: &[&str]) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("WSP_TEST_NOW", NOW);
+    std::env::set_var("HOSTNAME", HOST);
+    let sb = seeded(tag);
+    let agent = serde_json::json!({ "pid": std::process::id(), "agent": { "kind": "claude", "name": "a", "args": [] } });
+    for seat in [SEAT, "cpd-8"] {
+        let dir = sb.state.join(wsp_wire::place_compound::SEATS).join(seat);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seat.json"), agent.to_string()).unwrap();
+    }
+    sb.store().set_binding("cpd-8", serde_json::json!({ "pane": "cpd-8", "task_id": "alpha-001" }));
+    sb.store().set_seat_cap(Some(2)).unwrap();
+    let bin = sb.dir.join("stubs");
+    let ran = sb.dir.join("ran");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["ps", "lsof", "compound-reader", "compound-render"] {
+        let stub = bin.join(name);
+        std::fs::write(&stub, format!("#!/bin/sh\necho {name} \"$@\" >> '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let o = sb.cmd(args).env("PATH", &path).env("COMPOUND_RENDER", bin.join("compound-reader")).output().unwrap();
+    assert!(o.status.success(), "wsp {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr));
+    let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(ran.is_empty(), "wsp {} ran: {ran}", args.join(" "));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+#[test]
+fn machine_ls_json_reads_seats_from_the_manager_and_runs_no_ps() {
+    let v = read_running_no_ps("m", &["machine", "ls", "--json"]);
+    // The manager's seat counts against the cap; the one it does not list does not.
+    let said = v.to_string();
+    assert!(said.contains(SEAT) && !said.contains("cpd-8"), "{said}");
+}
+
+#[test]
+fn yours_json_runs_no_ps() {
+    let v = read_running_no_ps("y", &["yours", "--json"]);
+    assert!(v.to_string().contains("Which scope do we ship first?"), "{v}");
+}
+
+#[test]
+fn state_json_reads_seats_from_the_manager_and_runs_no_ps() {
+    let v = read_running_no_ps("t", &["state", "--json"]);
+    let state: wsp_store_contract::State = serde_json::from_value(v).unwrap();
+    let seats: Vec<&str> = state.seats.keys().map(|s| s.0.as_str()).collect();
+    assert_eq!(seats, [SEAT]);
+}
+
+/// `WSP_READ=files` (`view_seed::bare`): the fallback where no API answers.
+#[test]
+fn wip_json_off_the_files_reads_seats_from_the_manager_and_runs_no_ps() {
+    let v = read_running_no_ps("w", &["wip", "--json"]);
+    let panes: Vec<&str> = v["agents"].as_array().unwrap().iter().filter_map(|a| a["pane"].as_str()).collect();
+    assert_eq!(panes, [SEAT], "{v}");
+}
+
 /// A `wsp daemon`, killed when dropped.
 struct Daemon(Child);
 

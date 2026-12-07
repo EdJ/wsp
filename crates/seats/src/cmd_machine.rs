@@ -206,8 +206,19 @@ impl Fleet {
 pub fn seat_working(store: &Store) -> Vec<String> {
     match store.seat_cap() {
         None => Vec::new(),
-        Some(_) => crate::room::working_now(store, crate::cycle::seats()).iter().map(|c| if c.weight < crate::room::WHOLE { format!("{} (light)", c.said()) } else { c.said() }).collect(),
+        Some(_) => working_named(&crate::room::working_now(store, crate::cycle::seats())),
     }
+}
+
+/// [`seat_working`] as the manager says the seats
+/// ([`crate::room::working_managed`]): what the mirror's machine facts carry,
+/// so no `--json` read surveys them (wsp-1190). Asked only under a cap.
+pub fn seat_working_managed(store: &Store) -> Vec<String> {
+    working_named(&crate::room::working_managed(store))
+}
+
+fn working_named(working: &[crate::room::Counted]) -> Vec<String> {
+    working.iter().map(|c| if c.weight < crate::room::WHOLE { format!("{} (light)", c.said()) } else { c.said() }).collect()
 }
 
 /// Whether a typed name means this seat: `seat`, or its own short name.

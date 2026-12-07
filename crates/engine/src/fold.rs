@@ -434,17 +434,6 @@ fn seat_entity(store: &Store, db: &SharedStore, host: &str, seat: &str, state: S
     seat_of(store, held.as_ref(), host, seat, state, census)
 }
 
-/// Every seat this machine's backend's census names, each as [`seat_entity`]
-/// builds it, at the census's own word and with nothing held before it: the
-/// seats `mirror::state_of` hands `wsp-view` (wsp-308). The census reads the
-/// store's own seat records, and runs `ps` and the renderer to do it.
-pub fn seats_of(store: &Store, host: &str) -> Vec<c::Seat> {
-    use crate::place::Place as _;
-    let place = Compound::at(store.state.join(crate::place_compound::SEATS));
-    let Ok(census) = place.census() else { return Vec::new() };
-    census.seats().map(|s| seen_seat(store, host, s)).collect()
-}
-
 /// The seats running an agent, as this machine's manager says them: one
 /// `seats` request, as `wip` asks it, and no `ps`, `lsof` or renderer
 /// (wsp-748). A seat whose record names no agent is a bare terminal and is
