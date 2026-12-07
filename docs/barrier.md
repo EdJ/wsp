@@ -61,6 +61,13 @@ a measurement (`wsp-868`; README, *Measurements are outputs, not checks*). A
 stop that asks for a figure is answered from what a measurement row committed.
 The check agent does not time anything itself.
 
+`wsp check --set`, `wsp worklist stop-checks`, `wsp review` and `wsp submit`
+warn, and never refuse, on a line whose command looks like a measurement
+(`wsp-804`): `baseline`, `bench`, `benchmark`, `measure`, `measurement` or
+`trial` as a word of it (`idle_trial.py` counts), or `probe/` under a declared
+limit past 120 s. Commit the figures instead, and check that they are valid with
+a cheap pass/fail step, such as web-chrome's `paths` stage.
+
 ### Blame
 
 A failed step is attributed to a member:

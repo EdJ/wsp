@@ -142,12 +142,47 @@ pub struct Step {
 
 /// The steps listed in a section's text.
 pub fn parse_steps(text: &str, of: Of) -> Vec<Step> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            l.strip_prefix("- ").or_else(|| l.strip_prefix("* "))
+    list_items(text).filter_map(|item| step_of(item, of)).collect()
+}
+
+/// The list items of a section's text, their markers off.
+pub fn list_items(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|l| {
+        let l = l.trim();
+        l.strip_prefix("- ").or_else(|| l.strip_prefix("* "))
+    })
+}
+
+/// The words of a command that say it takes a figure.
+const MEASURING: &[&str] = &["baseline", "baselines", "bench", "benchmark", "benchmarks", "measure", "measures", "measurement", "measurements", "trial", "trials"];
+
+/// A command under `probe/` declared longer than this is read as a measurement.
+const PROBE_LIMIT: Duration = Duration::from_secs(120);
+
+/// `wsp-804`: a warning for each of `items` (check lines, their list markers
+/// off) whose command looks like a measurement — one of [`MEASURING`] as a word
+/// of it (`idle_trial.py` holds `trial`, `workbench` holds none), or `probe/`
+/// under a declared limit past [`PROBE_LIMIT`]. Said where a line is recorded,
+/// and never a refusal: the words are a guess.
+pub fn measurement_warnings<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let step = step_of(item, Of::Task)?;
+            let word = step.command.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| MEASURING.iter().any(|m| w.eq_ignore_ascii_case(m)));
+            // The default limit is no declaration, so the line is read again.
+            let declared = line_of(item).and_then(|(head, _)| head.limit);
+            let why = match word {
+                Some(w) => format!("`{w}`"),
+                None if declared.is_some_and(|l| l > PROBE_LIMIT) && step.command.contains("probe/") => format!("`probe/` under a limit past {}s", PROBE_LIMIT.as_secs()),
+                None => return None,
+            };
+            Some(format!(
+                "`{}` looks like a measurement ({why}): measurements are outputs, not checks (wsp-868; wsp's README, *Measurements are outputs, not checks*) — \
+                 commit the figures, the raw data and the script, and check that they are valid with a cheap pass/fail step, such as web-chrome's `paths` stage",
+                step.name
+            ))
         })
-        .filter_map(|item| step_of(item, of))
         .collect()
 }
 
@@ -4099,7 +4134,8 @@ pub fn set_as(store: &Store, args: &Args, needle: &str, usage: &str, role: &Sett
     };
     store.git_commit(&format!("wsp: {what} declares {} check(s)", steps.len()));
     println!("{what}: {} check(s) — {}", steps.len(), steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "));
-    for line in store.find_task(&what).map(|t| under_measured(&t, &steps)).unwrap_or_default() {
+    let under = store.find_task(&what).map(|t| under_measured(&t, &steps)).unwrap_or_default();
+    for line in under.into_iter().chain(measurement_warnings(list_items(&text))) {
         println!("  warning: {line}");
     }
     0
@@ -4273,13 +4309,7 @@ impl Edit {
 
 /// The items of a section's text with the step each declares.
 fn items_of(text: &str) -> Vec<(String, Step)> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            l.strip_prefix("- ").or_else(|| l.strip_prefix("* "))
-        })
-        .filter_map(|item| step_of(item, Of::Task).map(|s| (item.trim().to_string(), s)))
-        .collect()
+    list_items(text).filter_map(|item| step_of(item, Of::Task).map(|s| (item.trim().to_string(), s))).collect()
 }
 
 /// A command's leading `cd <dir> &&`, and what it runs there.
@@ -7252,6 +7282,27 @@ exit 101
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("`tests` is declared 2s") && said[0].contains("measured 4s"), "{}", said[0]);
         assert!(under_measured(&store.find_task("pj-001").unwrap(), &parse_steps("- tests (5s): sh check.sh", Of::Project)).is_empty(), "a limit past the run says nothing");
+    }
+
+    /// `wsp-804`: a recorded line that looks like a measurement is written and
+    /// warned of; a plain test line is not.
+    #[test]
+    fn a_set_line_that_looks_like_a_measurement_is_written_and_warned_of_and_a_test_line_is_not() {
+        let (env, store, _) = world("set-measure", "", "exit 0\n");
+        let text = "- idle (10m): python3 scripts/idle_trial.py\n- tests (20m): cargo test --workspace\n";
+        assert_eq!(set_by(&store, &env, &Setter::Person, "pj-001", text, None), 0, "warned, never refused");
+        let said = measurement_warnings(list_items(&declared(&store)));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("`idle` looks like a measurement (`trial`)"), "{}", said[0]);
+        assert!(said[0].contains("measurements are outputs, not checks") && said[0].contains("commit the figures"), "{}", said[0]);
+
+        let warned = |item| measurement_warnings([item]).len();
+        for item in ["b: sh scripts/baseline.sh", "cargo bench", "m (30s): ./measure-wall", "p (121s): node probe/idle.mjs"] {
+            assert_eq!(warned(item), 1, "{item}");
+        }
+        for item in ["tests: cargo test", "w: ls workbench", "p (2m): node probe/paths.mjs", "p: node probe/paths.mjs", "trial run (1m): true"] {
+            assert_eq!(warned(item), 0, "{item}");
+        }
     }
 
     #[test]

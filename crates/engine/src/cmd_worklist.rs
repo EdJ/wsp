@@ -1445,6 +1445,9 @@ pub fn stop_checks(store: &Store, args: &Args) -> i32 {
     let code = save(store, &mut w, &groups, "stop-checks", &format!("group {ordinal} {said}"));
     if code == 0 {
         println!("{} group {ordinal}: {said}", w.id);
+        for line in crate::check::measurement_warnings(items.iter().map(String::as_str)) {
+            println!("  warning: {line}");
+        }
     }
     code
 }

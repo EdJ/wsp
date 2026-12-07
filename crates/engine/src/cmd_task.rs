@@ -2586,6 +2586,10 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
         if let Some(line) = crate::check::review_hint(store, &t) {
             eprintln!("  {}", p.yellow(&line));
         }
+        let checks = t.section(crate::check::SECTION).unwrap_or_default();
+        for line in crate::check::measurement_warnings(crate::check::list_items(&checks)) {
+            eprintln!("  {}", p.yellow(&format!("warning: {line}")));
+        }
         if let Some(line) = done_when_refused(&t, crate::split::allowed_slot(store, "mv").as_deref()) {
             eprintln!("  {}", p.yellow(&line));
         }
