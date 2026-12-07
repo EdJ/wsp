@@ -450,8 +450,8 @@ fn written(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Newest mtime under `dir`, source files only. Cheap: a Rust crate's `src` is
-/// tens of files, and this runs once per install.
+/// Newest mtime under `dir`, source files only. Cheap: a workspace's `src`
+/// directories are hundreds of files, and this runs once per install.
 fn newest(dir: &Path, out: &mut u64) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -462,6 +462,19 @@ fn newest(dir: &Path, out: &mut u64) {
             *out = (*out).max(written(&path));
         }
     }
+}
+
+/// Newest mtime of what `tree` builds from: `Cargo.lock`, and `src` and
+/// `Cargo.toml` of the root crate and of every member. The members are the
+/// directories under `crates/`.
+fn youngest_source(tree: &Path) -> u64 {
+    let mut youngest = written(&tree.join("Cargo.lock"));
+    let members = fs::read_dir(tree.join("crates")).into_iter().flatten().flatten().map(|e| e.path());
+    for member in std::iter::once(tree.to_path_buf()).chain(members) {
+        newest(&member.join("src"), &mut youngest);
+        youngest = youngest.max(written(&member.join("Cargo.toml")));
+    }
+    youngest
 }
 
 /// `tree` is where the binary was built, when the caller knows — and for the
@@ -491,12 +504,7 @@ fn provenance(src: &Path, tree: Option<PathBuf>) -> Built {
                 .collect()
         })
         .unwrap_or_default();
-    let mut youngest = 0u64;
-    if let Some(t) = tree.as_deref() {
-        newest(&t.join("src"), &mut youngest);
-        youngest = youngest.max(written(&t.join("Cargo.toml")));
-    }
-    let newer = youngest > built;
+    let newer = tree.as_deref().map_or(0, youngest_source) > built;
 
     // The artefact first. Running it costs a process and is a strictly smaller
     // act than the copy about to be made — `health` already runs the live one
@@ -2717,6 +2725,64 @@ mod tests {
         let a = line(&["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t", "--stale"]);
         assert_eq!(install_with(&store, &a, &sign, &ok), 0);
         assert!(dst.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The binary carries the tree's HEAD, so only an mtime can leave it behind.
+    #[test]
+    fn a_workspace_file_written_after_the_build_is_stale() {
+        let dir = scratch("stale-member");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("built")).unwrap();
+        let git = |args: &[&str]| {
+            let out = wsp_base::calls::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "--quiet", "-b", "master"]);
+        git(&["commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "one"]);
+        let head = git(&["rev-parse", "--short", "HEAD"]);
+        let src = repo.join("built/wsp");
+        wsp_testkit::script(&src, &format!("#!/bin/sh\necho 'wsp 0.1.0 ({head})'\n"));
+        let built = std::time::SystemTime::now();
+        let touch = |path: &Path, at: std::time::SystemTime| {
+            fs::File::options().write(true).open(path).unwrap().set_times(fs::FileTimes::new().set_modified(at)).unwrap();
+        };
+        let files = ["Cargo.lock", "crates/m/Cargo.toml", "crates/m/src/deep/lib.rs"];
+        fs::create_dir_all(repo.join("crates/m/src/deep")).unwrap();
+        for file in files {
+            fs::write(repo.join(file), "").unwrap();
+            touch(&repo.join(file), built - Duration::from_secs(60));
+        }
+        let store = Store::at(dir.join("home"), dir.join("state"));
+        fs::create_dir_all(&store.state).unwrap();
+        let sign = |_: &Path, _: &str| -> Result<(), String> { Ok(()) };
+        let ok = |_: &Path| -> Result<(), String> { Ok(()) };
+        let install = |dst: &Path, more: &[&str]| {
+            let mut args = vec!["install", "--to", dst.to_str().unwrap(), src.to_str().unwrap(), "--why", "t"];
+            args.extend_from_slice(more);
+            install_with(&store, &line(&args), &sign, &ok)
+        };
+
+        assert_eq!(install(&dir.join("fresh/wsp"), &[]), 0, "a build newer than its sources was refused");
+        for (n, file) in files.iter().enumerate() {
+            let dst = dir.join(format!("bin{n}/wsp"));
+            touch(&repo.join(file), built + Duration::from_secs(60));
+            assert_eq!(install(&dst, &[]), 1, "{file} written after the build was not seen");
+            assert!(!dst.exists(), "a refused install placed something");
+            assert_eq!(install(&dst, &["--stale"]), 0);
+            touch(&repo.join(file), built - Duration::from_secs(60));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
