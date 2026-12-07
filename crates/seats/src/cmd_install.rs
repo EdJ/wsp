@@ -1198,8 +1198,11 @@ fn install_with(
         return 2;
     }
 
-    let build_tree = tree.clone();
+    let checkout = tree.clone().or_else(|| checkout_of(&src)).filter(|t| t.is_dir());
     let ours = provenance(&src, tree);
+    // Where the manager is built from: only a checkout that still describes
+    // `src`, so what comes out of it is at the commit `src` carries (wsp-753).
+    let build_tree = checkout.filter(|_| !ours.left_behind());
     let live = util::stamp(&dst);
     let last = history(&dst).into_iter().next();
     // A record whose stamp is not what is on disk describes a binary that has
@@ -1842,8 +1845,7 @@ fn launcher(
 /// load it, and copy its token into the local machine record's secret file
 /// (`docs/agent-manager.md` 2.4, 3.3).
 ///
-/// The binary is the one built beside `src` — `cargo build --workspace` puts
-/// both there at one commit — or, when it is not there, built from `tree`.
+/// The binary is [`put_manager`]'s: built from `tree` beside `src`.
 /// With no `src` (`--daemon`) the one already beside `dst` is used. A manager
 /// replaced under a job whose plist did not change is kicked to run it.
 fn manager_agent(
@@ -1887,9 +1889,10 @@ fn manager_agent(
                       "path": util::contract(&path), "plist": change, "jobs": jobs_json});
     }
 
+    let mut refused = false;
     let done = (|| -> Result<(b::Done, bool), String> {
         let restarted = match src {
-            Some(src) => put_manager(src, tree, &mgr)?,
+            Some(src) => put_manager(src, tree, &mgr, &build_manager).inspect_err(|_| refused = true)?,
             None if mgr.is_file() => false,
             None => return Err(format!("{} is not there — `wsp install` puts it beside wsp", util::contract(&mgr))),
         };
@@ -1902,6 +1905,8 @@ fn manager_agent(
     if !json_out {
         match &done {
             Ok((d, restarted)) => println!("{}", manager_installed_line(p, &d.path, d.wrote, d.loaded, *restarted, b::MANAGER_KIND)),
+            // Nothing was copied, and the job runs what it ran before, if it ran.
+            Err(why) if refused => println!("{} the manager was not installed — {why}", p.red("✗")),
             Err(why) => println!("{} the manager is not running — {why} (`wsp install --daemon` tries again)", p.red("✗")),
         }
     }
@@ -1976,36 +1981,68 @@ fn manager_installed_line(p: &crate::util::Paint, path: &Path, wrote: bool, load
     )
 }
 
-/// Copy the `wsp-manager` that was built beside `src` to `dst`, building it
-/// from `tree` first when it is not there. `true` when `dst` changed.
-fn put_manager(src: &Path, tree: Option<&Path>, dst: &Path) -> Result<bool, String> {
+/// The checkout a `<checkout>/target/release/wsp` was built in, for a binary
+/// named by path.
+fn checkout_of(src: &Path) -> Option<PathBuf> {
+    let release = src.parent().filter(|d| d.ends_with("target/release"))?;
+    let tree = release.parent()?.parent()?;
+    tree.join("crates/manager/Cargo.toml").is_file().then(|| tree.to_path_buf())
+}
+
+/// `cargo build` of the manager alone, into the target directory `wsp` came out
+/// of.
+fn build_manager(tree: &Path, target: &Path) -> Result<(), String> {
+    let name = crate::manager::BINARY;
+    let out = wsp_base::calls::Command::new("cargo")
+        .args(["build", "--release", "-p", "wsp-manager", "--target-dir"])
+        .arg(target)
+        .current_dir(tree)
+        .output()
+        .map_err(|e| format!("cannot run cargo to build {name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "building {name} in {} failed: {}",
+            util::contract(tree),
+            String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Copy the `wsp-manager` beside `src` to `dst`. `true` when `dst` changed.
+///
+/// A binary beside `wsp` says nothing about when it was built: building `wsp`
+/// alone leaves the last manager there (wsp-753). So with a `tree` — a checkout
+/// still at `src`'s commit — `build` runs every time and cargo decides what is
+/// out of date. Its answer can be older than `src`, which is why age is only
+/// asked without one: there, a manager older than `src` is refused.
+fn put_manager(
+    src: &Path,
+    tree: Option<&Path>,
+    dst: &Path,
+    build: &dyn Fn(&Path, &Path) -> Result<(), String>,
+) -> Result<bool, String> {
     let name = crate::manager::BINARY;
     let beside = src.with_file_name(name);
-    if !beside.is_file() {
-        let Some(tree) = tree else {
-            return Err(format!(
-                "no {name} beside {} — `cargo build --workspace --release` builds it with wsp",
-                util::contract(src)
-            ));
-        };
+    if let Some(tree) = tree {
         let target = src.parent().and_then(Path::parent).ok_or("the build has no target directory")?;
-        let out = wsp_base::calls::Command::new("cargo")
-            .args(["build", "--release", "-p", "wsp-manager", "--target-dir"])
-            .arg(target)
-            .current_dir(tree)
-            .output()
-            .map_err(|e| format!("cannot run cargo to build {name}: {e}"))?;
-        if !out.status.success() || !beside.is_file() {
-            return Err(format!(
-                "building {name} in {} failed: {}",
-                util::contract(tree),
-                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").trim()
-            ));
-        }
+        build(tree, target)?;
+    }
+    if !beside.is_file() {
+        return Err(format!(
+            "no {name} beside {} — `cargo build --workspace --release` builds it with wsp",
+            util::contract(src)
+        ));
     }
     let bytes = fs::read(&beside).map_err(|e| format!("cannot read {}: {e}", util::contract(&beside)))?;
     if fs::read(dst).is_ok_and(|have| have == bytes) {
         return Ok(false);
+    }
+    if tree.is_none() && written(&beside) < written(src) {
+        return Err(format!(
+            "{} is older than the wsp beside it, and there is no checkout at that wsp's commit to build it in — `wsp verify --release`, then `wsp install` from the checkout",
+            util::contract(&beside)
+        ));
     }
     place(&bytes, dst)?;
     Ok(true)
@@ -2133,8 +2170,8 @@ pub const VERBS: &[crate::verbs::Verb] = &[
                 section: crate::verbs::Section::Agents,
                 order: 195,
                 text: r##"  wsp install → ~/Library/LaunchAgents/com.wsp.manager.plist
-                                    …and puts `wsp-manager` beside wsp (the one
-                                    built beside it), writes and loads its agent
+                                    …and puts `wsp-manager` beside wsp (built at
+                                    wsp's commit), writes and loads its agent
                                     (KeepAlive, 5 s throttle, log in its
                                     <exec_dir>/log/) and copies its token into
                                     <state>/manager/local.secret. `wsp install
@@ -2243,19 +2280,66 @@ mod tests {
         fs::write(built.join("wsp"), b"wsp").unwrap();
         fs::write(built.join("wsp-manager"), b"manager at one commit").unwrap();
         let dst = d.join("bin/wsp-manager");
+        let put = || put_manager(&built.join("wsp"), None, &dst, &|_, _| panic!("no tree to build in"));
 
-        assert_eq!(put_manager(&built.join("wsp"), None, &dst), Ok(true));
+        assert_eq!(put(), Ok(true));
         assert_eq!(fs::read(&dst).unwrap(), b"manager at one commit");
         assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o111, 0o111);
-        assert_eq!(put_manager(&built.join("wsp"), None, &dst), Ok(false));
+        assert_eq!(put(), Ok(false));
 
         fs::write(built.join("wsp-manager"), b"manager at the next").unwrap();
-        assert_eq!(put_manager(&built.join("wsp"), None, &dst), Ok(true));
+        assert_eq!(put(), Ok(true));
 
         // Not built, and no tree to build it in: said, not skipped.
         fs::remove_file(built.join("wsp-manager")).unwrap();
-        let why = put_manager(&built.join("wsp"), None, &dst).unwrap_err();
+        let why = put().unwrap_err();
         assert!(why.contains("no wsp-manager beside"), "{why}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A manager left from an earlier build beside a fresh wsp is not what goes
+    /// in: refused with nothing to build it in, rebuilt with a tree, and left
+    /// out when that build fails (wsp-753).
+    #[test]
+    fn a_stale_manager_beside_a_fresh_wsp_is_not_installed() {
+        let d = scratch("manager-stale");
+        let built = d.join("target/release");
+        fs::create_dir_all(&built).unwrap();
+        let (wsp, beside) = (built.join("wsp"), built.join("wsp-manager"));
+        fs::write(&beside, b"stale manager").unwrap();
+        let yesterday = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options().write(true).open(&beside).unwrap().set_modified(yesterday).unwrap();
+        fs::write(&wsp, b"fresh wsp").unwrap();
+        let dst = d.join("bin/wsp-manager");
+
+        let why = put_manager(&wsp, None, &dst, &|_, _| panic!("no tree to build in")).unwrap_err();
+        assert!(why.contains("older than the wsp beside it"), "{why}");
+        assert!(!dst.exists());
+
+        let failed = put_manager(&wsp, Some(&d), &dst, &|_, _| Err("it does not compile".into()));
+        assert_eq!(failed, Err("it does not compile".to_string()));
+        assert!(!dst.exists());
+
+        let build = |tree: &Path, target: &Path| {
+            assert_eq!((tree, target), (d.as_path(), d.join("target").as_path()));
+            fs::write(&beside, b"fresh manager").map_err(|e| e.to_string())
+        };
+        assert_eq!(put_manager(&wsp, Some(&d), &dst, &build), Ok(true));
+        assert_eq!(fs::read(&dst).unwrap(), b"fresh manager");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A binary named by path is built from its checkout only when it sits in
+    /// that checkout's own `target/release`.
+    #[test]
+    fn a_named_binary_in_its_checkouts_target_finds_the_checkout() {
+        let d = scratch("manager-checkout");
+        fs::create_dir_all(d.join("crates/manager")).unwrap();
+        let wsp = d.join("target/release/wsp");
+        assert_eq!(checkout_of(&wsp), None, "no manager crate there");
+        fs::write(d.join("crates/manager/Cargo.toml"), "").unwrap();
+        assert_eq!(checkout_of(&wsp), Some(d.clone()));
+        assert_eq!(checkout_of(&d.join("target/debug/wsp")), None);
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -322,8 +322,8 @@ AGENTS
                                     install that cannot leave the daemon running
                                     exits 1 and `wsp wip` says so
   wsp install → ~/Library/LaunchAgents/com.wsp.manager.plist
-                                    …and puts `wsp-manager` beside wsp (the one
-                                    built beside it), writes and loads its agent
+                                    …and puts `wsp-manager` beside wsp (built at
+                                    wsp's commit), writes and loads its agent
                                     (KeepAlive, 5 s throttle, log in its
                                     <exec_dir>/log/) and copies its token into
                                     <state>/manager/local.secret. `wsp install
