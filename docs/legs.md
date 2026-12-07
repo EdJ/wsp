@@ -459,6 +459,7 @@ anything.
   on, and `wsp after` says so. With none running, the member takes no place
   of its group's `xN`. Every edge holds, whatever group or list it is in.
   Held, a leg reads `pending`, not `ready`, in `wsp show` and `wsp leg show`,
+  its `ready` is false in `show`, `leg show` and `ls --json` and on the feed,
   and a list's run says what it waits on in `cycle.log` (`wsp-836`).
   `wsp spawn --leg` by hand is not held.
 - **The cap.** The machine's agent cap is `crate::room`, which is `wsp-231`'s

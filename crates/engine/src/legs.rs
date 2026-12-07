@@ -1082,11 +1082,21 @@ pub fn json(t: &Task) -> serde_json::Value {
     wsp_view::task::legs_json(&view(t))
 }
 
-/// [`view`] with the row's own `after` read: while anything it names is open
-/// no leg is ready, since the run starts none (`wsp-836`).
+/// Whether the row's own `after` holds a leg that would otherwise be ready:
+/// while anything it names is open the run starts none (`wsp-836`).
+pub fn held(store: &Store, t: &Task) -> bool {
+    !ready(&legs(t)).is_empty() && !crate::after::open_on(store, t).is_empty()
+}
+
+/// [`json`] of [`view_in`].
+pub fn json_in(store: &Store, t: &Task) -> serde_json::Value {
+    wsp_view::task::legs_json(&view_in(store, t))
+}
+
+/// [`view`] with the row's own `after` read: no leg of a [`held`] row is ready.
 pub fn view_in(store: &Store, t: &Task) -> Vec<wsp_view::task::Leg> {
     let mut out = view(t);
-    if out.iter().any(|l| l.ready) && !crate::after::open_on(store, t).is_empty() {
+    if held(store, t) {
         out.iter_mut().for_each(|l| l.ready = false);
     }
     out
@@ -1469,7 +1479,7 @@ fn cmd_show(store: &Store, args: &Args) -> i32 {
     };
     let ls = legs(&t);
     if args.json() {
-        println!("{}", serde_json::to_string_pretty(&json(&t)).unwrap_or_default());
+        println!("{}", serde_json::to_string_pretty(&json_in(store, &t)).unwrap_or_default());
         return 0;
     }
     if ls.is_empty() {

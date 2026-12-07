@@ -1050,6 +1050,22 @@ pub fn with_machines(store: &Store, records: Records, local: &str) -> Vec<Entity
     out
 }
 
+/// Rewrite the `legs` of each row whose own `after` holds them
+/// ([`crate::legs::held`]): [`rows`] takes no store, so it wrote them from the
+/// file alone (`wsp-836`).
+fn held_legs(store: &Store, tasks: &[Task], out: &mut [Entity]) {
+    let by_id: BTreeMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    for e in out {
+        let Entity::Row(r) = e else { continue };
+        if !r.fields.contains_key(key::LEGS) {
+            continue;
+        }
+        if let Some(t) = by_id.get(r.id.0.as_str()).filter(|t| crate::legs::held(store, t)) {
+            r.fields.insert(key::LEGS.into(), crate::legs::json_in(store, t).to_string());
+        }
+    }
+}
+
 /// [`read_rows_etc`]'s rows, with a review row's project chain, and claims.
 fn row_half(store: &Store, tasks: &[Task], worklists: &[Worklist]) -> Vec<Entity> {
     let claims_file = store.claims();
@@ -1066,6 +1082,7 @@ fn row_half(store: &Store, tasks: &[Task], worklists: &[Worklist]) -> Vec<Entity
         }
     }
     shared_facts(store, tasks, &mut out);
+    held_legs(store, tasks, &mut out);
     out.extend(claims(&claims_file));
     out
 }

@@ -12995,6 +12995,14 @@ fn only_a_working_screen_is_ever_overruled() {
         };
         let (table, ready) = shown(&store);
         assert!(table.contains(" · pending · ") && table.ends_with("waits on held") && !ready, "{table}");
+        // `ls --json`'s legs, off the mirror's rows, and `leg show --json`'s.
+        let json_ready = |store: &Store| {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&crate::cmd_task::rows_json(store, &store.tasks())).unwrap();
+            let listed = rows.iter().find(|r| r["id"] == "m-1").unwrap()["legs"][0]["ready"].clone();
+            let shown = crate::legs::json_in(store, &store.find_task("m-1").unwrap())[0]["ready"].clone();
+            (listed, shown)
+        };
+        assert_eq!(json_ready(&store), (false.into(), false.into()));
 
         step(&store, &w, &Blind);
         assert!(spawned().is_empty(), "the reset leg is not reseated");
@@ -13004,6 +13012,7 @@ fn only_a_working_screen_is_ever_overruled() {
         set(&store, "held", Status::Done);
         let (table, ready) = shown(&store);
         assert!(table.contains(" · ready · ") && ready, "{table}");
+        assert_eq!(json_ready(&store), (true.into(), true.into()));
         step(&store, &w, &Blind);
         assert_eq!(ids(spawned()), ["m-1 · plan".to_string()]);
     }

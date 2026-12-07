@@ -219,6 +219,8 @@ mod tests {
         let store = crate::testkit::store("readings-tasks");
         let mut staged = Task::new("A staged row", "s-2");
         staged.status_raw = "doing".into();
+        // Resting on an open row, so both paths have a held leg to agree on (wsp-836).
+        staged.after = vec!["s-3".into()];
         crate::legs::write(&mut staged, &[crate::legs::Leg::pending("scout", "look"), crate::legs::Leg::pending("finish", "land")]);
         store.save_task(&staged).unwrap();
         let mut done = Task::new("A done row", "s-1");
@@ -232,24 +234,21 @@ mod tests {
         store.save_task(&plain).unwrap();
 
         let reading: r::Tasks = r::of(&take(&store, r::TASKS).unwrap()).expect("the reading decodes as its shape");
-        let tasks = store.tasks();
-        let heads: Vec<wsp_store_contract::Row> =
-            crate::mirror::rows(&tasks, &store.claims(), &store.worklists(), &crate::mirror::texts_of(&store, &tasks), &Default::default(), &crate::mirror::holders_of(&store, &tasks))
-                .into_iter()
-                .filter_map(|e| match e {
-                    wsp_store_contract::Entity::Row(mut row) => {
-                        wsp_store_contract::heads_only(&mut row.fields);
-                        Some(row)
-                    }
-                    _ => None,
-                })
-                .collect();
+        let heads: Vec<wsp_store_contract::Row> = crate::mirror::rows_state(&store, crate::mirror::LOCAL)
+            .rows
+            .into_values()
+            .map(|mut row| {
+                wsp_store_contract::heads_only(&mut row.fields);
+                row
+            })
+            .collect();
         let drawn: Vec<Value> = serde_json::from_str(&wsp_view::task::ls_of_reading(&heads, &reading).expect("the reading tells of the heads' rows")).unwrap();
 
         let cli: Vec<Value> = serde_json::from_str(&crate::cmd_task::rows_json(&store, &crate::cmd_task::ls_all(&store))).unwrap();
         assert_eq!(reading.order, ["s-2", "s-3", "s-1"], "ls's order: doing, then todo, then done");
         assert_eq!(drawn, cli);
         assert!(drawn[0].get("legs").is_some() && drawn[1].get("legs").is_none(), "legs only where it has them");
+        assert_eq!(drawn[0]["legs"][0]["ready"], json!(false), "held by its row's after");
     }
 
     /// Each other reading's shape keeps what its projection draws: decoded from its text, it
