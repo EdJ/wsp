@@ -1692,6 +1692,13 @@ pub fn recorded(store: &Store, seat: &str) -> bool {
     store.state.join(SEATS).join(seat).is_dir()
 }
 
+/// When the seat now under this id was opened (`wsp-1194`): what tells it from
+/// an earlier seat of the same name. Written once, by `open`.
+pub fn opened_at(store: &Store, seat: &str) -> Option<String> {
+    let rec = read_json(&store.state.join(SEATS).join(seat).join(SEAT_FILE));
+    Some(str_of(&rec, "opened_at")).filter(|at| !at.is_empty())
+}
+
 /// Whether a compound seat still has a supervisor behind it (`wsp-649`): its
 /// record is there and the pid it names is alive. A seat on another machine is
 /// taken to have one — its link is the question, and that is not this one.

@@ -130,6 +130,10 @@ pub struct Pass {
     pub landed: Option<String>,
     /// The seat its agent was started in.
     pub pane: Option<String>,
+    /// When that pane was opened, off its seat record (`wsp-1194`): an id is
+    /// handed out again, and this says which pane of the name verified. `None`
+    /// where there was no record to read, and on every pass written before.
+    pub born: Option<String>,
     /// What it ran on: the kind, or the kind and its tier.
     pub on: Option<String>,
     /// The Verify row this pass was migrated from, or is being read from.
@@ -233,6 +237,7 @@ impl Pass {
             from: None,
             landed: None,
             pane: None,
+            born: None,
             on,
             was: None,
             ending: Ending::Standing,
@@ -263,6 +268,7 @@ impl Pass {
         clause("from", &self.from);
         clause("landed", &self.landed);
         clause("pane", &self.pane);
+        clause("born", &self.born);
         clause("on", &self.on);
         clause("was", &self.was);
         clause("decided", &self.decided);
@@ -361,6 +367,7 @@ impl Pass {
             from: None,
             landed: None,
             pane: None,
+            born: None,
             on: None,
             was: None,
             ending: Ending::Standing,
@@ -386,6 +393,7 @@ impl Pass {
                     "from" => p.from = v,
                     "landed" => p.landed = v,
                     "pane" => p.pane = v,
+                    "born" => p.born = v,
                     "on" => p.on = v,
                     "was" => p.was = v,
                     "decided" => p.decided = v,
@@ -710,6 +718,7 @@ pub fn legacy(row: &Task) -> Pass {
         from: None,
         landed: None,
         pane: attempt.map(|a| a.pane).filter(|p| !p.is_empty()),
+        born: None,
         on,
         was: Some(row.id.clone()),
         ending: Ending::Ended,
@@ -823,23 +832,41 @@ pub fn ran_on_by_seat(tasks: &[Task]) -> BTreeMap<String, Option<String>> {
 ///
 /// Archived members are passed in too: a member archived after its verdict
 /// does not make the pane that verified it fit to govern.
-pub fn verified_in(tasks: &[Task], seat: &str) -> Option<(String, Pass)> {
+///
+/// `born` is when the pane now under the id was opened ([`pane_born`]). A
+/// record shown to be an earlier pane's is passed over (`wsp-1194`): its own
+/// `born` differs, or, where it has none, its verdict or claim is older than
+/// this pane. With no `born`, or nothing to compare it to, the id decides.
+pub fn verified_in(tasks: &[Task], seat: &str, born: Option<&str>) -> Option<(String, Pass)> {
     if seat.is_empty() {
         return None;
     }
     let mut found: Vec<(String, Pass)> = Vec::new();
     for t in tasks {
         if t.body.contains("## Verification") {
-            found.extend(passes(t).into_iter().filter(|p| p.pane.as_deref() == Some(seat)).map(|p| (t.id.clone(), p)));
+            let theirs = |p: &Pass| {
+                let earlier = born.is_some_and(|now| match p.born.as_deref() {
+                    Some(then) => then != now,
+                    None => p.decided.as_deref().is_some_and(|d| d < now),
+                });
+                p.pane.as_deref() == Some(seat) && !earlier
+            };
+            found.extend(passes(t).into_iter().filter(theirs).map(|p| (t.id.clone(), p)));
         }
         if filed_by_wsp(t) {
-            if crate::attempt::attempts_of(t).iter().any(|a| a.pane == seat) {
+            let claimed = |a: &crate::attempt::Attempt| a.pane == seat && !born.is_some_and(|now| a.at.as_str() < now);
+            if crate::attempt::attempts_of(t).iter().any(claimed) {
                 let member = t.parent.clone().unwrap_or_default();
                 found.push((member, Pass { pane: Some(seat.to_string()), ..legacy(t) }));
             }
         }
     }
     found.into_iter().max_by(|a, b| a.1.at.cmp(&b.1.at))
+}
+
+/// When the pane now under `seat` was opened: `None` for an id with no record.
+pub fn pane_born(store: &Store, seat: &str) -> Option<String> {
+    crate::place_compound::opened_at(store, seat)
 }
 
 /// What a verifier's seat is called, wherever a seat is named.
@@ -862,6 +889,7 @@ pub fn name_seat(store: &Store, member: &str, seat: &str) -> bool {
             .or_else(|| ps.len().checked_sub(1).filter(|&i| ps[i].state == State::Superseded && ps[i].pane.is_none()));
         let Some(p) = at.map(|i| &mut ps[i]) else { return false };
         p.pane = Some(seat.to_string());
+        p.born = pane_born(store, seat);
         // The load the verifier starts under (`compounding-104`): a timing is
         // read against it, and VS-c02 was a false block at load 108.
         if let Some(one) = crate::throttle::load1() {
@@ -1676,6 +1704,7 @@ pub fn record_checked(
             None => {
                 let mut p = Pass::opened(crate::repair::commit_of(&t), None);
                 p.pane = me.map(str::to_string);
+                p.born = me.and_then(|me| pane_born(store, me));
                 // Nothing to end: this pass was written by somebody already
                 // standing somewhere, not by an agent wsp started for it.
                 p.ending = Ending::Ended;
@@ -1922,6 +1951,7 @@ pub mod tests {
             from: Some("https://github.com/o/r/pull/7".into()),
             landed: Some("77aa0000bbbb".into()),
             pane: Some("cpd-12".into()),
+            born: Some("2026-10-06T10:00:01Z".into()),
             on: Some("claude opus/high".into()),
             was: Some("wsp-174".into()),
             ending: Ending::Failed("cpd-12 is still standing".into()),

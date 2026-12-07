@@ -480,11 +480,15 @@ impl Verifier {
 /// Both ids are asked because a compound seat is its own room and either may be
 /// the one the record is about to carry; a room named with `-w` and no pane is
 /// asked as itself — verifiers are compound seats, so that is one id twice.
+///
+/// Asked of the pane now under the id, by when it was opened: an earlier pane's
+/// pass does not bar the one that has its name (`wsp-1194`).
 pub fn ever_verified(store: &Store, workspace: &str, pane: &str) -> Option<Verifier> {
     let mut tasks = store.tasks();
     tasks.extend(store.archived_tasks());
     [pane, workspace].into_iter().filter(|s| !s.is_empty()).find_map(|seat| {
-        crate::verification::verified_in(&tasks, seat).map(|(member, pass)| Verifier {
+        let born = crate::verification::pane_born(store, seat);
+        crate::verification::verified_in(&tasks, seat, born.as_deref()).map(|(member, pass)| Verifier {
             seat: seat.to_string(),
             member,
             at: pass.at,
@@ -2311,6 +2315,44 @@ pub mod tests {
 
             assert_eq!(govern_as(&store, "core", &[("workspace", pane), ("take", "true")]), 1, "{pane}");
             assert_eq!(governors_bytes(&store), before, "--take from {pane} moved governors.json");
+        }
+    }
+
+    /// `wsp-1194`: an id is handed out again. The pane that verified under it is
+    /// still barred; one opened later under the same id never verified.
+    #[test]
+    fn a_later_pane_with_a_verifiers_id_may_hold_a_seat_and_the_verifier_may_not() {
+        let (_env, store) = store("reused");
+        let opened = |pane: &str, at: &str| {
+            let dir = store.state.join(crate::place_compound::SEATS).join(pane);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("seat.json"), json!({ "opened_at": at }).to_string()).unwrap();
+        };
+        // A pass whose seat `spawn --verify` named, still reading: no verdict.
+        let mut m = crate::model::Task::new("a member", "t-1");
+        crate::verification::write(&mut m, &[crate::verification::Pass::opened(None, None)]);
+        store.save_task(&m).unwrap();
+        opened("cpd-8", "2026-10-01T10:00:00Z");
+        assert!(crate::verification::name_seat(&store, "t-1", "cpd-8"));
+        // A record from before the pane's start was written on it.
+        verified_by(&store, "t-2", "cpd-9", true);
+        opened("cpd-9", "2000-01-01T00:00:00Z");
+        // And a Verify row from before `wsp-188`.
+        let mut row = crate::model::Task::new("Verify t-3", "t-4");
+        row.parent = Some("t-3".into());
+        row.tags = vec![crate::verification::VERIFY_TAG.into()];
+        crate::model::set_section_in(&mut row.body, "Overview", "wsp spawned you when t-3 landed");
+        crate::model::set_section_in(&mut row.body, "Log", "- 2026-10-01T10:00:00Z claimed by pane cpd-10 · spawned at opus/high");
+        store.save_task(&row).unwrap();
+        opened("cpd-10", "2026-10-01T09:59:00Z");
+
+        for (pane, member) in [("cpd-8", "t-1"), ("cpd-9", "t-2"), ("cpd-10", "t-3")] {
+            assert_eq!(take(&store, "core", pane, pane).expect_err(pane).member, member);
+        }
+        for pane in ["cpd-8", "cpd-9", "cpd-10"] {
+            opened(pane, "2099-01-01T00:00:00Z");
+            assert_eq!(ever_verified(&store, "", pane), None, "{pane} is a later pane");
+            take(&store, "core", pane, pane).unwrap_or_else(|v| panic!("{}", v.refusal("core")));
         }
     }
 
