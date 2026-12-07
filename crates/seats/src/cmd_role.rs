@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use crate::model::Status;
+use crate::model::{Status, WorklistStatus};
 use crate::store::Store;
 use crate::util;
 use crate::base::args::Args;
@@ -131,9 +131,29 @@ fn refuse(store: &Store, verb: &str, role: &Role, why: &str) -> i32 {
     2
 }
 
-fn list_of_row(store: &Store, row: &str) -> Option<String> {
+/// The list a despawn counts `row` as on: the running one, else a held or
+/// parked one (`wsp-777`), whose members stay its governor's though
+/// [`crate::worklist::Running`] has no place for them. Of several stopped
+/// lists, one `scope` answers for. A draft is a plan and a done list is over.
+fn list_of_row(store: &Store, row: &str, scope: Option<&str>) -> Option<String> {
     let t = store.task(row)?;
-    crate::worklist::Running::read(store).list_for(&t).map(str::to_string)
+    if let Some(l) = crate::worklist::Running::read(store).list_for(&t) {
+        return Some(l.to_string());
+    }
+    let id = match t.tags.iter().any(|g| g == crate::cycle::VERIFY_TAG) {
+        true => t.parent.as_deref()?,
+        false => t.id.as_str(),
+    };
+    store
+        .worklists()
+        .into_iter()
+        .filter(|w| matches!(w.status(), WorklistStatus::Held | WorklistStatus::Parked))
+        .filter(|w| {
+            crate::cycle::barrier_list(&t) == Some(w.id.as_str())
+                || w.groups().iter().any(|g| g.members.iter().any(|m| m == id))
+        })
+        .map(|w| w.id)
+        .max_by_key(|l| scope.is_some_and(|s| crate::room::covers_list(store, s, l)))
 }
 
 // ---- despawn ----------------------------------------------------------------
@@ -176,9 +196,9 @@ pub fn despawn_allowed(
 /// The list a verifier's or a barrier check's seat belongs to, for a seat that
 /// is on no row of its own (`compounding-285`): a verifier stands on the member
 /// it reads, a check on its list's group, and a governor ends both on its list.
-fn list_of_seat(store: &Store, seat: &str) -> Option<String> {
+fn list_of_seat(store: &Store, seat: &str, scope: Option<&str>) -> Option<String> {
     if let Some(member) = crate::verification::seats(&store.tasks()).get(seat) {
-        return list_of_row(store, member);
+        return list_of_row(store, member, scope);
     }
     crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list)
 }
@@ -236,7 +256,11 @@ pub fn gate_despawn(
     if succeeds(store, caller.0, seat) {
         return Ok(line());
     }
-    let mut list = task.and_then(|t| list_of_row(store, t)).or_else(|| list_of_seat(store, seat));
+    let scope = match &role {
+        Role::Governor(s) => Some(s.as_str()),
+        _ => None,
+    };
+    let mut list = task.and_then(|t| list_of_row(store, t, scope)).or_else(|| list_of_seat(store, seat, scope));
     // A governor ends the seats of the lists it answers for, by the record as
     // it stands now (`wsp-1128`): a list homed on the project it governs is its
     // own as much as one it governs by name.
@@ -1456,7 +1480,7 @@ mod tests {
         crate::verification::write(&mut m, &[crate::verification::Pass { pane: Some("w3:p1".into()), ..crate::verification::Pass::opened(None, None) }]);
         store.save_task(&m).unwrap();
         assert_eq!(crate::verification::seats(&store.tasks()).get("w3:p1").map(String::as_str), Some("m-1"));
-        assert_eq!(list_of_seat(&store, "w3:p9"), None, "a seat on nothing is on no list");
+        assert_eq!(list_of_seat(&store, "w3:p9", None), None, "a seat on nothing is on no list");
     }
 
     #[test]

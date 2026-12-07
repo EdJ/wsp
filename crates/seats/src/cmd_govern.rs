@@ -2940,4 +2940,36 @@ mod from_handover {
         assert_eq!(add("m-2"), 1, "no leg on another list's row");
         assert!(crate::legs::legs(&store.find_task("m-2").unwrap()).is_empty(), "nothing was written");
     }
+
+    /// `wsp-777`: `worklist hold` left a parked, seated member that its own
+    /// governor was refused ending, as "on no row of a list".
+    #[test]
+    fn a_governor_ends_the_seat_of_its_held_lists_parked_member_and_not_of_a_row_on_no_list() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (_env, store) = scratch("held-despawn");
+        list(&store, "run", "m-0", &["m-1"]);
+        list(&store, "other", "o-0", &["m-2"]);
+        store.save_task(&Task::new("on no list", "x-1")).unwrap();
+        let mut m = store.find_task("m-1").unwrap();
+        m.set_status(crate::model::Status::Parked);
+        store.save_task(&m).unwrap();
+        crate::cmd_govern::take(&store, "run", "cpd-958", "cpd-958").unwrap();
+        for (seat, row) in [("cpd-961", "m-1"), ("cpd-962", "m-2"), ("cpd-963", "x-1")] {
+            store.set_binding(seat, serde_json::json!({ "task_id": row, "pane_id": seat }));
+        }
+        let despawn = |seat: &str, row: &str| {
+            let args = Args::synth("despawn", &[row], &[]);
+            crate::cmd_role::gate_despawn(&store, &args, (Some("cpd-958"), Some("run"), true), seat, Some(row))
+        };
+        for status in [WorklistStatus::Held, WorklistStatus::Parked] {
+            for id in ["run", "other"] {
+                let mut w = store.worklist(id).unwrap();
+                w.set_status(status);
+                store.save_worklist(&w).unwrap();
+            }
+            assert!(despawn("cpd-961", "m-1").is_ok(), "its own stopped list's parked member");
+            assert_eq!(despawn("cpd-962", "m-2"), Err(2), "not another list's");
+            assert_eq!(despawn("cpd-963", "x-1"), Err(2), "not a row on no list");
+        }
+    }
 }
