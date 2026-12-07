@@ -3321,10 +3321,10 @@ pub fn owed(ran: &[Ran], sha: &str) -> String {
 
 // ---- the record --------------------------------------------------------------
 
-/// How long a `running` entry is believed: its steps' limits, the wait for the
-/// tree, and a margin.
+/// How long a `running` entry is believed: for each step its first run's limit
+/// and a second run's [`headroom`], then the wait for the tree, and a margin.
 pub fn stale_after(steps: &[Step]) -> i64 {
-    (steps.iter().map(|s| s.limit).sum::<Duration>() + TREE_WAIT + Duration::from_secs(300)).as_secs() as i64
+    (steps.iter().map(|s| s.limit + headroom(s.limit)).sum::<Duration>() + TREE_WAIT + Duration::from_secs(300)).as_secs() as i64
 }
 
 /// Write a `running` entry for the landing, unless one is owed to nobody.
@@ -6382,6 +6382,30 @@ exit 101
         .unwrap();
         assert!(begin(&store, "pj-001", &sha, 3600, false).is_some());
         assert_eq!(v::runs(&store.find_task("pj-001").unwrap()).len(), 1, "the dead entry was replaced, not kept");
+    }
+
+    #[test]
+    fn a_running_entry_is_live_while_its_step_is_inside_its_headroom_and_stale_past_it() {
+        let (_env, store, sha) = world("headroom", "- ok (3600s): true", "exit 0\n");
+        let t = store.find_task("pj-001").unwrap();
+        let steps = plan(&store, &t, &target(&store, &t, None).unwrap(), None).steps;
+        let limit = Duration::from_secs(3600);
+        assert_eq!(steps.iter().map(|s| s.limit).collect::<Vec<_>>(), [limit]);
+        let around = TREE_WAIT + Duration::from_secs(300) + limit;
+        let aged = |age: Duration| {
+            let mut t = store.find_task("pj-001").unwrap();
+            let at = util::iso_at(util::epoch_secs() - age.as_secs() as i64);
+            v::save_runs(&store, &mut t, &[Run { at, state: RunState::Running, read: Some(sha[..12].into()), took: None, text: String::new() }]).unwrap();
+            store.find_task("pj-001").unwrap()
+        };
+
+        let t = aged(around + headroom(limit) - Duration::from_secs(60));
+        assert!(running_at(&store, &t, &sha), "past its declared limit, inside its headroom");
+        assert!(begin(&store, "pj-001", &sha, stale_after(&steps), false).is_none(), "a live run is not taken again");
+
+        let t = aged(around + headroom(limit) + Duration::from_secs(60));
+        assert!(!running_at(&store, &t, &sha), "past its headroom");
+        assert!(begin(&store, "pj-001", &sha, stale_after(&steps), false).is_some(), "a stale run is taken again");
     }
 
     #[test]
