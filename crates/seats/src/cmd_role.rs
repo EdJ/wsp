@@ -205,7 +205,7 @@ fn list_of_seat(store: &Store, seat: &str, scope: Option<&str>) -> Option<String
     }
     tasks
         .iter()
-        .filter(|t| crate::legs::legs(t).iter().any(|l| l.pane.as_deref() == Some(seat)))
+        .filter(|t| crate::legs::legs(t).iter().any(|l| l.held_seat() == Some(seat)))
         .filter_map(|t| list_of_row(store, &t.id, scope))
         .max_by_key(|l| scope.is_some_and(|s| crate::room::covers_list(store, s, l)))
         .or_else(|| crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list))
@@ -1516,6 +1516,17 @@ mod tests {
                 store.save_worklist(&w).unwrap();
             }
         }
+        // An ended entry keeps its id, which may be another seat's by now.
+        let mut t = store.find_task("m-1").unwrap();
+        let mut legs = crate::legs::legs(&t);
+        legs.push(crate::legs::Leg {
+            pane: Some("cpd-964".into()),
+            state: crate::legs::State::Done,
+            ending: crate::verification::Ending::Ended,
+            ..crate::legs::Leg::pending("earlier", "x")
+        });
+        crate::legs::write(&mut t, &legs);
+        store.save_task(&t).unwrap();
         crate::cmd_govern::take(&store, "run", "cpd-958", "cpd-958").unwrap();
         let despawn = |seat: &str| {
             let args = Args::synth("despawn", &[], &[("pane", seat)]);
@@ -1530,6 +1541,12 @@ mod tests {
             assert!(despawn("cpd-961").is_ok(), "a leg seat of its own list's row");
             assert_eq!(despawn("cpd-962"), Err(2), "not of another list's");
             assert_eq!(despawn("cpd-963"), Err(2), "not of a row on no list");
+            assert_eq!(despawn("cpd-964"), Err(2), "not an ended leg's id, on no row");
+            store.set_binding("cpd-964", json!({ "task_id": "x-1", "pane_id": "cpd-964" }));
+            let args = Args::synth("despawn", &[], &[("pane", "cpd-964")]);
+            let reused = gate_despawn(&store, &args, (Some("cpd-958"), Some("run"), true), "cpd-964", Some("x-1"));
+            assert_eq!(reused, Err(2), "nor once it works a row on no list");
+            crate::cmd_agent::release_pane(&store, "cpd-964");
         }
     }
 
