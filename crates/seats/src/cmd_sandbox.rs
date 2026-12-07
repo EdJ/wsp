@@ -171,6 +171,12 @@ impl Sandbox {
             ("WSP_STATE".into(), self.state.display().to_string()),
             ("WSP_ARTEFACTS".into(), self.artefacts.display().to_string()),
             ("WSP_BIN".into(), self.bin.display().to_string()),
+            // A manager directory of its own (wsp-1198). Unset, a seat in here
+            // reads the live manager's token and posts its hooks to it, where
+            // its `cpd-1` is folded as the live `cpd-1`. Nothing lays a token
+            // here: a manager started in here writes its own, which the live
+            // one refuses.
+            ("WSP_MANAGER_DIR".into(), self.dir.join("mgr").display().to_string()),
             ("PATH".into(), path_with(&self.shim, std::env::var("PATH").ok().as_deref())),
         ]
         .into_iter()
@@ -197,7 +203,8 @@ const KEEP: &[&str] = &["WSP_BACKEND_SOCKET_PATH", "WSP_BACKEND_BIN"];
 /// started in here looks for seats "started in-process" when it is given no
 /// `--inproc-run`, so a sandbox that kept it adopted every live seat, and its
 /// seat ids, counted from `cpd-1`, collided with live ones. The other three say
-/// where the manager's hooks post, and under which epoch.
+/// where the manager's hooks post, and under which epoch. A sandbox then names
+/// a `WSP_MANAGER_DIR` of its own ([`Sandbox::store_env`]).
 const MANAGER_LOCATORS: &[&str] = &["COMPOUND_RUN_DIR", "WSP_MANAGER_ADDR", "WSP_MANAGER_DIR", "WSP_SEAT_EPOCH"];
 
 /// The variables a process of a sandbox carries that name a directory the
@@ -233,8 +240,14 @@ fn forgettable(key: &str) -> bool {
         || (key.starts_with("WSP_BACKEND_") && !KEEP.contains(&key))
 }
 
-/// The same rule, against this process's actual environment: what a caller
-/// would have to `unset` by hand.
+/// What a caller has to `unset` by hand beside the exports: [`forget_keys`]
+/// less what the sandbox sets itself, which an `unset` would take away again.
+fn unset_keys(sb: &Sandbox) -> Vec<String> {
+    let set = sb.env();
+    forget_keys().into_iter().filter(|k| !set.iter().any(|(s, _)| s == k)).collect()
+}
+
+/// The same rule, against this process's actual environment.
 fn forget_keys() -> Vec<String> {
     let mut keys: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
@@ -853,7 +866,7 @@ fn up(store: &Store, args: &Args) -> i32 {
                 "fake": fake,
                 "stage": fake.then(|| stage.display().to_string()).unwrap_or_default(),
                 "env": sb.env().into_iter().collect::<std::collections::BTreeMap<_, _>>(),
-                "unset": forget_keys(),
+                "unset": unset_keys(&sb),
                 "seconds": (up_secs * 10.0).round() / 10.0,
             })
         );
@@ -891,8 +904,9 @@ fn up(store: &Store, args: &Args) -> i32 {
         println!("export {k}={v}");
     }
     println!("export WSP_BIN={}", sb.bin.display());
+    println!("export WSP_MANAGER_DIR={}", sb.dir.join("mgr").display());
     println!("export PATH={}:$PATH", sb.shim.display());
-    let forget = forget_keys();
+    let forget = unset_keys(&sb);
     if !forget.is_empty() {
         println!("unset {}", forget.join(" "));
     }
@@ -1409,9 +1423,10 @@ mod tests {
                 (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
             })
             .collect();
+        let own: std::collections::HashMap<String, String> = sb.env().into_iter().collect();
         for (k, v) in &envs {
             assert!(
-                !(forgettable(k) && v.is_some()),
+                !(forgettable(k) && v.is_some() && v.as_ref() != own.get(k)),
                 "{k} was handed to the child as {v:?} rather than taken out"
             );
         }
@@ -1561,7 +1576,8 @@ mod tests {
 
     /// wsp-754: a seat's environment carries the live manager's locators, and a
     /// `wsp-manager` started in a sandbox from one adopted every live seat. None
-    /// of the four reaches a process the sandbox starts, whichever way it starts.
+    /// of the four reaches a process the sandbox starts, whichever way it starts:
+    /// three are taken out, and the manager directory is the sandbox's own.
     #[test]
     fn nothing_a_sandbox_starts_carries_the_live_managers_locators() {
         let dir = scratch("locators");
@@ -1579,11 +1595,124 @@ mod tests {
                 .get_envs()
                 .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
                 .collect();
-            for key in ["COMPOUND_RUN_DIR", "WSP_MANAGER_ADDR", "WSP_MANAGER_DIR", "WSP_SEAT_EPOCH"] {
+            for key in ["COMPOUND_RUN_DIR", "WSP_MANAGER_ADDR", "WSP_SEAT_EPOCH"] {
                 assert_eq!(envs.get(key), Some(&None), "{what}: {key} was not taken out of the environment");
             }
+            let own = Some(Some(sb.dir.join("mgr").display().to_string()));
+            assert_eq!(envs.get("WSP_MANAGER_DIR").cloned(), own, "{what}: the manager directory is not the sandbox's");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// wsp-1198: a seat in a sandbox with no manager of its own dials the
+    /// default address, where the live manager listens, and counts its seats
+    /// from `cpd-1` as the live one did. Its hook, posted from the environment a
+    /// sandbox gives, is not folded into the live `cpd-1`: not while the sandbox
+    /// has no token, and not under the token of a manager of its own.
+    #[test]
+    fn a_hook_from_a_seat_in_a_sandbox_is_not_folded_into_a_live_seat() {
+        use crate::repair::tests::FAKE_SUP;
+        use wsp_host::hooks::{report, Dial, Sent};
+        use wsp_host_api::{
+            AgentSpec, Connection, Epoch, Frame, Gate, Hello, Key, Message, ReqId, Role, RowId, SeatId, SeatSpawn, Token,
+            Workdir, WspHello, PROTOCOL,
+        };
+
+        /// Puts back what the test moves, however it ends.
+        struct Put([(&'static str, Option<std::ffi::OsString>); 2]);
+        impl Drop for Put {
+            fn drop(&mut self) {
+                for (key, was) in &self.0 {
+                    match was {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let env = util::isolated("sandbox-hook");
+        let _put = Put(["HOME", "WSP_MANAGER_DIR"].map(|k| (k, std::env::var_os(k))));
+        std::env::set_var("HOME", env.path("h"));
+        std::env::remove_var("WSP_MANAGER_DIR");
+
+        // The live manager, keeping its token where the default says.
+        let exec = wsp_host::hooks::manager_dir();
+        std::fs::create_dir_all(&exec).unwrap();
+        let sup = env.path("sup");
+        wsp_testkit::script(&sup, &FAKE_SUP.replace("__OWNER__", &std::process::id().to_string()));
+        let mut cfg = wsp_manager::Config::new(&exec, "test-host");
+        cfg.port = 0;
+        cfg.sup = Some(sup);
+        let wait = std::time::Duration::from_secs(120);
+        cfg.handshake = wait;
+        let m = wsp_manager::Manager::start(cfg).expect("the manager starts on loopback");
+        let token = Token(std::fs::read_to_string(exec.join(wsp_manager::TOKEN_FILE)).unwrap().trim().to_string());
+
+        // It runs `cpd-1`, whose own session has not posted yet.
+        let mut conn = wsp_host::Tcp::dial(m.addrs()[0], wait).unwrap();
+        let hello = Hello::Wsp(WspHello { role: Role::Cli, protocol: PROTOCOL, version: "test".into(), last_event: None, token });
+        conn.send(&Frame { id: None, req: Some(ReqId(1)), msg: Message::Hello(hello) }).unwrap();
+        let spawn = SeatSpawn {
+            key: Key { row: RowId("wsp-1198".into()), attempt: 1 },
+            seat: SeatId("cpd-1".into()),
+            agent: AgentSpec { argv: vec!["true".into()], env: vec!["HOME".into()], kind: "claude".into(), model: None },
+            workdir: Workdir::Cwd(env.path("h").display().to_string()),
+            gate: Gate::None,
+            first_order: None,
+        };
+        conn.send(&Frame { id: None, req: Some(ReqId(2)), msg: Message::SeatSpawn(spawn) }).unwrap();
+        let deadline = Instant::now() + wait;
+        let epoch = loop {
+            assert!(Instant::now() < deadline, "no answer to the spawn");
+            match conn.recv(std::time::Duration::from_millis(200)).unwrap() {
+                Some(Frame { req: Some(ReqId(2)), msg: Message::SeatStarted(s), .. }) => break s.epoch,
+                Some(Frame { req: Some(ReqId(2)), msg, .. }) => panic!("the spawn was answered {msg:?}"),
+                _ => {}
+            }
+        };
+
+        // The environment a command in the sandbox is handed.
+        let dir = env.path("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sb = sandbox_at(&dir, "wsp-w1");
+        let c = child(&sb, "claude");
+        let handed = |key: &str| c.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v.map(|v| v.to_os_string()));
+        assert_eq!(handed("WSP_MANAGER_ADDR"), None, "it dials the default address, which is the live manager's");
+        match handed("WSP_MANAGER_DIR") {
+            Some(d) => std::env::set_var("WSP_MANAGER_DIR", d),
+            None => std::env::remove_var("WSP_MANAGER_DIR"),
+        }
+        std::env::set_var("WSP_HOST", "manager");
+        let theirs = wsp_host::hooks::manager_dir();
+        // The test's manager stands on a port of its own where the default is.
+        let Dial::Manager { token_file, .. } = Dial::from_env() else { panic!("a sandbox's seat posts to a manager") };
+        let dial = Dial::Manager { addr: m.addrs()[0], token_file };
+
+        let head = m.head();
+        let payload = serde_json::json!({ "session_id": "sess-sandbox" });
+        let refused = |why_said: &str| {
+            for hook in ["UserPromptSubmit", "Stop", "SessionEnd"] {
+                let sent = report(&dial, "cpd-1", Epoch(0), hook, &payload);
+                assert!(matches!(&sent, Sent::Unanswered(why) if why.contains(why_said)), "{hook}: {sent:?}");
+            }
+        };
+        refused("no token at");
+        // A manager started in the sandbox writes its token there.
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join(wsp_manager::TOKEN_FILE), "the-sandbox-managers\n").unwrap();
+        refused("wrong token");
+        assert_eq!(m.head(), head, "nothing journalled");
+        // A shell that holds the variable is not told to unset what it exports.
+        assert!(!unset_keys(&sb).iter().any(|k| k == "WSP_MANAGER_DIR"), "{:?}", unset_keys(&sb));
+
+        // The live seat's own hook is still taken.
+        std::env::remove_var("WSP_MANAGER_DIR");
+        let Dial::Manager { token_file, .. } = Dial::from_env() else { panic!("the live seat posts to a manager") };
+        let live = Dial::Manager { addr: m.addrs()[0], token_file };
+        let own = serde_json::json!({ "session_id": "sess-live" });
+        assert_eq!(report(&live, "cpd-1", epoch, "UserPromptSubmit", &own), Sent::Taken(1));
+
+        m.stop();
     }
 
     /// wsp-754: a seat a manager in the sandbox forked has no `WSP_STATE` in its
