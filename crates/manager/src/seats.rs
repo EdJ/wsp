@@ -175,6 +175,12 @@ impl Table {
     pub(crate) fn running(&self, seat: &SeatId) -> Option<Epoch> {
         self.seats.get(seat).map(|s| s.epoch)
     }
+
+    /// Whether `seat` runs here or is being started: the seats whose end this
+    /// manager will say.
+    pub(crate) fn holds(&self, seat: &SeatId) -> bool {
+        self.seats.contains_key(seat) || self.keys.values().any(|k| matches!(k, KeyState::Spawning { seat: s, .. } if s == seat))
+    }
 }
 
 fn table(shared: &Shared) -> MutexGuard<'_, Table> {

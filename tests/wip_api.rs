@@ -90,6 +90,14 @@ vitals)
 esac
 "#;
 
+/// Kill the fake's session, by its pid and its group: it prints its handshake
+/// before `setsid`, so on a loaded box there may be no group to signal yet,
+/// and a group kill alone leaves the session running.
+fn end_session(pid: u32) {
+    LOCAL.signal_group(pid, "KILL");
+    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).stderr(Stdio::null()).status();
+}
+
 struct Sandbox {
     name: String,
     outer: BTreeMap<String, String>,
@@ -709,7 +717,7 @@ fn a_gone_seat_past_gone_for_is_retired_by_both_paths() {
     store.set_sentence(SEAT, "stopped on the barrier", None);
     // Its session dies: the manager finds it so at the next `seats`, and the
     // daemon folds the stop into the mirror.
-    LOCAL.signal_group(seed.session, "KILL");
+    end_session(seed.session);
     sb.wip("files");
     snapshot_with(&seed.client, |v| v["seats"][SEAT]["state"] == "gone");
     // Date the stop past the day.
@@ -734,6 +742,53 @@ fn a_gone_seat_past_gone_for_is_retired_by_both_paths() {
         let agents = json["agents"].as_array().expect("agents");
         assert!(agents.iter().all(|a| a["pane"] != SEAT), "{read} still draws the long-gone seat: {agents:?}");
     }
+}
+
+/// wsp-1189: a seat whose process ends is gone in the mirror and stays so
+/// when a hook arrives late, and a hook for a seat the manager never ran puts
+/// no seat there.
+#[test]
+fn an_ended_seat_stays_gone_in_the_mirror_and_a_stray_hook_adds_none() {
+    use wsp_host::hooks::{report, Dial, Sent};
+    use wsp_host_api::Epoch;
+
+    let seed = seeded("ended");
+    let sb = &seed.sb;
+    let manager = seed.manager.as_ref().expect("the manager");
+    let dial = Dial::Manager { addr: manager.addrs()[0], token_file: sb.dir.join("exec").join(TOKEN_FILE) };
+    let epoch = manager.seats().into_iter().find(|r| r.seat.0 == SEAT).expect("the manager runs the seat").epoch;
+    // Its session dies: the manager finds it so at the next `seats`.
+    end_session(seed.session);
+    sb.wip("files");
+    snapshot_with(&seed.client, |v| v["seats"][SEAT]["state"] == "gone");
+
+    let payload = serde_json::json!({ "session_id": format!("sess-{SEAT}") });
+    let mut sent = Vec::new();
+    for (seat, epoch) in [(SEAT, epoch), ("cpd-1", Epoch(0))] {
+        for hook in ["UserPromptSubmit", "Stop"] {
+            sent.push(report(&dial, seat, epoch, hook, &payload));
+        }
+    }
+    // Anything those hooks journalled is folded before what follows it: a seat
+    // spawned now is in the mirror only once the fold has passed them.
+    let token = wsp_host_api::Token(std::fs::read_to_string(sb.dir.join("exec").join(TOKEN_FILE)).unwrap().trim().to_string());
+    let tcp = Tcp::new(manager.addrs()[0], token, wsp_host_api::Role::Cli, "test").with_beat(Duration::from_millis(200));
+    let args: Vec<String> = vec![];
+    let after = Spawn {
+        key: wsp_host_api::Key { row: wsp_host_api::RowId("after".into()), attempt: 0 },
+        seat: "cpd-after",
+        kind: None,
+        cwd: sb.dir.display().to_string(),
+        env: BTreeMap::new(),
+        program: "true",
+        args: &args,
+    };
+    let next = tcp.spawn_session(&after).expect("the manager spawns");
+    let state = snapshot_with(&seed.client, |v| v["seats"].get("cpd-after").is_some());
+    end_session(next.pid);
+    assert_eq!(state["seats"][SEAT]["state"], "gone", "{}", state["seats"]);
+    assert!(state["seats"].get("cpd-1").is_none(), "{}", state["seats"]);
+    assert!(sent.iter().all(|s| matches!(s, Sent::Unanswered(_))), "{sent:?}");
 }
 
 // ------------------------------------------------ ls --json --all (wsp-374)

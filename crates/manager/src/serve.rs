@@ -133,31 +133,45 @@ fn hook(shared: &Shared, mut conn: Tcp, peer: &str, post: Result<Post, String>) 
             hooks::refused("wrong token")
         }
         Ok(mut post) => {
+            // The seats before the hooks, as everywhere: the table is never
+            // taken under the fold. Held until the events are journalled, so
+            // a seat's `seat.stopped` cannot come before a turn of its.
+            let table = shared.seats.lock().unwrap_or_else(|e| e.into_inner());
             // A hook that names no epoch (a seat started before its epoch was
             // in its environment, or adopted under a new one) is the start
             // that runs: its turn is that start's, which a spawn waiting on
-            // it listens for (wsp-079). The seats before the hooks, as
-            // everywhere: the table is never taken under the fold.
+            // it listens for (wsp-079).
             if post.epoch.0 == 0 {
-                if let Some(epoch) = shared.seats.lock().unwrap_or_else(|e| e.into_inner()).running(&post.seat) {
+                if let Some(epoch) = table.running(&post.seat) {
                     post.epoch = epoch;
                 }
             }
-            let mut fold = shared.hooks.lock().unwrap_or_else(|e| e.into_inner());
-            match fold.fold(&post, crate::now()) {
-                Err(why) => {
-                    shared.log.line(&format!("{peer}: a {} hook for {} was not folded: {why}", post.hook, post.seat.0));
-                    hooks::refused(&why)
-                }
-                Ok(events) => {
-                    let mut n = 0;
-                    for msg in events {
-                        match shared.emit(msg) {
-                            Ok(_) => n += 1,
-                            Err(e) => shared.log.line(&format!("a {} hook's event was not journalled: {e}", post.hook)),
-                        }
+            // A seat that is not this manager's gets no `turn`: no
+            // `seat.stopped` would ever follow it, and the mirror would hold
+            // the seat idle for good (wsp-1189: a sandbox's `cpd-1`, and a
+            // stopped seat's late hook). Refused, so the hook command writes
+            // the seat's own record instead.
+            if !table.holds(&post.seat) {
+                let why = format!("this manager runs no seat {}", post.seat.0);
+                shared.log.line(&format!("{peer}: a {} hook was not folded: {why}", post.hook));
+                hooks::refused(&why)
+            } else {
+                let mut fold = shared.hooks.lock().unwrap_or_else(|e| e.into_inner());
+                match fold.fold(&post, crate::now()) {
+                    Err(why) => {
+                        shared.log.line(&format!("{peer}: a {} hook for {} was not folded: {why}", post.hook, post.seat.0));
+                        hooks::refused(&why)
                     }
-                    hooks::taken(n)
+                    Ok(events) => {
+                        let mut n = 0;
+                        for msg in events {
+                            match shared.emit(msg) {
+                                Ok(_) => n += 1,
+                                Err(e) => shared.log.line(&format!("a {} hook's event was not journalled: {e}", post.hook)),
+                            }
+                        }
+                        hooks::taken(n)
+                    }
                 }
             }
         }

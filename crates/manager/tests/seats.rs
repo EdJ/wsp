@@ -557,6 +557,35 @@ fn a_turn_with_no_order_reads_working_while_open_and_idle_at_its_stop() {
     m.stop();
 }
 
+/// wsp-1189: a `turn` is said only of a seat the manager will also say
+/// `seat.stopped` of. A hook for a seat it never ran (a sandbox's `cpd-1`,
+/// posting to the live manager at epoch 0) and a stopped seat's late hook are
+/// refused and journal nothing, so the mirror is never put back to idle.
+#[test]
+fn a_hook_for_a_seat_it_does_not_run_is_refused_and_journals_nothing() {
+    use wsp_host::hooks::{report, Dial, Sent};
+
+    let (dir, sup) = place("stray");
+    let _sweep = Sweep::new(&dir);
+    let m = start(&dir, &sup);
+    let (mut c, _) = Client::new(m.addrs()[0], &dir);
+    let s = started(c.ask(spawn_msg("wsp-1189", 1, "cpd-s", &dir)), "started");
+    let dial = Dial::Manager { addr: m.addrs()[0], token_file: dir.join(TOKEN_FILE) };
+    let payload = serde_json::json!({ "session_id": "sess-s" });
+    assert_eq!(report(&dial, "cpd-s", s.epoch, "UserPromptSubmit", &payload), Sent::Taken(1));
+    assert!(matches!(c.ask(stop_msg("cpd-s", s.epoch.0)), Message::SeatStopped(_)));
+
+    let head = m.head();
+    for (seat, epoch) in [("cpd-1", Epoch(0)), ("cpd-s", s.epoch), ("cpd-s", Epoch(0))] {
+        for hook in ["UserPromptSubmit", "Stop", "SessionEnd"] {
+            let sent = report(&dial, seat, epoch, hook, &payload);
+            assert!(matches!(&sent, Sent::Unanswered(why) if why.contains("runs no seat")), "{seat} {epoch:?} {hook}: {sent:?}");
+        }
+    }
+    assert_eq!(m.head(), head, "nothing journalled");
+    m.stop();
+}
+
 /// The manager as its own process, so it can be killed with SIGKILL, and the
 /// port it bound. Its handshake is the test's WAIT, as [`start`]'s is: a slow
 /// fake under load is waited on, not refused at the manager's 5 s.

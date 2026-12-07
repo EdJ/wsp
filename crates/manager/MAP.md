@@ -16,7 +16,9 @@ It runs seats and their orders (wsp-022), and tree jobs (wsp-050). Nothing in ws
   subscription, and the drop after `MISSED_BEATS` silent beats. Two threads per client: one reads and
   answers, the other writes whatever is queued. A connection whose first line is a `hook.post`
   (`wsp_host::hooks`) is a seat's hook instead: its token is checked, it is folded into events that are
-  journalled and sent, it is answered `hook.taken {events}` or `hook.refused {why}`, and it is closed (wsp-023)
+  journalled and sent, it is answered `hook.taken {events}` or `hook.refused {why}`, and it is closed (wsp-023).
+  A seat the manager neither runs nor is starting is refused, and the table is held until the post's events are
+  journalled, so no `turn` follows that seat's `seat.stopped` (wsp-1189)
 - `src/seats.rs`: the seat table (wsp-022). `seat.spawn` keyed by `(row, attempt)`, forking one compound-sup
   per seat itself; `seat.stop` with its grace; `order.deliver` and `order.cancel` through `compound-sup deliver
   <id>`; `seats` (vitals per seat, one `ps` for rss and shells, no render); `seat.read` (the one render); seat

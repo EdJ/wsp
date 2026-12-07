@@ -811,6 +811,10 @@ in-process code, instead of refusing them.
   fold that the seat's next turn is this order's, so the `turn` began carries the order id; a refused order is
   forgotten. A seat whose hook could not reach the manager (it fell back to `hooks.jsonl`) gets no `turn` from
   the manager, which M1 accepts.
+- **Only of its own seats (wsp-1189).** A hook for a seat the manager neither runs nor is starting is answered
+  `hook.refused` and journals nothing, so the hook command writes the seat's own record instead. No
+  `seat.stopped` would follow such a `turn`: a sandbox's `cpd-1` that posted to the live manager, or a stopped
+  seat's late hook, left the mirror reading the seat `idle` for good.
 - **`seats`** takes one `ps` for every seat's rss and shells, plus a `compound-sup vitals` per seat, and renders
   no screen. **`seat.read`** is the one render.
 - **Restart (2.5).** At start the table is rebuilt from the `*.sock` files in `<exec_dir>/run`. Each socket is

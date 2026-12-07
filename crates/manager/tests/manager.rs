@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use wsp_host::Tcp;
 use wsp_host_api::{
-    At, ConnError, Connection, Epoch, EventId, Frame, Hello, ManagerHello, Message, Refusal, ReqId, Role, SeatId,
-    SeatSaid, Seats, Subscribe, Token, WspHello, PROTOCOL,
+    AgentSpec, At, ConnError, Connection, Epoch, EventId, Frame, Gate, Hello, Key, ManagerHello, Message, Refusal, ReqId,
+    Role, RowId, SeatId, SeatSaid, SeatSpawn, SeatStop, Seats, Subscribe, Token, Workdir, WspHello, PROTOCOL,
 };
 use wsp_manager::{Config, Manager, StartError, JOURNAL_FILE, LOG_DIR, TOKEN_FILE};
 
@@ -356,6 +356,35 @@ fn transcript_gains(transcript: &Path, name: &str) {
     f.write_all(&fs::read(Path::new(FIXTURES).join(name)).unwrap()).unwrap();
 }
 
+/// A manager running one seat, `name`, on a stand-in compound-sup that only
+/// announces itself and sleeps: a hook is taken for a seat the manager runs.
+fn start_running(dir: &Path, name: &str) -> (Manager, Epoch) {
+    let sup = dir.with_extension("sup");
+    let handshake = "#!/bin/sh\n[ \"$1\" = spawn ] || exit 1\nprintf 'sup %s\\npid %s\\nsocket /nowhere.sock\\nrender /nowhere.rsock\\n' $$ $$\nexec sleep 60 >/dev/null 2>&1\n";
+    // Written by a child, so no forking test thread holds it open (ETXTBSY).
+    let mut write = std::process::Command::new("sh");
+    write.args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(&sup).arg(handshake);
+    assert!(write.status().unwrap().success());
+    let mut cfg = config(dir, Duration::from_secs(10));
+    cfg.sup = Some(sup);
+    cfg.handshake = WAIT;
+    let m = Manager::start(cfg).expect("the manager starts");
+    let (mut conn, _) = connect(m.addrs()[0], token(dir));
+    let spawn = SeatSpawn {
+        key: Key { row: RowId("wsp-23".into()), attempt: 0 },
+        seat: SeatId(name.into()),
+        agent: AgentSpec { argv: vec!["true".into()], env: vec![], kind: "claude".into(), model: None },
+        workdir: Workdir::Cwd(dir.display().to_string()),
+        gate: Gate::None,
+        first_order: None,
+    };
+    conn.send(&Frame { id: None, req: Some(ReqId(2)), msg: Message::SeatSpawn(spawn) }).unwrap();
+    match next(&mut conn, WAIT).unwrap() {
+        Some(Frame { msg: Message::SeatStarted(s), .. }) => (m, s.epoch),
+        other => panic!("expected seat.started, got {other:?}"),
+    }
+}
+
 /// Every journalled event that arrives within `wait`, its time zeroed.
 fn hook_events(conn: &mut Tcp, wait: Duration) -> Vec<Message> {
     let until = Instant::now() + wait;
@@ -378,10 +407,9 @@ fn the_hook_command_posts_to_the_manager_which_journals_turn_said_spent_and_did(
     use wsp_host_api::{FileRef, HostId, OrderId, SeatDid, SeatSpent, Tokens, Turn, TurnEdge};
 
     let dir = exec_dir("hooks");
-    let m = start(&dir);
+    let (m, epoch) = start_running(&dir, "cpd-7");
     let addr = m.addrs()[0];
     let seat = SeatId("cpd-7".into());
-    let epoch = Epoch(3);
     let transcript = dir.join("session.jsonl");
     let dial = Dial::Manager { addr, token_file: dir.join(TOKEN_FILE) };
 
@@ -433,8 +461,9 @@ fn the_hook_command_posts_to_the_manager_which_journals_turn_said_spent_and_did(
     ];
 
     let (mut conn, hello) = connect(addr, token(&dir));
-    assert_eq!(hello.journal_head, Some(EventId(6)));
-    subscribe(&mut conn, None);
+    // The seat's start, then the six its hooks made.
+    assert_eq!(hello.journal_head, Some(EventId(7)));
+    subscribe(&mut conn, Some(1));
     assert_eq!(hook_events(&mut conn, Duration::from_millis(500)), want);
 
     // A second prompt begins a turn no order was awaited for.
@@ -451,9 +480,12 @@ fn the_hook_command_posts_to_the_manager_which_journals_turn_said_spent_and_did(
     fs::write(&bad, "nope\n").unwrap();
     let wrong = Dial::Manager { addr, token_file: bad };
     assert!(matches!(report(&wrong, &seat.0, epoch, "Stop", &payload("stop.json", &transcript)), Sent::Unanswered(why) if why.contains("wrong token")));
-    assert_eq!(m.head(), Some(EventId(7)));
+    assert_eq!(m.head(), Some(EventId(8)));
     let log = fs::read_to_string(m.log_path()).unwrap();
     assert!(log.contains("a hook post for cpd-7 carried the wrong token"), "{log}");
+    let stop = SeatStop { seat: seat.clone(), epoch, grace_secs: 1 };
+    conn.send(&Frame { id: None, req: Some(ReqId(3)), msg: Message::SeatStop(stop) }).unwrap();
+    while !matches!(next(&mut conn, WAIT).unwrap().expect("seat.stopped").msg, Message::SeatStopped(_)) {}
     m.stop();
 }
 

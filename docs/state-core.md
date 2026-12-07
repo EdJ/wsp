@@ -797,6 +797,11 @@ longer drawn. One seat still differed on this host: `cpd-1`, held by the mirror 
 The API path now draws a seat that is not gone only if a manager lists it, or if a manager did not answer. Both
 paths then drew the same 10 seats.
 
+**Cause (wsp-1189, 2026-12-07).** The governor's `cpd-1` stopped on 11-20 and the sweep forgot it on 11-23. On
+12-01 a sandbox's seat, also `cpd-1`, posted its hooks to the live manager, which ran no such seat and journalled
+its `turn`s all the same. The fold mirrored the turn's end as an idle seat that no `seat.stopped` could follow.
+The manager now refuses such a hook (`docs/agent-manager.md`). The record already mirrored stays until removed.
+
 #### Against step 1's four done-when lines
 
 - **Host polling calls → 0: not met.** The stamp half holds on this host: 1,588 stamps in the 2 h 21 min before
