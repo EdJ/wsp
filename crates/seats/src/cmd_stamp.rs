@@ -359,7 +359,8 @@ fn combined_census(store: &Store) -> Census {
 
 fn take(store: &Store) -> Stamps {
     Stamps {
-        record: store.fingerprint(),
+        // A measure's ledger ends a hold and writes no record (`wsp-1215`).
+        record: store.fingerprint() ^ wsp_engine::measuring::stamp(store),
         attention: store.attention_stamp(),
         agents: agents_of(&combined_census(store)),
     }
@@ -685,6 +686,26 @@ mod tests {
         );
         let s = take(&store);
         assert!(!s.agents.silent.iter().any(|(m, _)| m == "mb2"), "{:?}", s.agents.silent);
+    }
+
+    /// `wsp-1215`: a ledger covering its span ends a hold and writes no record,
+    /// so the record stamp moves on the ledger, and only when something does.
+    #[test]
+    fn a_measures_ledger_moves_the_record_stamp() {
+        use wsp_store::measure as m;
+        let _env = util::isolated("stamp-measure");
+        let store = Store::open();
+        let dir = m::dir_of(&store.root);
+        let v = json!({"name": "m1", "for": "1h", "reader": "wsp-2", "from": "wsp-2", "metrics": [{"name": "c", "source": "cycle", "contains": "x"}]});
+        m::save(&dir, &m::Measure::from_json(&v, 0).unwrap(), &v["metrics"]).unwrap();
+        let declared = take(&store).record;
+        assert_eq!(take(&store).record, declared, "nothing changed and the stamp moved");
+
+        let line = json!({"k": "sample", "from": 0, "to": 3600, "secs": 3600});
+        std::fs::write(m::ledger_path(&dir, "m1"), format!("{line}\n")).unwrap();
+        let covered = take(&store).record;
+        assert_ne!(covered, declared, "the ledger did not move the stamp");
+        assert_eq!(take(&store).record, covered, "nothing changed and the stamp moved");
     }
 
     /// Hex and not a number, so that a client wanting to subtract two stamps
