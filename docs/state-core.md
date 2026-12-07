@@ -792,6 +792,11 @@ mirror does not carry these seats' dates; that was not traced. Section 7 asked f
 step 1, shown by a test over a sandbox; that test (`tests/wip_api.rs`) passed when the row landed, and a live fleet
 with old seats shows the gap.
 
+**Since (wsp-747, 2026-12-07).** The `wip` reply has left gone seats out since wsp-373, so the fifteen are no
+longer drawn. One seat still differed on this host: `cpd-1`, held by the mirror as idle and run by no manager.
+The API path now draws a seat that is not gone only if a manager lists it, or if a manager did not answer. Both
+paths then drew the same 10 seats.
+
 #### Against step 1's four done-when lines
 
 - **Host polling calls → 0: not met.** The stamp half holds on this host: 1,588 stamps in the 2 h 21 min before

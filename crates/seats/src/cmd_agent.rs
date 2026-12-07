@@ -4116,6 +4116,11 @@ impl Wip {
             .values()
             .map(crate::mirror::seated_of)
             .filter(|s| s.state != State::Empty)
+            // A seat the mirror holds as running and no manager runs is its
+            // leftover (wsp-747): the files path never lists it. Only when
+            // every manager answered: silent is never empty. A gone one is
+            // left to `forgotten` and `mute`.
+            .filter(|s| s.state == State::Gone || reading.census.unheard().next().is_some() || reading.rows.contains_key(s.seat.as_str()))
             .map(|s| (s, None))
             .collect();
         let since = seat_clocks(store, agents.iter().map(|(s, _)| s));
@@ -10059,6 +10064,47 @@ mod tests {
 
         store.save_task(&wip_task("t-001", "work", Some("wsp"), "done")).unwrap();
         assert!(Wip::live(&store).agents.is_empty(), "a binding to finished work holds nothing");
+    }
+
+    /// wsp-747: the mirror can hold a seat as running that no manager runs.
+    /// Through the API `wip` draws no such seat, as the files path does not,
+    /// and keeps it when a manager did not answer.
+    #[test]
+    fn wip_through_the_api_draws_no_seat_the_managers_do_not_list() {
+        use wsp_store_contract as c;
+        let _env = util::isolated("wip-api-unlisted");
+        let store = Store::open();
+        let mut state = c::State::default();
+        for id in ["cpd-1000", "cpd-1001"] {
+            let s = c::Seat {
+                id: c::SeatId(id.into()),
+                machine: c::MachineName("here".into()),
+                kind: "claude".into(),
+                model: None,
+                state: c::SeatState::Idle,
+                before_lost: None,
+                row: None,
+                attempt: 0,
+                pid: None,
+                fields: Default::default(),
+            };
+            state.seats.insert(s.id.clone(), s);
+        }
+        let drawn = |census: crate::place::Census, listed: &[&str]| -> Vec<String> {
+            let rows = listed
+                .iter()
+                .map(|id| {
+                    let row = json!({ "seat": id, "epoch": 1, "state": "idle", "rss_bytes": 0, "shells": 0 });
+                    (id.to_string(), serde_json::from_value(row).unwrap())
+                })
+                .collect();
+            let reading = crate::host_tcp::Reading { census, rows, facts: Default::default() };
+            Wip::from_api_read(&store, &state, reading).agents.iter().map(|s| s.seat.as_str().to_string()).collect()
+        };
+
+        assert_eq!(drawn(crate::place::Census::heard("", Vec::new()), &["cpd-1000"]), ["cpd-1000"]);
+        let silent = crate::place::Census::silent("", Refusal::Unreachable("no answer".into()));
+        assert_eq!(drawn(silent, &[]), ["cpd-1000", "cpd-1001"], "silent is never empty");
     }
 
     /// wsp-094: after a machine restart the state core holds every seat that

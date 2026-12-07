@@ -694,6 +694,48 @@ fn wip_reads_the_same_through_the_api_and_the_files() {
     assert!(accepted.load(Ordering::SeqCst) > under_api, "wip with WSP_READ unset did not dial the API");
 }
 
+/// wsp-747: a seat the mirror holds as gone, dated past `GONE_FOR`, holding
+/// nothing and with a sentence to say, is drawn by neither path.
+#[test]
+fn a_gone_seat_past_gone_for_is_retired_by_both_paths() {
+    let seed = seeded("gone");
+    let sb = &seed.sb;
+    let store = sb.store();
+    // Its row is finished, so the seat holds nothing; its sentence keeps it
+    // from being dropped as mute.
+    let mut t = store.task("inbox-003").expect("the doing row");
+    t.set_status(wsp_store::model::Status::Done);
+    store.save_task(&t).unwrap();
+    store.set_sentence(SEAT, "stopped on the barrier", None);
+    // Its session dies: the manager finds it so at the next `seats`, and the
+    // daemon folds the stop into the mirror.
+    LOCAL.signal_group(seed.session, "KILL");
+    sb.wip("files");
+    snapshot_with(&seed.client, |v| v["seats"][SEAT]["state"] == "gone");
+    // Date the stop past the day.
+    let said = sb.state.join("compound-seats").join(SEAT).join("said.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&said).expect("the fold's said.json")).unwrap();
+    let then = wsp_base::util::epoch_secs() - wsp_seats::cmd_agent::GONE_FOR - 3600;
+    v["at"] = Value::String(wsp_base::util::iso_at(then));
+    std::fs::write(&said, v.to_string()).unwrap();
+
+    for read in ["api", "files"] {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let json: Value = loop {
+            let (out, _, _) = sb.wip(read);
+            let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(out.stderr.is_empty(), "wip under {read}: {}", String::from_utf8_lossy(&out.stderr));
+            if json["unreachable"].is_null() || Instant::now() > deadline {
+                break json;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        assert!(json["unreachable"].is_null(), "the manager was never heard under {read}: {json}");
+        let agents = json["agents"].as_array().expect("agents");
+        assert!(agents.iter().all(|a| a["pane"] != SEAT), "{read} still draws the long-gone seat: {agents:?}");
+    }
+}
+
 // ------------------------------------------------ ls --json --all (wsp-374)
 
 /// `wsp ls --json --all` under `WSP_READ=read` (unset where empty): its
