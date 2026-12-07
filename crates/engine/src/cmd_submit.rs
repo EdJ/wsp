@@ -416,12 +416,10 @@ const RETRO_WRITE: &str = "move the summary to $WSP_SCRATCH, take the commits of
 
 /// A retro row lands nothing (`wsp-806`): its summary is scratch. A commit of it
 /// is rebased and rechecked at every move of the trunk, and compound-react-066
-/// held its barrier that way for 80 minutes. `None` for any other row, and for a
-/// retro row with nothing ahead of the trunk.
+/// held its barrier that way for 80 minutes. `None` for any other row (one only
+/// tagged `retro` included), and for a retro row with nothing ahead of the trunk.
 pub(crate) fn retro_commit_refusal(store: &Store, t: &Task) -> Option<String> {
-    if !crate::ending::is_retro(t) {
-        return None;
-    }
+    crate::ending::retro_of(store, t)?;
     let (sha, branch) = crate::cmd_checkout::ready_from(store, &t.id, std::path::Path::new("/")).ok()??;
     Some(format!(
         "wsp: {} is a retro row and {branch} holds commits (at {}) — a retro's summary is scratch, never a commit: its work is the record `wsp retro done` wrote",
@@ -968,7 +966,7 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     }
     // V2: nothing ahead is accepted and said.
     // A retro row that got here has no commit, with a tree or without.
-    let retro = crate::ending::is_retro(t);
+    let retro = crate::ending::retro_of(store, t).is_some();
     let nothing = retro || c.tree.as_deref().is_some_and(|tree| matches!(crate::cmd_checkout::ready_from(store, &id, tree), Ok(None)));
     if nothing {
         said.push(crate::repair::NOTHING_TO_LAND.into());
@@ -1875,6 +1873,36 @@ mod tests {
         let t = store.task("wsp-101").unwrap();
         assert_eq!(t.status_raw, "doing");
         assert!(crate::repair::ready(&t).is_none(), "{}", log(&store));
+    }
+
+    /// `wsp-806`, wsp-781: a code row tagged `retro` that no list ran as its
+    /// retro is ready at its commit like any other.
+    #[test]
+    fn a_code_row_tagged_retro_submits_ready_at_its_commit() {
+        let (env, store, tree) = member("submit-retro-topic", ARTEFACTS);
+        let mut t = store.task("wsp-101").unwrap();
+        t.tags.push(crate::ending::RETRO_TAG.into());
+        store.save_task(&t).unwrap();
+        let exit = exit_with("- tests (1m): true\n", "- note: nothing\n");
+        assert_eq!(run(&env, &store, &exit, &[]), 0, "{}", log(&store));
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(t.status(), Status::Review);
+        assert!(!log(&store).contains(crate::repair::NOTHING_TO_LAND), "{}", log(&store));
+        assert!(crate::repair::ready(&t).is_some(), "{}: {}", git_at(&tree, &["log", "--oneline"]), log(&store));
+    }
+
+    /// A retro run another replaced (`--replaces`) is a retro run still: the
+    /// list's `retro:` line names the new one, its log names both.
+    #[test]
+    fn a_replaced_retro_row_is_still_refused_its_commit() {
+        let (_env, store, tree) = member("submit-retro-replaced", ARTEFACTS);
+        retro_row(&store);
+        let mut w = store.worklist("cr-fixes").unwrap();
+        w.log("timing retro — wsp-101 on retro-1 at the clear");
+        w.retro = Some(("2026-11-23T11:00:00Z".into(), "wsp-102".into()));
+        store.save_worklist(&w).unwrap();
+        let t = store.task("wsp-101").unwrap();
+        assert!(retro_commit_refusal(&store, &t).is_some(), "{}", git_at(&tree, &["log", "--oneline"]));
     }
 
     /// `wsp-011`, the wsp-001 shape: the last leg's seat submits with its kind

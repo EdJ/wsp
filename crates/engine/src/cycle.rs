@@ -4598,7 +4598,7 @@ fn ready_the_early(store: &Store, w: &Worklist, pos: &worklist::Position, held_o
 /// on a stale verdict until the custodian reopened the row. Such a member has
 /// no commit to move: a return to review after a block is its new attempt.
 pub(crate) fn makes_no_commit(t: &Task) -> bool {
-    crate::ending::is_retro(t) || crate::repair::landed_nothing(t)
+    t.tags.iter().any(|g| g == crate::ending::RETRO_TAG) || crate::repair::landed_nothing(t)
 }
 
 /// Whether a member's block has been answered: it has landed something new
@@ -4900,9 +4900,7 @@ fn verifier_base(store: &Store, member: &Task) -> String {
     // The pass reads a commit the member's tree does not stand at.
     let elsewhere = pass.as_ref().is_some_and(|p| p.ready.is_some());
     // A retro row has no commit: its verifier reads the retro record (`wsp-806`).
-    let retro = (!ready && crate::ending::is_retro(member)).then(|| {
-        store.worklists().into_iter().find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == member.id)).map_or_else(|| "<list>".to_string(), |w| w.id)
-    });
+    let retro = (!ready).then(|| crate::ending::retro_of(store, member)).flatten();
     let against = match &retro {
         Some(list) => format!(
             "then check it against the retro record, `wsp retro show {list}`, and the rows it names: whether the record does what the overview asked. \
