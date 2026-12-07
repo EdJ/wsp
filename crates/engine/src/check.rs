@@ -1855,6 +1855,27 @@ pub fn run_took(r: &Ran) -> Duration {
 /// manager's hang bound still ends a build that stops making progress.
 const COLD_BUILD_LIMIT: Duration = Duration::from_secs(20 * 60);
 
+/// What a step's own run may take before a timeout counts as a failure
+/// (`wsp-782`): a declared limit is mostly a time somebody measured, with no
+/// room in it, so it is given three times that, and never under the floor.
+fn headroom(limit: Duration) -> Duration {
+    (limit * 3).max(HEADROOM_FLOOR)
+}
+
+/// The least [`headroom`]: a limit of a second or two is within a loaded
+/// host's own delays.
+const HEADROOM_FLOOR: Duration = Duration::from_secs(5);
+
+/// What a timed-out step measured, as its send-back says it. A second run
+/// stopped at its [`headroom`] has no time of its own, only that it was over
+/// that; `took` is both runs added and is not the step's.
+fn measured(r: &Ran) -> String {
+    match (r.build, &r.first) {
+        (None, Some(_)) => format!("over {}s", headroom(r.step.limit).as_secs()),
+        _ => format!("{}s", secs(run_took(r))),
+    }
+}
+
 /// Whether a step's log ends with cargo still building: a line of its build
 /// (`Compiling`, `Blocking waiting for file lock`, …) and no `Finished` line,
 /// so a stop at the limit stopped the build, not the step's run.
@@ -2392,11 +2413,11 @@ pub fn run_every(dir: &Path, steps: &[Step], log: &Path, reuse: Option<&Reuse>, 
 /// would otherwise send a row back for nothing it did. The second pass is what
 /// counts, and the first is kept on the entry — `wsp verify` makes the same
 /// rule for the same reason: a flake swallowed stops being observable.
-/// A step that timed out is run once more with its limit doubled: a measured
-/// time at its declared limit is a budget set too tight, not a failure of the
-/// code. A pass there is "limit too tight", and the row is not sent back; a
-/// step that also takes twice its limit really hangs and fails. One stopped
-/// while cargo was still building (a cold check tree, `wsp-364`) is run once
+/// Every second run has the step's [`headroom`]. A step that timed out is run
+/// once more with it: a measured time past its declared limit is a budget set
+/// too tight, not a failure of the code. A pass there is "limit too tight",
+/// and the row is not sent back; a step that also takes all its headroom fails.
+/// One stopped while cargo was still building (a cold check tree, `wsp-364`) is run once
 /// more with room for the build, and its limit judges the run after cargo's
 /// `Finished` line: a cold compile is the tree's, not the step's.
 ///
@@ -2433,24 +2454,24 @@ fn run_again_as(dir: &Path, step: &Step, as_run: &Step, log: &Path, reuse: Optio
         }
         first = run_step(dir, as_run, log, runner);
     }
+    let roomy = Step { limit: headroom(step.limit), ..as_run.clone() };
     let mut ran = if matches!(first.done, Done::Failed { timed_out: false, .. }) {
-        let second = run_step(dir, as_run, log, runner);
-        Ran { took: first.took + second.took, first: Some((why_failed(&first), first.tail.clone())), ..second }
+        let second = run_step(dir, &roomy, log, runner);
+        Ran { step: as_run.clone(), took: first.took + second.took, first: Some((why_failed(&first), first.tail.clone())), ..second }
     } else if matches!(first.done, Done::Failed { timed_out: true, .. }) && still_building(log) {
         // `wsp-364`: stopped in a cold build. The second run has room for the
         // build, and what is judged is its run once cargo said it had built.
         let why = format!("stopped at its {}s limit while cargo was still building (a cold `target/`)", step.limit.as_secs());
-        let wide = Step { limit: step.limit * 2 + COLD_BUILD_LIMIT, ..as_run.clone() };
+        let wide = Step { limit: roomy.limit + COLD_BUILD_LIMIT, ..as_run.clone() };
         let second = run_step(dir, &wide, log, runner);
         let build = built_in(log).map(|b| first.took + b.min(second.took));
         let mut ran = Ran { step: step.clone(), took: first.took + second.took, first: Some((why, first.tail.clone())), build, ..second };
-        if ran.done == Done::Passed && ran.build.is_some() && run_took(&ran) > step.limit * 2 {
+        if ran.done == Done::Passed && ran.build.is_some() && run_took(&ran) > roomy.limit {
             ran.done = Done::Failed { exit: None, timed_out: true };
         }
         ran
     } else if matches!(first.done, Done::Failed { timed_out: true, .. }) {
-        let wide = Step { limit: step.limit * 2, ..as_run.clone() };
-        let second = run_step(dir, &wide, log, runner);
+        let second = run_step(dir, &roomy, log, runner);
         Ran { step: step.clone(), took: first.took + second.took, first: Some((why_failed(&first), first.tail.clone())), ..second }
     } else {
         first
@@ -2988,17 +3009,16 @@ pub fn secs(d: Duration) -> u64 {
 pub fn why_failed(r: &Ran) -> String {
     match &r.done {
         Done::Failed { timed_out: true, .. } if r.build.is_some() => format!(
-            "ran {}s past twice its declared budget of {}s, after a cold build of {}s",
+            "ran {}s, past its headroom of {}s over its declared budget of {}s, after a cold build of {}s",
             secs(run_took(r)),
+            headroom(r.step.limit).as_secs(),
             r.step.limit.as_secs(),
             secs(r.build.unwrap_or_default())
         ),
-        Done::Failed { timed_out: true, .. } => format!(
-            "timed out after {}s (declared budget {}s, measured {}s)",
-            r.step.limit.as_secs(),
-            r.step.limit.as_secs(),
-            secs(r.took)
-        ),
+        Done::Failed { timed_out: true, .. } => {
+            let stopped_at = if r.first.is_some() { headroom(r.step.limit) } else { r.step.limit };
+            format!("timed out after {}s (declared budget {}s, measured {})", stopped_at.as_secs(), r.step.limit.as_secs(), measured(r))
+        }
         Done::Failed { exit: Some(n), .. } => format!("exit {n}"),
         Done::Failed { exit: None, .. } => "no exit status".into(),
         Done::Malformed(why) => format!("malformed: {why}"),
@@ -3027,12 +3047,14 @@ pub fn account(ran: &[Ran]) -> String {
                 let judged = if run_took(r) <= r.step.limit {
                     format!("within its {limit}s limit")
                 } else {
-                    format!("limit too tight: past its {limit}s limit and within twice it; raise the step's limit")
+                    let room = headroom(r.step.limit).as_secs();
+                    format!("limit too tight: past its {limit}s limit and within its {room}s headroom; raise the step's limit")
                 };
                 ("✓", format!("{run}s · {judged} — the first run was {why}; built in {build}s, then ran {run}s"))
             }
             (Done::Passed, Some((why, _))) if why.starts_with("timed out") => {
-                ("✓", format!("{}s · limit too tight: passed on a second run at twice the limit, the first was {why}; raise the step's limit", secs(r.took)))
+                let room = headroom(r.step.limit).as_secs();
+                ("✓", format!("{}s · limit too tight: passed on a second run with headroom to {room}s, the first was {why}; raise the step's limit", secs(r.took)))
             }
             (Done::Passed, Some((why, _))) => ("✓", format!("{}s · passed on a second run, the first was {why}", secs(r.took))),
             (Done::Malformed(why), _) => ("✗", format!("malformed — the line cannot start: {why}")),
@@ -3296,11 +3318,12 @@ fn settle_loaded(store: &Store, id: &str, at: &str, ran: &[Ran], took: Duration,
             }
             if let Some(r) = ran.iter().find(|r| matches!(r.done, Done::Failed { timed_out: true, .. })) {
                 owes = format!(
-                    "`{}` took its whole budget: declared {}s, measured {}s{}. Raise its limit past its run time (`wsp check <id> --set --why … -`) or make it faster; it is not queued to rerun.\n\n{owes}",
+                    "`{}` took its whole budget: declared {}s, measured {}{}{}. Raise its limit past its run time (`wsp check <id> --set --why … -`) or make it faster; it is not queued to rerun.\n\n{owes}",
                     r.step.name,
                     r.step.limit.as_secs(),
-                    secs(run_took(r)),
-                    r.build.map(|b| format!(" after a cold build of {}s, which is not counted", secs(b))).unwrap_or_default()
+                    measured(r),
+                    r.build.map(|b| format!(" after a cold build of {}s, which is not counted", secs(b))).unwrap_or_default(),
+                    r.first.as_ref().map(|_| format!(", with headroom to {}s", headroom(r.step.limit).as_secs())).unwrap_or_default()
                 );
             }
             v::send_back(&mut t, util::now_iso(), "wsp check failed", read.as_deref(), &owes, Some(CHECK_HEAD));
@@ -5062,7 +5085,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_at_its_limit_is_retried_at_twice_it_and_a_hang_still_fails() {
+    fn a_step_at_its_limit_is_retried_with_headroom_and_a_hang_still_fails() {
         let (dir, log) = scratch_log("tight");
         for (how, runner) in both(&dir) {
             let tight = run_again(&dir, &sh("sleep 1.5", 1), &log, None, &runner);
@@ -5071,6 +5094,37 @@ mod tests {
             let hung = run_again(&dir, &sh("sleep 30", 1), &log, None, &runner);
             assert_eq!(hung.done, Done::Failed { exit: None, timed_out: true }, "{how}");
         }
+    }
+
+    /// `wsp-782`: declared at 1s, a step that takes 2.5s is not sent back, and
+    /// one that takes 10s is, with the declared and the measured time named.
+    #[test]
+    fn a_step_declared_at_1s_passes_at_2_5s_and_is_sent_back_at_10s_with_both_times() {
+        let (_env, store, sha) = world("headroom", "- s: true", "exit 0\n");
+        let (dir, log) = scratch_log("headroom");
+        let judged = |command: &str, again: bool| {
+            let ran = run_again(&dir, &sh(command, 1), &log, None, &Runner::Inproc);
+            let at = begin(&store, "pj-001", &sha, 3600, again).unwrap();
+            settle(&store, "pj-001", &at, &[ran], Duration::from_secs(6))
+        };
+        assert_eq!(judged("sleep 2.5", false), Settled::Passed);
+        assert_eq!(store.find_task("pj-001").unwrap().status(), Status::Review, "not sent back");
+        assert_eq!(judged("sleep 10", true), Settled::SentBack);
+        let log = store.find_task("pj-001").unwrap().section("Log").unwrap();
+        assert!(log.contains("declared 1s, measured over 5s, with headroom to 5s"), "{log}");
+        let entry = v::runs(&store.find_task("pj-001").unwrap()).pop().unwrap().text;
+        assert!(entry.contains("declared budget 1s, measured over 5s"), "{entry}");
+    }
+
+    /// `wsp-782`: the second run after a plain failure has the headroom too.
+    #[test]
+    fn the_second_run_after_a_failure_has_the_headroom_too() {
+        let (dir, log) = scratch_log("flake-room");
+        let _ = std::fs::remove_file(dir.join("failed"));
+        let step = sh(&format!("cd '{}' && if [ -f failed ]; then sleep 2; else touch failed; exit 1; fi", dir.display()), 1);
+        let ran = run_again(&dir, &step, &log, None, &Runner::Inproc);
+        assert_eq!(ran.done, Done::Passed, "{}", ran.tail);
+        assert_eq!(ran.step.limit, Duration::from_secs(1), "the entry keeps the declared limit");
     }
 
     /// A fake `cargo test` in `dir`: on a tree with no `built` mark it prints
@@ -5149,17 +5203,17 @@ mod tests {
         assert_eq!(settle(&store, "pj-001", &at, &[ran], Duration::ZERO), Settled::SentBack, "the stop was before this run");
     }
 
-    /// The same step declared at 1s, with a run of 3s after the build, is past
-    /// twice its limit: the row is sent back, and the build is not counted.
+    /// The same step declared at 1s, with a run of 10s after the build, is past
+    /// its headroom: the row is sent back, and the build is not counted.
     #[test]
-    fn a_run_past_twice_its_limit_after_a_cold_build_still_sends_the_row_back() {
+    fn a_run_past_its_headroom_after_a_cold_build_still_sends_the_row_back() {
         let (_env, store, sha) = world("cold-over", "- s: true", "exit 0\n");
         let (dir, log) = scratch_log("cold-over");
-        let ran = run_again(&dir, &sh(&cold_cargo(&dir, 9, "3"), 1), &log, None, &Runner::Inproc);
+        let ran = run_again(&dir, &sh(&cold_cargo(&dir, 9, "10"), 1), &log, None, &Runner::Inproc);
         assert_eq!(ran.done, Done::Failed { exit: None, timed_out: true }, "{}", ran.tail);
-        assert!(why_failed(&ran).contains("past twice its declared budget of 1s"), "{}", why_failed(&ran));
+        assert!(why_failed(&ran).contains("past its headroom of 5s over its declared budget of 1s"), "{}", why_failed(&ran));
         let at = begin(&store, "pj-001", &sha, 3600, false).unwrap();
-        assert_eq!(settle(&store, "pj-001", &at, &[ran], Duration::from_secs(13)), Settled::SentBack);
+        assert_eq!(settle(&store, "pj-001", &at, &[ran], Duration::from_secs(20)), Settled::SentBack);
         let t = store.find_task("pj-001").unwrap();
         let log = t.section("Log").unwrap();
         assert!(log.contains("declared 1s, measured ") && log.contains("which is not counted"), "{log}");
@@ -5334,7 +5388,7 @@ mod tests {
             jobs.lock = Some(lock.clone());
         }
         let held = TreeLock::take(lock.clone(), Duration::from_secs(1)).unwrap();
-        let steps = [sh("echo a", 10), sh("exit 1", 10), sh("sleep 3", 1)];
+        let steps = [sh("echo a", 10), sh("exit 1", 10), sh("sleep 30", 1)];
         let ran = run_every(&dir, &steps, &log, None, &manager, |_| {});
         assert_eq!(ran.iter().map(|r| r.done.is_red()).collect::<Vec<_>>(), [false, true, true], "{:?}", ran.iter().map(|r| &r.done).collect::<Vec<_>>());
         assert!(TreeLock::job_of(&lock).is_some(), "the lock names the job in the tree");
