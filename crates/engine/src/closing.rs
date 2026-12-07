@@ -1235,13 +1235,8 @@ pub fn check_args(store: &Store, args: &crate::base::args::Args, verb: &str, w: 
     let caption = args.get("caption").filter(|c| c != "true").unwrap_or(v.caption);
     let rest = [verb, w.id.as_str()];
     let from = body.display().to_string();
-    let mut flags = vec![("from", from.as_str()), ("caption", caption.as_str())];
-    // A `go -n` given no words stays a dry run (`wsp-819`).
-    if args.has("dry-run") {
-        flags.push(("dry-run", "true"));
-    }
-    let synth = crate::base::args::Args::synth(&args.cmd, &rest, &flags);
-    Some((synth, written))
+    // The caller's other flags go with it: `-n`, `--keep`, a hold's wait (`wsp-1202`).
+    Some((args.rebuilt(&rest, &[("from", &from), ("caption", &caption)]), written))
 }
 
 /// Close a check for its seat from the barrier's verdict file: `go` and `hold`
@@ -2465,6 +2460,27 @@ mod tests {
         let args = crate::base::args::Args::synth("worklist", &["go", "run"], &[]);
         assert!(check_args(&store, &args, "go", &w).is_none(), "a hold is not a go");
         assert!(check_args(&store, &crate::base::args::Args::synth("worklist", &["hold", "run"], &[]), "hold", &w).is_some());
+    }
+
+    /// `wsp-1202`: a `go` or `hold` that reads the verdict file keeps the flags it
+    /// was given, and the hold waits on what they say.
+    #[test]
+    fn go_and_hold_from_the_verdict_file_keep_the_flags_they_were_given() {
+        let env = util::isolated("closing-c-flags");
+        let store = staged_check(&env);
+        let typed = |words: &[&str]| crate::base::args::Args::parse(words.iter().map(|s| s.to_string()).collect());
+        let w = store.worklist("run").unwrap();
+        put(&store, &check_key(), Kind::Check, "go\nPass it.\n");
+        let (read, _) = check_args(&store, &typed(&["worklist", "go", "run", "--keep", "-n", "--json"]), "go", &w).unwrap();
+        assert!(read.has("keep") && read.has("dry-run") && read.json() && read.get("from").is_some());
+        put(&store, &check_key(), Kind::Check, "hold\nNot yet.\n");
+        let args = typed(&["worklist", "hold", "run", "--until", "2h", "--on", "m-1", "--for", "sign it"]);
+        assert_eq!(crate::cmd_worklist::hold_for(&store, &args, "w1:p9"), 0);
+        let w = store.worklist("run").unwrap();
+        assert!(held(&store));
+        assert!(w.held_until.is_some(), "--until was dropped");
+        assert!(w.held_on.iter().any(|r| r == "m-1"), "--on was dropped: {:?}", w.held_on);
+        assert_eq!(w.held_for.as_deref(), Some("sign it"));
     }
 
     /// `wsp-977`: on a row run as legs, who is asked is read off the seat's

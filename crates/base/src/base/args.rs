@@ -492,6 +492,24 @@ impl Args {
         }
     }
 
+    /// This command line again with other positionals and the flags in `set`
+    /// replaced. Every other flag is carried as it was given, and carrying one
+    /// does not count as reading it, so [`Args::dropped`] still hears of it.
+    pub fn rebuilt(&self, rest: &[&str], set: &[(&str, &str)]) -> Args {
+        let mut flags = self.flags.clone();
+        for (k, v) in set {
+            flags.insert((*k).to_string(), vec![(*v).to_string()]);
+        }
+        Args {
+            cmd: self.cmd.clone(),
+            rest: rest.iter().map(|s| (*s).to_string()).collect(),
+            flags,
+            valued: self.valued.clone(),
+            read: RefCell::default(),
+            escaped: false,
+        }
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.mark(name);
         self.flags.contains_key(name)
