@@ -166,6 +166,11 @@ const SETTLE_GRACE_SECS: i64 = if cfg!(test) { 0 } else { 300 };
 /// verifier's hold closes it, so nobody is owed anything at it afterwards.
 pub(crate) const RETRO_TAG: &str = "retro";
 
+/// Whether `t` is a retro row, whose work is its retro record and no commit.
+pub(crate) fn is_retro(t: &Task) -> bool {
+    t.tags.iter().any(|g| g == RETRO_TAG)
+}
+
 /// How long after its verdict a retro row's seat that a turn began at is kept
 /// for whoever is using it, before it is ended all the same (`wsp-333`).
 /// compound-react-040's seat (cpd-115) stood 6h44m past its verdict, and

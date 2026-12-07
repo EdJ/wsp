@@ -917,6 +917,7 @@ mod tests {
         store.save_worklist(&w).unwrap();
         let p = retro::packet(&store, &w);
         assert!(p.contains("`wsp retro recorded g`, never `wsp retro done`"));
+        assert!(p.contains("under `$WSP_SCRATCH`, never in your tree") && p.contains("Commit nothing"), "{p}");
     }
 
     #[test]

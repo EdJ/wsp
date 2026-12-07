@@ -411,9 +411,31 @@ pub fn validate(store: &Store, t: &Task, text: &str, anyway: Option<&str>) -> Ch
     c
 }
 
+/// What would make a retro row with commits accepted.
+const RETRO_WRITE: &str = "move the summary to $WSP_SCRATCH, take the commits off the branch (`git reset $(git merge-base <trunk> HEAD)`), then submit";
+
+/// A retro row lands nothing (`wsp-806`): its summary is scratch. A commit of it
+/// is rebased and rechecked at every move of the trunk, and compound-react-066
+/// held its barrier that way for 80 minutes. `None` for any other row, and for a
+/// retro row with nothing ahead of the trunk.
+pub(crate) fn retro_commit_refusal(store: &Store, t: &Task) -> Option<String> {
+    if !crate::ending::is_retro(t) {
+        return None;
+    }
+    let (sha, branch) = crate::cmd_checkout::ready_from(store, &t.id, std::path::Path::new("/")).ok()??;
+    Some(format!(
+        "wsp: {} is a retro row and {branch} holds commits (at {}) — a retro's summary is scratch, never a commit: its work is the record `wsp retro done` wrote",
+        t.id,
+        &sha[..sha.len().min(12)]
+    ))
+}
+
 /// V1, the tree, and V2's blocked commit.
 fn tree_rules(store: &Store, t: &Task, anyway: Option<&str>, c: &mut Checked) {
     let Some(tree) = crate::cmd_checkout::member_tree(store, &t.id) else { return };
+    if let Some(said) = retro_commit_refusal(store, t) {
+        c.refusals.push(tree_refusal("commits", said, RETRO_WRITE));
+    }
     if let Err(why) = crate::treecopy::review_refusal(store, &t.id, &tree) {
         c.refusals.push(tree_refusal("tree", format!("wsp: {why}"), "`wsp verify` again in the tree, then submit"));
     }
@@ -945,10 +967,12 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
         }
     }
     // V2: nothing ahead is accepted and said.
-    let nothing = c.tree.as_deref().is_some_and(|tree| matches!(crate::cmd_checkout::ready_from(store, &id, tree), Ok(None)));
+    // A retro row that got here has no commit, with a tree or without.
+    let retro = crate::ending::is_retro(t);
+    let nothing = retro || c.tree.as_deref().is_some_and(|tree| matches!(crate::cmd_checkout::ready_from(store, &id, tree), Ok(None)));
     if nothing {
         said.push(crate::repair::NOTHING_TO_LAND.into());
-        if e.done_when.iter().flatten().any(|d| d.reason.contains('/') || d.reason.contains(".rs")) {
+        if !retro && e.done_when.iter().flatten().any(|d| d.reason.contains('/') || d.reason.contains(".rs")) {
             eprintln!("  {}", Paint::new().yellow(&format!("{id}: the done-when cites a file while nothing is ahead of the trunk — committed?")));
         }
     }
@@ -1790,6 +1814,67 @@ mod tests {
         let path = file.display().to_string();
         let args = Args::parse(["submit", "wsp-101", "--from", path.as_str()].iter().map(|s| s.to_string()).collect());
         submit_from(store, &args, Some(kind), Some(seat.into()))
+    }
+
+    /// wsp-101 made the retro row of list `cr-fixes`.
+    fn retro_row(store: &Store) {
+        let mut t = store.task("wsp-101").unwrap();
+        t.tags.push(crate::ending::RETRO_TAG.into());
+        store.save_task(&t).unwrap();
+        let mut w = Worklist::new("cr-fixes", "cr-fixes");
+        w.set_status(WorklistStatus::Done);
+        w.retro = Some(("2026-11-23T10:00:00Z".into(), "wsp-101".into()));
+        store.save_worklist(&w).unwrap();
+    }
+
+    /// `wsp-806`: the summary sits in scratch, so there is nothing to land, and
+    /// the verifier holds on the retro record.
+    #[test]
+    fn a_retro_row_with_its_summary_in_scratch_submits_and_holds_with_no_commit() {
+        let (env, store, tree) = member("submit-retro-scratch", ARTEFACTS);
+        git_at(&tree, &["reset", "--quiet", "--hard", "master"]);
+        retro_row(&store);
+        std::fs::write(env.path("done.txt"), "nothing to file, because the wall is one build\n").unwrap();
+        let trunk = git_at(&tree, &["rev-parse", "master"]);
+        assert_eq!(run(&env, &store, &exit_with("- recorded (1m): true\n", "- note: nothing\n"), &[]), 0, "{}", log(&store));
+        let mut t = store.task("wsp-101").unwrap();
+        assert_eq!(t.status(), Status::Review);
+        assert!(log(&store).contains(crate::repair::NOTHING_TO_LAND), "{}", log(&store));
+        assert!(crate::repair::ready(&t).is_none(), "{}", log(&store));
+
+        crate::verification::write(&mut t, &[crate::verification::Pass::opened(None, None)]);
+        store.save_task(&t).unwrap();
+        let order = crate::cycle::verifier_order(&store, &store.task("wsp-101").unwrap());
+        assert!(order.contains("`wsp retro show cr-fixes`") && !order.contains("the commits"), "{order}");
+        let file = env.path("verdict.md");
+        std::fs::write(&file, "the record names its causes").unwrap();
+        let from = file.display().to_string();
+        let args = Args::synth("verified", &["wsp-101", "--from", &from], &[("holds", "true"), ("caption", "the record holds")]);
+        assert_eq!(crate::verification::verified_as(&store, &args, None), 0);
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(crate::verification::passes(&t)[0].state, crate::verification::State::Holds);
+        assert_eq!(git_at(&tree, &["rev-parse", "master"]), trunk, "nothing reached the trunk");
+    }
+
+    /// `wsp-806`, compound-react-066: a retro row that committed its summary is
+    /// refused, by `submit` and by `review`, and nothing moves.
+    #[test]
+    fn a_retro_row_that_commits_its_summary_is_refused_at_submit() {
+        let (env, store, tree) = member("submit-retro-commit", ARTEFACTS);
+        git_at(&tree, &["reset", "--quiet", "--hard", "master"]);
+        retro_row(&store);
+        std::fs::write(tree.join("done.txt"), "the summary\n").unwrap();
+        git_at(&tree, &["add", "done.txt"]);
+        git_at(&tree, &["commit", "--quiet", "-m", "the summary"]);
+        let exit = exit_with("- recorded (1m): true\n", "- note: nothing\n");
+        let said = dry_run(&store, closing::Kind::Member, "wsp-101", &exit).unwrap_err();
+        assert!(said.iter().any(|l| l.contains("a retro's summary is scratch, never a commit") && l.contains("$WSP_SCRATCH")), "{said:#?}");
+        assert_eq!(run(&env, &store, &exit, &[]), 1);
+        let review = Args::synth("review", &["wsp-101"], &[]);
+        assert_eq!(crate::cmd_task::accept(&store, &review, "done", None), 1);
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(t.status_raw, "doing");
+        assert!(crate::repair::ready(&t).is_none(), "{}", log(&store));
     }
 
     /// `wsp-011`, the wsp-001 shape: the last leg's seat submits with its kind

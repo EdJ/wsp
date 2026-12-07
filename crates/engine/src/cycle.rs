@@ -4598,7 +4598,7 @@ fn ready_the_early(store: &Store, w: &Worklist, pos: &worklist::Position, held_o
 /// on a stale verdict until the custodian reopened the row. Such a member has
 /// no commit to move: a return to review after a block is its new attempt.
 pub(crate) fn makes_no_commit(t: &Task) -> bool {
-    t.tags.iter().any(|g| g == crate::ending::RETRO_TAG) || crate::repair::landed_nothing(t)
+    crate::ending::is_retro(t) || crate::repair::landed_nothing(t)
 }
 
 /// Whether a member's block has been answered: it has landed something new
@@ -4899,7 +4899,28 @@ fn verifier_base(store: &Store, member: &Task) -> String {
     let by_merge = ready && crate::lands::by_merge(store, &member.id);
     // The pass reads a commit the member's tree does not stand at.
     let elsewhere = pass.as_ref().is_some_and(|p| p.ready.is_some());
+    // A retro row has no commit: its verifier reads the retro record (`wsp-806`).
+    let retro = (!ready && crate::ending::is_retro(member)).then(|| {
+        store.worklists().into_iter().find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == member.id)).map_or_else(|| "<list>".to_string(), |w| w.id)
+    });
+    let against = match &retro {
+        Some(list) => format!(
+            "then check it against the retro record, `wsp retro show {list}`, and the rows it names: whether the record does what the overview asked. \
+             It has no commit and no tests to look for: hold or block on the record. "
+        ),
+        None => "then check it against the \
+             code rather than against the report: the commits, whether they \
+             do what the overview asked, and the tests that cover them — `cargo test <module>::` in \
+             debug for what it touched, never `wsp verify` or a release build. "
+            .to_string(),
+    };
     let (started, stand, readonly, holds) = match ready {
+        false if retro.is_some() => (
+            format!("wsp started you when {m} reached review; it is a retro with nothing to land", m = member.id),
+            String::new(),
+            format!("**You are read-only.** Do not edit, commit, land, rebase, or change {m}'s status. ", m = member.id),
+            format!("it holds: `wsp verified {m} --holds --from FILE --caption \"…\"`", m = member.id),
+        ),
         true if by_merge => by_merge_order(store, member, pass.as_ref()),
         true => (
             format!("wsp started you when {m} reached review, ready{read} and rebased on the trunk; it is not on the trunk yet and nobody else is going to read this work before it is", m = member.id),
@@ -4917,10 +4938,7 @@ fn verifier_base(store: &Store, member: &Task) -> String {
     format!(
         "Verify **{m}** ({title}){whose}. {started}.\n\n\
          {readonly}{stand}\
-         Read what was asked and what was done with `wsp show {m}`, then check it against the \
-         code rather than against the report: the commits, whether they \
-         do what the overview asked, and the tests that cover them — `cargo test <module>::` in \
-         debug for what it touched, never `wsp verify` or a release build. {measured}{stop}{legs}{pieces}{whole}{ran_full}{split}\n\n\
+         Read what was asked and what was done with `wsp show {m}`, {against}{measured}{stop}{legs}{pieces}{whole}{ran_full}{split}\n\n\
          **Finish with one command.** Write your verdict to a file — what you checked, what held, \
          what did not, and when it does not hold, what has to change — then:\n\
          - {holds};\n\

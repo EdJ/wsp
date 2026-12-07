@@ -2512,6 +2512,11 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
             None => {}
         }
     }
+    // A retro row is never ready at a commit, by `review` either (`wsp-806`).
+    if let Some(why) = args.rest.first().and_then(|n| store.find_task(n)).and_then(|t| crate::cmd_submit::retro_commit_refusal(store, &t)) {
+        eprintln!("{why}");
+        return 1;
+    }
     // A member of a group wsp runs is not landed by its agent: it is marked
     // ready at its tree's commit, and the verifier that reads that tree lands
     // it. Refused before the row moves when the tree holds uncommitted work.

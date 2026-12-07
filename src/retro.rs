@@ -306,9 +306,9 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
         o.push_str(&format!("- {r}\n"));
     }
 
-    o.push_str("\n## How you file\n\nOnly through these verbs; each FILE is a file you wrote (prose goes through a file, written with `<<'EOF'`):\n\n```\n");
+    o.push_str("\n## How you file\n\nOnly through these verbs; each FILE is a file you wrote under `$WSP_SCRATCH`, never in your tree (prose goes through a file, written with `<<'EOF'`):\n\n```\n");
     o.push_str(SYNTAX);
-    o.push_str(&format!("\n```\n\n`done` takes prose: a summary in plain text, with the causes you attributed the wall to and what you filed or noted. Nothing in it is parsed; `retro.html` shows it as written.\n\nThe check you record for your exit is `wsp retro recorded {}`, never `wsp retro done`: a barrier re-runs a check at the trunk, `recorded` only reads (exit 0 once a `done` is recorded, 1 before) and `done` would fail there.\n\n", w.id));
+    o.push_str(&format!("\n```\n\n`done` takes prose: a summary in plain text, with the causes you attributed the wall to and what you filed or noted. Nothing in it is parsed; `retro.html` shows it as written.\n\nThe check you record for your exit is `wsp retro recorded {}`, never `wsp retro done`: a barrier re-runs a check at the trunk, `recorded` only reads (exit 0 once a `done` is recorded, 1 before) and `done` would fail there.\n\nCommit nothing: your work is the record, so the row has nothing to land, and `wsp submit` refuses a retro row that has a commit.\n\n", w.id));
 
     let standing = standing_questions(DOC);
     if !standing.is_empty() {
