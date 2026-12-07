@@ -193,14 +193,22 @@ pub fn despawn_allowed(
     }
 }
 
-/// The list a verifier's or a barrier check's seat belongs to, for a seat that
-/// is on no row of its own (`compounding-285`): a verifier stands on the member
-/// it reads, a check on its list's group, and a governor ends both on its list.
+/// The list a verifier's, a leg's or a barrier check's seat belongs to, for a
+/// seat that is on no row of its own (`compounding-285`): a verifier stands on
+/// the member it reads, a leg that released its row is still named on its entry
+/// there (`wsp-1193`), a check is on its list's group, and a governor ends all
+/// three on its list.
 fn list_of_seat(store: &Store, seat: &str, scope: Option<&str>) -> Option<String> {
-    if let Some(member) = crate::verification::seats(&store.tasks()).get(seat) {
+    let tasks = store.tasks();
+    if let Some(member) = crate::verification::seats(&tasks).get(seat) {
         return list_of_row(store, member, scope);
     }
-    crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list)
+    tasks
+        .iter()
+        .filter(|t| crate::legs::legs(t).iter().any(|l| l.pane.as_deref() == Some(seat)))
+        .filter_map(|t| list_of_row(store, &t.id, scope))
+        .max_by_key(|l| scope.is_some_and(|s| crate::room::covers_list(store, s, l)))
+        .or_else(|| crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list))
 }
 
 /// The `despawn <seat> [(<row>)] by <who>` line an ending leaves in
@@ -1481,6 +1489,48 @@ mod tests {
         store.save_task(&m).unwrap();
         assert_eq!(crate::verification::seats(&store.tasks()).get("w3:p1").map(String::as_str), Some("m-1"));
         assert_eq!(list_of_seat(&store, "w3:p9", None), None, "a seat on nothing is on no list");
+    }
+
+    #[test]
+    fn a_governor_ends_the_released_leg_seat_of_its_own_lists_row_and_not_of_another_lists() {
+        use crate::model::{Group, Task, Worklist};
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (_env, store) = crate::legs::tests::scratch("released-leg-despawn");
+        for (list, row, seat) in [("run", "m-1", "cpd-961"), ("other", "m-2", "cpd-962"), ("", "x-1", "cpd-963")] {
+            let mut t = Task::new(row, row);
+            t.body = "## Overview\nthe work\n\n## Log\n".into();
+            let leg = crate::legs::Leg {
+                pane: Some(seat.into()),
+                state: crate::legs::State::Done,
+                ..crate::legs::Leg::pending("build", "x")
+            };
+            crate::legs::write(&mut t, &[leg]);
+            store.save_task(&t).unwrap();
+            store.set_binding(seat, json!({ "task_id": row, "pane_id": seat }));
+            crate::cmd_agent::release_pane(&store, seat);
+            assert!(!store.bindings().contains_key(seat), "{seat} has released its row");
+            if !list.is_empty() {
+                let mut w = Worklist::new(list, list);
+                w.set_groups(&[Group { members: vec![row.into()], ..Group::default() }]);
+                w.set_status(WorklistStatus::Running);
+                store.save_worklist(&w).unwrap();
+            }
+        }
+        crate::cmd_govern::take(&store, "run", "cpd-958", "cpd-958").unwrap();
+        let despawn = |seat: &str| {
+            let args = Args::synth("despawn", &[], &[("pane", seat)]);
+            gate_despawn(&store, &args, (Some("cpd-958"), Some("run"), true), seat, None)
+        };
+        for status in [WorklistStatus::Running, WorklistStatus::Held] {
+            for id in ["run", "other"] {
+                let mut w = store.worklist(id).unwrap();
+                w.set_status(status);
+                store.save_worklist(&w).unwrap();
+            }
+            assert!(despawn("cpd-961").is_ok(), "a leg seat of its own list's row");
+            assert_eq!(despawn("cpd-962"), Err(2), "not of another list's");
+            assert_eq!(despawn("cpd-963"), Err(2), "not of a row on no list");
+        }
     }
 
     #[test]
