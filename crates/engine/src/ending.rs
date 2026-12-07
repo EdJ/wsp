@@ -30,18 +30,24 @@
 //!   plus the plain fact of a turn in flight, which `waiting` deliberately does
 //!   not count as waiting. Checked again on the next tick, and said nowhere: it
 //!   passes on its own.
-//! - **A seat a person has typed to since the verdict.** A turn that began
-//!   after the verdict is somebody using the agent, and the agent is theirs to
-//!   end now. Read through [`Seats::turn_began_since`], which is the manager's folded
-//!   `turn` and `order.acked` facts, and **a seat nothing was heard of
-//!   holds too** — the cost of holding is a pane left open, the cost
-//!   of guessing is a conversation a person was in.
+//! - **A seat a person has typed to, where no verdict holds.** A turn that
+//!   began since the member reviewed or landed is somebody using the agent, and
+//!   the agent is theirs to end. Read through [`Seats::turn_began_since`], which
+//!   is the manager's folded `turn` and `order.acked` facts, and **a seat
+//!   nothing was heard of holds too** — the cost of holding is a pane left
+//!   open, the cost of guessing is a conversation a person was in.
 //! - **A governor seat.** Whatever row it is bound to, a seat in
 //!   `governors.json` is a post, and ending it is a reseat nobody asked for.
 //!
 //! The three that will not pass by themselves — typed, governor, and a seat
 //! with no pid to confirm by — are said once on the row and in `cycle.log`,
 //! so a pane left open has a sentence beside it saying why.
+//!
+//! **Once a verifier holds, neither doubt nor typing leaves a seat with no
+//! end** (`wsp-333` for a retro row, `wsp-799` for every row). A seat nothing
+//! was heard of is ended on the next tick, and one a turn began at since the
+//! verdict is kept until [`VERDICT_KEPT_SECS`] past it, said with that time,
+//! and ended then.
 //!
 //! # Ended means gone
 //!
@@ -132,7 +138,7 @@ const NOT_ENDED: &str = "wsp: could not end";
 /// reason that will not pass by itself.
 const LEFT: &str = "wsp: verification holds and the agent is left running —";
 
-/// The line on a retro row saying its agent is kept, until a set time, for
+/// The line on a row saying its agent is kept, until a set time, for
 /// whoever typed to it after the verdict. Not [`LEFT`]: it has an end.
 const KEPT: &str = "wsp: verification holds and the agent is kept —";
 
@@ -174,20 +180,12 @@ pub(crate) fn retro_of(store: &Store, t: &Task) -> Option<String> {
     store.worklists().into_iter().find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == t.id)).map(|w| w.id)
 }
 
-/// How long after its verdict a retro row's seat that a turn began at is kept
-/// for whoever is using it, before it is ended all the same (`wsp-333`).
+/// How long after its verdict a seat that a turn began at is kept for whoever
+/// is using it, before it is ended all the same (`wsp-333`, `wsp-799`).
 /// compound-react-040's seat (cpd-115) stood 6h44m past its verdict, and
 /// wsp-309's (cpd-157) 2h21m, because "cannot say whether anybody has typed
 /// to it" held them with no end.
-pub const RETRO_KEPT_SECS: i64 = 60 * 60;
-
-/// How long a verified member's seat that has sat idle since its verdict is
-/// left before it is ended where the backend cannot say whether anybody typed
-/// to it (`wsp-344`): [`crate::repair`]'s `LAND_GRACE`, 5 minutes, for the
-/// same judgement — a person's chance to type first. Without it "cannot say"
-/// held the seat and its claim with no end: compound-react-040 (cpd-115) 6h39m
-/// past its verdict, until a person typed `wsp release` over ssh.
-pub const FINISHED_GRACE_SECS: i64 = 5 * 60;
+pub const VERDICT_KEPT_SECS: i64 = 60 * 60;
 
 /// How long a despawned agent's processes are given to exit before the ending
 /// is called failed. `compound`'s own `stop` already waits out `TERM` and sends
@@ -726,30 +724,18 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
     // group signalled, and that kills the shell, which is the point. A question
     // it asked, a prompt, a turn and a person typing still hold it below.
     let shells = Default::default();
-    // **A retro row's seat is never left without an end** (`wsp-333`): nobody
-    // types to it after its verdict, so a backend that cannot say whether
-    // anybody did does not hold it, and one a turn began at is kept
-    // [`RETRO_KEPT_SECS`] past the verdict — the line says until when — and
-    // then ended, by the guards that still stand: never mid-turn, never behind
-    // a prompt or its own ask, never a governor seat.
-    let retro = store.find_task(member).is_some_and(|t| t.tags.iter().any(|g| g == RETRO_TAG));
-    let until = h.at + RETRO_KEPT_SECS;
-    let due = retro && util::epoch_secs() >= until;
-    // **A verified seat idle past the grace is ended though nobody can say
-    // whether a turn began** (`wsp-344`): only on a verdict, only at `Idle`
-    // (the waits and the guards below still hold it), and only once
-    // [`FINISHED_GRACE_SECS`] have gone by since the verdict.
-    let finished = h.verdict && !h.handed && state == Some(State::Idle) && util::epoch_secs() - h.at >= FINISHED_GRACE_SECS;
-    let began = match (retro, due) {
-        (true, true) => None,
-        _ => seats.turn_began_since(store, seat, h.at),
-    };
-    let typed_unknown = !retro && began.is_none();
-    let typed = match (retro, due) {
-        (true, true) => Some(false),
-        (true, false) => began.or(Some(false)),
-        (false, _) => began.or(finished.then_some(false)),
-    };
+    // **A verified seat is never left without an end** (`wsp-333`, `wsp-799`):
+    // a backend that cannot say whether anybody typed to it does not hold it,
+    // and one a turn began at is kept [`VERDICT_KEPT_SECS`] past the verdict —
+    // the line says until when — and then ended, by the guards that still
+    // stand: never mid-turn, never behind a prompt or its own ask, never a
+    // governor seat. A retro row's seat is ended so with no verdict too.
+    let bounded = h.verdict || store.find_task(member).is_some_and(|t| t.tags.iter().any(|g| g == RETRO_TAG));
+    let until = h.at + VERDICT_KEPT_SECS;
+    let due = bounded && util::epoch_secs() >= until;
+    let began = if due { None } else { seats.turn_began_since(store, seat, h.at) };
+    let typed_unknown = !due && began.is_none();
+    let typed = if bounded { began.or(Some(false)) } else { began };
     let reading = Reading {
         state,
         wait: crate::waiting::reading(state, asks, &shells, seat, member),
@@ -759,14 +745,10 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
     };
     let by = w.map_or(member, |w| w.id.as_str());
     match left(&reading) {
-        Some(Left::Typed) if retro => {
+        Some(Left::Typed) if bounded => {
             say_kept(store, w, member, seat, h, until);
             return false;
         }
-        // Inside the grace a verified seat that cannot say is not "left
-        // running": the grace passes by itself, and the next tick past it ends
-        // it (`wsp-344`).
-        Some(Left::Untold) if h.verdict && !h.handed && state == Some(State::Idle) => return false,
         Some(why) => {
             if !why.passes() {
                 say_left(store, w, member, seat, &why, h);
@@ -787,14 +769,12 @@ fn end_one(store: &Store, seats: &dyn Seats, w: Option<&Worklist>, member: &str,
     };
     match ending.and_then(|()| confirm_gone(seats, &pids)) {
         Ok(()) => {
-            let kept = match (retro, due) {
-                (true, true) => format!(", a retro row's seat kept until {} for whoever was using it and ended then", util::iso_at(until)),
-                (true, false) => ", a retro row's seat, which nobody types to after its verdict".to_string(),
-                (false, _) if finished && typed_unknown => format!(
-                    ", idle at its prompt {} min past its verdict where nobody could say whether a turn began",
-                    (util::epoch_secs() - h.at) / 60
-                ),
-                (false, _) => String::new(),
+            let kept = if due {
+                format!(", a seat kept until {} at the latest for whoever was using it and ended then", util::iso_at(until))
+            } else if bounded && typed_unknown {
+                ", where nobody could say whether a turn began".to_string()
+            } else {
+                String::new()
             };
             let tree = if keep && !h.handed { ", its tree kept: it holds commits the trunk has not got" } else { "" };
             crate::store::log_line(store, &format!("{by} {member} ({seat}) ended — {}{kept}{tree}, and no pid of it is running", h.because()));
@@ -1051,7 +1031,7 @@ fn say_left(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, why: 
     }
 }
 
-/// A retro row's seat a turn began at since its verdict, kept for whoever is
+/// A seat a turn began at since its verdict, kept for whoever is
 /// using it until `until` and ended then: said once per verdict, on the row, in
 /// `cycle.log` and to the run's governor, with the time.
 fn say_kept(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, h: &Holds, until: i64) {
@@ -1651,7 +1631,11 @@ pub mod tests {
         let mut seats = Fake::at_rest();
         seats.typed.insert("cpd-1".into(), true);
         pass(&store, &seats);
+        pass(&store, &seats);
         assert!(!member_ended());
+        let told = drain(&TOLD);
+        assert_eq!(told.len(), 1, "with no verdict it is left, and said once: {told:?}");
+        assert!(told[0].contains("theirs to end"), "{}", told[0]);
     }
 
     #[test]
@@ -1710,108 +1694,26 @@ pub mod tests {
         assert!(!member_ended(), "idle on screen, and waiting on an answer");
     }
 
-    #[test]
-    fn a_seat_somebody_typed_to_since_the_verdict_is_left_and_said_once() {
-        let (_env, store) = verified("typed");
-        let mut seats = Fake::at_rest();
-        seats.typed.insert("cpd-1".into(), true);
-        tick(&store, &seats);
-        tick(&store, &seats);
-        assert!(!member_ended());
-        let told = drain(&TOLD);
-        assert_eq!(told.len(), 1, "said once, not every minute: {told:?}");
-        assert!(told[0].contains("theirs to end"), "{}", told[0]);
-    }
-
-    /// `wsp-344`: a seat that cannot say whether it was typed to is held
-    /// through [`FINISHED_GRACE_SECS`] after the verdict, saying nothing — the
-    /// person's chance to type first — and not after it.
-    #[test]
-    fn a_seat_that_cannot_say_whether_it_was_typed_to_is_left_through_the_grace() {
-        let (_env, store) = verified("untold");
-        retro_decided(&store, 60);
-        let mut seats = Fake::at_rest();
-        seats.typed.remove("cpd-1");
-        drain(&SAID);
-        tick(&store, &seats);
-        assert!(!member_ended(), "inside the grace, holding costs a pane and guessing costs a conversation");
-        assert!(!log_of(&store, "m-1").contains("left running"), "the grace passes by itself: {}", log_of(&store, "m-1"));
-    }
-
     /// `m-1` made a retro row, its pass decided `ago` seconds before now.
     pub fn retro(store: &Store, ago: i64) {
         let mut m = store.find_task("m-1").unwrap();
         m.tags.push(RETRO_TAG.into());
         store.save_task(&m).unwrap();
-        retro_decided(store, ago);
+        decided_ago(store, ago);
     }
 
-    /// `wsp-333`: compound-react-040's seat (cpd-115) stood 6h44m past its
-    /// verdict as "left running" because its backend could not say whether
-    /// anybody had typed to it. A retro row's seat is nobody's after its
-    /// verdict: the next tick after the hold ends it, and `cycle.log` says so.
+    /// `wsp-799`: a row that is no retro, whose verifier holds, has its seat
+    /// ended by the next tick — claim released by the despawn — though its
+    /// backend cannot say whether anybody typed to it. A seat in a turn, or
+    /// behind a prompt, is still held.
     #[test]
-    fn a_retro_row_whose_verifier_holds_has_its_seat_ended_on_the_next_tick() {
-        let (_env, store) = verified("retro-untold");
-        retro(&store, 30);
-        let mut seats = Fake::at_rest();
-        seats.typed.remove("cpd-1");
-        drain(&SAID);
-        pass(&store, &seats);
-        assert!(member_ended(), "a retro row's seat is not held by a doubt nobody will resolve");
-        let said = drain(&SAID);
-        assert!(
-            said.iter().any(|l| l.contains("m-1 (cpd-1) ended — verification holds at abc1234") && l.contains("retro row")),
-            "{said:?}"
-        );
-        assert!(!said.iter().any(|l| l.contains("left running")), "{said:?}");
-        let log = log_of(&store, "m-1");
-        assert!(log.contains("ended: verification holds at abc1234") && !log.contains("left running"), "{log}");
-    }
-
-    /// A retro row's seat somebody typed to after the verdict is theirs for
-    /// [`RETRO_KEPT_SECS`], said once with the time it ends — and ended then.
-    #[test]
-    fn a_retro_seat_typed_to_after_its_verdict_is_kept_until_a_time_it_names_and_ended_then() {
-        let (_env, store) = verified("retro-typed");
-        retro(&store, 60);
-        let mut seats = Fake::at_rest();
-        seats.typed.insert("cpd-1".into(), true);
-        drain(&SAID);
-        pass(&store, &seats);
-        drain(&DESPAWNED);
-        pass(&store, &seats);
-        assert!(!drain(&DESPAWNED).contains(&"m-1".to_string()), "kept for whoever is using it");
-        let decided = util::epoch_of(crate::verification::passes(&store.find_task("m-1").unwrap())[0].decided.as_deref().unwrap());
-        let until = util::iso_at(decided + RETRO_KEPT_SECS);
-        let said = drain(&SAID);
-        let kept: Vec<_> = said.iter().filter(|l| l.contains("is kept")).collect();
-        assert_eq!(kept.len(), 1, "said once: {said:?}");
-        assert!(kept[0].contains(&format!("until {until}")) && !kept[0].contains("left running"), "{}", kept[0]);
-        assert!(drain(&TOLD).iter().any(|t| t.contains(&until)));
-
-        // Past the time it named, the same typed-to seat is ended.
-        retro_decided(&store, RETRO_KEPT_SECS + 60);
-        pass(&store, &seats);
-        assert!(member_ended(), "kept until a set time, not never");
-        let said = drain(&SAID);
-        assert!(said.iter().any(|l| l.contains("m-1 (cpd-1) ended") && l.contains("kept until")), "{said:?}");
-    }
-
-    /// `wsp-344`: compound-react-040, wsp-309 and wsp-053 each needed a person
-    /// to type `wsp release` before `wsp done` worked. A row that is no retro,
-    /// whose verifier holds and whose seat has sat idle past
-    /// [`FINISHED_GRACE_SECS`] where its backend cannot say whether a turn
-    /// began, has its seat ended — claim released by the despawn — and the
-    /// line says why. A seat in a turn, or behind a prompt, is still held.
-    #[test]
-    fn a_verified_rows_idle_seat_is_ended_after_the_grace_though_it_cannot_say() {
+    fn a_verified_row_that_is_no_retro_has_its_seat_ended_on_the_next_tick() {
         let (_env, store) = verified("not-retro");
-        retro_decided(&store, FINISHED_GRACE_SECS + 60);
+        decided_ago(&store, 30);
         let mut working = Fake::at_rest().with("cpd-1", State::Working);
         working.typed.remove("cpd-1");
         pass(&store, &working);
-        assert!(!member_ended(), "a turn in progress holds it whatever the grace");
+        assert!(!member_ended(), "a turn in progress holds it");
         let mut blocked = Fake::at_rest().with("cpd-1", State::Blocked);
         blocked.typed.remove("cpd-1");
         pass(&store, &blocked);
@@ -1822,18 +1724,56 @@ pub mod tests {
         drain(&SAID);
         drain(&crate::cycle::tests::KEPT);
         pass(&store, &seats);
-        assert!(member_ended(), "the seat is ended, and its despawn releases the claim");
+        assert!(member_ended(), "a verified seat is not held by a doubt nobody will resolve");
         assert!(drain(&crate::cycle::tests::KEPT).is_empty(), "a tree with nothing unlanded is despawn's to take");
         let said = drain(&SAID);
-        assert!(said.iter().any(|l| l.contains("m-1 (cpd-1) ended") && l.contains("idle at its prompt")), "{said:?}");
-        assert!(log_of(&store, "m-1").contains("ended: verification holds at abc1234"));
-        assert!(!log_of(&store, "m-1").contains("left running"));
+        assert!(
+            said.iter().any(|l| l.contains("m-1 (cpd-1) ended — verification holds at abc1234") && l.contains("nobody could say")),
+            "{said:?}"
+        );
+        assert!(!said.iter().any(|l| l.contains("left running")), "{said:?}");
+        let log = log_of(&store, "m-1");
+        assert!(log.contains("ended: verification holds at abc1234") && !log.contains("left running"), "{log}");
     }
 
-    /// `wsp-344`: the seat ended after the grace keeps its tree when the row's
+    /// `wsp-799`: a seat somebody typed to after the verdict is theirs for
+    /// [`VERDICT_KEPT_SECS`], said once with the time it ends — and ended then.
+    #[test]
+    fn a_seat_typed_to_after_its_verdict_is_kept_until_a_time_it_names_and_ended_then() {
+        let (_env, store) = verified("typed-kept");
+        decided_ago(&store, 60);
+        let mut seats = Fake::at_rest();
+        seats.typed.insert("cpd-1".into(), true);
+        drain(&SAID);
+        pass(&store, &seats);
+        drain(&DESPAWNED);
+        pass(&store, &seats);
+        assert!(!member_ended(), "kept for whoever is using it");
+        let decided = util::epoch_of(crate::verification::passes(&store.find_task("m-1").unwrap())[0].decided.as_deref().unwrap());
+        let until = util::iso_at(decided + VERDICT_KEPT_SECS);
+        let said = drain(&SAID);
+        let kept: Vec<_> = said.iter().filter(|l| l.contains("is kept")).collect();
+        assert_eq!(kept.len(), 1, "said once: {said:?}");
+        assert!(kept[0].contains(&format!("until {until}")) && !kept[0].contains("left running"), "{}", kept[0]);
+        let told = drain(&TOLD);
+        assert_eq!(told.iter().filter(|t| t.contains(&until)).count(), 1, "{told:?}");
+
+        // Past the time it named, the same typed-to seat is ended, though
+        // never mid-turn.
+        decided_ago(&store, VERDICT_KEPT_SECS + 60);
+        let working = Fake::at_rest().with("cpd-1", State::Working);
+        pass(&store, &working);
+        assert!(!member_ended(), "a turn in progress holds it past its time");
+        pass(&store, &seats);
+        assert!(member_ended(), "kept until a set time, not for ever");
+        let said = drain(&SAID);
+        assert!(said.iter().any(|l| l.contains("m-1 (cpd-1) ended") && l.contains("kept until")), "{said:?}");
+    }
+
+    /// `wsp-344`: the seat ended on its verdict keeps its tree when the row's
     /// branch holds commits the trunk has not got.
     #[test]
-    fn a_verified_rows_idle_seat_ended_after_the_grace_keeps_a_tree_with_unlanded_work() {
+    fn a_verified_rows_idle_seat_is_ended_keeping_a_tree_with_unlanded_work() {
         let (env, store) = verified("unlanded");
         let repo = env.path("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1864,7 +1804,7 @@ pub mod tests {
         m.project = Some("p".into());
         store.save_task(&m).unwrap();
         assert!(crate::worklist::holds_unlanded(&store, "m-1"));
-        retro_decided(&store, FINISHED_GRACE_SECS + 60);
+        decided_ago(&store, 30);
 
         let mut seats = Fake::at_rest();
         seats.typed.remove("cpd-1");
@@ -1931,14 +1871,14 @@ pub mod tests {
                 match typed {
                     None => assert_eq!(ended_at, 60, "{case}: ended on the first tick after the hold"),
                     Some(_) => {
-                        assert!(ended_at >= RETRO_KEPT_SECS && ended_at < RETRO_KEPT_SECS + 300, "{case}: kept until the time named, then ended: {ended_at}s");
+                        assert!(ended_at >= VERDICT_KEPT_SECS && ended_at < VERDICT_KEPT_SECS + 300, "{case}: kept until the time named, then ended: {ended_at}s");
                         let kept: Vec<_> = said.iter().filter(|l| l.contains("is kept")).collect();
                         assert_eq!(kept.len(), 1, "{case}: the keep said once: {said:#?}");
-                        let until = util::iso_at(verdict + RETRO_KEPT_SECS);
+                        let until = util::iso_at(verdict + VERDICT_KEPT_SECS);
                         assert!(kept[0].contains(&format!("kept for whoever is using it until {until}")), "{case}: names its end: {}", kept[0]);
                     }
                 }
-                assert!(said.iter().any(|l| l.contains("m-1 (cpd-1) ended") && l.contains("retro row")), "{case}: {said:#?}");
+                assert!(said.iter().any(|l| l.contains("m-1 (cpd-1) ended")), "{case}: {said:#?}");
                 assert!(!said.iter().any(|l| l.contains("left running")), "{case}: no left-running line in cycle.log: {said:#?}");
                 assert!(!log_of(&store, "m-1").contains(LEFT), "{case}: none on the row");
                 assert!(!drain(&TOLD).iter().any(|t| t.contains("left running")), "{case}: none to the governor");
@@ -1947,7 +1887,7 @@ pub mod tests {
     }
 
     /// `m-1`'s pass decided `ago` seconds before now, its tags left alone.
-    pub fn retro_decided(store: &Store, ago: i64) {
+    pub fn decided_ago(store: &Store, ago: i64) {
         let mut m = store.find_task("m-1").unwrap();
         let mut ps = crate::verification::passes(&m);
         ps[0].decided = Some(util::iso_at(util::epoch_secs() - ago));

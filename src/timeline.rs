@@ -3269,6 +3269,8 @@ pub(crate) fn idle_markers(i: &Inputs) -> Vec<(i64, String)> {
             "owed to another row (an after that has not landed)".into()
         } else if l.contains("verification holds and the agent is left running") {
             "the verdict read: the seat left running".into()
+        } else if l.contains("verification holds and the agent is kept") {
+            "the verdict read: the seat kept for whoever typed to it".into()
         } else {
             continue;
         };

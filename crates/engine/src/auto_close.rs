@@ -19,8 +19,8 @@
 //! **The row's own seat does not keep it, and is ended first** (`wsp-1069`).
 //! A member or verifier seat left standing after the verdict is ended as `wsp
 //! done` ends one, where it reads idle and no turn has begun at it inside the
-//! quiet period; wsp's own notice that it was left running is not something
-//! owed. A seat mid-turn, unreadable, on a prompt, behind its own ask or
+//! quiet period; wsp's own notice that it was left running, or kept until a
+//! set time, is not something owed. A seat mid-turn, unreadable, on a prompt, behind its own ask or
 //! holding a governor post is left, and the row waits.
 //!
 //! Anything else stays at review for a person. A row the person marked keep —
@@ -150,13 +150,15 @@ fn due_in(store: &Store, tasks: &[Task], pass: &mut Pass, t: &Task, now: i64) ->
 }
 
 /// wsp's notice, filed on a row, that the row's **own** member or verifier
-/// seat is left running ([`crate::ending`]'s two sentences). It reports the
-/// seat this pass ends, so it is nothing owed on the row.
+/// seat is left running, or that its member seat is kept until a set time
+/// ([`crate::ending`]'s three sentences). It reports a seat this pass or the
+/// tick ends, so it is nothing owed on the row.
 fn says_left(m: &Message) -> bool {
     let Some(id) = m.about.task() else { return false };
     let member = m.text.contains(&format!("{id}: ")) && m.text.contains(", and its agent (");
     let verifier = m.text.contains(&format!("The verifier of {id} in "));
-    m.from == Party::wsp() && (member || verifier) && m.text.contains(" is left running: ")
+    let left = (member || verifier) && m.text.contains(" is left running: ");
+    m.from == Party::wsp() && (left || member && m.text.contains(" is kept until "))
 }
 
 /// A seat of the row's own that is still standing.
@@ -819,6 +821,7 @@ mod tests {
         };
         notice("p-001: verification holds at abc1234, and its agent (cpd-1) is left running: a turn began.");
         notice("The verifier of p-001 in cpd-2 is left running: its seat governs x. `wsp despawn --pane cpd-2` is the hand version.");
+        notice("p-001: verification holds at abc1234, and its agent (cpd-1) is kept until 2026-11-02T10:00:00Z: a turn began at it after the verdict.");
         assert_eq!(why(&store), Ok(()));
         notice("p-002: verification holds at abc1234, and its agent (cpd-3) is left running: a turn began.");
         assert!(why(&store).unwrap_err().contains("open about it"), "another row's seat is not this one's");

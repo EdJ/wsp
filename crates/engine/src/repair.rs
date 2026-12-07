@@ -5845,7 +5845,9 @@ fn a_seat_nobody_can_be_asked_about_is_not_something_the_guard_will_open() {
             notice.ends_with("wsp: this member is waiting because m-1 is at review, waiting for the PR to merge: it lands by merge (the project p), so wsp does not land it."),
             "the notice, golden: {notice}"
         );
-        let gov = governed();
+        // This fake names no pid, so the verified seat's ending says it is left
+        // (`wsp-799`): its own line, not the landing notice read here.
+        let gov: Vec<String> = governed().into_iter().filter(|l| !l.contains("nothing names its process")).collect();
         assert_eq!(gov.len(), 1, "the seat is told once: {gov:?}");
         assert!(gov[0].contains("waiting for the PR to merge") && !gov[0].contains("`wsp land"), "no land is recommended: {}", gov[0]);
         let told = member_told();
