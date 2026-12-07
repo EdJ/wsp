@@ -437,24 +437,43 @@ fn seat_entity(store: &Store, db: &SharedStore, host: &str, seat: &str, state: S
 /// Every seat this machine's backend's census names, each as [`seat_entity`]
 /// builds it, at the census's own word and with nothing held before it: the
 /// seats `mirror::state_of` hands `wsp-view` (wsp-308). The census reads the
-/// store's own seat records, as `stage::census`'s backend does.
+/// store's own seat records, and runs `ps` and the renderer to do it.
 pub fn seats_of(store: &Store, host: &str) -> Vec<c::Seat> {
-    use crate::place::{Place as _, State};
+    use crate::place::Place as _;
     let place = Compound::at(store.state.join(crate::place_compound::SEATS));
     let Ok(census) = place.census() else { return Vec::new() };
-    census
+    census.seats().map(|s| seen_seat(store, host, s)).collect()
+}
+
+/// The seats running an agent, as this machine's manager says them: one
+/// `seats` request, as `wip` asks it, and no `ps`, `lsof` or renderer
+/// (wsp-748). A seat whose record names no agent is a bare terminal and is
+/// left out; a silent manager names none.
+pub fn managed_agents(store: &Store) -> Vec<crate::place::Seated> {
+    crate::host_tcp::census(&store.state, env!("CARGO_PKG_VERSION"))
+        .census
         .seats()
-        .map(|s| {
-            let state = match s.state {
-                State::Working => SeatState::Working,
-                State::Idle | State::Blocked => SeatState::Idle,
-                State::Starting => SeatState::Started,
-                State::Gone | State::Empty => SeatState::Gone,
-                State::Unreachable | State::Unknown => SeatState::Lost,
-            };
-            seat_of(store, None, host, s.seat.as_str(), state, s.state)
-        })
+        .filter(|s| s.state.is_running() && !s.agent.kind.is_empty())
+        .cloned()
         .collect()
+}
+
+/// [`managed_agents`] as the seat entities a row's stage reads.
+pub fn managed_seats_of(store: &Store, host: &str) -> Vec<c::Seat> {
+    managed_agents(store).iter().map(|s| seen_seat(store, host, s)).collect()
+}
+
+/// A census row as the contract's seat, with nothing held before it.
+fn seen_seat(store: &Store, host: &str, s: &crate::place::Seated) -> c::Seat {
+    use crate::place::State;
+    let state = match s.state {
+        State::Working => SeatState::Working,
+        State::Idle | State::Blocked => SeatState::Idle,
+        State::Starting => SeatState::Started,
+        State::Gone | State::Empty => SeatState::Gone,
+        State::Unreachable | State::Unknown => SeatState::Lost,
+    };
+    seat_of(store, None, host, s.seat.as_str(), state, s.state)
 }
 
 /// [`seat_entity`]'s build, over what was `held` of the seat and at the given

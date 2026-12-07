@@ -394,7 +394,8 @@ fn census_once(state: &Path, version: &str) -> Reading {
         }
     }
     let silent = |why: String| Refusal::Unreachable(format!("host silent: {why}"));
-    let compound = crate::place_compound::Compound::new();
+    // The records of the store asked about, never the environment's.
+    let compound = crate::place_compound::Compound::at(state.join(crate::place_compound::SEATS));
     let mut census: Option<Census> = None;
     let mut rows = BTreeMap::new();
     let mut facts = BTreeMap::new();

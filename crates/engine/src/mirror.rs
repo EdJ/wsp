@@ -1134,15 +1134,20 @@ pub fn lists_state(store: &Store, shown: Shown) -> c::State {
     s
 }
 
-/// The rows, their claims and the seats, as [`state_of`] has them: what `ls
-/// --json` prints from (a row's stage reads its seats), without the lists'
-/// facts, the machines or the asks (wsp-766).
+/// The rows and their claims, as [`state_of`] has them, and the seats running
+/// an agent: what `ls --json` prints from (a row's stage reads its seats),
+/// without the lists' facts, the machines or the asks (wsp-766). The seats are
+/// the manager's ([`crate::fold::managed_seats_of`], wsp-748), asked only
+/// where a row is `doing`, the one stage a seat decides.
 pub fn rows_state(store: &Store, local: &str) -> c::State {
     let tasks = store.tasks();
     let worklists = store.worklists();
     let mut s = c::State::default();
-    let seats = crate::fold::seats_of(store, local).into_iter().map(Entity::Seat);
-    for e in row_half(store, &tasks, &worklists).into_iter().chain(seats) {
+    let seats = match tasks.iter().any(|t| t.status() == crate::model::Status::Doing) {
+        true => crate::fold::managed_seats_of(store, local),
+        false => Vec::new(),
+    };
+    for e in row_half(store, &tasks, &worklists).into_iter().chain(seats.into_iter().map(Entity::Seat)) {
         match e {
             Entity::Row(r) => {
                 s.rows.insert(r.id.clone(), r);

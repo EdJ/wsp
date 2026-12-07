@@ -486,13 +486,12 @@ pub fn sayings(store: &Store) -> BTreeMap<String, String> {
 }
 
 /// Which `doing` tasks have an agent working on them, and which are stopped
-/// on a person, from every backend wsp can spawn onto — the same port and the
-/// same predicate `wip` uses. One census per call, and none at all when
-/// nothing asked about is `doing`, so a `--json` read of finished work never
-/// opens a socket.
+/// on a person, from this machine's manager ([`crate::fold::managed_agents`])
+/// — the same source and the same predicate `wip` uses, so no `ps` or renderer
+/// runs (wsp-748). One census per call, and none at all when nothing asked
+/// about is `doing`, so a `--json` read of finished work never opens a socket.
 ///
-/// Never in a test: backend is found by socket, and a test asking it would read
-/// whatever this machine's agents are doing.
+/// Never in this crate's unit tests, which stage rows with no seat answering.
 pub fn census(store: &Store, doing: &[&Task]) -> BTreeMap<String, Agent> {
     let mut out = BTreeMap::new();
     if doing.is_empty() || cfg!(test) {
@@ -500,26 +499,23 @@ pub fn census(store: &Store, doing: &[&Task]) -> BTreeMap<String, Agent> {
     }
     let bindings = store.bindings();
     let governors = store.governors();
-    for backend in crate::place::local_backends() {
-        let Ok(c) = backend.census() else { continue };
-        for s in c.seats() {
-            let seat = s.seat.as_str();
-            let Some(task) = bindings.get(seat).and_then(|b| b.get("task_id")).and_then(|t| t.as_str()) else { continue };
-            if !doing.iter().any(|t| t.id == task) || !s.state.is_running() {
-                continue;
-            }
-            let workspace = seat.split(':').next().unwrap_or(seat);
-            let governs = crate::place::governs(&governors, &crate::place::seat_query(workspace, Some(seat))).is_some();
-            let agent = match wsp_view::stage::needs_a_person(s.state.stopped(), true, governs) {
-                true => Agent::WantsYou,
-                false => Agent::Working,
-            };
-            // A task held in two seats is wanting you if either is stopped on
-            // you: the one waiting is the one that needs saying.
-            let e = out.entry(task.to_string()).or_insert(agent);
-            if agent == Agent::WantsYou {
-                *e = agent;
-            }
+    for s in crate::fold::managed_agents(store) {
+        let seat = s.seat.as_str();
+        let Some(task) = bindings.get(seat).and_then(|b| b.get("task_id")).and_then(|t| t.as_str()) else { continue };
+        if !doing.iter().any(|t| t.id == task) {
+            continue;
+        }
+        let workspace = seat.split(':').next().unwrap_or(seat);
+        let governs = crate::place::governs(&governors, &crate::place::seat_query(workspace, Some(seat))).is_some();
+        let agent = match wsp_view::stage::needs_a_person(s.state.stopped(), true, governs) {
+            true => Agent::WantsYou,
+            false => Agent::Working,
+        };
+        // A task held in two seats is wanting you if either is stopped on
+        // you: the one waiting is the one that needs saying.
+        let e = out.entry(task.to_string()).or_insert(agent);
+        if agent == Agent::WantsYou {
+            *e = agent;
         }
     }
     out

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use view_seed::{fixture, seeded, HOST, NOW};
+use view_seed::{fixture, seeded, HOST, NOW, SEAT};
 
 /// What is captured: the fixture's name and the command line.
 const CAPTURES: &[(&str, &[&str])] = &[
@@ -75,6 +75,45 @@ fn every_json_projection_prints_the_recorded_bytes() {
         }
     }
     assert!(moved.is_empty(), "the --json output moved from its recording:\n{}", moved.join("\n"));
+}
+
+/// wsp-748: `ls --json` and `worklist show --json` read the seat's state from
+/// the manager's `seats` reply. With an agent on record for the seat, and
+/// `ps`, `lsof` and the renderer stubbed to write down that they ran, neither
+/// runs any of them, and the idle seat's row reads `wants you`.
+#[test]
+fn ls_and_worklist_show_json_read_seats_from_the_manager_and_run_no_ps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("WSP_TEST_NOW", NOW);
+    std::env::set_var("HOSTNAME", HOST);
+    let sb = seeded("p");
+    let record = sb.state.join(wsp_wire::place_compound::SEATS).join(SEAT).join("seat.json");
+    let agent = serde_json::json!({ "pid": std::process::id(), "agent": { "kind": "claude", "name": "a", "args": [] } });
+    std::fs::write(record, agent.to_string()).unwrap();
+    let bin = sb.dir.join("stubs");
+    let ran = sb.dir.join("ran");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["ps", "lsof", "compound-reader", "compound-render"] {
+        let stub = bin.join(name);
+        std::fs::write(&stub, format!("#!/bin/sh\necho {name} \"$@\" >> '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let json = |args: &[&str]| -> Value {
+        let o = sb.cmd(args).env("PATH", &path).env("COMPOUND_RENDER", bin.join("compound-reader")).output().unwrap();
+        assert!(o.status.success(), "wsp {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let rows = json(&["ls", "--json"]);
+    let row = rows.as_array().unwrap().iter().find(|r| r["id"] == "beta-003").unwrap();
+    assert_eq!(row["stage"]["word"], "wants you", "{row}");
+    for args in [&["worklist", "show", "list-a", "--json"][..], &["worklist", "show", "--all", "--json"]] {
+        let shown = json(args).to_string();
+        assert!(shown.contains("wants you"), "wsp {}: {shown}", args.join(" "));
+    }
+    let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(ran.is_empty(), "a read ran: {ran}");
 }
 
 /// A `wsp daemon`, killed when dropped.
