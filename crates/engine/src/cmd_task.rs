@@ -5034,7 +5034,8 @@ pub mod tests {
     /// claim — beside `at`, the record's time, which is later.
     #[test]
     fn ls_json_gives_each_row_since_when_it_has_been_at_its_stage() {
-        let store = scratch("ls-since");
+        // `rows_json` reads `WSP_HOST`: isolated, so a manager it starts ends here.
+        let (_env, store) = crate::testkit::isolated_store("ls-since");
         let mut t = Task::new("A row on no list", "s-1");
         t.status_raw = "doing".into();
         t.created = "2026-10-08T07:00:00Z".into();
@@ -5115,7 +5116,8 @@ pub mod tests {
     /// unstaged row none at all.
     #[test]
     fn ls_json_carries_a_staged_rows_legs_and_an_unstaged_row_none() {
-        let store = scratch("ls-legs");
+        // `rows_json` reads `WSP_HOST`: isolated, so a manager it starts ends here.
+        let (_env, store) = crate::testkit::isolated_store("ls-legs");
         let mut staged = Task::new("A staged row", "s-1");
         staged.status_raw = "doing".into();
         crate::legs::write(&mut staged, &[crate::legs::Leg::pending("scout", "look"), crate::legs::Leg::pending("finish", "land")]);
