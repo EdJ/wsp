@@ -4806,9 +4806,23 @@ pub fn gate(store: &Store, member: &Task) -> Gate {
 /// Whether a run of the member's commit is under way or owed a rerun: its
 /// result is not in.
 pub fn pending(member: &Task) -> bool {
-    let Some(sha) = crate::repair::commit_of(member) else { return false };
-    let mine = v::runs(member).into_iter().rev().find(|r| r.read.as_deref().is_some_and(|x| v::same_commit(x, &sha)));
-    mine.is_some_and(|r| matches!(r.state, RunState::Running | RunState::Waiting))
+    unfinished(member).is_some()
+}
+
+/// The state of the member's run whose result is not in, if there is one.
+fn unfinished(member: &Task) -> Option<RunState> {
+    let sha = crate::repair::commit_of(member)?;
+    let mine = v::runs(member).into_iter().rev().find(|r| r.read.as_deref().is_some_and(|x| v::same_commit(x, &sha)))?;
+    matches!(mine.state, RunState::Running | RunState::Waiting).then_some(mine.state)
+}
+
+/// What a verifier is told of a check whose result is not in (`wsp-1208`): the
+/// commit, the run's state and the steps it covers.
+pub fn pending_steps(store: &Store, member: &Task) -> Option<(String, RunState, Vec<Step>)> {
+    let state = unfinished(member)?;
+    let tg = target(store, member, None).ok()?;
+    let steps = plan(store, member, &tg, None).steps;
+    (!steps.is_empty()).then_some((tg.sha, state, steps))
 }
 
 /// Is a check of this commit under way for the member, within its budget? The
@@ -6228,6 +6242,57 @@ exit 101
         assert!(order.contains("Run only what the packet or the row's done-when names that these commands do not cover"), "{order}");
         let line = crate::cycle::verifier_order_line(&store, &t);
         assert!(line.contains("do not run it again") && !line.contains('\n'), "{line}");
+    }
+
+    /// `wsp-1208`: an order composed while the check runs names it and its
+    /// steps, and says to read their result and not to rerun them.
+    #[test]
+    fn a_verifiers_order_names_a_running_check_and_its_steps_and_says_not_to_rerun_them() {
+        let (_env, store, sha) = world("order-running", "- ok: sh check.sh\n- more: true", "exit 0\n");
+        let order = || crate::cycle::verifier_order(&store, &store.find_task("pj-001").unwrap());
+        assert!(!order().contains("do not rerun"), "no run yet");
+
+        begin(&store, "pj-001", &sha, 3600, false).unwrap();
+        let running = order();
+        assert!(running.contains(&format!("check is still running at {}: do not rerun its steps", &sha[..12])), "{running}");
+        assert!(running.contains("- ok: `sh check.sh`") && running.contains("- more: `true`"), "{running}");
+        assert!(running.contains("Read their result when it lands: `wsp show pj-001`"), "{running}");
+        let line = crate::cycle::verifier_order_line(&store, &store.find_task("pj-001").unwrap());
+        assert!(line.contains("do not rerun its steps") && !line.contains('\n'), "{line}");
+
+        let mut t = store.find_task("pj-001").unwrap();
+        let mut runs = v::runs(&t);
+        runs[0].state = RunState::Waiting;
+        v::save_runs(&store, &mut t, &runs).unwrap();
+        let waiting = order();
+        assert!(waiting.contains("is waiting to be rerun: do not rerun its steps"), "{waiting}");
+    }
+
+    /// `wsp-1208`: once the run is in, the order is what it was before it: the
+    /// green's lines for a pass, and nothing of the check for a failure.
+    #[test]
+    fn a_verifiers_order_for_a_finished_check_is_as_it_was() {
+        let (_env, store, sha) = world("order-finished", "- ok: sh check.sh", "exit 0\n");
+        let order = || crate::cycle::verifier_order(&store, &store.find_task("pj-001").unwrap());
+        let before = order();
+        begin(&store, "pj-001", &sha, 3600, false).unwrap();
+        let finish = |state| {
+            let mut t = store.find_task("pj-001").unwrap();
+            let mut runs = v::runs(&t);
+            runs[0].state = state;
+            v::save_runs(&store, &mut t, &runs).unwrap();
+        };
+
+        finish(RunState::Failed);
+        assert_eq!(order(), before, "a red check adds nothing to the order");
+
+        finish(RunState::Passed);
+        let t = store.find_task("pj-001").unwrap();
+        let tg = target(&store, &t, None).unwrap();
+        greens::Greens::open(&store, &tg.project, &tg.repo).record(&sha, "sh check.sh", greens::Env::Warm, 4, "pj-001", false);
+        let passed = order();
+        assert!(passed.contains(&format!("already green at {}: do not run it again", &sha[..12])), "{passed}");
+        assert!(!passed.contains("do not rerun its steps"), "{passed}");
     }
 
     #[test]

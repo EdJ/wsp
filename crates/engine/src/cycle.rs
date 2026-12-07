@@ -4991,8 +4991,14 @@ fn verifier_base(store: &Store, member: &Task) -> String {
         pieces = pieces_block(store, member),
         whole = crate::size_check::whole_line(member),
         ran_full = full_suite_line(member),
-        // The greens are the ready commit's, which says nothing of another.
-        reuse = crate::check::greens_held(store, member).filter(|_| !elsewhere).map(|(sha, held)| reuse_text(&sha, &held)).unwrap_or_default(),
+        // The run and the greens are the ready commit's, which says nothing of another.
+        reuse = match elsewhere {
+            true => String::new(),
+            false => crate::check::pending_steps(store, member)
+                .map(|(sha, state, steps)| running_text(&member.id, &sha, state, &steps))
+                .or_else(|| crate::check::greens_held(store, member).map(|(sha, held)| reuse_text(&sha, &held)))
+                .unwrap_or_default(),
+        },
         split = crate::split::for_verifier(member, &crate::split::unrun(&store.tasks(), &member.id, &running)),
     )
 }
@@ -5048,6 +5054,28 @@ pub fn reuse_text(sha: &str, held: &[(String, crate::greens::Green)]) -> String 
         "Run only what the packet or the row's done-when names that these commands do not cover \
          (a test they do not run, a build of another target); a verdict does not block on what they covered.",
     );
+    out
+}
+
+/// What a verifier is told when the member's own check has no result yet
+/// (`wsp-1208`: the two run side by side, `wsp-815`): the steps it covers, that
+/// they are not to be run again, and where the result is read. Starts with the
+/// blank line that sets it off.
+fn running_text(member: &str, sha: &str, state: crate::verification::RunState, steps: &[crate::check::Step]) -> String {
+    let at = &sha[..12.min(sha.len())];
+    let is = match state {
+        crate::verification::RunState::Waiting => format!("at {at} is waiting to be rerun"),
+        _ => format!("is still running at {at}"),
+    };
+    let mut out = format!("\n\n**The row's own check {is}: do not rerun its steps.** It covers:\n");
+    for s in steps {
+        out.push_str(&format!("- {}: `{}`\n", s.name, s.command.lines().next().unwrap_or_default()));
+    }
+    out.push_str(&format!(
+        "Read their result when it lands: `wsp show {member}`, the `checked passed` or `checked failed` entry under \
+         `## Verification`. Run only what the packet or the row's done-when names that these steps do not cover. \
+         A verdict you give before then is held until the check is in, and dropped if the check fails."
+    ));
     out
 }
 
