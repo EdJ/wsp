@@ -30,6 +30,29 @@ pub fn collecting_for(store: &Store, row: &str) -> Vec<String> {
         .collect()
 }
 
+/// What moves when a hold may have: each declaration and ledger, by name, size
+/// and mtime. No record is written when a ledger covers its span, so a surface
+/// that re-reads on [`Store::fingerprint`] reads this beside it (`wsp-1206`).
+/// `0` where there is no measure.
+pub fn stamp(store: &Store) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Ok(entries) = std::fs::read_dir(m::dir_of(&store.root)) else { return 0 };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            // The cursors move with the ledger and hold nothing a hold reads.
+            if name.ends_with(".cursors.json") || !(name.ends_with(".json") || name.ends_with(".jsonl")) {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (name, meta.len(), meta.modified().ok()).hash(&mut h);
+            Some(h.finish())
+        })
+        .fold(0, u64::wrapping_add)
+}
+
 /// Every collecting measure with the row that reads it: (name, row).
 pub fn collecting(store: &Store) -> Vec<(String, String)> {
     let dir = m::dir_of(&store.root);

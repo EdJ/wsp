@@ -577,12 +577,25 @@ pub fn runs_last(tasks: &[Task], pane: &str) -> Option<bool> {
     })
 }
 
-pub fn brief_lines(tasks: &[Task], pane: &str) -> Option<Vec<String>> {
-    let (t, all, name) = tasks.iter().find_map(|t| {
+/// The row `pane` runs a leg of, with its legs and that leg's name.
+fn run_by<'a>(tasks: &'a [Task], pane: &str) -> Option<(&'a Task, Vec<Leg>, String)> {
+    tasks.iter().find_map(|t| {
         let ls = legs::legs(t);
         let name = legs::actor_of(&ls, Some(pane))?;
         Some((t, ls, name))
-    })?;
+    })
+}
+
+/// What the row `pane` runs a leg of rests on that is still open: what
+/// [`brief_lines`] reads its table by. Empty when `pane` runs no leg.
+pub fn resting_on(store: &Store, tasks: &[Task], pane: &str) -> Vec<String> {
+    run_by(tasks, pane).map(|(t, ..)| crate::after::open_on(store, t)).unwrap_or_default()
+}
+
+/// The brief's block for a leg's seat. `resting` is [`resting_on`]'s answer: a
+/// leg it holds is not printed as ready (`wsp-1206`).
+pub fn brief_lines(tasks: &[Task], pane: &str, resting: &[String]) -> Option<Vec<String>> {
+    let (t, all, name) = run_by(tasks, pane)?;
     let waits = legs::waits(&all);
     let at = all.iter().position(|l| l.name == name)?;
     let me = &all[at];
@@ -595,7 +608,7 @@ pub fn brief_lines(tasks: &[Task], pane: &str) -> Option<Vec<String>> {
         count(State::Done),
         all.len()
     )];
-    out.extend(legs::table(&all, &[]).lines().map(str::to_string));
+    out.extend(legs::table(&all, resting).lines().map(str::to_string));
     out.push(format!("your order: {}", me.order));
     if let Some(tree) = &me.tree {
         out.push(format!(
@@ -766,6 +779,36 @@ mod tests {
         assert_eq!(log_of(&store).matches("leg scout ended").count(), 2, "{}", log_of(&store));
     }
 
+    /// `wsp-1206`: in the brief of a leg that runs on while its row rests on an
+    /// open row, a sibling that would be ready is pending and says what it waits
+    /// on, and is ready once that row has finished.
+    #[test]
+    fn a_leg_seats_brief_reads_no_sibling_of_a_held_row_as_ready() {
+        let env = util::isolated("leg-brief-held");
+        let side = |name: &str| Leg { after: Some(Vec::new()), ..Leg::pending(name, "a side") };
+        let (store, tree) = staged(&env, vec![side("a"), side("b")]);
+        seat_leg(&store, &tree, "a", "cpd-31");
+        store.save_task(&Task::new("the prerequisite", "p-1")).unwrap();
+        let mut t = store.find_task("m-1").unwrap();
+        t.after = vec!["p-1".into()];
+        store.save_task(&t).unwrap();
+        let sibling = || {
+            let tasks = store.tasks();
+            let resting = resting_on(&store, &tasks, "cpd-31");
+            let brief = brief_lines(&tasks, "cpd-31", &resting).unwrap();
+            brief.into_iter().find(|l| l.starts_with("- b · ")).unwrap()
+        };
+
+        let held = sibling();
+        assert!(held.contains(" · pending · ") && held.ends_with("waits on p-1") && !held.contains("ready"), "{held}");
+
+        let mut p = store.find_task("p-1").unwrap();
+        p.set_status(Status::Done);
+        store.save_task(&p).unwrap();
+        let freed = sibling();
+        assert!(freed.contains(" · ready · ") && !freed.contains("waits on"), "{freed}");
+    }
+
     /// A leg that waits cannot open; the refusal names what is open.
     #[test]
     fn a_leg_that_is_not_ready_is_refused_and_one_that_is_open_opens_again_quietly() {
@@ -814,17 +857,17 @@ mod tests {
         // The next leg by hand, and the brief it reads carries scout's baton whole.
         seat_leg(&store, &tree, "plan", "cpd-32");
         let tasks = store.tasks();
-        let brief = brief_lines(&tasks, "cpd-32").expect("a brief block for the leg's seat").join("\n");
+        let brief = brief_lines(&tasks, "cpd-32", &[]).expect("a brief block for the leg's seat").join("\n");
         assert!(brief.contains("leg plan on m-1"), "{brief}");
         assert!(brief.contains("baton from scout:\nthree layers: store"), "{brief}");
         assert!(brief.contains("your order: decide"), "{brief}");
-        assert!(brief_lines(&tasks, "cpd-99").is_none(), "no block for a seat that is no leg's");
+        assert!(brief_lines(&tasks, "cpd-99", &[]).is_none(), "no block for a seat that is no leg's");
         assert!(brief.contains("finish: commit, then `wsp submit m-1`") && brief.contains("$WSP_EXIT") && !brief.contains("wsp review"), "{brief}");
 
         // Plan, then build, which is the last leg.
         assert_eq!(done("cpd-32", Some("plan made"), None), 0);
         seat_leg(&store, &tree, "build", "cpd-33");
-        let last = brief_lines(&store.tasks(), "cpd-33").unwrap().join("\n");
+        let last = brief_lines(&store.tasks(), "cpd-33", &[]).unwrap().join("\n");
         assert!(last.contains("then `wsp submit m-1` - you are the last leg") && !last.contains("wsp review") && !last.contains("wsp leg done"), "{last}");
         on_review(&store, "m-1", "built it", Some("cpd-33")).unwrap();
         let ls = legs::legs(&store.find_task("m-1").unwrap());

@@ -298,6 +298,12 @@ pub fn by_shared_workspace(tasks: Vec<Task>) -> BTreeMap<wsp_store_contract::Wor
 /// One shared task as the row the hub is sent: [`rows`] over it alone, with its
 /// file's `text` as the body, so the row is the file and nothing of this
 /// spoke's claims, lists or seats rides along. `None` for a private task.
+///
+/// **So its `legs` read ready by the file alone, a held row's too** (`wsp-1206`;
+/// [`crate::legs::held`] is not asked). A push remakes this record only when
+/// the row's file moves, and a hold ends when another record or a measure's
+/// ledger does, so a hold written here would stay after it had ended. A spoke
+/// that takes the row reads its legs from the file against its own store.
 pub fn shared_row(t: &Task, text: &str) -> Option<c::Row> {
     if t.workspace.is_private() {
         return None;
@@ -1519,14 +1525,17 @@ pub const LOCAL: &str = "local";
 
 /// What moves a half: the stamp, plus (for the rows half) the mtimes of the
 /// state files neither stamp covers, `claims.json`, `machines.json` and
-/// `governors.json` (a vacated post takes a done list's [`c::WIP_SEATED`] off).
+/// `governors.json` (a vacated post takes a done list's [`c::WIP_SEATED`] off),
+/// and the measures, whose ledgers end a hold on a row's legs
+/// ([`crate::measuring::stamp`], `wsp-1206`).
 fn stamp_of(store: &Store, half: Half) -> Stamp {
     match half {
         Half::Attention => (store.attention_stamp(), [None, None, None]),
         Half::RowsEtc => {
             let m = |n: &str| std::fs::metadata(store.state_file(n)).ok().and_then(|m| m.modified().ok());
             // The add-on's facts on shared rows ride on the rows: a change to them re-reads the rows.
-            (store.fingerprint() ^ crate::addon::get().facts_stamp(store), [m("claims.json"), m("machines.json"), m("governors.json")])
+            let records = store.fingerprint() ^ crate::measuring::stamp(store);
+            (records ^ crate::addon::get().facts_stamp(store), [m("claims.json"), m("machines.json"), m("governors.json")])
         }
     }
 }
@@ -1741,6 +1750,34 @@ mod tests {
         mf.status = "active".into();
         s.save_machine(&mf).unwrap();
         s
+    }
+
+    /// `wsp-1206`: a leg held by a measure alone is ready on the feed once the
+    /// ledger covers the span, though no record moves with it.
+    #[test]
+    fn a_ledger_that_ends_a_measures_hold_moves_the_rows_stamp() {
+        use wsp_store::measure as m;
+        let s = seed("mirror-measure-stamp");
+        let mut t = s.task("wsp-2").unwrap();
+        crate::legs::write(&mut t, &[crate::legs::Leg::pending("plan", "decide")]);
+        s.save_task(&t).unwrap();
+        let dir = m::dir_of(&s.root);
+        let v = json!({"name": "m1", "for": "1h", "reader": "wsp-2", "from": "wsp-2", "metrics": [{"name": "c", "source": "cycle", "contains": "x"}]});
+        m::save(&dir, &m::Measure::from_json(&v, 0).unwrap(), &v["metrics"]).unwrap();
+        let ready = |es: &[Entity]| {
+            let Entity::Row(r) = &key(es)[&Subject::Row(RowId("wsp-2".into()))] else { panic!() };
+            serde_json::from_str::<serde_json::Value>(&r.fields[wsp_view::common::key::LEGS]).unwrap()[0]["ready"].clone()
+        };
+
+        let mut kept = None;
+        let held_at = stamp_of(&s, Half::RowsEtc);
+        assert_eq!(ready(&rows_etc_pass(&s, &held_at, &mut kept, LOCAL)), json!(false));
+
+        let line = json!({"k": "sample", "from": 0, "to": 3600, "secs": 3600});
+        std::fs::write(m::ledger_path(&dir, "m1"), format!("{line}\n")).unwrap();
+        let covered_at = stamp_of(&s, Half::RowsEtc);
+        assert_ne!(covered_at, held_at, "the ledger moved the stamp");
+        assert_eq!(ready(&rows_etc_pass(&s, &covered_at, &mut kept, LOCAL)), json!(true));
     }
 
     #[test]

@@ -4987,7 +4987,7 @@ fn verifier_base(store: &Store, member: &Task) -> String {
         caption = CAPTION_ORDER,
         checked = CHECKED_ORDER,
         measured = MEASURED_VERIFIER,
-        legs = legs_line(member),
+        legs = legs_line(store, member),
         pieces = pieces_block(store, member),
         whole = crate::size_check::whole_line(member),
         ran_full = full_suite_line(member),
@@ -5054,7 +5054,7 @@ pub fn reuse_text(sha: &str, held: &[(String, crate::greens::Green)]) -> String 
 /// The line a verifier's order gains on a row that ran in legs: the table, and
 /// that a verdict which blocks names the leg whose work fails, since wsp sends
 /// the row back to a `rework` leg on that leg's tier. Empty for any other row.
-fn legs_line(member: &Task) -> String {
+fn legs_line(store: &Store, member: &Task) -> String {
     let all = crate::legs::legs(member);
     if all.is_empty() {
         return String::new();
@@ -5064,7 +5064,7 @@ fn legs_line(member: &Task) -> String {
          If it does not hold, **name the leg whose work fails** in your verdict, by its name from the table. \
          wsp appends one `rework` leg after the last, with your verdict as its order, and runs it on that \
          leg's tier. A verdict that names no leg sends it back on the default.",
-        crate::legs::table(&all, &[])
+        crate::legs::table(&all, &crate::after::open_on(store, member))
     )
 }
 
@@ -13104,6 +13104,30 @@ fn only_a_working_screen_is_ever_overruled() {
         set(&store, "held", Status::Done);
         step(&store, &w, &Blind);
         assert_eq!(ids(spawned()), ["m-1 · a".to_string(), "m-1 · b".to_string()]);
+    }
+
+    /// `wsp-1206`: the verifier's order of a held staged row reads no leg of it
+    /// as ready, and says what each such leg waits on.
+    #[test]
+    fn a_verifiers_order_reads_no_leg_of_a_held_row_as_ready() {
+        let (_env, store) = scratch("legs-order-held");
+        fanned_out(&store, "m-1");
+        task(&store, "held", Status::Todo);
+        let mut t = store.find_task("m-1").unwrap();
+        t.after = vec!["held".into()];
+        store.save_task(&t).unwrap();
+        let lines = |store: &Store| -> Vec<String> {
+            let order = verifier_order(store, &store.find_task("m-1").unwrap());
+            order.lines().filter(|l| l.starts_with("- a · ") || l.starts_with("- b · ")).map(str::to_string).collect()
+        };
+
+        let held = lines(&store);
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert!(held.iter().all(|l| l.contains(" · pending · ") && l.ends_with("waits on held")), "{held:?}");
+
+        set(&store, "held", Status::Done);
+        let freed = lines(&store);
+        assert!(freed.len() == 2 && freed.iter().all(|l| l.contains(" · ready · ")), "{freed:?}");
     }
 
     /// `wsp-836`: `wsp leg reset` on a row that rests on an open row leaves the

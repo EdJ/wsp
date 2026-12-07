@@ -301,6 +301,9 @@ fn mentioned(text: &str, out: &mut Vec<String>) {
 /// while the reading and the drawing were the same function there was nowhere
 /// to hang a fixture that held any of them.
 pub struct Briefing {
+    /// What the row this pane runs a leg of still rests on
+    /// ([`crate::leg_seat::resting_on`]).
+    pub leg_resting: Vec<String>,
     /// Whether the row in hand lands by merge (`wsp-1019`).
     pub by_merge: bool,
     /// The panes, and the store behind them. `standing_beside` is the one
@@ -448,6 +451,7 @@ impl Briefing {
         let agent = seat.pane.and_then(|p| store.agent_in_seat(p));
         let checking = seat.pane.and_then(|p| crate::barrier::seat_of(store, p));
         Briefing {
+            leg_resting: seat.pane.map(|p| crate::leg_seat::resting_on(store, &world.tasks, p)).unwrap_or_default(),
             by_merge: lands_by_merge(store, &world, seat.pane, seat.workspace),
             checking,
             project: seat.project.map(str::to_string),
@@ -502,6 +506,7 @@ impl Briefing {
             false => Vec::new(),
         };
         Briefing {
+            leg_resting: pane.as_deref().map(|p| crate::leg_seat::resting_on(store, &world.tasks, p)).unwrap_or_default(),
             by_merge: lands_by_merge(store, &world, pane.as_deref(), None),
             checking,
             // The primary interface stands in wsp's root and is no project's
@@ -917,7 +922,7 @@ pub fn compose(b: &Briefing) -> Brief {
         yours,
         measures: b.measures.clone(),
         verifying,
-        leg: b.pane.as_deref().and_then(|pane| crate::leg_seat::brief_lines(tasks, pane).or_else(|| crate::piece_seat::brief_lines(tasks, pane))),
+        leg: b.pane.as_deref().and_then(|pane| crate::leg_seat::brief_lines(tasks, pane, &b.leg_resting).or_else(|| crate::piece_seat::brief_lines(tasks, pane))),
         part: b.pane.as_deref().is_some_and(|pane| match crate::leg_seat::runs_last(tasks, pane) {
             Some(last) => !last,
             None => crate::piece_seat::brief_lines(tasks, pane).is_some(),
@@ -2136,6 +2141,7 @@ mod tests {
         bindings.insert("w2:p1".to_string(), json!({ "task_id": "t-002" }));
 
         Briefing {
+            leg_resting: Vec::new(),
             by_merge: false,
             world: overlap::World {
                 panes: vec![
@@ -2740,6 +2746,7 @@ mod tests {
     #[test]
     fn an_empty_store_is_the_shortest_brief_rather_than_a_failure() {
         let b = Briefing {
+            leg_resting: Vec::new(),
             by_merge: false,
             world: overlap::World {
                 panes: Vec::new(),

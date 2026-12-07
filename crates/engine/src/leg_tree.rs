@@ -1090,7 +1090,7 @@ mod tests {
         f.pane = Some("cpd-9".into());
         let mut t = t;
         legs::write(&mut t, &running);
-        let lines = crate::leg_seat::brief_lines(&[t], "cpd-9").unwrap().join("\n");
+        let lines = crate::leg_seat::brief_lines(&[t], "cpd-9", &[]).unwrap().join("\n");
         assert!(lines.contains("the join:") && lines.contains("CONFLICT merging b"), "{lines}");
     }
 
