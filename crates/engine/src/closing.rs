@@ -2473,6 +2473,10 @@ mod tests {
         put(&store, &check_key(), Kind::Check, "go\nPass it.\n");
         let (read, _) = check_args(&store, &typed(&["worklist", "go", "run", "--keep", "-n", "--json"]), "go", &w).unwrap();
         assert!(read.has("keep") && read.has("dry-run") && read.json() && read.get("from").is_some());
+        // `main` judges unread flags on the command line it parsed, not on the copy.
+        let args = typed(&["worklist", "go", "run", "--keep", "-n"]);
+        assert_eq!(crate::cmd_worklist::go(&store, &args), 0);
+        assert!(args.read.borrow().contains("keep"), "--keep reads as a flag nothing took");
         put(&store, &check_key(), Kind::Check, "hold\nNot yet.\n");
         let args = typed(&["worklist", "hold", "run", "--until", "2h", "--on", "m-1", "--for", "sign it"]);
         assert_eq!(crate::cmd_worklist::hold_for(&store, &args, "w1:p9"), 0);

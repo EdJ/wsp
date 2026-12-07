@@ -5332,6 +5332,7 @@ pub fn go(store: &Store, args: &Args) -> i32 {
     if said.trim().is_empty() {
         if let Some((from_file, written)) = crate::closing::check_args(store, args, "go", &w) {
             let code = go(store, &from_file);
+            args.heard(&from_file);
             if code == 0 && !args.has("dry-run") {
                 crate::closing::note_close(store, &w.id, "go", written, None);
             }
@@ -6268,6 +6269,7 @@ fn hold_named(store: &Store, args: &Args, here: Option<&[String]>, by: Option<&s
     if said.trim().is_empty() {
         if let Some((from_file, written)) = crate::closing::check_args(store, args, "hold", &w) {
             let code = hold_named(store, &from_file, here, by);
+            args.heard(&from_file);
             if code == 0 && !args.has("dry-run") {
                 crate::closing::note_close(store, &w.id, "hold", written, None);
             }

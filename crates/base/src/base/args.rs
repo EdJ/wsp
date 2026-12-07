@@ -493,8 +493,9 @@ impl Args {
     }
 
     /// This command line again with other positionals and the flags in `set`
-    /// replaced. Every other flag is carried as it was given, and carrying one
-    /// does not count as reading it, so [`Args::dropped`] still hears of it.
+    /// replaced. Every other flag is carried as it was given. The copy starts
+    /// with nothing read, and `main` judges the original, so whoever runs a verb
+    /// on the copy hands its reads back with [`Args::heard`].
     pub fn rebuilt(&self, rest: &[&str], set: &[(&str, &str)]) -> Args {
         let mut flags = self.flags.clone();
         for (k, v) in set {
@@ -508,6 +509,12 @@ impl Args {
             read: RefCell::default(),
             escaped: false,
         }
+    }
+
+    /// Count what was read off a [`Args::rebuilt`] copy as read here too. A
+    /// flag neither of them looked at stays unread.
+    pub fn heard(&self, copy: &Args) {
+        self.read.borrow_mut().extend(copy.read.borrow().iter().cloned());
     }
 
     pub fn has(&self, name: &str) -> bool {
