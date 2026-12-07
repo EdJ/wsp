@@ -170,12 +170,46 @@ pub fn attach(store: &Store, id: &str, name: &str, seat: &str, stand: &Standing)
             binding["cwd"] = serde_json::json!(c);
         }
         store.set_binding(seat, binding);
+        record_seated(store, id, name, seat);
         true
     });
     if wrote {
         store.git_commit(&format!("wsp: {id} leg {name} started in {seat}"));
     }
     wrote
+}
+
+/// Which seat this state dir gave each leg, keyed `row/leg`.
+const SEATED: &str = "leg-seats.json";
+
+fn seated(store: &Store) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(store.state_file(SEATED)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Write down that leg `name` of `id` was seated in `seat` from here. Kept apart
+/// from the binding, which goes when the pane does, so a seat of ours that ended
+/// is still ours to read as ended.
+pub(crate) fn record_seated(store: &Store, id: &str, name: &str, seat: &str) {
+    store.locked(|| {
+        let mut m = seated(store);
+        m.insert(format!("{id}/{name}"), seat.into());
+        let _ = std::fs::create_dir_all(&store.state);
+        let _ = std::fs::write(store.state_file(SEATED), serde_json::Value::Object(m).to_string());
+    })
+}
+
+/// Whether this instance is the one that seated leg `name` of `id` in `seat`
+/// (`wsp-1191`). A row shared through a hub is read by instances that never had
+/// the seat: to them it is absent, or the id is a seat of their own, and neither
+/// says anything about the leg. The binding is read too, for a leg seated before
+/// the record was written.
+pub fn seated_here(store: &Store, id: &str, name: &str, seat: &str) -> bool {
+    let field = |b: &serde_json::Value, k: &str| b.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    seated(store).get(&format!("{id}/{name}")).and_then(|v| v.as_str()) == Some(seat)
+        || store
+            .bindings()
+            .get(seat)
+            .is_some_and(|b| field(b, "task_id").as_deref() == Some(id) && field(b, "leg").as_deref() == Some(name))
 }
 
 /// Whether `seat` is a leg's or a piece's on `t`: an entry names it, or the

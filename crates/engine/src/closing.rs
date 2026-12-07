@@ -539,7 +539,8 @@ pub fn tick(store: &Store, seats: &dyn Seats) {
     tick_at(store, seats, util::epoch_secs());
 }
 
-/// One pass over every running leg of a row at `doing`, every verifier whose
+/// One pass over every running leg of a row at `doing` that this instance
+/// seated ([`crate::leg_seat::seated_here`]), every verifier whose
 /// pass is still reading, and every barrier check still open.
 pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
     let mut seen = read(store);
@@ -549,6 +550,10 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
     for t in store.tasks_shared().iter().filter(|t| t.status() == Status::Doing && legs::staged(t)) {
         for l in legs::legs(t).into_iter().filter(|l| l.state == LegState::Running) {
             let Some(seat) = l.pane.clone() else { continue };
+            // Seated by another instance sharing the row: its to judge, not ours.
+            if !crate::leg_seat::seated_here(store, &t.id, &l.name, &seat) {
+                continue;
+            }
             let baton = fresh_baton(store, &t.id, &l.name, l.started.as_deref());
             let start = l.started.as_deref().map(util::epoch_of);
             // Keyed by seat too: a leg started again is a new item, owed its own tell and flag.
@@ -1330,6 +1335,7 @@ mod tests {
             assert!(ok.success());
         }
         store.set_binding("cpd-1", json!({ "task_id": "m-1", "pane_id": "cpd-1", "leg": "build", "cwd": tree.display().to_string() }));
+        crate::leg_seat::record_seated(&store, "m-1", "build", "cpd-1");
         (store, tree)
     }
 
@@ -1479,6 +1485,41 @@ mod tests {
     fn reseat(store: &Store, seat: &str) {
         let stand = crate::leg_seat::Standing { room: None, cwd: None, kind: "claude" };
         assert!(crate::leg_seat::attach(store, "m-1", "build", seat, &stand));
+    }
+
+    /// `wsp-1191`: another instance sharing the row through the hub read a live
+    /// seat it did not have as ended, reset the leg, and it was started twice.
+    #[test]
+    fn a_leg_seated_elsewhere_and_read_absent_here_is_not_reset_and_nothing_is_started() {
+        let env = util::isolated("closing-elsewhere");
+        let store = staged_empty(&env);
+        std::fs::remove_file(store.state_file("leg-seats.json")).ok();
+        // A seat of our own under the same id is not that leg's.
+        store.set_binding("cpd-1", json!({ "task_id": "m-2", "pane_id": "cpd-1", "leg": "build" }));
+        let before = store.find_task("m-1").unwrap().body;
+        let t0 = util::epoch_secs();
+        crate::cycle::tests::MEMBER_TOLD.with(|t| t.borrow_mut().clear());
+        for fleet in [Fake(RefCell::new(None), true), Fake(RefCell::new(Some(State::Gone)), false)] {
+            tick_at(&store, &fleet, t0);
+        }
+        let idle = Fake(RefCell::new(Some(State::Idle)), false);
+        for after in [0, TELL_AFTER, TELL_AFTER + SECOND_WINDOW] {
+            tick_at(&store, &idle, t0 + after);
+        }
+        assert_eq!(store.find_task("m-1").unwrap().body, before, "the row is not written");
+        assert_eq!(spawned_legs(), 0);
+        assert!(told().is_empty() && crate::message::raised(&store).is_empty(), "{:?}", told());
+    }
+
+    /// The binding alone says a leg seated before the record was written is ours.
+    #[test]
+    fn a_leg_this_instance_bound_before_it_kept_a_record_is_still_judged() {
+        let env = util::isolated("closing-bound");
+        let (store, _tree) = staged(&env);
+        std::fs::remove_file(store.state_file("leg-seats.json")).unwrap();
+        write_baton(&store, "pointers\n");
+        tick_at(&store, &Fake(RefCell::new(Some(State::Gone)), false), util::epoch_secs());
+        assert!(!running(&store));
     }
 
     #[test]
