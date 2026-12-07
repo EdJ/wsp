@@ -4267,7 +4267,7 @@ fn replies(
         .filter(|a| a.state == State::Idle)
         .filter_map(|a| {
             let seat = a.seat.as_str();
-            let said = seats.dir_of(&a.seat).ok()?.join(wsp_host::inproc::SAID_FILE);
+            let said = seats.dir_of(&a.seat).ok()?.join(crate::host::SAID_FILE);
             let text = crate::waiting::asked(&crate::place_super::read_json(&said))?;
             let task = bindings
                 .get(seat)
