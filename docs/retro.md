@@ -13,7 +13,8 @@ rebuilt for the packet from the list's and rows' logs, start to last pass, with 
 where they cannot give one the packet says `missing`, never 0m (wsp-781). A finished list's
 wall read with seconds for only some of its rows is rebuilt the same way where the logs run
 over a tenth longer. A rebuilt wall leaves out a park of the list, and a hold of it or a park
-of one row where no other member was under way (wsp-1196).
+of one row where no other member was under way, from its start to its landing; a row's park
+counts only between the pass before its group and its group's own (wsp-1196).
 
 The retro row goes on a list of its own, the next `retro-N` (wsp-616): its wall is that
 retro's, not the time a standing list waited for the next list to clear.

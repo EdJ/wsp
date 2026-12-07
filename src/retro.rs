@@ -184,21 +184,33 @@ fn covered_seconds(mut spans: Spans, from: i64, to: i64) -> i64 {
     sum
 }
 
+/// When the list log records the barrier of a group of `members` as passed.
+fn passed_at(list: &str, members: &[String]) -> Option<i64> {
+    log_lines(list)
+        .filter(|(_, l)| l.strip_prefix("passed ").is_some_and(|rest| rest.split(" · ").next().unwrap_or("").split_whitespace().any(|id| members.iter().any(|m| m == id))))
+        .map(|(t, _)| t)
+        .max()
+}
+
+/// From a row's start to its landing: its verifier works after its seat has
+/// gone. A row that never landed ends where its seat or its status says.
+fn under_way(log: &str, end: i64) -> Spans {
+    let lands = log_lines(log).any(|(_, l)| l.starts_with("wsp: landed "));
+    let begins = |l: &str| l.starts_with("started by wsp: ") || l.starts_with("claimed by ") || l.starts_with("→ doing");
+    let stops = |l: &str| {
+        ["wsp: landed ", "parked: ", "→ parked", "→ todo", "→ blocked"].iter().any(|k| l.starts_with(k))
+            || (!lands && ["→ review", "→ done", "released"].iter().any(|k| l.starts_with(k)))
+    };
+    spans_in(log, end, begins, stops)
+}
+
 /// The seconds of `from..to` the logs say stood parked or held (`wsp-1196`).
+/// `groups` are the list's members and `rows` their logs, each by its group.
 /// A park of the list counts whole. A hold of the list, and a park of one row,
-/// count only where no other member was under way: the rest was worked.
-fn stood_seconds(list: &str, rows: &[String], from: i64, to: i64) -> i64 {
-    let under_way: Vec<Spans> = rows
-        .iter()
-        .map(|r| {
-            spans_in(
-                r,
-                to,
-                |l| l.starts_with("started by wsp: ") || l.starts_with("claimed by ") || l.starts_with("→ doing"),
-                |l| ["→ ", "parked: ", "released", "wsp: landed "].iter().any(|k| l.starts_with(k)) && !l.starts_with("→ doing"),
-            )
-        })
-        .collect();
+/// count only where no other member was under way: the rest was worked. A row's
+/// park counts only while its group was up, from the pass before it to its own.
+fn stood_seconds(list: &str, groups: &[Vec<String>], rows: &[(usize, String)], from: i64, to: i64) -> i64 {
+    let working: Vec<Spans> = rows.iter().map(|(_, r)| under_way(r, to)).collect();
     let mut stood = spans_in(list, to, |l| l.starts_with("parked — "), |l| l == "resumed" || l.starts_with("resumed · "));
     let held = spans_in(
         list,
@@ -206,15 +218,24 @@ fn stood_seconds(list: &str, rows: &[String], from: i64, to: i64) -> i64 {
         |l| l.starts_with("held — "),
         |l| ["resumed", "go", "started", "passed "].iter().any(|k| l.starts_with(k)),
     );
-    stood.extend(minus(held, &under_way.concat()));
-    for (i, r) in rows.iter().enumerate() {
+    stood.extend(minus(held, &working.concat()));
+    for (i, (g, r)) in rows.iter().enumerate() {
+        // No pass recorded for the group before: this one is not known to have
+        // come up, and nothing of its parks is taken out.
+        let up = match g.checked_sub(1) {
+            None => Some(from),
+            Some(before) => passed_at(list, &groups[before]),
+        };
+        let Some(up) = up else { continue };
+        let down = passed_at(list, &groups[*g]).unwrap_or(to);
         let parked = spans_in(
             r,
             to,
             |l| l.starts_with("parked: ") || l.starts_with("→ parked"),
             |l| l.starts_with("claimed by ") || l.starts_with("started by wsp: ") || (l.starts_with("→ ") && !l.starts_with("→ parked")),
         );
-        let others: Spans = under_way.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, s)| s.clone()).collect();
+        let parked: Spans = parked.into_iter().map(|(a, b)| (a.max(up), b.min(down))).filter(|(a, b)| b > a).collect();
+        let others: Spans = working.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, s)| s.clone()).collect();
         stood.extend(minus(parked, &others));
     }
     covered_seconds(stood, from, to)
@@ -234,16 +255,22 @@ struct LogWall {
 fn wall_in_logs(store: &Store, w: &Worklist) -> Option<LogWall> {
     let list = w.section("Log").unwrap_or_default();
     // Archived rows too: a cleared list's rows are mostly gone from `tasks/`.
-    let rows: Vec<String> = w.groups().iter().flat_map(|g| g.members.clone()).filter_map(|m| crate::timeline::read_row(store, &m).ok()?.section("Log")).collect();
+    let groups: Vec<Vec<String>> = w.groups().iter().map(|g| g.members.clone()).collect();
+    let rows: Vec<(usize, String)> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, members)| members.iter().map(move |m| (g, m)))
+        .filter_map(|(g, m)| Some((g, crate::timeline::read_row(store, m).ok()?.section("Log")?)))
+        .collect();
     let by_run = format!("started by wsp: {} group ", w.id);
     let start = log_lines(&list)
         .filter(|(_, l)| *l == "started" || l.starts_with("started · "))
-        .chain(rows.iter().flat_map(|r| log_lines(r)).filter(|(_, l)| l.starts_with(&by_run)))
+        .chain(rows.iter().flat_map(|(_, r)| log_lines(r)).filter(|(_, l)| l.starts_with(&by_run)))
         .map(|(t, _)| t)
         .min()?;
     let pass = log_lines(&list).filter(|(_, l)| l.starts_with("passed ")).map(|(t, _)| t).max();
-    let end = pass.or_else(|| rows.iter().flat_map(|r| log_lines(r)).filter(|(t, l)| *t > start && l.starts_with("wsp: landed ")).map(|(t, _)| t).max())?;
-    (end > start).then(|| LogWall { start, end, stood: stood_seconds(&list, &rows, start, end) })
+    let end = pass.or_else(|| rows.iter().flat_map(|(_, r)| log_lines(r)).filter(|(t, l)| *t > start && l.starts_with("wsp: landed ")).map(|(t, _)| t).max())?;
+    (end > start).then(|| LogWall { start, end, stood: stood_seconds(&list, &groups, &rows, start, end) })
 }
 
 /// `effort` as a retro reads it (`wsp-781`). Where it has no wall — the event
@@ -272,7 +299,8 @@ pub fn with_log_wall(store: &Store, w: &Worklist, effort: &Value) -> Value {
     if read > 0 {
         match &found {
             // The logs bear the read wall out.
-            Some(l) if l.end - l.start <= read + read / 10 => return v,
+            // Net of what stood, so a rebuilt wall is never under the read one.
+            Some(l) if l.end - l.start - l.stood <= read + read / 10 => return v,
             Some(_) => {}
             None => {
                 v["totals"]["wall_note"] = serde_json::json!(format!("The effort data {has}, and the logs record no start and end to check its wall against: it may be under-counted."));
@@ -751,6 +779,10 @@ mod tests {
         let mut near = part.clone();
         near["totals"] = json!({ "wall_seconds": 7000 });
         assert_eq!(with_log_wall(&store, &w, &near), near);
+        // Logs that run longer only by what stood parked leave it too.
+        let mut parked = w.clone();
+        parked.body.push_str("- 2026-11-18T10:05:00Z parked — night\n- 2026-11-18T11:55:00Z resumed\n");
+        assert_eq!(with_log_wall(&store, &parked, &part), part);
         part["totals"]["still_running"] = json!(true);
         assert_eq!(with_log_wall(&store, &w, &part), part);
     }
@@ -782,6 +814,39 @@ mod tests {
         w.body.push_str("- 2026-11-18T12:30:00Z held — a person\n- 2026-11-18T13:10:00Z resumed\n- 2026-11-18T13:30:00Z parked — night\n- 2026-11-18T13:50:00Z resumed · morning\n");
         assert_eq!(wall(&w), 4 * 3600 - 1800 - 600 - 1200);
         assert!(packet_from(&store, &w, &zero, &[], "").contains("less 60m they record as parked or held"));
+    }
+
+    /// `wsp-1196`: a row parked while the run works on another takes nothing
+    /// out: not before its group is up, and not while the other is verified.
+    #[test]
+    fn a_park_beside_verifier_or_barrier_time_takes_nothing_out() {
+        let (_env, store) = crate::testkit::isolated_store("retro-parked-beside");
+        let mut w = list(&store, "l");
+        let mut zero = effort("l");
+        zero["totals"] = json!({ "wall_seconds": 0 });
+        let row = |id: &str, log: &str| {
+            let mut t = crate::model::Task::new("a row", id);
+            t.body = format!("## Log\n\n{log}");
+            store.save_task(&t).unwrap();
+        };
+        let wall = |w: &Worklist| Figures::of(&with_log_wall(&store, w, &zero)).wall;
+        let verified = "- 2026-11-18T10:00:00Z started by wsp: l group 1\n- 2026-11-18T10:30:00Z released\n- 2026-11-18T10:30:00Z → review\n- 2026-11-18T11:00:00Z wsp: landed abc\n";
+
+        // A later group's row, parked while the first is verified and the barrier runs.
+        w.body = "## Groups\n\n- 1  a-1\n- 2  a-2\n\n## Log\n\n- 2026-11-18T10:00:00Z started\n- 2026-11-18T11:30:00Z passed a-1 · go\n- 2026-11-18T12:30:00Z passed a-2 · go\n".into();
+        row("a-1", verified);
+        row("a-2", "- 2026-11-18T09:00:00Z parked: after a-1\n- 2026-11-18T11:30:00Z → todo\n- 2026-11-18T11:30:00Z started by wsp: l group 2\n- 2026-11-18T12:30:00Z wsp: landed def\n");
+        assert_eq!(wall(&w), 150 * 60);
+
+        // The same group: only what is left after the other row landed comes out.
+        w.body = "## Groups\n\n- 1  a-1  a-2\n\n## Log\n\n- 2026-11-18T10:00:00Z started\n- 2026-11-18T12:30:00Z passed a-1 a-2 · go\n".into();
+        row("a-2", "- 2026-11-18T10:00:00Z parked: later\n- 2026-11-18T11:30:00Z → todo\n- 2026-11-18T11:30:00Z started by wsp: l group 1\n- 2026-11-18T12:00:00Z wsp: landed def\n");
+        assert_eq!(wall(&w), 120 * 60);
+
+        // Never taken back: it goes no further than its own group's pass.
+        w.body = "## Groups\n\n- 1  a-2\n- 2  a-1\n\n## Log\n\n- 2026-11-18T09:30:00Z started\n- 2026-11-18T10:00:00Z passed a-2 · go\n- 2026-11-18T12:30:00Z passed a-1 · go\n".into();
+        row("a-2", "- 2026-11-18T09:45:00Z parked: later\n");
+        assert_eq!(wall(&w), 180 * 60 - 15 * 60);
     }
 
     #[test]
