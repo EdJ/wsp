@@ -297,6 +297,18 @@ pub trait Seats {
         crate::host::Host::alive(&crate::host::LOCAL, pids).into_iter().collect()
     }
 
+    /// Send `SIGTERM` (or, when `hard`, `SIGKILL`) to these pids, which the
+    /// despawn of an accepted exit left running ([`crate::ending::confirm_gone`]).
+    /// A no-op under test, for [`Seats::running`]'s reason: a test's pids were
+    /// never processes, and may be a real one's.
+    fn signal(&self, pids: &[u32], hard: bool) {
+        if crate::base::under_test() || pids.is_empty() {
+            return;
+        }
+        let sig = if hard { "-KILL" } else { "-TERM" };
+        let _ = Command::new("kill").arg(sig).args(pids.iter().map(|p| p.to_string())).stdin(Stdio::null()).output();
+    }
+
     /// Every seat the backends here hold, with its label — for the sweeps that
     /// look for a pane by what it is called because no record names it. `None`
     /// where no backend answered, and the default, for [`Seats::absent`]'s

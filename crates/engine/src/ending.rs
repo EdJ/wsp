@@ -209,6 +209,11 @@ pub const VERDICT_KEPT_SECS: i64 = 60 * 60;
 /// `KILL`, so this is the margin after that, not the whole grace.
 const GONE_WITHIN_MS: u64 = 5_000;
 
+/// How long a pid the despawn left running gets after `SIGTERM`, and then after
+/// `SIGKILL`, before [`confirm_gone`] says it survived.
+const TERM_WITHIN_MS: u64 = 3_000;
+const KILL_WITHIN_MS: u64 = 2_000;
+
 /// A verification that holds and still stands — the trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holds {
@@ -946,21 +951,37 @@ pub fn handed_to_legs(store: &Store, row: &str, seat: &str, binding: &serde_json
     once(store, row, &format!("{HANDED} {seat} {HANDED_TAIL}"));
 }
 
-/// `Ok` once none of `pids` is running, waiting [`GONE_WITHIN_MS`] at most.
+/// `Ok` once none of `pids` is running. Given [`GONE_WITHIN_MS`] after the
+/// despawn to go by themselves; those still running then are sent `SIGTERM`,
+/// and after [`TERM_WITHIN_MS`] more `SIGKILL`, and the failure is said only
+/// if one survives that too (`compound-053`: a member's seat released and
+/// claimed afresh was despawned, its pids outlived it, and nothing ended them).
 /// The member's check, and the verifier's in [`crate::cycle::end_passes`].
 pub fn confirm_gone(seats: &dyn Seats, pids: &[u32]) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if crate::base::under_test() { 0 } else { GONE_WITHIN_MS });
-    loop {
-        let running = seats.running(pids);
-        if running.is_empty() {
-            return Ok(());
+    let test = crate::base::under_test();
+    let start = std::time::Instant::now();
+    let ms = |m: u64| std::time::Duration::from_millis(if test { 0 } else { m });
+    // The signals, each sent once, at the deadline that ends its wait.
+    let stages = [(ms(GONE_WITHIN_MS), Some(false)), (ms(GONE_WITHIN_MS + TERM_WITHIN_MS), Some(true)), (ms(GONE_WITHIN_MS + TERM_WITHIN_MS + KILL_WITHIN_MS), None)];
+    let mut running: Vec<u32> = Vec::new();
+    for (until, then) in stages {
+        loop {
+            running = seats.running(pids);
+            if running.is_empty() {
+                return Ok(());
+            }
+            if start.elapsed() >= until {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        if std::time::Instant::now() >= deadline {
-            let list = running.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
-            return Err(format!("despawned, and pid {list} is still running"));
+        match then {
+            Some(hard) => seats.signal(&running, hard),
+            None => break,
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    let list = running.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
+    Err(format!("despawned, and pid {list} is still running after TERM and KILL"))
 }
 
 /// A verifier's seat, read before [`crate::cycle::end_passes`] closes it: the
@@ -2881,6 +2902,45 @@ pub mod tests {
         assert_eq!(drain(&DESPAWNED), vec!["cpd-2".to_string()], "tried once");
         assert_eq!(log_of(&store, "m-1").matches(EXIT_NOT_ENDED).count(), 1);
         assert!(matches!(the_pass(&store).ending, Ending::Failed(_)), "written on the pass, so its own ending does not retry it");
+    }
+
+    /// A seat whose agent ignores the despawn: its pids run until a signal
+    /// reaches them (`compound-053`). `dies_to` is the signal that ends them,
+    /// `None` for pids nothing ends.
+    struct Stubborn {
+        alive: std::cell::RefCell<Vec<u32>>,
+        sent: std::cell::RefCell<Vec<bool>>,
+        dies_to: Option<bool>,
+    }
+
+    impl Seats for Stubborn {
+        fn state(&self, _seat: &str) -> Option<State> {
+            None
+        }
+        fn running(&self, pids: &[u32]) -> Vec<u32> {
+            pids.iter().copied().filter(|p| self.alive.borrow().contains(p)).collect()
+        }
+        fn signal(&self, _pids: &[u32], hard: bool) {
+            self.sent.borrow_mut().push(hard);
+            if self.dies_to.is_some_and(|d| d == hard) {
+                self.alive.borrow_mut().clear();
+            }
+        }
+    }
+
+    #[test]
+    fn pids_the_despawn_left_running_are_termed_then_killed_and_the_seat_ends() {
+        let term = Stubborn { alive: vec![7, 8].into(), sent: Default::default(), dies_to: Some(false) };
+        assert_eq!(confirm_gone(&term, &[7, 8]), Ok(()));
+        assert_eq!(*term.sent.borrow(), vec![false], "TERM was enough, so no KILL");
+        let kill = Stubborn { alive: vec![7, 8].into(), sent: Default::default(), dies_to: Some(true) };
+        assert_eq!(confirm_gone(&kill, &[7, 8]), Ok(()));
+        assert_eq!(*kill.sent.borrow(), vec![false, true], "TERM, then KILL");
+        let never = Stubborn { alive: vec![7].into(), sent: Default::default(), dies_to: None };
+        assert!(confirm_gone(&never, &[7]).is_err_and(|e| e.contains("pid 7 is still running")), "said only once both were tried");
+        let gone = Stubborn { alive: Vec::new().into(), sent: Default::default(), dies_to: None };
+        assert_eq!(confirm_gone(&gone, &[7]), Ok(()));
+        assert!(gone.sent.borrow().is_empty(), "nothing signalled that was not running");
     }
 
     /// A seat every backend reports gone, or whose pass something else already
