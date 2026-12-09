@@ -2392,6 +2392,22 @@ fn keep_held_send_back(store: &Store, seat: &str, row: &str, said: &str, through
     });
 }
 
+/// What the row's seats still hold of its send-backs, none yet typed to the
+/// pane: the sentences a seat reads at its next idle, oldest first. A member
+/// that submits before reading them has not answered the send-back, so
+/// `wsp review` refuses it with these in hand.
+pub fn queued_send_backs(store: &Store, row: &str) -> Vec<String> {
+    let mut said: Vec<String> = Vec::new();
+    for seat in store.panes_for_task(row) {
+        for h in held_send_backs(store, &seat).into_iter().filter(|h| h.row == row) {
+            if !said.contains(&h.said) {
+                said.push(h.said);
+            }
+        }
+    }
+    said
+}
+
 /// The seats holding a send-back.
 pub fn seats_holding_send_backs(store: &Store) -> Vec<String> {
     store.watch_keys(HELD_SEND_BACK).iter().map(|k| k[HELD_SEND_BACK.len()..].to_string()).collect()

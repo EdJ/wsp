@@ -2479,6 +2479,18 @@ fn accept_now(store: &Store, args: &Args, account: &str, said: Option<&str>) -> 
             eprintln!("{why}");
             return 1;
         }
+        // A send-back still queued for the seat is no one's to have answered:
+        // a verifier started now reads a tree the seat is about to edit.
+        let queued = crate::repair::queued_send_backs(store, &t.id);
+        if !queued.is_empty() {
+            eprintln!(
+                "wsp: {} not submitted — a send-back is still queued for this seat and has not reached it: {}",
+                t.id,
+                queued.join(" | ")
+            );
+            eprintln!("wsp: read it when the seat is next idle, act on it, commit, and submit again; no verifier is started on this tree");
+            return 1;
+        }
         if let Some(tree) = crate::cmd_checkout::member_tree(store, &t.id) {
             if let Err(why) = crate::treecopy::review_refusal(store, &t.id, &tree) {
                 eprintln!("wsp: {why}");

@@ -2257,6 +2257,32 @@ mod tests {
         assert_eq!(store.task("wsp-101").unwrap().status_raw, "review");
     }
 
+    /// `compound-react-156`: a member that submits while the governor's send-back
+    /// still waits in its seat's spool is refused with that send-back's text, and
+    /// no verifier is owed; once the seat has taken it, the submit is accepted.
+    #[test]
+    fn a_member_with_a_send_back_queued_for_its_next_idle_is_refused_with_its_text_until_it_is_typed() {
+        std::env::set_var("WSP_BACKEND_SOCKET_PATH", "/nonexistent/wsp-submit-tests.sock");
+        let (env, store, _tree) = member("submit-queued", ARTEFACTS);
+        store.set_binding("seat-a", serde_json::json!({ "task_id": "wsp-101", "pane_id": "seat-a", "workspace_id": "seat-a" }));
+        store.set_claim("wsp-101", serde_json::json!({ "workspace_id": "seat-a", "cwd": "/tmp" }));
+        let said = "wsp-101 was sent back to doing, so it is yours to fix: Partial is not done.";
+        crate::repair::note_held_send_back(&store, "seat-a", "wsp-101", said, 1);
+        assert_eq!(crate::repair::queued_send_backs(&store, "wsp-101"), vec![said.to_string()]);
+
+        let text = exit_with("- unit (2m): true\n", "- note: none\n");
+        let before = store.task("wsp-101").unwrap().render();
+        assert_eq!(submit_in(&env, &store, &text, "member", "seat-a"), 1);
+        assert_eq!(before, store.task("wsp-101").unwrap().render(), "nothing moved");
+        assert_eq!(store.task("wsp-101").unwrap().status_raw, "doing");
+        assert!(crate::verification::passes(&store.task("wsp-101").unwrap()).is_empty(), "no verifier is owed");
+
+        crate::repair::held_send_back_typed(&store, "seat-a", said);
+        assert!(crate::repair::queued_send_backs(&store, "wsp-101").is_empty());
+        assert_eq!(submit_in(&env, &store, &text, "member", "seat-a"), 0);
+        assert_eq!(store.task("wsp-101").unwrap().status_raw, "review");
+    }
+
     #[test]
     fn a_not_held_with_a_decision_ask_blocks_the_row_on_it() {
         let (env, store, _tree) = member("submit-block", ARTEFACTS);
