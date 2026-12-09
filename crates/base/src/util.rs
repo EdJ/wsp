@@ -230,6 +230,22 @@ pub struct Isolated {
     dir: PathBuf,
 }
 
+/// The directories of the [`Isolated`] guards taken in this process, and
+/// whether any ever was. Only a test build takes one.
+static ISOLATION_DIRS: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// Whether `path` may start something that only an isolation's end stops
+/// (wsp-1217): true when no isolation was ever taken in this process (a real
+/// run, or a test that owns its whole process), else only for a path under a
+/// live one. A test holding no isolation of its own reads `WSP_HOST=inproc` set
+/// by a test beside it; what it started would have nothing to stop it.
+pub fn isolation_allows(path: &std::path::Path) -> bool {
+    match &*ISOLATION_DIRS.lock().unwrap_or_else(|e| e.into_inner()) {
+        None => true,
+        Some(live) => live.iter().any(|d| path.starts_with(d)),
+    }
+}
+
 /// What [`when_isolation_ends`] was handed.
 static ISOLATION_ENDS: std::sync::Mutex<Vec<fn(&std::path::Path)>> = std::sync::Mutex::new(Vec::new());
 
@@ -321,6 +337,7 @@ pub fn isolated(name: &str) -> Isolated {
     // wsp-029: `WSP_HOST` unset is the manager, which a test reaches only
     // when it says so (and stands one up); otherwise the host runs here.
     std::env::set_var("WSP_HOST", "inproc");
+    ISOLATION_DIRS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Vec::new).push(dir.clone());
     Isolated { _lock: lock, dir }
 }
 
@@ -352,6 +369,9 @@ impl Drop for Isolated {
         let ends = ISOLATION_ENDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for stop in ends {
             stop(&self.dir);
+        }
+        if let Some(live) = ISOLATION_DIRS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            live.retain(|d| *d != self.dir);
         }
         for key in ["WSP_HOME", "WSP_STATE", "WSP_BACKEND_SOCKET_PATH", "WSP_HOST"] {
             std::env::remove_var(key);

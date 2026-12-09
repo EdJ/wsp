@@ -65,6 +65,12 @@ pub fn reach(state: &Path) -> Result<(Local, Token), HostError> {
     if let Some(had) = map.get(state) {
         return Ok(had.clone());
     }
+    if !util::isolation_allows(state) {
+        return Err(HostError::Inproc(format!(
+            "{} is under no live test isolation, so nothing would stop a manager started for it",
+            util::contract(state)
+        )));
+    }
     let exec = exec_dir(state);
     let mut cfg = Config::new(&exec, &host_id());
     cfg.addrs = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
@@ -189,5 +195,19 @@ mod tests {
         assert!(beat.upgrade().is_some(), "it beats while the test runs");
         drop(env);
         assert!(beat.upgrade().is_none(), "its beat thread outlived the isolation");
+    }
+
+    /// wsp-1217: a state no live isolation owns gets no manager, whatever
+    /// `WSP_HOST` a test beside it set.
+    #[test]
+    fn a_state_under_no_live_isolation_starts_no_manager() {
+        let env = util::isolated("inproc-refuses");
+        let stray = std::env::temp_dir().join(format!("wsp-t-stray-{}", std::process::id()));
+        std::fs::create_dir_all(&stray).unwrap();
+        let before = running_count();
+        assert!(reach(&stray).is_err());
+        assert_eq!(running_count(), before);
+        let _ = std::fs::remove_dir_all(&stray);
+        drop(env);
     }
 }
