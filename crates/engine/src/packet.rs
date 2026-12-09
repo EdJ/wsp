@@ -447,7 +447,9 @@ pub fn leg_file(store: &Store, task: &str, leg: &str) -> PathBuf {
 /// generated from its order, the legs before it and the row, written to
 /// [`leg_file`] and named on the leg's order as `packet: FILE`, which is what
 /// `wsp show` and `wsp packet --leg` read. A leg that reads as judgement, or
-/// whose pack names no file, is left as it was; the reason goes to stderr.
+/// whose `WSP_PACK_BIN` names no file, is left as it was; the reason goes to
+/// stderr. A pack that is missing or names no file gives a packet of the order,
+/// the overview and the files they name, which says so (wsp-1225).
 pub fn give_leg(store: &Store, task: &str, leg: &str, root: &Path, full: bool, no_packet: bool, kind_short: bool) {
     if full || no_packet || !kind_short {
         return;
@@ -460,16 +462,30 @@ pub fn give_leg(store: &Store, task: &str, leg: &str, root: &Path, full: bool, n
         return;
     }
     let made = crate::packet_gen::generate_leg(store, &t, leg_at, root);
-    match &made.pack {
-        Ok(0) => return eprintln!("wsp: {task} leg {leg} is not given a packet: the pack found no file this leg will touch"),
-        Err(why) => return eprintln!("wsp: {task} leg {leg} is not given a packet: {why}"),
-        Ok(_) => {}
-    }
+    // A pack that is missing, or that finds no file, leaves the leg's order, the
+    // row's overview and the files they name, which is a brief: the leg is given
+    // that and the packet says so, as a row spawn goes ahead without a pack
+    // (wsp-1099). Only a `WSP_PACK_BIN` set to no file is a refusal.
+    let note = match &made.pack {
+        Ok(0) => Some("The pack found no file this leg will touch, so this packet is the leg's order, the row's overview and the files they name."),
+        Err(why) => {
+            if crate::packet_gen::misnamed(std::env::var("WSP_PACK_BIN").ok().as_deref()).is_some() {
+                return eprintln!("wsp: {task} leg {leg} is not given a packet: {why}");
+            }
+            eprintln!("wsp: {task} leg {leg} is given a packet without the pack: {why}");
+            Some("The context pack is missing, so this packet is the leg's order, the row's overview and the files they name.")
+        }
+        Ok(_) => None,
+    };
+    let section = match note {
+        Some(n) => format!("{}\n\n({n})", made.section),
+        None => made.section.clone(),
+    };
     let file = leg_file(store, task, leg);
     let wrote = file
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&file, format!("{GENERATED}\n{}\n", made.section)));
+        .and_then(|_| std::fs::write(&file, format!("{GENERATED}\n{section}\n")));
     if let Err(e) = wrote {
         return eprintln!("wsp: {task} leg {leg} is not given a packet: {}: {e}", util::contract(&file));
     }
@@ -1642,12 +1658,48 @@ A test over a leg record whose seat ended at T and whose line stays `running` to
     }
 
     #[test]
-    fn a_leg_whose_pack_names_no_file_is_left_alone() {
+    fn a_leg_whose_pack_names_no_file_is_given_the_overview_packet_and_says_so() {
         let (env, store, repo) = world("leg-nofiles", "Show the packet size", None);
         let _builder = FakePack::with(&env.path(""), "");
         with_legs(&store, "Print the size.");
         give_leg(&store, "pj-001", "edit", &repo, false, false, true);
-        assert_eq!(leg_path(&edit_order(&store)), None, "a pack that names no file");
+        let order = edit_order(&store);
+        let path = leg_path(&order).expect("a pack that names no file still leaves the overview");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("found no file this leg will touch") && written.contains("Print the size"), "{written}");
+        assert!(at_leg_spawn("pj-001", "edit", &order, &repo, true, false, false, true).is_some(), "the leg starts short");
+    }
+
+    #[test]
+    fn a_leg_on_a_host_with_no_pack_builder_is_given_a_packet_that_says_the_pack_is_missing() {
+        let (env, store, repo) = world("leg-nobuilder", "Show the packet size", None);
+        std::env::remove_var("WSP_PACK_BIN");
+        let home = std::env::var_os("HOME");
+        std::env::set_var("HOME", env.path("home"));
+        let built = crate::packet_gen::pack_bin();
+        with_legs(&store, "Print the size in `src/a.rs`.");
+        give_leg(&store, "pj-001", "edit", &repo, false, false, true);
+        match home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(built.is_err(), "the scratch home has no builder");
+        let order = edit_order(&store);
+        let path = leg_path(&order).expect("a missing builder does not refuse the leg its packet");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("context pack is missing") && written.contains("file: src/a.rs"), "{written}");
+        assert!(at_leg_spawn("pj-001", "edit", &order, &repo, true, false, false, true).is_some(), "the leg starts short");
+    }
+
+    #[test]
+    fn a_pack_builder_named_and_not_a_file_still_leaves_the_leg_without_a_packet() {
+        let (_env, store, repo) = world("leg-misnamed", "Show the packet size", None);
+        std::env::set_var("WSP_PACK_BIN", "/nonexistent/ixv2");
+        with_legs(&store, "Print the size in `src/a.rs`.");
+        give_leg(&store, "pj-001", "edit", &repo, false, false, true);
+        std::env::remove_var("WSP_PACK_BIN");
+        assert_eq!(leg_path(&edit_order(&store)), None);
+        assert!(!leg_file(&store, "pj-001", "edit").exists());
     }
 
     #[test]
