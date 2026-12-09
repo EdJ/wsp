@@ -23,7 +23,8 @@ pub const BASELINE: usize = 3;
 /// The only verbs the retro seat files through, in the one place both the
 /// packet and the verbs' usage text read, so they cannot disagree.
 pub const SYNTAX: &str = "\
-wsp retro file <list> --defect|--strategic --title T --evidence FILE --fix FILE --done-when FILE [--ask FILE] [--workspace private]
+wsp retro file <list> --defect --title T --evidence FILE --fix FILE --done-when FILE [--workspace private]
+wsp retro file <list> --strategic --title T --evidence FILE --ask FILE [--workspace private]
 wsp retro note <list> <row> FILE
 wsp retro done <list> FILE
 wsp retro withdraw <list> [--notes]
@@ -450,7 +451,7 @@ pub fn packet_from(store: &Store, w: &Worklist, effort: &Value, base: &[Figures]
 
     o.push_str("\n## How you file\n\nOnly through these verbs; each FILE is a file you wrote under `$WSP_SCRATCH`, never in your tree (prose goes through a file, written with `<<'EOF'`):\n\n```\n");
     o.push_str(SYNTAX);
-    o.push_str(&format!("\n```\n\n`done` takes prose: a summary in plain text, with the causes you attributed the wall to and what you filed or noted. Nothing in it is parsed; `retro.html` shows it as written.\n\nThe check you record for your exit is `wsp retro recorded {}`, never `wsp retro done`: a barrier re-runs a check at the trunk, `recorded` only reads (exit 0 once a `done` is recorded, 1 before) and `done` would fail there.\n\nCommit nothing: your work is the record, so the row has nothing to land, and `wsp submit` refuses a retro row that has a commit.\n\n", w.id));
+    o.push_str(&format!("\n```\n\nA `--defect` takes `--fix` and `--done-when`; a `--strategic` question takes `--ask` instead and is refused, with nothing filed, if given `--fix` or `--done-when`. `--ask FILE` is JSON, never a plain sentence: `{{\"kind\":\"ask\",\"questions\":[{{\"question\":\"…\",\"header\":\"…\",\"options\":[{{\"label\":\"…\",\"description\":\"…\"}}]}}]}}`, each question with 2 to 4 options.\n\n`done` takes prose: a summary in plain text, with the causes you attributed the wall to and what you filed or noted. Nothing in it is parsed; `retro.html` shows it as written.\n\nThe check you record for your exit is `wsp retro recorded {}`, never `wsp retro done`: a barrier re-runs a check at the trunk, `recorded` only reads (exit 0 once a `done` is recorded, 1 before) and `done` would fail there.\n\nCommit nothing: your work is the record, so the row has nothing to land, and `wsp submit` refuses a retro row that has a commit.\n\n", w.id));
 
     let standing = standing_questions(DOC);
     if !standing.is_empty() {
@@ -701,6 +702,21 @@ mod tests {
             assert!(p.contains(want), "packet lacks `{want}`:\n{p}");
         }
         assert!(!p.contains("x other"), "only the list's own cycle lines");
+    }
+
+    #[test]
+    fn the_packet_shows_the_two_kinds_apart_and_names_the_ask_json_format() {
+        let (_env, store) = crate::testkit::isolated_store("retro-kinds");
+        let w = list(&store, "l");
+        let p = packet_from(&store, &w, &effort("l"), &[], "");
+        let line = |kind: &str| SYNTAX.lines().find(|l| l.starts_with("wsp retro file") && l.contains(kind)).unwrap_or_else(|| panic!("no {kind} line in {SYNTAX}"));
+        let (defect, strategic) = (line("--defect"), line("--strategic"));
+        assert!(defect.contains("--fix FILE") && defect.contains("--done-when FILE") && !defect.contains("--ask"), "{defect}");
+        assert!(strategic.contains("--ask FILE") && !strategic.contains("--fix") && !strategic.contains("--done-when"), "{strategic}");
+        assert!(!SYNTAX.lines().any(|l| l.contains("--defect|--strategic")), "{SYNTAX}");
+        for want in ["--ask FILE` is JSON", "\"kind\":\"ask\"", "\"questions\"", "is refused, with nothing filed"] {
+            assert!(p.contains(want), "packet lacks `{want}`:\n{p}");
+        }
     }
 
     #[test]
