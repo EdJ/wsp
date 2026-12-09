@@ -1418,7 +1418,7 @@ fn verifier_phases(i: &Inputs, pass: &Pass, out: &mut Vec<Phase>) {
         let checked = i.kind("task-checked", id).into_iter().filter(|(t, _)| *t >= r && *t <= s).max_by_key(|(t, _)| *t);
         match checked {
             Some((c, event)) => {
-                out.push(Phase::work(format!("the row's own check (wsp check, run by review){}", check_start_note(event)), r, c));
+                out.extend(own_check_phases(i, "the row's own check (wsp check, run by review)", r, c, event));
                 if s > c {
                     out.extend(member_wait(i, "row's check ended → verifier spawn requested", c, s, id));
                 }
@@ -1607,7 +1607,7 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
                 if r > from {
                     out.extend(member_wait(i, &format!("gap before leg {}", leg.name), from, r, id));
                 }
-                out.push(Phase::work(format!("the row's own check (wsp check, run by review — sent the row back){}", check_start_note(event)), r, c));
+                out.extend(own_check_phases(i, "the row's own check (wsp check, run by review — sent the row back)", r, c, event));
                 from = c;
             }
             if to > from {
@@ -2097,6 +2097,20 @@ fn own_checks<'a>(i: &'a Inputs, reviews: &[i64], from: i64, to: i64) -> Vec<(i6
             out.push((*r, c, event));
         }
     }
+    out
+}
+
+/// The row's own check, run by a review at `r` and ended at `c`, as phases.
+/// It is work from the review to its end, except where a hold of the list lies
+/// in that stretch: a check owed across a person's hold ran only for its own
+/// `took` seconds before `c`, and the stretch before it is the hold's where one
+/// covers it (`wsp-1244`: a 4d22h hold booked as 426668 s of working).
+fn own_check_phases(i: &Inputs, what: &str, r: i64, c: i64, event: &Value) -> Vec<Phase> {
+    let held = i.holds.iter().any(|h| h.start < c && h.end > r);
+    let took = event["took"].as_i64().unwrap_or(0);
+    let start = if held && took > 0 { (c - took).max(r) } else { r };
+    let mut out = if start > r { member_wait(i, "review typed → the row's own check started", r, start, &i.id) } else { Vec::new() };
+    out.push(Phase::work(format!("{what}{}", check_start_note(event)), start, c));
     out
 }
 
@@ -5117,6 +5131,27 @@ mod tests {
         let after = ph.iter().find(|p| p.label.starts_with("row's check ended")).unwrap();
         assert_eq!(after.seconds(), 5);
         assert!(after.waiting_for.as_deref().unwrap().contains("hand-off"));
+    }
+
+    #[test]
+    fn a_check_owed_across_a_persons_hold_is_working_only_for_its_own_run_and_the_hold_is_the_holds() {
+        // wsp-1244: review at 305, a person's hold 320..380, the check ended at 405
+        // after 25 s: the hold is not working.
+        let mut i = row();
+        i.events.push(ev(405, "task-checked", json!({"id": "r-1", "took": 25})));
+        i.cycle.retain(|(_, l)| !l.starts_with("spawn r-1 --agent --verify"));
+        i.cycle.push((410, "spawn r-1 --agent --verify --kind claude".into()));
+        i.cycle.push((415, "list group 1: started r-1 · verifying".into()));
+        i.events.retain(|(_, k, _)| k != "task-verified");
+        i.events.push(ev(500, "task-verified", json!({"id": "r-1"})));
+        i.holds = vec![Hold { start: 320, end: 380, why: "a person must run it".into(), ..Default::default() }];
+        let ph = build(&i);
+        let check = ph.iter().find(|p| p.label.starts_with("the row's own check")).expect("named");
+        assert_eq!((check.start, check.end, check.gap), (380, 405, false), "{ph:?}");
+        let held = ph.iter().find(|p| p.gap && p.start == 320).expect("the hold is a gap");
+        assert_eq!((held.start, held.end), (320, 380), "{ph:?}");
+        assert!(held.waiting_for.as_deref().unwrap().starts_with(LIST_HELD), "{held:?}");
+        assert!(!ph.iter().any(|p| !p.gap && p.start < 380 && p.end > 320 && p.label.starts_with("the row's own check")), "{ph:?}");
     }
 
     #[test]
