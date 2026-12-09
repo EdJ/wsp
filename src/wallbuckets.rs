@@ -149,6 +149,12 @@ pub(crate) struct MemberIn {
     /// turn or tool, whatever was told it in between: the shell ending is what
     /// wakes the seat.
     pub shells: Vec<(i64, i64)>,
+    /// `(from, to, words)`: the seat held for a person's answer, from the run's
+    /// line that holds it to the answer's delivery or the end of the tool call
+    /// it is held in (`wsp-1246`). A second in one is waiting on the person,
+    /// named `waiting for a person: <ask>`, not the tool call's working time and
+    /// not the seat's idle; the seat's model and tool seconds stay its own.
+    pub person_holds: Vec<(i64, i64, String)>,
 }
 
 /// The cause a seat idle is booked under, before the reason after ` — `.
@@ -287,6 +293,11 @@ fn state(m: &MemberIn, t: i64, first: i64, last: i64) -> State {
         let on = m.blocked_on.iter().find(|(a, b, _)| t >= *a && t < *b);
         return State::Waiting(0, on.map_or_else(|| why.to_string(), |(_, _, ask)| format!("{why} — {ask}")));
     }
+    // Held for a person's answer, in a tool call or not: the person's wait, not
+    // the tool's work (`wsp-1246`).
+    if let Some((_, _, why)) = m.person_holds.iter().find(|(a, b, _)| t >= *a && t < *b) {
+        return State::Waiting(0, why.clone());
+    }
     if within(&m.active, t) {
         return State::Working;
     }
@@ -421,6 +432,7 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
         }
         cuts.extend(m.markers.iter().map(|(t, _)| *t));
         cuts.extend(m.shells.iter().flat_map(|(a, b)| [*a, *b]));
+        cuts.extend(m.person_holds.iter().flat_map(|(a, b, _)| [*a, *b]));
     }
     cuts.retain(|t| *t >= first && *t <= close);
     cuts.sort_unstable();
@@ -515,6 +527,7 @@ mod tests {
             measured: true,
             markers: Vec::new(),
             shells: Vec::new(),
+            person_holds: Vec::new(),
         }
     }
 

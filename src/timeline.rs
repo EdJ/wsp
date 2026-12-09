@@ -3331,6 +3331,8 @@ pub(crate) struct RowFigures {
     /// of `active`, and still tool seconds (`wsp-1175`), so the effort report's
     /// idle arithmetic counts them as in flight.
     pub background: Vec<(i64, i64)>,
+    /// When the seat was held for a person's answer ([`person_holds`]).
+    pub person_holds: Vec<(i64, i64, String)>,
     /// Seconds between a row's attempts (`compounding-217`): parked or waiting
     /// to be restarted, or sent back after a review and reopened. Named gaps
     /// of their own, so neither the seat finishing nor the seat idle.
@@ -3504,6 +3506,39 @@ fn age_secs(s: &str) -> Option<i64> {
         any = true;
     }
     (any && n.is_empty()).then_some(total)
+}
+
+/// The cause a seat held for a person's answer is booked under: `waiting for a
+/// person: <the ask's id>`.
+pub(crate) const PERSON_HOLD: &str = "waiting for a person: ";
+
+/// When the row's seat was held for a person's answer, `(from, to, cause)`
+/// (`wsp-1246`): from the run's line that holds it (`held in a tool call for a
+/// person to answer <id>`, the first for an ask) to the answer's delivery, or
+/// to the end of the tool call it is held in, or to the seat's next move where
+/// no tool call covers the line. `active` is the seat's merged calls and tools.
+/// A tool call that runs on after the answer is the seat's own again.
+pub(crate) fn person_holds(i: &Inputs, active: &[(i64, i64)]) -> Vec<(i64, i64, String)> {
+    let mut out: Vec<(i64, i64, String)> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for (t, l) in &i.cycle {
+        let Some((Whom::Person, Some(q))) = held_wait(l, &i.id) else { continue };
+        if seen.contains(&q) {
+            continue;
+        }
+        seen.push(q);
+        let answered = i.events.iter().filter(|(at, k, d)| *at >= *t && k == "message-raised" && d["reply_to"] == q).map(|e| e.0).min();
+        let call_end = match active.iter().find(|(a, b)| *a <= *t && *t < *b) {
+            Some((_, b)) => Some(*b),
+            None => active.iter().map(|(a, _)| *a).filter(|a| *a > *t).min(),
+        };
+        let Some(to) = answered.into_iter().chain(call_end).min() else { continue };
+        if to > *t {
+            out.push((*t, to, format!("{PERSON_HOLD}{q}")));
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// When the row's seat waited on a shell of its own, `(from, line)`: from when
@@ -3705,6 +3740,7 @@ pub(crate) fn row_figures(store: &Store, id: &str) -> RowFigures {
     // by one that starts another) is only in the transcript (`wsp-1248`).
     f.shells.extend(own_shells(&i));
     f.shells.sort_unstable();
+    f.person_holds = person_holds(&i, &f.active);
     (f.spawn_to_first, f.verifier_spawn_to_first, f.verifier_test_secs, f.verdict_to_despawn) = fixed_of(&i, &phases);
     f.verdict_to_despawn_seats = holds_after_verdict(&i, &phases);
     f
@@ -4391,6 +4427,39 @@ mod tests {
         assert_eq!(by.get(OWN_SHELLS), Some(&(at("23:10:31") - at("22:21:00"))), "{by:?}");
         assert!(!by.keys().any(|k| k.starts_with("told") || k == NONE_RECORDED), "{by:?}");
         assert_eq!(by.values().sum::<i64>(), at("23:10:31") - at("22:21:00"), "every idle second carries one reason");
+    }
+
+    /// wsp-1246: a tool call of 600 s held for an ask answered at 540 s. The seat's tool time is
+    /// its own; the 540 s are waiting for the person, named for the ask, and out of `working`; the
+    /// 60 s after the answer are the tool call's own again.
+    #[test]
+    fn a_tool_call_held_for_a_persons_answer_is_waiting_for_the_person_not_working_or_idle() {
+        use crate::wallbuckets::{group_wall, Class, MemberIn, Span};
+        let mut i = Inputs { id: "r-1".into(), ..Default::default() };
+        i.cycle.push((1100, "g group 1: r-1 (cpd-1) is held in a tool call for a person to answer m-p — not told and not ended, and held for as long as it waits".into()));
+        i.events.push(ev(1640, "message-raised", json!({"id": "m-a", "about": {"task": "r-1"}, "reply_to": "m-p", "shape": "notification"})));
+        let active = vec![(1000, 1200 + 0), (1200, 1700)];
+        let active = crate::wallbuckets::merge(&active);
+        let holds = person_holds(&i, &active);
+        assert_eq!(holds, vec![(1100, 1640, "waiting for a person: m-p".to_string())]);
+        // No answer: to the end of the tool call. A line the seat is idle at: to its next move.
+        i.events.clear();
+        assert_eq!(person_holds(&i, &active), vec![(1100, 1700, "waiting for a person: m-p".to_string())]);
+        assert_eq!(person_holds(&i, &[(1000, 1050), (1300, 1400)]), vec![(1100, 1300, "waiting for a person: m-p".to_string())]);
+        i.events.push(ev(1640, "message-raised", json!({"id": "m-a", "about": {"task": "r-1"}, "reply_to": "m-p", "shape": "notification"})));
+        let m = MemberIn {
+            id: "r-1".into(),
+            spans: vec![Span { start: 1000, end: 1700, class: Class::Seat }],
+            active: active.clone(),
+            measured: true,
+            person_holds: holds,
+            ..Default::default()
+        };
+        let g = group_wall(&[m], None, Some(1700)).unwrap();
+        assert_eq!(g.seconds("working"), 700 - 540, "{g:?}");
+        assert_eq!(g.seconds("waiting"), 540);
+        let by: Vec<_> = g.waits.iter().collect();
+        assert_eq!(by, vec![(&("r-1".to_string(), "waiting for a person: m-p".to_string()), &540)], "{by:?}");
     }
 
     /// The run's lines say `told`, not `tell`, for a row's own seat (`compounding-465`).

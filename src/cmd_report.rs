@@ -231,7 +231,7 @@ pub(crate) fn effort_over(store: &Store, w: &Worklist, baseline: Option<&str>, f
             let row_cost = cost["groups"].get(gi).and_then(|c| c["members"].as_array()).and_then(|ms| ms.iter().find(|x| x["task"] == m.as_str()));
             let seat_filled = fill_from_seat(&mut f, row_cost.map(|x| &x["total"]));
             name_untimed(&mut f, seat_filled);
-            sweep.push(crate::wallbuckets::MemberIn { id: m.clone(), spans: f.spans.clone(), active: f.active.clone(), blocked: f.blocked.clone(), blocked_on: f.blocked_on.clone(), measured: f.measured, markers: f.markers.clone(), shells: f.shells.clone() });
+            sweep.push(crate::wallbuckets::MemberIn { id: m.clone(), spans: f.spans.clone(), active: f.active.clone(), blocked: f.blocked.clone(), blocked_on: f.blocked_on.clone(), measured: f.measured, markers: f.markers.clone(), shells: f.shells.clone(), person_holds: f.person_holds.clone() });
             if f.end > 0 && f.start > 0 && (gstart == 0 || f.start < gstart) {
                 gstart = f.start;
             }
