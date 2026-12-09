@@ -3246,6 +3246,80 @@ pub mod tests {
         assert!(log.contains(&format!("{yes} `")) && !log.contains(&format!("{} `", drive[0])), "{log}");
     }
 
+    /// compound-react-132 (2026-11-27): the row stood at review while its
+    /// member's seat was alive and working on the send-back, and the sweep
+    /// TERMed the member's own `node scripts/check.mjs` seven times: a dev
+    /// tool two levels below the agent (its tool shell, then the check).
+    /// What descends from a live member's agent is the member's, not a
+    /// leftover; an orphaned `yes` beside it is still stopped, and the same
+    /// row with its seat gone has the check's leftover stopped as ever.
+    #[test]
+    fn a_live_members_own_check_in_its_review_tree_survives_the_sweep_and_an_orphan_beside_it_does_not() {
+        let env = util::isolated("ending-1054-member");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        let row = format!("y-132-{}", std::process::id());
+        let mut t = Task::new(&row, &row);
+        t.set_status(Status::Review);
+        store.save_task(&t).unwrap();
+        store.set_binding("cpd-1", serde_json::json!({ "task_id": row }));
+        let (root, tree) = own_tree(&row);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| std::path::Path::new(p).exists()).unwrap();
+        let node = bin.join("node");
+        copy_signed(sleep, &node);
+        // The member's agent, its tool shell, and the `node` that shell runs.
+        let mut agent = wsp_base::calls::Command::new("sh")
+            .args(["-c", "sh -c \"$0 60; true\"; true", &node.display().to_string()])
+            .current_dir(&tree)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let is_node = |p: u32| crate::check_tree::exes().iter().any(|(q, _, exe)| *q == p && exe.ends_with("node"));
+        let (mut shell, mut check) = (Vec::new(), Vec::new());
+        for _ in 0..250 {
+            shell = children_of(agent.id());
+            check = shell.iter().flat_map(|s| children_of(*s)).collect();
+            if check.len() == 1 && is_node(check[0]) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(check.len() == 1 && is_node(check[0]), "the member never started its node: {shell:?} {check:?}");
+        let yes = orphaned_yes(&tree);
+        let mut f = Fake::default();
+        f.state.insert("cpd-1".into(), State::Idle);
+        f.typed.insert("cpd-1".into(), false);
+        f.pids.insert("cpd-1".into(), vec![agent.id()]);
+        f.census = Some(vec![("cpd-1".into(), format!("{row} · working"))]);
+        SCANS.with(|c| c.set(true));
+        tick(&store, &f);
+        SCANS.with(|c| c.set(false));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (yes_alive, check_alive, shell_alive) = (alive(&[yes]), alive(&check), alive(&shell));
+        let agent_alive = agent.try_wait().unwrap().is_none();
+        let log = log_of(&store, &row);
+        // The same row, its seat gone: what the agent left is the tree's to stop.
+        let mut gone = Fake::default();
+        gone.census = Some(Vec::new());
+        let said = stop_finished(&store, &gone, &Default::default());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let check_after = alive(&check);
+        crate::host::Host::signal(&crate::host::LOCAL, &[yes], "KILL");
+        crate::host::Host::signal(&crate::host::LOCAL, &check, "KILL");
+        crate::host::Host::signal(&crate::host::LOCAL, &shell, "KILL");
+        let _ = agent.kill();
+        let _ = agent.wait();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(yes_alive.is_empty(), "the orphaned yes {yes} was stopped: {log}");
+        assert_eq!(check_alive, check, "the live member's own check survives the sweep: {log}");
+        assert_eq!(shell_alive.len(), shell.len(), "and the shell it runs under: {log}");
+        assert!(agent_alive, "and the member's agent");
+        assert!(!log.contains(&format!("{} `", check[0])), "{log}");
+        assert!(check_after.is_empty(), "with no live seat the leftover is stopped as today: {said:?} {log}");
+    }
+
     /// `wsp-453` as 061 really ran: the verifier's drive was started by
     /// `probe/dev.sh` as `nohup npx vite … &`, the shell exited at once, and
     /// `npm exec vite` was adopted by `systemd --user`, so it descends from no

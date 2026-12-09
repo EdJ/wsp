@@ -818,10 +818,14 @@ pub fn finished_trees(lsof: &str, finished: &dyn Fn(&str) -> bool, keep: &[u32])
 /// at `review` whose seat is still open (a member waits there for its
 /// verifier, and wsp-693's eight `yes` burners stood beside it for 19
 /// minutes), and a row in `ended`, whose seat ended on this tick, whatever its
-/// status. Of the seat `own` names for a row at review, only its agent and what
-/// the agent started directly ([`agent_of`]) are kept, and only in that row's
-/// tree; every other live seat's processes (a verifier working in the tree)
-/// are kept whole.
+/// status. Of the seat `own` names for a row at review, its agent and what
+/// the agent started directly ([`agent_of`]) are kept, and so is everything
+/// below the agent in the process table ([`descendants`]): the live member's
+/// own check, `node scripts/check.mjs` with its vitest and esbuild, was TERMed
+/// seven times in 400 s while compound-react-132 stood at review. Only what
+/// the member detached (an orphan, its starter gone) is swept. Both only in
+/// that row's tree; every other live seat's processes (a verifier working in
+/// the tree) are kept whole.
 ///
 /// **A verifier's seat is never the row's own (`wsp-453`).** `verifiers`
 /// names the live seats spawned with `--verify` on a row (its standing
@@ -871,10 +875,16 @@ pub fn left_in_finished(
     let mut table = None;
     // Each such row's seat whole: kept in every tree but its own row's.
     let mut theirs: Vec<(String, Vec<u32>)> = Vec::new();
+    // Each such row's live member's own work, in that row's tree: everything
+    // below its agent in the process table (compound-react-132).
+    let mut works: Vec<(String, Vec<u32>)> = Vec::new();
     for (seat, ps) in &seats {
         match owners.get(seat) {
             Some(row) => {
-                keep.extend(agent_of(ps, table.get_or_insert_with(exes)));
+                let table = table.get_or_insert_with(exes);
+                let agent = agent_of(ps, table);
+                works.push((row.clone(), descendants(&agent, table)));
+                keep.extend(agent);
                 theirs.push((row.clone(), ps.clone()));
             }
             None => keep.extend(ps),
@@ -904,6 +914,14 @@ pub fn left_in_finished(
     let mut found = finished_trees(&lsof, &|n| class(n).is_some(), &keep);
     for l in &mut found {
         l.pids.retain(|p| !theirs.iter().any(|(row, ps)| row != &l.row && ps.contains(p)));
+    }
+    // What the row's live member runs below its agent (its tool shell's
+    // `node scripts/check.mjs` and the vitest and esbuild under that) is the
+    // member's, not a leftover; only what was detached from it (an orphan, its
+    // starter gone) is still the tree's to stop. A row whose seat is gone has
+    // no entry here.
+    for l in &mut found {
+        l.pids.retain(|p| !works.iter().any(|(row, ps)| row == &l.row && ps.contains(p)));
     }
     found.retain(|l| !l.pids.is_empty());
     // What the row's verifier runs, by its seat's pids and all under them.
