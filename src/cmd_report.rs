@@ -2888,6 +2888,49 @@ mod tests {
         assert!(html.contains("wall without the park or the hold"), "{html}");
     }
 
+    /// wsp-fixes-9 (`wsp-1244`): the review at T0, a person's hold from T0+20 to
+    /// T0+400000, the row's check ended at T0+400008 after 8 s. The check is 8 s
+    /// of working and the hold is held_seconds, not 99 % working.
+    #[test]
+    fn a_check_owed_across_a_persons_hold_is_booked_as_the_hold_in_effort_json() {
+        let (_e, store, w) = list("fixes9", &["r-1"]);
+        let t0: i64 = 1_000_000_000;
+        let (hold_a, hold_b, end) = (t0 + 20, t0 + 400_000, t0 + 400_008);
+        let evj = |at: i64, kind: &str| json!({ "ts": util::iso_at(at), "kind": kind, "data": { "id": "fixes9", "why": "a person runs it", "by": "person:ed" } }).to_string();
+        std::fs::write(store.state_file("events.jsonl"), format!("{}\n{}\n", evj(hold_a, "worklist-held"), evj(hold_b, "worklist-resumed"))).unwrap();
+        let ev = |t: i64, kind: &str, d: Value| (t, kind.to_string(), d);
+        let i = crate::timeline::Inputs {
+            id: "r-1".into(),
+            events: vec![
+                ev(t0 - 100, "task-claimed", json!({"id": "r-1"})),
+                ev(t0, "task-review", json!({"id": "r-1"})),
+                ev(end, "task-checked", json!({"id": "r-1", "took": 8})),
+                ev(end + 50, "task-verified", json!({"id": "r-1"})),
+            ],
+            cycle: vec![
+                (t0 - 100, "spawn r-1 --agent --kind claude".into()),
+                (end + 2, "spawn r-1 --agent --verify --kind claude".into()),
+                (end + 3, "list group 1: started r-1 · verifying".into()),
+                (end + 50, "list group 1: started list · barrier 1".into()),
+                (end + 60, "tell list: Barrier 1 of list passed".into()),
+            ],
+            holds: vec![crate::timeline::Hold { start: hold_a, end: hold_b, by: "person:ed".into(), why: "a person runs it".into() }],
+            group: Some(("fixes9".into(), 1, vec!["r-1".into()])),
+            ..Default::default()
+        };
+        let phases = crate::timeline::build(&i);
+        let check: Vec<_> = phases.iter().filter(|p| !p.gap && p.label.starts_with("the row's own check")).collect();
+        assert_eq!(check.iter().map(|p| p.end - p.start).sum::<i64>(), 8, "{phases:?}");
+        let fig = |_: &str| crate::timeline::figures_of(&phases, &Default::default());
+        let v = effort_over(&store, &w, None, &fig, json!({}));
+        let b = &v["totals"]["wall_buckets"];
+        let held = b["held_seconds"].as_i64().unwrap();
+        assert!(held >= hold_b - hold_a - 1, "held_seconds covers the hold: {b}");
+        let wall = b["wall_seconds"].as_i64().unwrap();
+        assert_eq!(b["wall_without_parked_or_held_seconds"].as_i64().unwrap(), wall - held, "{b}");
+        assert!(b["working_seconds"].as_i64().unwrap() < 400_000 / 10, "the hold is not working: {b}");
+    }
+
     /// A cause past its cap reads the same wherever effort.json carries it, and
     /// is cut between words (`wsp-856`).
     #[test]

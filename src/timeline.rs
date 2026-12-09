@@ -2108,9 +2108,31 @@ fn own_checks<'a>(i: &'a Inputs, reviews: &[i64], from: i64, to: i64) -> Vec<(i6
 fn own_check_phases(i: &Inputs, what: &str, r: i64, c: i64, event: &Value) -> Vec<Phase> {
     let held = i.holds.iter().any(|h| h.start < c && h.end > r);
     let took = event["took"].as_i64().unwrap_or(0);
-    let start = if held && took > 0 { (c - took).max(r) } else { r };
-    let mut out = if start > r { member_wait(i, "review typed → the row's own check started", r, start, &i.id) } else { Vec::new() };
-    out.push(Phase::work(format!("{what}{}", check_start_note(event)), start, c));
+    let note = check_start_note(event);
+    if !held {
+        return vec![Phase::work(format!("{what}{note}"), r, c)];
+    }
+    if took > 0 {
+        let start = (c - took).max(r);
+        let mut out = if start > r { member_wait(i, "review typed → the row's own check started", r, start, &i.id) } else { Vec::new() };
+        out.push(Phase::work(format!("{what}{note}"), start, c));
+        return out;
+    }
+    // No `took` on the event: the check is clipped by the holds, the stretch a
+    // hold covers is the hold's and the rest is work.
+    let mut cuts = vec![r, c];
+    cuts.extend(i.holds.iter().flat_map(|h| [h.start, h.end]).filter(|t| *t > r && *t < c));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<Phase> = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if i.holds.iter().any(|h| h.start <= a && a < h.end) {
+            out.extend(member_wait(i, "review typed → the row's own check started", a, b, &i.id));
+        } else {
+            out.push(Phase::work(format!("{what}{note}"), a, b));
+        }
+    }
     out
 }
 
@@ -5152,6 +5174,26 @@ mod tests {
         assert_eq!((held.start, held.end), (320, 380), "{ph:?}");
         assert!(held.waiting_for.as_deref().unwrap().starts_with(LIST_HELD), "{held:?}");
         assert!(!ph.iter().any(|p| !p.gap && p.start < 380 && p.end > 320 && p.label.starts_with("the row's own check")), "{ph:?}");
+    }
+
+    #[test]
+    fn a_check_with_no_took_across_a_persons_hold_is_clipped_by_the_hold() {
+        // wsp-1244: review at 305, a person's hold 320..380, the check ended at 405
+        // and its event names no `took`: 305..320 and 380..405 are work, the hold is the hold's.
+        let mut i = row();
+        i.events.push(ev(405, "task-checked", json!({"id": "r-1"})));
+        i.cycle.retain(|(_, l)| !l.starts_with("spawn r-1 --agent --verify"));
+        i.cycle.push((410, "spawn r-1 --agent --verify --kind claude".into()));
+        i.cycle.push((415, "list group 1: started r-1 · verifying".into()));
+        i.events.retain(|(_, k, _)| k != "task-verified");
+        i.events.push(ev(500, "task-verified", json!({"id": "r-1"})));
+        i.holds = vec![Hold { start: 320, end: 380, why: "a person must run it".into(), ..Default::default() }];
+        let ph = build(&i);
+        let work: Vec<(i64, i64)> = ph.iter().filter(|p| !p.gap && p.label.starts_with("the row's own check")).map(|p| (p.start, p.end)).collect();
+        assert_eq!(work, vec![(305, 320), (380, 405)], "{ph:?}");
+        let held = ph.iter().find(|p| p.gap && p.start == 320).expect("the hold is a gap");
+        assert_eq!((held.start, held.end), (320, 380), "{ph:?}");
+        assert!(held.waiting_for.as_deref().unwrap().starts_with(LIST_HELD), "{held:?}");
     }
 
     #[test]
