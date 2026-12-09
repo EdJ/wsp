@@ -2608,6 +2608,11 @@ pub(crate) struct SeatReport {
     /// When the seat was in a model call or a tool, from the transcripts read
     /// (not merged): what the wall-time buckets call a member working.
     pub active: Vec<(i64, i64)>,
+    /// When the seat had a background run of its own going, `(call, its
+    /// task-notification)` (`wsp-1248`): not in `active`. A seat with nothing
+    /// else in flight is waiting on its own shell then, whether or not the run's
+    /// log wrote a line for it.
+    pub shells: Vec<(i64, i64)>,
     /// Sessions read whose transcript has model calls and no time on them: what
     /// they hold is not timed, and the seat idle says so (`wsp-313`).
     pub untimed: Vec<String>,
@@ -2738,11 +2743,16 @@ fn notified_tool(text: &str) -> Option<&str> {
 /// enqueues it and on the `user` line after it; the first stamp is taken). A
 /// background call with no notification found ends at the session's last stamp.
 fn tool_intervals(text: &str) -> Vec<(i64, i64, String)> {
+    tool_runs(text).into_iter().map(|(a, b, name, _)| (a, b, name)).collect()
+}
+
+/// [`tool_intervals`], each with whether it was a background run.
+fn tool_runs(text: &str) -> Vec<(i64, i64, String, bool)> {
     use std::collections::HashMap;
     let mut pending: HashMap<String, (i64, String)> = HashMap::new();
     let mut background: Vec<(String, i64, String)> = Vec::new();
     let mut notified: HashMap<String, i64> = HashMap::new();
-    let mut out: Vec<(i64, i64, String)> = Vec::new();
+    let mut out: Vec<(i64, i64, String, bool)> = Vec::new();
     let mut last = 0;
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
@@ -2770,7 +2780,7 @@ fn tool_intervals(text: &str) -> Vec<(i64, i64, String)> {
                             if result_text(b).trim_start().starts_with("Command running in background") {
                                 background.push((id.to_string(), at, name));
                             } else {
-                                out.push((at, t.max(at), name));
+                                out.push((at, t.max(at), name, false));
                             }
                         }
                     }
@@ -2786,7 +2796,7 @@ fn tool_intervals(text: &str) -> Vec<(i64, i64, String)> {
         }
     }
     for (id, at, name) in background {
-        out.push((at, notified.get(&id).copied().unwrap_or(last).max(at), name));
+        out.push((at, notified.get(&id).copied().unwrap_or(last).max(at), name, true));
     }
     out
 }
@@ -3136,7 +3146,12 @@ pub(crate) fn seat_report(i: &Inputs, phases: &[Phase], run_legs: &[Span], load:
             r.untimed.push(s.clone());
         }
         r.active.extend(calls.iter().filter(|c| c.end > c.start).map(|c| (c.start, c.end)));
-        r.active.extend(tools.iter().filter(|(_, _, secs)| *secs > 0).map(|(at, _, secs)| (*at, at + secs)));
+        // A background run is the seat waiting on a shell of its own, not the seat
+        // at work (`wsp-1248`): its time is `shells`, and the tool seconds below
+        // still count it (`wsp-1175`).
+        let background: Vec<(i64, i64)> = tool_runs(&text).into_iter().filter(|r| r.3 && r.1 > r.0).map(|r| (r.0, r.1)).collect();
+        r.active.extend(tools.iter().filter(|(_, _, secs)| *secs > 0).map(|(at, _, secs)| (*at, at + secs)).filter(|iv| !background.contains(iv)));
+        r.shells.extend(background);
         for c in calls {
             let inside = windows.iter().any(|(a, b)| c.at >= *a && c.at < *b);
             let found = r.phases.iter_mut().enumerate().find(|(n, p)| p.holds(c.at, *n == last)).map(|(_, p)| p);
@@ -3681,7 +3696,11 @@ pub(crate) fn row_figures(store: &Store, id: &str) -> RowFigures {
     f.blocked = blocked_spans(&i, f.end);
     f.blocked_on = blocked_on(&i, f.end);
     f.markers = idle_markers(&i);
-    f.shells = own_shells(&i);
+    // A shell the run's log has a line for and one the transcript shows are the
+    // same wait where they overlap; a shell no line was written for (a seat woken
+    // by one that starts another) is only in the transcript (`wsp-1248`).
+    f.shells.extend(own_shells(&i));
+    f.shells.sort_unstable();
     (f.spawn_to_first, f.verifier_spawn_to_first, f.verifier_test_secs, f.verdict_to_despawn) = fixed_of(&i, &phases);
     f.verdict_to_despawn_seats = holds_after_verdict(&i, &phases);
     f
@@ -3716,6 +3735,7 @@ pub(crate) fn figures_of(phases: &[Phase], seat: &SeatReport) -> RowFigures {
     f.untimed = seat.untimed.len();
     f.measured = f.missing == 0 && f.sessions > 0;
     f.active = crate::wallbuckets::merge(&seat.active);
+    f.shells = crate::wallbuckets::merge(&seat.shells);
     f.spans = phases.iter().map(crate::wallbuckets::Span::of).collect();
     for p in &seat.phases {
         f.calls += p.calls;
@@ -5888,6 +5908,60 @@ mod tests {
         assert_eq!((p.tools["Bash"], p.tools["Read"]), (60, 1), "the run to the notification at 180, not to the result at 121");
         assert_eq!(p.tool_overlap, 1, "the Read is inside the run");
         assert_eq!(figures_of(&ph, &r).tool_overlap, 1);
+    }
+
+    /// `wsp-1248`: a seat woken by one background run that starts another in the
+    /// same turn waits on shells of its own the whole time, the run's log writing
+    /// a line for the first only. The transcript says it: a background call to its
+    /// task-notification is the seat's own shell, not its work, whatever the log
+    /// says. A seat that moved on with no shell running is still `MOVED_SINCE`.
+    #[test]
+    fn a_seat_woken_by_one_background_run_and_starting_another_waits_on_its_own_shells_with_no_line_for_them() {
+        use crate::wallbuckets::{group_wall, seat_idle_reasons, Class, MemberIn, Span, MOVED_SINCE, OWN_SHELLS};
+        let i = two_legs();
+        let ph = build(&i);
+        let started = |t: i64, id: &str| line(t, json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "Command running in background with ID: b"}]}}));
+        let note = |t: i64, id: &str| line(t, json!({"type": "queue-operation", "operation": "enqueue", "content": format!("<task-notification>\n<tool-use-id>{id}</tool-use-id>\n</task-notification>")}));
+        let text = [
+            asst(109, "q0", (1, 1, 1), None),
+            asst(110, "q0", (1, 1, 1), None),
+            asst(120, "q1", (1, 1, 1), Some(("t1", "Bash"))),
+            started(121, "t1"),
+            note(400, "t1"),
+            asst(409, "q2", (1, 1, 1), None),
+            asst(410, "q2", (1, 1, 1), Some(("t2", "Bash"))),
+            started(411, "t2"),
+            note(700, "t2"),
+            asst(709, "q3", (1, 1, 1), None),
+            asst(710, "q3", (1, 1, 1), None),
+            asst(800, "q4", (1, 1, 1), None),
+            asst(810, "q4", (1, 1, 1), None),
+        ]
+        .join("\n");
+        let r = seat_report(&i, &ph, &[], &|s| (s == "s").then(|| text.clone()));
+        assert_eq!(r.shells, vec![(120, 400), (410, 700)], "each run, call to notification");
+        assert!(!r.active.iter().any(|(a, b)| *a <= 200 && *b >= 300), "a background run is not the seat at work: {:?}", r.active);
+        let bash: i64 = r.phases.iter().filter_map(|p| p.tools.get("Bash")).sum();
+        assert!(bash > 100, "the tool seconds still count the runs (wsp-1175), inside the phases: {bash}");
+        // The run's log wrote a line for the first run only, then told the seat.
+        let m = MemberIn {
+            id: "r-1".into(),
+            spans: vec![Span { start: 100, end: 104, class: Class::Start }, Span { start: 104, end: 1000, class: Class::Seat }],
+            active: crate::wallbuckets::merge(&r.active),
+            measured: true,
+            markers: vec![(130, OWN_SHELLS.to_string()), (150, "told: the seat has the sentence".into())],
+            shells: crate::wallbuckets::merge(&r.shells),
+            ..Default::default()
+        };
+        let g = group_wall(&[m.clone()], None, Some(1000)).unwrap();
+        let by = seat_idle_reasons(g.waits.iter().map(|((_, c), s)| (c.as_str(), *s)));
+        assert!(by.get(OWN_SHELLS).copied().unwrap_or(0) >= 280 + 290 - 20, "{by:?}");
+        assert!(!by.contains_key(MOVED_SINCE) || by[MOVED_SINCE] <= 190 + 10, "only the stretch after the last run: {by:?}");
+        // The same seat with no shell recorded at all: the moves after the line are MOVED_SINCE.
+        let none = MemberIn { shells: vec![], ..m };
+        let g = group_wall(&[none], None, Some(1000)).unwrap();
+        let by = seat_idle_reasons(g.waits.iter().map(|((_, c), s)| (c.as_str(), *s)));
+        assert!(by.get(MOVED_SINCE).copied().unwrap_or(0) > 0, "{by:?}");
     }
 
     #[test]
