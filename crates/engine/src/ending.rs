@@ -1570,6 +1570,9 @@ pub mod tests {
         p.decided = (state != crate::verification::State::Running).then(|| "2026-10-06T09:30:00Z".into());
         crate::verification::write(&mut m, &[p]);
         store.save_task(&m).unwrap();
+        // This state dir opened the verifier's seat (`wsp-1221`): an ending reads
+        // only the passes it seated.
+        crate::leg_seat::record_pass(store, "m-1", "cpd-2");
     }
 
     /// One repair pass, in its order: `wsp-188` ends the verifier seats whose
