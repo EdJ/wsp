@@ -458,6 +458,17 @@ pub fn file(store: &Store, args: &Args) -> i32 {
     if defect == strategic {
         return fail("say --defect or --strategic, one of them");
     }
+    // A question is filed from its evidence and its `--ask`; `--fix` and
+    // `--done-when` belong to a defect. Refused before anything is filed: read
+    // after the row was written, they were dropped and the command exited 2
+    // with the row already on the ask list.
+    if strategic {
+        let stray: Vec<&str> = ["fix", "done-when"].into_iter().filter(|f| args.has(f)).collect();
+        if !stray.is_empty() {
+            let named = stray.iter().map(|f| format!("--{f}")).collect::<Vec<_>>().join(" and ");
+            return fail(&format!("{named} {} for a --defect; a --strategic question takes --evidence and --ask, so nothing was filed", if stray.len() > 1 { "are" } else { "is" }));
+        }
+    }
     let Some(title) = args.get("title") else { return fail("--title is needed") };
     let run = s["row"].as_str().unwrap_or("").to_string();
     let this_run = filed_by(store, &s, &run);
@@ -1015,6 +1026,27 @@ mod tests {
         assert!(store.task(&rows[0]).unwrap().body.contains("seen again: 18m unclaimed"));
         assert_eq!(store.worklist("retro-2").unwrap().groups()[0].members.len(), 1);
         assert!(store.worklist("retro-ask-1").is_none());
+    }
+
+    #[test]
+    fn a_strategic_finding_given_fix_or_done_when_is_refused_with_nothing_filed() {
+        let (env, store) = crate::testkit::isolated_store("retro-strategic-stray");
+        let mut w = Worklist::new("n", "A list");
+        w.body = "## Groups\n\n1. a-1\n".into();
+        store.save_worklist(&w).unwrap();
+        start(&store, &w, true).unwrap();
+        let tmp = env.home().join("scratch");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ev = put(&tmp, "ev", "the cap held three rows idle");
+        let fx = put(&tmp, "fx", "raise the cap");
+        let ask = put(&tmp, "ask", r#"{"kind":"ask","questions":[{"question":"Raise the cap?","header":"Cap","options":[{"label":"Yes","description":"raise"},{"label":"No","description":"keep"}]}]}"#);
+        let flags = [("strategic", ""), ("title", "The cap idles rows"), ("evidence", ev.as_str()), ("ask", ask.as_str()), ("fix", fx.as_str()), ("done-when", fx.as_str())];
+        assert_eq!(file(&store, &Args::synth("retro", &["file", "n"], &flags)), 1);
+        assert!(store.worklist("retro-ask-1").is_none(), "nothing was filed");
+        let ok = [("strategic", ""), ("title", "The cap idles rows"), ("evidence", ev.as_str()), ("ask", ask.as_str())];
+        let a = Args::synth("retro", &["file", "n"], &ok);
+        assert_eq!(file(&store, &a), 0);
+        assert!(a.dropped().is_empty());
     }
 
     #[test]
