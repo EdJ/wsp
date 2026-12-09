@@ -177,9 +177,19 @@ pub(crate) const RETRO_TAG: &str = "retro";
 /// commit: the list's `retro:` line names it. A run's seat has one job, a
 /// `wsp retro done`, so nobody is owed anything at it afterwards. The tag does not say it, since
 /// code rows about retros carry it too (`wsp-781`). A run another replaced has
-/// lost that line, and is an ordinary row (`wsp-806` d1).
+/// lost that line, but it stays a retro run: the list's log still says it was
+/// started there (`timing retro — ROW on …`), and a row with the tag and that
+/// log line is read as one (`wsp-806` d1 left it an ordinary row).
 pub(crate) fn retro_of(store: &Store, t: &Task) -> Option<String> {
-    store.worklists().into_iter().find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == t.id)).map(|w| w.id)
+    let lists = store.worklists();
+    if let Some(w) = lists.iter().find(|w| w.retro.as_ref().is_some_and(|(_, r)| *r == t.id)) {
+        return Some(w.id.clone());
+    }
+    if !t.tags.iter().any(|g| g == RETRO_TAG) {
+        return None;
+    }
+    let started = format!("timing retro — {} on ", t.id);
+    lists.into_iter().find(|w| w.body.contains(&started)).map(|w| w.id)
 }
 
 /// How long after its verdict a seat that a turn began at is kept for whoever

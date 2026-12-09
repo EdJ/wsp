@@ -1905,17 +1905,25 @@ mod tests {
         assert!(crate::repair::ready(&t).is_some(), "{}: {}", git_at(&tree, &["log", "--oneline"]), log(&store));
     }
 
-    /// `wsp-806` d1: a retro run another replaced (`--replaces`) has lost the
-    /// list's `retro:` line, and fails open as an ordinary row.
+    /// `wsp-806` d1, `wsp-1201`: a retro run another replaced (`--replaces`) has
+    /// lost the list's `retro:` line, and is still a retro run: the list's log
+    /// says it was started there, so its commits are refused all the same.
     #[test]
-    fn a_replaced_retro_row_is_an_ordinary_row() {
+    fn a_replaced_retro_row_is_still_a_retro_row() {
         let (_env, store, _tree) = member("submit-retro-replaced", ARTEFACTS);
         retro_row(&store);
+        let t = store.task("wsp-101").unwrap();
+        let before = retro_commit_refusal(&store, &t);
+        assert!(before.is_some(), "the retro of record holds a commit");
         let mut w = store.worklist("cr-fixes").unwrap();
+        w.log("timing retro — wsp-101 on retros by hand");
         w.retro = Some(("2026-11-23T11:00:00Z".into(), "wsp-102".into()));
         store.save_worklist(&w).unwrap();
-        let t = store.task("wsp-101").unwrap();
-        assert_eq!(retro_commit_refusal(&store, &t), None);
+        assert_eq!(retro_commit_refusal(&store, &t), before);
+        // Without the tag it is a code row, whatever the log says.
+        let mut plain = t.clone();
+        plain.tags.clear();
+        assert_eq!(retro_commit_refusal(&store, &plain), None);
     }
 
     /// `wsp-011`, the wsp-001 shape: the last leg's seat submits with its kind
