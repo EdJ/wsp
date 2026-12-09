@@ -1444,7 +1444,19 @@ pub(crate) fn build(i: &Inputs) -> Vec<Phase> {
     // Legs.
     let mut done: Vec<(String, i64)> = Vec::new();
     let mut last_end = attempts_end.or(released);
-    for (n, leg) in i.legs.iter().enumerate() {
+    // In the order the legs started, not the order the row lists them: a leg
+    // that waits on others (`finish`, listed first) reads their ends from `done`,
+    // which only the legs processed before it have filled (`wsp-1227`: wsp-778's
+    // `finish`, listed first, was ready at the release, and its wait overlapped
+    // the four legs that ran).
+    let first_start = |leg: &LegIn| {
+        let added = i.events.iter().find(|(_, k, d)| k == "leg-added" && d["id"] == id && d["leg"] == leg.name.as_str()).map(|(t, _, _)| *t);
+        let starting = format!("starting leg {} of {id}", leg.name);
+        i.cycle.iter().filter(|(t, l)| *t >= added.unwrap_or(0) && l.contains(&starting)).map(|(t, _)| *t).min()
+    };
+    let mut leg_order: Vec<(usize, &LegIn)> = i.legs.iter().enumerate().collect();
+    leg_order.sort_by_key(|(n, l)| (first_start(l).unwrap_or(i64::MAX), *n));
+    for (n, leg) in leg_order {
         if leg.skipped {
             continue;
         }
@@ -5519,6 +5531,20 @@ mod tests {
 
     fn result(t: i64, id: &str) -> String {
         line(t, json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id}]}}))
+    }
+
+    #[test]
+    fn a_leg_listed_before_the_legs_it_waits_on_is_ready_when_they_end_not_at_the_release() {
+        // wsp-778: `finish` is listed first, after ledger, verbs, seat, rows; its
+        // wait began at the seat's release and overlapped the four legs that ran.
+        let mut i = two_legs();
+        i.events.push(ev(150, "task-released", json!({"id": "r-1"})));
+        i.legs = vec![LegIn { name: "b".into(), after: vec!["a".into()], ..Default::default() }, LegIn { name: "a".into(), ..Default::default() }];
+        let ph = build(&i);
+        let waits: Vec<(i64, i64)> = ph.iter().filter(|p| p.label == "gap before leg b").map(|p| (p.start, p.end)).collect();
+        assert_eq!(waits, vec![(300, 400)], "{ph:#?}");
+        let a = ph.iter().find(|p| p.label.starts_with("leg a")).expect("a ran");
+        assert!(ph.iter().filter(|p| p.gap).all(|g| g.end <= a.start || g.start >= a.end), "no wait overlaps leg a: {ph:#?}");
     }
 
     fn two_legs() -> Inputs {
