@@ -312,6 +312,10 @@ pub fn renumber_with(
     }
     let lists: Vec<String> = plan.list.iter().cloned().collect();
     store.renumber_into(&map, ws, &lists).map_err(|e| format!("the hub gave the ids, but the renumbering failed part-way: {e}"))?;
+    // What names the row outside the store follows, as under `wsp mv`: a list's
+    // retro record (`retro.json`) and the rows' own outputs.
+    wsp_engine::retro_yours::follow_renames(store, &map).map_err(|e| format!("the rows were renumbered, but a retro record still names the old id: {e}"))?;
+    wsp_engine::artefact::follow_renames(&wsp_engine::artefact::root(), &map).map_err(|e| format!("the rows were renumbered, but their outputs still name the old id: {e}"))?;
     // The claim, and the seat's binding, follow the row to its new id, with the lease in it.
     for (old, new, held) in &leased {
         let Some(mut claim) = claims.get(old).or_else(|| claims.get(new)).cloned() else { continue };
