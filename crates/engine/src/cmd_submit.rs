@@ -1134,12 +1134,16 @@ fn judge_rules(e: &Exit, text: &str, structured: bool) -> Vec<Refusal> {
         Verdict::Holds | Verdict::Go => {
             let w = verdict.word();
             let other = if verdict == Verdict::Holds { "blocks" } else { "hold" };
-            for (n, d) in &not_held {
+            // An item the member owes the person (`owed:` `- person: <step>`) is no
+            // block: a block would send the row to a seat that cannot do the step,
+            // so the hold stands. One person step covers one item, in order.
+            let for_the_person = if verdict == Verdict::Holds { owed_to_the_person(e).len() } else { 0 };
+            for (n, d) in not_held.iter().skip(for_the_person) {
                 out.push(refuse(
                     *n,
                     "done-when",
                     format!("\"{}\" is not held, and the verdict is `{w}`", util::truncate(&d.item, 60)),
-                    &format!("`verdict: {other}` with its `cause:`, or the item as `- held: <item> — <the evidence>`"),
+                    &format!("`verdict: {other}` with its `cause:`, or the item as `- held: <item> — <the evidence>`; an item only the person can finish is `owed:` `- person: <step>` and the hold stands"),
                 ));
             }
             for (n, l) in &failed {
@@ -2732,5 +2736,27 @@ mod tests {
         assert_eq!(crate::cmd_worklist::hold(&store, &args), 0);
         let said = recorded_hold(&store);
         assert!(said.ends_with(" held — It read group one. The suite is red. cause: work — a test fails"), "{said}");
+    }
+
+    /// A step owed to the person does not force a verifier to block: a `holds`
+    /// with its not-held item covered by a `- person:` step stands, and a block
+    /// would only send the row to a seat that cannot do the step.
+    #[test]
+    fn a_hold_with_an_item_owed_to_the_person_stands_and_an_uncovered_item_still_refuses() {
+        let exit = |done: &str, owed: &str| {
+            format!("verdict: holds\nsummary: the work holds\n\nRead it.\n\ndone-when:\n{done}\nowed:\n{owed}")
+        };
+        let step = "- not held: the release is cut — only the person can run it\n";
+        let covered = exit(&format!("- held: the work — a.rs:1\n{step}"), "- person: cut the release\n");
+        let e = verifier_rules(&covered).unwrap_or_else(|rs| panic!("{:?}", printed(&rs)));
+        assert_eq!(judged_of(&e).state, crate::verification::State::Holds);
+        assert!(judged_of(&e).text.contains("- person: cut the release"));
+        // No person step: the item is still a refusal, and so is a second item with one step.
+        let bare = exit(&format!("- held: the work — a.rs:1\n{step}"), "nothing\n");
+        assert!(verifier_rules(&bare).is_err());
+        let two = exit(&format!("{step}- not held: the docs — missing\n"), "- person: cut the release\n");
+        let rs = verifier_rules(&two).unwrap_err();
+        assert_eq!(rs.len(), 1, "{:?}", printed(&rs));
+        assert!(rs[0].said.contains("the docs"), "{:?}", printed(&rs));
     }
 }

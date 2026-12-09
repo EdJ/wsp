@@ -217,7 +217,7 @@ pub fn exit_template(kind: crate::exit::Kind, row: &str, done: &[String]) -> Str
                 done_lines("the evidence you read or ran"),
                 checks("checked", " — pass | fail")
             ),
-            "On `holds`: no `cause:`, and `owed: nothing`. `cause: env` (you could not verify) blocks nothing.",
+            "On `holds`: no `cause:`, and `owed: nothing` (or `- person: <step>` for an item only the person can finish: the hold stands). `cause: env` (you could not verify) blocks nothing.",
         ),
         K::Check => (
             format!(
