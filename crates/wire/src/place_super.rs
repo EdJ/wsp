@@ -744,7 +744,12 @@ pub fn report_to(
 ) -> wsp_host::hooks::Sent {
     let epoch = wsp_host::hooks::epoch_from_env();
     let sent = wsp_host::hooks::report(dial, seat.as_str(), epoch, hook, payload);
-    if matches!(sent, wsp_host::hooks::Sent::Taken(_)) {
+    let taken = matches!(sent, wsp_host::hooks::Sent::Taken(_));
+    // A hook the manager took is still written to the seat's `said.json`
+    // (wsp-1216): `Place::stopped`, and so `Seats::turn_end`, read the turn's
+    // end there, and the manager's fold keeps it in its own session file.
+    // Tool hooks have no state and say nothing more once taken.
+    if taken && state.is_none() {
         return sent;
     }
     let Some(state) = state else {
