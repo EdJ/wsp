@@ -2118,6 +2118,7 @@ mod tests {
         pass.pane = Some("cpd-3".into());
         crate::verification::write(&mut t, &[pass]);
         store.save_task(&t).unwrap();
+        crate::leg_seat::record_pass(&store, "v-1", "cpd-3");
         store.set_binding("cpd-3", json!({ "pane_id": "cpd-3" }));
         store
     }
@@ -2763,6 +2764,7 @@ mod tests {
         pass.pane = Some("cpd-9".into());
         crate::verification::write(&mut t, &[pass]);
         store.save_task(&t).unwrap();
+        crate::leg_seat::record_pass(&store, "m-1", "cpd-9");
         let seated: Vec<_> = legs::legs(&t).into_iter().filter_map(|l| l.pane).collect();
         assert_eq!(seated, ["cpd-1", "cpd-2"], "both done legs still name their seats");
 
