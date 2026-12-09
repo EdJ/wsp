@@ -143,6 +143,11 @@ const LEFT: &str = "wsp: verification holds and the agent is left running —";
 /// whoever typed to it after the verdict. Not [`LEFT`]: it has an end.
 const KEPT: &str = "wsp: verification holds and the agent is kept —";
 
+/// [`LEFT`] and [`KEPT`] for a member handed to a verifier that has not
+/// judged: no verdict holds yet, and the line must not say one does.
+const LEFT_HANDED: &str = "wsp: the member is handed to its verifier and the agent is left running —";
+const KEPT_HANDED: &str = "wsp: the member is handed to its verifier and the agent is kept —";
+
 /// The line on a member's row saying its verifier's pane is left running.
 const VERIFIER_LEFT: &str = "wsp: the verifier is left running —";
 
@@ -228,6 +233,17 @@ impl Holds {
             (false, true) => format!("{ENDED} {}", self.commit),
             (false, false) => format!("{SETTLED} {}", self.commit),
         }
+    }
+
+    /// The line that says the agent is left running: it says "verification
+    /// holds" only where a verdict does.
+    fn left_line(&self) -> &'static str {
+        if self.handed { LEFT_HANDED } else { LEFT }
+    }
+
+    /// The line that says the agent is kept for whoever typed to it.
+    fn kept_line(&self) -> &'static str {
+        if self.handed { KEPT_HANDED } else { KEPT }
     }
 
     /// The reason, as a clause in a sentence.
@@ -1069,7 +1085,7 @@ fn not_ended(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, h: &
 /// An agent left running for a reason that will not pass: said once per
 /// reason per verdict.
 fn say_left(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, why: &Left, h: &Holds) {
-    let line = format!("{LEFT} {member} ({seat}) at {}: {}", h.commit, why.sentence());
+    let line = format!("{} {member} ({seat}) at {}: {}", h.left_line(), h.commit, why.sentence());
     if !once(store, member, &line) {
         return;
     }
@@ -1088,7 +1104,8 @@ fn say_left(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, why: 
 /// `cycle.log` and to the run's governor, with the time.
 fn say_kept(store: &Store, w: Option<&Worklist>, member: &str, seat: &str, h: &Holds, until: i64) {
     let line = format!(
-        "{KEPT} {member} ({seat}) at {}: a turn began at its seat after the verdict, so it is kept for whoever is using it until {}, and ended then",
+        "{} {member} ({seat}) at {}: a turn began at its seat after the verdict, so it is kept for whoever is using it until {}, and ended then",
+        h.kept_line(),
         h.commit,
         util::iso_at(until)
     );
@@ -1411,6 +1428,14 @@ fn said_exit(store: &Store, seat: &str, row: &str, kind: &str, line: &str) -> St
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_handed_over_member_left_running_is_not_logged_as_a_hold() {
+        let handed = Holds { commit: "abc1234".into(), at: 0, verdict: false, handed: true };
+        let held = Holds { handed: false, verdict: true, ..handed.clone() };
+        assert!(!handed.left_line().contains("verification holds") && !handed.kept_line().contains("verification holds"));
+        assert_eq!((held.left_line(), held.kept_line()), (LEFT, KEPT));
+    }
 
     #[test]
     fn an_ending_refused_with_directory_not_empty_says_the_tree_is_in_use() {

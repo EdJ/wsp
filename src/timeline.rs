@@ -3219,6 +3219,7 @@ pub(crate) fn idle_markers(i: &Inputs) -> Vec<(i64, String)> {
             "task-review" => "review typed: the check and the verifier's hand-off".into(),
             "task-checked" => "the check done: the verifier's hand-off".into(),
             "task-verified" if d["verdict"] == "blocks" => "sent back: the verdict given, the seat not yet told or moving".into(),
+            "task-verified" if d["verdict"].as_str().is_some_and(|v| v != "holds") => "could not verify: a new verifier is owed".into(),
             "task-verified" => "the verdict holds: the seat left standing, nothing owed".into(),
             "task-reopen" | "task-doing" => "reopened: the seat is on the send-back".into(),
             "task-blocked" => "blocked on a person or a fix".into(),
@@ -3279,6 +3280,10 @@ pub(crate) fn idle_markers(i: &Inputs) -> Vec<(i64, String)> {
             "sent back or answered? the barrier waits on it".into()
         } else if l.contains(&format!("{id} waits on ")) && l.contains("it has not landed") {
             "owed to another row (an after that has not landed)".into()
+        } else if l.contains("handed to its verifier and the agent is left running") {
+            "handed to its verifier: the seat left running".into()
+        } else if l.contains("handed to its verifier and the agent is kept") {
+            "handed to its verifier: the seat kept for whoever typed to it".into()
         } else if l.contains("verification holds and the agent is left running") {
             "the verdict read: the seat left running".into()
         } else if l.contains("verification holds and the agent is kept") {
@@ -3476,7 +3481,7 @@ pub(crate) fn holds_after_verdict(i: &Inputs, phases: &[Phase]) -> Vec<(String, 
         let seat = line.and_then(|(_, l)| l.strip_prefix("ended ")?.split([',', ' ']).next().map(str::to_string)).filter(|s| !s.is_empty());
         out.push((seat.map_or_else(|| "the verifier".to_string(), |s| format!("verifier {s}")), p.seconds()));
     }
-    let verdicts: Vec<(i64, bool)> = i.kind("task-verified", id).into_iter().map(|(t, d)| (t, d["verdict"] != "blocks")).collect();
+    let verdicts: Vec<(i64, bool)> = i.kind("task-verified", id).into_iter().map(|(t, d)| (t, d["verdict"].as_str().is_none_or(|v| v == "holds"))).collect();
     let claims: Vec<(i64, Option<String>)> = i.kind("task-claimed", id).into_iter().map(|(t, d)| (t, d["pane"].as_str().map(str::to_string))).collect();
     let pane_at = |t: i64| claims.iter().filter(|(c, _)| *c <= t).max_by_key(|(c, _)| *c).and_then(|(_, p)| p.clone());
     // Where the row's own seat stopped standing: each release, and each line that ended a pane it was claimed by.
@@ -4281,6 +4286,22 @@ mod tests {
         i.events.retain(|(_, k, _)| k != "task-released");
         i.cycle.push((380 + 3600, "ended cpd-115, its verdict held".into()));
         assert_eq!(fixed_of(&i, &build(&i)).3, Some(3600));
+    }
+
+    /// A `could not verify` is no hold: the row's seat released after it was
+    /// not left standing past a verdict, so no verdict-to-despawn is timed from it.
+    #[test]
+    fn a_could_not_verify_is_not_a_verdict_the_seat_was_left_standing_past() {
+        let mut i = row();
+        i.events[0] = ev(110, "task-claimed", json!({"id": "r-1", "pane": "cpd-115"}));
+        i.events.retain(|(_, k, _)| k != "task-released" && k != "task-verified");
+        i.events.push(ev(380, "task-verified", json!({"id": "r-1", "verdict": "could not verify"})));
+        i.events.push(ev(380 + 3600, "task-released", json!({"id": "r-1"})));
+        let ph = build(&i);
+        assert!(holds_after_verdict(&i, &ph).iter().all(|(s, _)| s == "the verifier" || s.starts_with("verifier ")), "{:?}", holds_after_verdict(&i, &ph));
+        assert_eq!(holds_after_verdict(&i, &ph).iter().find(|(s, _)| s == "cpd-115"), None);
+        let marks = idle_markers(&i);
+        assert!(marks.iter().any(|(t, w)| *t == 380 && w.starts_with("could not verify")), "{marks:?}");
     }
 
     /// compound-react-012: the seat was released an hour after its holding
