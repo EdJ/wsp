@@ -1823,3 +1823,76 @@ fn a_job_whose_manager_restarts_is_resent_under_its_key_and_runs_once() {
     });
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// wsp-1216: a hook the manager took is still written to the seat's
+/// `said.json`, which `Place::stopped` (and so `Seats::turn_end`) reads. A tool
+/// hook has no state and writes nothing once taken. The burn tally runs under
+/// both the manager's fold and `heard`, and reads from the offset it kept, so a
+/// transcript is counted once.
+#[test]
+fn a_hook_the_manager_took_is_still_written_to_said_json_and_its_burn_counted_once() {
+    use wsp_host::hooks::{Dial, Sent};
+    use wsp_wire::place_super::{report_to, Supervisor};
+
+    let (dir, sup) = place("rt");
+    let sweep = Sweep::default();
+    let m = manager(&dir, &sup, 0);
+    let tcp = Tcp::with_local(m.addrs()[0], token(&dir), Role::Cli, "test", InProcess::with_sup(&sup));
+    let dial = Dial::Manager { addr: m.addrs()[0], token_file: dir.join("exec").join(TOKEN_FILE) };
+    let args = vec!["-c".to_string(), "true".to_string()];
+    let spawn = Spawn {
+        key: Key { row: RowId("wsp-rt".into()), attempt: 0 },
+        seat: "cpd-rt",
+        kind: Some("claude".into()),
+        cwd: dir.display().to_string(),
+        env: BTreeMap::new(),
+        program: "sh",
+        args: &args,
+    };
+    let started = tcp.spawn_session(&spawn).expect("the seat starts");
+    sweep.add(started.pid);
+    std::env::set_var("WSP_EPOCH", tcp.seats().unwrap().into_iter().find(|r| r.seat.0 == "cpd-rt").unwrap().epoch.0.to_string());
+
+    // The seat's own directory, where the hook command writes.
+    let root = dir.join("seats");
+    let seat = Seat::new("cpd-rt");
+    fs::create_dir_all(root.join("cpd-rt")).unwrap();
+    let transcript = dir.join("t.jsonl");
+    fs::write(
+        &transcript,
+        "{\"requestId\":\"r1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
+    )
+    .unwrap();
+    let place = Supervisor::at(root.clone());
+    let compound = Compound::at(root.clone());
+    let payload = serde_json::json!({ "session_id": "sess-rt", "transcript_path": transcript.display().to_string() });
+    let said = root.join("cpd-rt").join("said.json");
+    let burn = root.join("cpd-rt").join("burn.json");
+    let turns = || -> u64 { fs::read_to_string(&burn).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["turns"].as_u64()).unwrap_or(0) };
+
+    // A tool hook, taken: nothing written.
+    let sent = report_to(&dial, &place, &compound, &seat, "PostToolUse", None, &payload);
+    assert!(matches!(sent, Sent::Taken(_)), "the live manager takes it: {sent:?}");
+    assert!(!said.exists(), "a taken tool hook writes no said.json");
+    assert!(place.stopped(&seat).is_none());
+
+    // A Stop, taken: said.json says it, and the turn's end reads.
+    let sent = report_to(&dial, &place, &compound, &seat, "Stop", Some(State::Idle), &payload);
+    assert!(matches!(sent, Sent::Taken(_)), "the live manager takes it: {sent:?}");
+    let body: Value = serde_json::from_str(&fs::read_to_string(&said).unwrap()).unwrap();
+    assert_eq!(body["hook"], "Stop");
+    assert_eq!(body["session_id"], "sess-rt");
+    let stopped = place.stopped(&seat).expect("the turn's end reads under the manager");
+    assert_eq!(stopped.transcript.as_deref(), Some(transcript.to_str().unwrap()));
+
+    // The same transcript, said twice, is counted once.
+    assert_eq!(turns(), 1, "one request is one turn");
+    let sent = report_to(&dial, &place, &compound, &seat, "Stop", Some(State::Idle), &payload);
+    assert!(matches!(sent, Sent::Taken(_)));
+    assert_eq!(turns(), 1, "a second Stop over the same bytes adds nothing");
+
+    drop(tcp);
+    m.stop();
+    drop(sweep);
+    let _ = fs::remove_dir_all(&dir);
+}
