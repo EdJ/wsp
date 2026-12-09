@@ -7365,11 +7365,15 @@ mod fd_tests {
     fn an_in_process_manager_ends_with_the_state_it_served() {
         let first = wsp_base::util::isolated("fd-manager-a");
         wsp_wire::host_inproc::reach(&first.state()).unwrap();
-        assert!(wsp_wire::host_inproc::running_count() >= 1);
+        let first_state = first.state();
+        assert!(wsp_wire::host_inproc::beating(&first_state).is_some());
         drop(first);
         let second = wsp_base::util::isolated("fd-manager-b");
         wsp_wire::host_inproc::reach(&second.state()).unwrap();
-        assert_eq!(wsp_wire::host_inproc::running_count(), 1, "the first state's manager was stopped");
+        // Not a count of every manager in the process: a test beside this one
+        // that took no isolation may hold its own (wsp-1214).
+        assert!(wsp_wire::host_inproc::beating(&first_state).is_none(), "the first state's manager was stopped");
+        assert!(wsp_wire::host_inproc::beating(&second.state()).is_some(), "the second state's is served");
     }
 
     /// wsp-770: the orders test db closes its fds when dropped.
