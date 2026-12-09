@@ -4165,7 +4165,8 @@ pub fn pieces_owed(store: &Store, seats: &dyn Seats) -> Vec<String> {
     let mut out = Vec::new();
     for t in store.tasks_shared().iter().filter(|t| t.status() == Status::Doing && crate::pieces::staged(t)) {
         let rec = crate::pieces::record(t);
-        let begun = !rec.closed.is_empty() || rec.pieces.iter().any(|p| matches!(p.state, crate::pieces::State::Done | crate::pieces::State::Running));
+        let begun = !rec.closed.is_empty() || rec.pieces.iter().any(|p| matches!(p.state, crate::pieces::State::Done | crate::pieces::State::Running))
+            || (!t.after.is_empty() && crate::piece_seat::ever_seated(t));
         if !begun || worklist::open_list_of(&lists, &t.id).is_some() {
             continue;
         }
@@ -13847,6 +13848,23 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(pieces_owed(&store, &Blind), ["h-1-2".to_string()], "a lost launch: the tick closes batch 1 and opens batch 2");
         assert_eq!(closes(), ["h-1 batch 1".to_string()]);
         assert!(pieces_owed(&store, &Blind).is_empty(), "and once");
+    }
+
+    #[test]
+    fn the_tick_starts_a_hand_staged_rows_reset_piece_once_its_after_lands() {
+        let (_env, store) = scratch("pieces-after-reset");
+        pieced(&store, "h-1", Status::Doing, &[(1, 1)], 3);
+        assert_eq!(start_inside(&store, "h-1", &Blind), ["h-1-1".to_string()]);
+        seat_piece(&store, "h-1", 1, "cpd-1");
+        task(&store, "pre", Status::Todo);
+        assert_eq!(crate::after::run(&store, &Args::synth("after", &["h-1", "pre"], &[])), 0);
+        assert!(crate::piece_seat::reset(&store, "h-1", 1).is_some());
+        let _ = spawned();
+        let _ = closes();
+        assert!(pieces_owed(&store, &Blind).is_empty(), "pre is open");
+        assert!(spawned().is_empty());
+        task(&store, "pre", Status::Done);
+        assert_eq!(pieces_owed(&store, &Blind), ["h-1-1".to_string()]);
     }
 
     /// A seat holding the row's claim keeps every piece shut.

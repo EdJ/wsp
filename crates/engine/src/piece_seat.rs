@@ -230,6 +230,13 @@ pub struct Standing<'a> {
 /// (`cmd_agent::ran_in_seat`): given the seat and the start.
 pub type Ran<'a> = &'a dyn Fn(&str, &str) -> String;
 
+/// Whether the row's log says a piece its record has was ever seated. A reset
+/// takes the seat off the entry; the line stays.
+pub fn ever_seated(t: &Task) -> bool {
+    let log = t.section("Log").unwrap_or_default();
+    pieces::record(t).pieces.iter().any(|p| log.contains(&format!("piece {} started by pane ", p.n)))
+}
+
 /// The seat onto the entry, the pane bound to the row, and the start line on the
 /// log — one section under the lock, so a reader never sees a piece with a seat and
 /// no binding. Whether it wrote.
