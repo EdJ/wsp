@@ -3259,6 +3259,10 @@ pub fn untrusted_dressed(m: &crate::addon::Incoming) -> String {
         }
     };
     let e = crate::sender::escape;
+    // A script (wsp-1158) has no seat or terminal to answer: no reply footer.
+    if m.from.trim() == "script" {
+        return format!("{} sent you a message, {UNTRUSTED}: {} · {MANDATE}", crate::sender::line(&hub_stamp(m)), quoted(m.text.trim_end()));
+    }
     if to_an_agent(&m.to) {
         return format!(
             "{} sent you a message, {UNTRUSTED}: {} · {MANDATE} {}",
@@ -7199,6 +7203,19 @@ mod hub_record_tests {
         let line = crate::attention::needs_you_line(&crate::attention::needs_you(&store)[0]);
         assert!(line.starts_with("Jesper's agent (agent:jesper) asks \"Zed"), "{line}");
         assert!(hub_dressed(&m).starts_with("Jesper's agent (agent:jesper) sent you"), "{}", hub_dressed(&m));
+    }
+
+    /// wsp-1185: a script cannot be replied to, so its message carries no footer.
+    #[test]
+    fn a_message_from_a_script_through_the_hub_has_no_reply_footer() {
+        for to in ["primary", "agent:zed"] {
+            let m = Incoming { from: "script".into(), to: to.into(), by: Some(agent("jesper")), text: "the build is red".into(), ..to_ed("h-1", Leg::Queued, None) };
+            let d = untrusted_dressed(&m);
+            assert!(d.contains("\"the build is red\"") && d.ends_with(MANDATE), "{d}");
+            assert!(!d.contains("[from ") && !d.contains("reply"), "{d}");
+        }
+        let m = Incoming { from: "seat:e-9".into(), by: Some(agent("jesper")), ..to_ed("h-2", Leg::Queued, None) };
+        assert!(untrusted_dressed(&m).contains("reply: wsp"), "a seat still gets its footer");
     }
 
     #[test]
