@@ -266,7 +266,8 @@ fn owed(store: &Store, w: &Worklist, at: usize, g: &Group, pos: &Position) -> Ve
         let Some(t) = store.find_task(&s.id) else { continue };
         if s.finished() {
             let Some(p) = crate::verification::passes(&t).into_iter().last() else { continue };
-            if p.state != crate::verification::State::Running || !p.standing() {
+            // A seat another instance opened is its to replace (`wsp-1221`).
+            if p.state != crate::verification::State::Running || !p.standing() || !crate::leg_seat::pass_seated_here(store, &t.id, &p) {
                 continue;
             }
             out.push(Owed {
@@ -280,7 +281,7 @@ fn owed(store: &Store, w: &Worklist, at: usize, g: &Group, pos: &Position) -> Ve
             // A leg claims nothing, so its entry is the record of its seat.
             for l in crate::legs::legs(&t).into_iter().filter(|l| l.state == crate::legs::State::Running) {
                 let (Some(seat), Some(started)) = (l.pane.clone(), l.started.as_deref()) else { continue };
-                if l.ending != crate::verification::Ending::Standing {
+                if l.ending != crate::verification::Ending::Standing || !crate::leg_seat::seated_here(store, &t.id, &l.name, &seat) {
                     continue;
                 }
                 out.push(Owed {
@@ -295,7 +296,7 @@ fn owed(store: &Store, w: &Worklist, at: usize, g: &Group, pos: &Position) -> Ve
             // A piece claims nothing either: its entry is the record of its seat.
             for p in crate::pieces::record(&t).pieces.into_iter().filter(|p| p.state == crate::pieces::State::Running) {
                 let (Some(seat), Some(started)) = (p.pane.clone(), p.started.as_deref()) else { continue };
-                if p.ending != crate::verification::Ending::Standing {
+                if p.ending != crate::verification::Ending::Standing || !crate::leg_seat::piece_seated_here(store, &t.id, p.n, &seat) {
                     continue;
                 }
                 out.push(Owed {
@@ -315,7 +316,7 @@ fn owed(store: &Store, w: &Worklist, at: usize, g: &Group, pos: &Position) -> Ve
         }
     }
     if let Some(c) = crate::barrier::running(g) {
-        if let Some(seat) = c.standing() {
+        if let Some(seat) = c.standing().filter(|s| crate::leg_seat::check_seated_here(store, &w.id, at, s)) {
             out.push(Owed {
                 who: "the barrier check".into(),
                 seat: seat.to_string(),

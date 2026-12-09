@@ -203,12 +203,43 @@ fn seated(store: &Store) -> serde_json::Map<String, serde_json::Value> {
 /// from the binding, which goes when the pane does, so a seat of ours that ended
 /// is still ours to read as ended.
 pub(crate) fn record_seated(store: &Store, id: &str, name: &str, seat: &str) {
+    record_opened(store, &format!("{id}/{name}"), seat)
+}
+
+/// How many seats one entry's key keeps: a seat ended and opened again under
+/// the entry is still ours to end, and nothing older than this is read.
+const KEPT: usize = 8;
+
+/// Write down that this state dir opened `seat` for the entry `key` (`wsp-1221`):
+/// a leg `row/leg`, a piece `row/row-n`, a verifier `pass:member`, a barrier
+/// check `check:list/at`. Each key keeps the last [`KEPT`] seats, so an earlier
+/// pass or check of the same entry still reads as ours to end.
+pub(crate) fn record_opened(store: &Store, key: &str, seat: &str) {
     store.locked(|| {
         let mut m = seated(store);
-        m.insert(format!("{id}/{name}"), seat.into());
+        let mut seats: Vec<serde_json::Value> = match m.remove(key) {
+            Some(serde_json::Value::Array(a)) => a,
+            Some(v @ serde_json::Value::String(_)) => vec![v],
+            _ => Vec::new(),
+        };
+        seats.retain(|v| v.as_str() != Some(seat));
+        seats.push(seat.into());
+        let drop = seats.len().saturating_sub(KEPT);
+        seats.drain(..drop);
+        m.insert(key.to_string(), serde_json::Value::Array(seats));
         let _ = std::fs::create_dir_all(&store.state);
         let _ = std::fs::write(store.state_file(SEATED), serde_json::Value::Object(m).to_string());
     })
+}
+
+/// Whether the record says this state dir opened `seat` for `key`. A key
+/// written before a key kept a list holds one string.
+fn opened(store: &Store, key: &str, seat: &str) -> bool {
+    match seated(store).get(key) {
+        Some(serde_json::Value::String(s)) => s == seat,
+        Some(serde_json::Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(seat)),
+        _ => false,
+    }
 }
 
 /// Whether this instance is the one that seated leg `name` of `id` in `seat`
@@ -218,11 +249,45 @@ pub(crate) fn record_seated(store: &Store, id: &str, name: &str, seat: &str) {
 /// the record was written.
 pub fn seated_here(store: &Store, id: &str, name: &str, seat: &str) -> bool {
     let field = |b: &serde_json::Value, k: &str| b.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    seated(store).get(&format!("{id}/{name}")).and_then(|v| v.as_str()) == Some(seat)
+    opened(store, &format!("{id}/{name}"), seat)
         || store
             .bindings()
             .get(seat)
             .is_some_and(|b| field(b, "task_id").as_deref() == Some(id) && field(b, "leg").as_deref() == Some(name))
+}
+
+/// [`seated_here`] for piece `n` of `id`: its binding names the piece as its
+/// `leg` (`piece_seat::attach`), so the leg's reading is the piece's.
+pub fn piece_seated_here(store: &Store, id: &str, n: usize, seat: &str) -> bool {
+    seated_here(store, id, &format!("{id}-{n}"), seat)
+}
+
+/// [`seated_here`] for a verifier's pass on `member` (`wsp-1221`). A verifier
+/// binds nothing, so the fallback for a pass seated before the record is the
+/// pass's own `born`: the opening this state dir wrote for the pane under that
+/// id, which another instance's pane of the same id does not have.
+pub fn pass_seated_here(store: &Store, member: &str, p: &crate::verification::Pass) -> bool {
+    let Some(seat) = p.pane.as_deref() else { return false };
+    opened(store, &format!("pass:{member}"), seat)
+        || p.born.as_deref().is_some_and(|b| crate::verification::pane_born(store, seat).as_deref() == Some(b))
+}
+
+/// [`seated_here`] for the barrier check on group `at` of `list` in `seat`
+/// (`wsp-1221`). A check binds nothing and keeps no opening, so the record is
+/// all there is: a check seated before it was kept is left to its verb and the
+/// person.
+pub fn check_seated_here(store: &Store, list: &str, at: usize, seat: &str) -> bool {
+    opened(store, &format!("check:{list}/{at}"), seat)
+}
+
+/// Write down that the check on group `at` of `list` was seated in `seat` here.
+pub(crate) fn record_check(store: &Store, list: &str, at: usize, seat: &str) {
+    record_opened(store, &format!("check:{list}/{at}"), seat)
+}
+
+/// Write down that a verifier of `member` was seated in `seat` here.
+pub(crate) fn record_pass(store: &Store, member: &str, seat: &str) {
+    record_opened(store, &format!("pass:{member}"), seat)
 }
 
 /// Whether `seat` is a leg's or a piece's on `t`: an entry names it, or the

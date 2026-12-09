@@ -593,6 +593,10 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
         }
         for p in crate::verification::passes(t).into_iter().filter(|p| p.state == PassState::Running) {
             let Some(seat) = p.pane.clone().filter(|_| p.standing()) else { continue };
+            // Seated by another instance sharing the row (`wsp-1221`).
+            if !crate::leg_seat::pass_seated_here(store, &t.id, &p) {
+                continue;
+            }
             let start = Some(util::epoch_of(&p.at));
             let written = fresh_verdict(store, &t.id, Kind::Verifier, start);
             let what = format!("the {} verifier's pass", t.id);
@@ -611,6 +615,9 @@ pub fn tick_at(store: &Store, seats: &dyn Seats, now: i64) {
         for (i, g) in groups.iter().enumerate() {
             let Some(c) = crate::barrier::running(g) else { continue };
             let Some(seat) = c.standing().map(str::to_string) else { continue };
+            if !crate::leg_seat::check_seated_here(store, &w.id, i + 1, &seat) {
+                continue;
+            }
             let again = w.status() == WorklistStatus::Running && !crate::barrier::reseated_silent(&g.checks);
             // A barrier already passed has nothing for this check to decide:
             // the tick ends its seat, and it is not told to close or closed

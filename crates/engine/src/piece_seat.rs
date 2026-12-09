@@ -279,6 +279,7 @@ pub fn attach(store: &Store, id: &str, n: usize, seat: &str, stand: &Standing) -
             binding["cwd"] = serde_json::json!(c);
         }
         store.set_binding(seat, binding);
+        crate::leg_seat::record_seated(store, id, &piece_id, seat);
         true
     });
     if wrote {

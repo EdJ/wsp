@@ -327,13 +327,17 @@ pub fn open_unless_held(
 /// once the seat exists and before the agent starts, because the brief it
 /// reads at start-up finds it by this seat.
 pub fn name_seat(store: &Store, list: &str, at: usize, seat: &str) -> bool {
-    change(store, list, at, |g| match g.checks.iter_mut().rev().find(|c| c.open()) {
+    let named = change(store, list, at, |g| match g.checks.iter_mut().rev().find(|c| c.open()) {
         Some(c) => {
             c.pane = Some(seat.to_string());
             true
         }
         None => false,
-    })
+    });
+    if named {
+        crate::leg_seat::record_check(store, list, at, seat);
+    }
+    named
 }
 
 /// What [`unseat`] took from an entry.
@@ -518,7 +522,8 @@ pub fn retire(store: &Store, seat: &str) -> Vec<String> {
     let mut dropped = Vec::new();
     for w in store.worklists() {
         for (i, g) in w.groups().iter().enumerate() {
-            if !g.checks.iter().any(owed) {
+            // Only a check this instance seated under the id (`wsp-1221`).
+            if !g.checks.iter().any(owed) || !crate::leg_seat::check_seated_here(store, &w.id, i + 1, seat) {
                 continue;
             }
             let wrote = change(store, &w.id, i + 1, |g| {

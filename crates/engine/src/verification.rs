@@ -899,6 +899,7 @@ pub fn name_seat(store: &Store, member: &str, seat: &str) -> bool {
         store.save_task(&t).is_ok()
     });
     if wrote {
+        crate::leg_seat::record_pass(store, member, seat);
         store.git_commit(&format!("wsp: {member} is verified in {seat}"));
     }
     wrote

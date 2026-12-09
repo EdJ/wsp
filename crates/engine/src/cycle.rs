@@ -3581,17 +3581,25 @@ pub fn retire_endings(store: &Store, seat: &str) {
     use crate::verification::Ending;
     let owed = |pane: &Option<String>, ending: &Ending| pane.as_deref() == Some(seat) && *ending != Ending::Ended;
     let ours = |pane: &Option<String>| pane.as_deref() == Some(seat);
-    let leg_left = |l: &crate::legs::Leg| ours(&l.pane) && l.state == crate::legs::State::Running;
-    let piece_left = |p: &crate::pieces::Piece| ours(&p.pane) && p.state == crate::pieces::State::Running;
+    // Only what this instance seated under the id (`wsp-1221`): a row shared
+    // through the hub names seats of other instances, and the same id there is
+    // somebody else's seat, not an earlier occupant of ours.
+    let leg_here = |row: &str, l: &crate::legs::Leg| crate::leg_seat::seated_here(store, row, &l.name, seat);
+    let piece_here = |row: &str, p: &crate::pieces::Piece| crate::leg_seat::piece_seated_here(store, row, p.n, seat);
+    let leg_left = |row: &str, l: &crate::legs::Leg| ours(&l.pane) && l.state == crate::legs::State::Running && leg_here(row, l);
+    let piece_left = |row: &str, p: &crate::pieces::Piece| ours(&p.pane) && p.state == crate::pieces::State::Running && piece_here(row, p);
+    let leg_owed = |row: &str, l: &crate::legs::Leg| owed(&l.pane, &l.ending) && leg_here(row, l);
+    let piece_owed = |row: &str, p: &crate::pieces::Piece| owed(&p.pane, &p.ending) && piece_here(row, p);
+    let pass_owed = |row: &str, p: &crate::verification::Pass| owed(&p.pane, &p.ending) && crate::leg_seat::pass_seated_here(store, row, p);
     let (dropped, freed) = store.locked(|| {
         let mut dropped = Vec::new();
         let mut freed = Vec::new();
         // Read off the snapshot first: most spawns find nothing, and only a
         // row that names the id is read again to be written.
         let named = |t: &&Task| {
-            crate::legs::legs(t).iter().any(|l| owed(&l.pane, &l.ending) || leg_left(l))
-                || crate::pieces::record(t).pieces.iter().any(|p| owed(&p.pane, &p.ending) || piece_left(p))
-                || crate::verification::passes(t).iter().any(|p| owed(&p.pane, &p.ending))
+            crate::legs::legs(t).iter().any(|l| leg_owed(&t.id, l) || leg_left(&t.id, l))
+                || crate::pieces::record(t).pieces.iter().any(|p| piece_owed(&t.id, p) || piece_left(&t.id, p))
+                || crate::verification::passes(t).iter().any(|p| pass_owed(&t.id, p))
         };
         for t in store.tasks_shared().iter().filter(named) {
             let Some(mut row) = store.find_task(&t.id) else { continue };
@@ -3600,7 +3608,7 @@ pub fn retire_endings(store: &Store, seat: &str) {
             let mut legs = crate::legs::legs(&row);
             let mut changed = false;
             for l in legs.iter_mut() {
-                if leg_left(l) {
+                if leg_left(&row.id, l) {
                     // `legs::reset`'s shape, without the seat it would end.
                     l.state = crate::legs::State::Pending;
                     l.pane = None;
@@ -3610,7 +3618,7 @@ pub fn retire_endings(store: &Store, seat: &str) {
                     l.join = None;
                     left.push(format!("leg {}", l.name));
                     changed = true;
-                } else if owed(&l.pane, &l.ending) {
+                } else if leg_owed(&row.id, l) {
                     l.ending = Ending::Ended;
                     parts.push(format!("leg {}", l.name));
                     changed = true;
@@ -3622,7 +3630,7 @@ pub fn retire_endings(store: &Store, seat: &str) {
             let mut rec = crate::pieces::record(&row);
             let mut changed = false;
             for p in rec.pieces.iter_mut() {
-                if piece_left(p) {
+                if piece_left(&row.id, p) {
                     // `piece_seat::reset`'s shape, the binding left to the new seat.
                     p.state = crate::pieces::State::Pending;
                     p.pane = None;
@@ -3631,7 +3639,7 @@ pub fn retire_endings(store: &Store, seat: &str) {
                     p.tree = None;
                     left.push(format!("piece {}", p.n));
                     changed = true;
-                } else if owed(&p.pane, &p.ending) {
+                } else if piece_owed(&row.id, p) {
                     p.ending = Ending::Ended;
                     parts.push(format!("piece {}", p.n));
                     changed = true;
@@ -3642,7 +3650,7 @@ pub fn retire_endings(store: &Store, seat: &str) {
             }
             let mut passes = crate::verification::passes(&row);
             let before = parts.len();
-            for p in passes.iter_mut().filter(|p| owed(&p.pane, &p.ending)) {
+            for p in passes.iter_mut().filter(|p| pass_owed(&row.id, p)) {
                 p.ending = Ending::Ended;
                 parts.push(format!("the verifier opened {}", p.at));
             }
@@ -3715,6 +3723,10 @@ pub fn legs_finished(store: &Store, seats: &dyn Seats) -> Vec<String> {
         for l in crate::legs::legs(t) {
             let Some(seat) = l.pane.clone() else { continue };
             if l.state != crate::legs::State::Done || !end_due(&l.ending, seats, &seat) {
+                continue;
+            }
+            // Seated by another instance sharing the row: its to end (`wsp-1221`).
+            if !crate::leg_seat::seated_here(store, &t.id, &l.name, &seat) {
                 continue;
             }
             if seats.state(&seat).is_some_and(|s| s.turn_in_flight()) {
@@ -4184,6 +4196,9 @@ pub fn pieces_finished(store: &Store, seats: &dyn Seats) -> Vec<String> {
         for p in crate::pieces::record(t).pieces {
             let Some(seat) = p.pane.clone() else { continue };
             if p.state != crate::pieces::State::Done || !end_due(&p.ending, seats, &seat) {
+                continue;
+            }
+            if !crate::leg_seat::piece_seated_here(store, &t.id, p.n, &seat) {
                 continue;
             }
             if seats.state(&seat).is_some_and(|s| s.turn_in_flight()) {
@@ -6678,6 +6693,8 @@ pub fn end_passes_keeping(
     let due: Vec<_> = passes(&t)
         .into_iter()
         .filter(|p| p.pane.as_deref().is_some_and(|seat| end_due(&p.ending, seats, seat)) && which(p))
+        // A verifier another instance seated is its to end (`wsp-1221`).
+        .filter(|p| crate::leg_seat::pass_seated_here(store, member, p))
         .collect();
     let mut ended = Vec::new();
     for p in due {
@@ -6767,6 +6784,10 @@ pub fn checks_finished(store: &Store, seats: &dyn Seats) -> Vec<String> {
             let over = crate::barrier::moot(&w, &groups, i);
             for c in g.checks.iter().filter(|c| !c.open() || over) {
                 let Some(seat) = c.standing() else { continue };
+                // A check another instance seated is its to end (`wsp-1221`).
+                if !crate::leg_seat::check_seated_here(store, &w.id, i + 1, seat) {
+                    continue;
+                }
                 if owned.contains(seat) || seats.state(seat).is_some_and(|s| s.turn_in_flight()) {
                     continue;
                 }
@@ -13043,6 +13064,7 @@ fn only_a_working_screen_is_ever_overruled() {
         pass.ending = Ending::Failed("it would not go".into());
         crate::verification::write(&mut t, &[pass]);
         store.save_task(&t).unwrap();
+        crate::leg_seat::record_pass(&store, "m-3", "cpd-1");
         let _ = drained(&ENDED);
 
         retire_endings(&store, "cpd-1");
@@ -13054,6 +13076,77 @@ fn only_a_working_screen_is_ever_overruled() {
         assert_eq!(crate::legs::legs(&store.find_task("m-1").unwrap())[0].ending, Ending::Ended);
         assert_eq!(piece_of(&store, "m-2", 1).ending, Ending::Ended);
         assert_eq!(crate::verification::passes(&store.find_task("m-3").unwrap())[0].ending, Ending::Ended);
+    }
+
+    /// `wsp-1221`: a row shared through the hub names seats another instance
+    /// opened. Here the id is nobody of ours, or a seat of our own: no leg,
+    /// piece or verifier of it is ended or given back from here, and opening a
+    /// seat of that id here drops nothing it is owed.
+    #[test]
+    fn seats_another_instance_opened_on_a_shared_row_are_neither_ended_nor_retired_here() {
+        use crate::verification::{Ending, Pass, State as Verdict};
+        let (_env, store) = scratch("elsewhere-1221");
+        staged(&store, "m-1", Status::Todo);
+        pieced(&store, "m-2", Status::Todo, &[(1, 1), (2, 1)], 3);
+        task(&store, "m-3", Status::Review);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+        step(&store, &w, &Blind);
+        seat_leg(&store, "m-1", "plan", "cpd-1");
+        leg_done(&store, "m-1", "plan");
+        seat_piece(&store, "m-2", 1, "cpd-1");
+        piece_done(&store, "m-2", 1);
+        seat_piece(&store, "m-2", 2, "cpd-1");
+        let mut t = store.find_task("m-3").unwrap();
+        let mut pass = Pass::opened(None, None);
+        pass.state = Verdict::Holds;
+        pass.pane = Some("cpd-1".into());
+        crate::verification::write(&mut t, &[pass]);
+        store.save_task(&t).unwrap();
+        // What the other instance's seating wrote here: the rows, and nothing else.
+        std::fs::remove_file(store.state_file("leg-seats.json")).unwrap();
+        store.clear_binding("cpd-1");
+        let before: Vec<String> = ["m-1", "m-2", "m-3"].iter().map(|id| store.find_task(id).unwrap().body).collect();
+        let _ = drained(&ENDED);
+
+        retire_endings(&store, "cpd-1");
+        assert!(legs_finished(&store, &Exits).is_empty());
+        assert!(pieces_finished(&store, &Exits).is_empty());
+        assert!(passes_finished(&store, &Exits).is_empty());
+        assert!(end_passes(&store, &Exits, "m-3", |_| true).is_empty());
+
+        assert!(drained(&ENDED).is_empty(), "no seat is ended for another instance");
+        let after: Vec<String> = ["m-1", "m-2", "m-3"].iter().map(|id| store.find_task(id).unwrap().body).collect();
+        assert_eq!(after, before, "no entry is written");
+        assert_eq!(piece_of(&store, "m-2", 2).state, crate::pieces::State::Running, "a running piece is not given back");
+        assert_eq!(crate::verification::passes(&store.find_task("m-3").unwrap())[0].ending, Ending::Standing);
+    }
+
+    /// `wsp-1221`: a barrier check another instance seated is not ended, closed
+    /// or retired from here, however its list stands.
+    #[test]
+    fn a_barrier_check_another_instance_seated_is_not_ended_or_retired_here() {
+        let (_env, store) = scratch("elsewhere-check-1221");
+        task(&store, "m-1", Status::Review);
+        let w = list(&store, &[(&["m-1"], "claude")]);
+        step(&store, &w, &Blind);
+        hold_all(&store);
+        step(&store, &w, &Blind);
+        let _ = spawned();
+        check_seated(&store, 1, "cpd-open");
+        std::fs::remove_file(store.state_file("leg-seats.json")).unwrap();
+        let mut l = store.worklist("run").unwrap();
+        l.set_status(WorklistStatus::Done);
+        store.save_worklist(&l).unwrap();
+        let _ = drained(&ENDED);
+
+        assert!(checks_finished(&store, &Blind).is_empty());
+        retire_endings(&store, "cpd-open");
+        assert!(drained(&ENDED).is_empty());
+        assert_eq!(checks(&store, 1)[0].ending, crate::barrier::Ending::Standing, "{:?}", checks(&store, 1));
+
+        // Ours again once this instance has seated it: ended as before.
+        crate::leg_seat::record_check(&store, "run", 1, "cpd-open");
+        assert_eq!(checks_finished(&store, &Blind), vec!["cpd-open".to_string()]);
     }
 
     /// The manager host's fold of a seat's start for `row` (`wsp-028`), as
