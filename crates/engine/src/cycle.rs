@@ -2785,6 +2785,7 @@ fn take_member(
         let ours = t.section("Log").and_then(|l| l.lines().last().map(|x| x.contains(STARTED_BY))).unwrap_or(false);
         let mut reseat = None;
         let mut gated = false;
+        let mut lost = false;
         let why = match t.status() {
             Status::Todo if !claims.contains_key(&id) => "new",
             Status::Doing if prerequisite.is_some() && !spent => "again: its prerequisite landed",
@@ -2798,9 +2799,11 @@ fn take_member(
                     return None;
                 }
                 gated = true;
-                if !retry_lost_start(store, &id, &id, &id, &format!("`wsp worklist advance {list}`")) {
-                    return None;
-                }
+                // Counted below, once this pick holds the start's mark: a try
+                // spent here by a pick that then finds another start under
+                // way is a try nobody made (`wsp-1245`: wsp-1212 was flagged
+                // "never started in 3 tries" with two of them no-ops).
+                lost = true;
                 "again: the last start never claimed it"
             }
             Status::Doing if sent_back => {
@@ -2855,6 +2858,12 @@ fn take_member(
         }
         let moved = store.find_task(&id).is_none_or(|now| now.status() != t.status() || now.updated != t.updated);
         if moved {
+            crate::starts::ended(store, &id);
+            return None;
+        }
+        // The start that never claimed is a miss only now that this pick is the
+        // one starting it again; the last try gives up and lets the mark go.
+        if lost && !retry_lost_start(store, &id, &id, &id, &format!("`wsp worklist advance {list}`")) {
             crate::starts::ended(store, &id);
             return None;
         }
@@ -7709,6 +7718,40 @@ pub mod tests {
         );
         store.save_worklist(&w).unwrap();
         w
+    }
+
+    /// `wsp-1245`: wsp-1212's start never claimed, and each retry logged "starting
+    /// again, try N of 3" and was then turned away by a start still under way —
+    /// two tries spent on nothing, and the person flagged that it "never started".
+    /// A pick that does not hold the start's mark counts no try; the one that does
+    /// counts it.
+    #[test]
+    fn a_retry_turned_away_by_a_start_under_way_spends_no_try() {
+        let (_env, store) = scratch("lost-start-no-try");
+        task(&store, "m-1", Status::Doing);
+        list(&store, &[(&["m-1"], "claude")]);
+        let mut t = store.find_task("m-1").unwrap();
+        t.log(&format!("{STARTED_BY} run group 1"));
+        t.updated = "2020-01-01T00:00:00Z".into();
+        store.save_task(&t).unwrap();
+        let seats = Fixed::new(&[]);
+        let pick = |store: &Store| {
+            let gate = crate::room::Gate::new(store, &seats);
+            take_member(store, &store.find_task("m-1").unwrap(), "run", 1, &["m-1".to_string()], None, &gate)
+        };
+        let tries = |store: &Store| store.starts().get("m-1").and_then(|e| e["tries"].as_u64()).unwrap_or(0);
+
+        assert!(crate::starts::begin(&store, "m-1"), "another start holds the mark");
+        for _ in 0..3 {
+            assert!(pick(&store).is_none(), "a start under way is not started twice");
+        }
+        assert_eq!(tries(&store), 0, "and the picks it turned away made no try");
+        crate::starts::ended(&store, "m-1");
+
+        let (why, _) = pick(&store).expect("the start is taken again once the mark is free");
+        assert!(why.contains("never claimed"), "{why}");
+        assert_eq!(tries(&store), 1, "the one that held the mark counted its try");
+        crate::starts::ended(&store, "m-1");
     }
 
     /// `wsp-206`'s verifier: a pass reads the list, the running group's stop
