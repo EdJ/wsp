@@ -3327,6 +3327,10 @@ pub(crate) struct RowFigures {
     pub markers: Vec<(i64, String)>,
     /// When the seat waited on a shell of its own, `(from, line)` ([`own_shells`]).
     pub shells: Vec<(i64, i64)>,
+    /// Of the seat's tool time, the background runs (`wsp-1248`): in `shells`, out
+    /// of `active`, and still tool seconds (`wsp-1175`), so the effort report's
+    /// idle arithmetic counts them as in flight.
+    pub background: Vec<(i64, i64)>,
     /// Seconds between a row's attempts (`compounding-217`): parked or waiting
     /// to be restarted, or sent back after a review and reopened. Named gaps
     /// of their own, so neither the seat finishing nor the seat idle.
@@ -3736,6 +3740,7 @@ pub(crate) fn figures_of(phases: &[Phase], seat: &SeatReport) -> RowFigures {
     f.measured = f.missing == 0 && f.sessions > 0;
     f.active = crate::wallbuckets::merge(&seat.active);
     f.shells = crate::wallbuckets::merge(&seat.shells);
+    f.background = f.shells.clone();
     f.spans = phases.iter().map(crate::wallbuckets::Span::of).collect();
     for p in &seat.phases {
         f.calls += p.calls;
@@ -5957,6 +5962,26 @@ mod tests {
         let by = seat_idle_reasons(g.waits.iter().map(|((_, c), s)| (c.as_str(), *s)));
         assert!(by.get(OWN_SHELLS).copied().unwrap_or(0) >= 280 + 290 - 20, "{by:?}");
         assert!(!by.contains_key(MOVED_SINCE) || by[MOVED_SINCE] <= 190 + 10, "only the stretch after the last run: {by:?}");
+        // The shift (wsp-1248): a background run was the seat working (wsp-1175), and
+        // is now the seat idle on its own shells. What the wall holds is the same, and
+        // working falls by what the seat idle gains, the runs' seconds, nothing else.
+        let old = MemberIn { active: crate::wallbuckets::merge(&[r.active.clone(), r.shells.clone()].concat()), shells: vec![], ..m.clone() };
+        let go = group_wall(&[old], None, Some(1000)).unwrap();
+        let idle_of = |g: &crate::wallbuckets::GroupWall| seat_idle_reasons(g.waits.iter().map(|((_, c), s)| (c.as_str(), *s))).values().sum::<i64>();
+        let (work_new, work_old) = (g.seconds("working"), go.seconds("working"));
+        let (idle_new, idle_old) = (idle_of(&g), idle_of(&go));
+        assert_eq!(g.close - g.open, go.close - go.open, "the wall is the wall");
+        assert!(work_old > work_new, "working falls: {work_old} -> {work_new}");
+        assert_eq!(work_old - work_new, idle_new - idle_old, "what working loses the seat idle gains: {work_old}->{work_new}, {idle_old}->{idle_new}");
+        assert_eq!(work_old - work_new, (400 - 120) + (700 - 410), "and it is the runs' seconds");
+        assert_eq!(work_new + idle_new, work_old + idle_old, "working plus the seat idle does not move");
+        // The effort report's idle_seconds still reads the runs as tool time: a run
+        // inside a leg is in flight, not legs-only as well.
+        let legs = vec![Span { start: 120, end: 400, class: Class::Leg }];
+        let f = figures_of(&ph, &r);
+        assert_eq!(f.background, vec![(120, 400), (410, 700)]);
+        let in_flight: Vec<(i64, i64)> = f.active.iter().chain(&f.background).copied().collect();
+        assert_eq!(crate::wallbuckets::legs_only_seconds(&legs, &crate::wallbuckets::merge(&in_flight)), 0, "a background run inside a leg is not legs-only too");
         // The same seat with no shell recorded at all: the moves after the line are MOVED_SINCE.
         let none = MemberIn { shells: vec![], ..m };
         let g = group_wall(&[none], None, Some(1000)).unwrap();
