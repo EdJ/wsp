@@ -260,14 +260,25 @@ fn live(store: &Store, a: &mut Attempt) {
 /// attempts that read one session, or an attempt with none, keep the log
 /// clause's rounded figures (input there includes cache writes) and say
 /// `exact: false`; with no clause either they are null, unmeasured.
-fn attempts_json(store: &Store, rows: &[Attempt]) -> Vec<serde_json::Value> {
+fn attempts_json(store: &Store, rows: &[Attempt], tasks: &[Task]) -> Vec<serde_json::Value> {
     let sessions = crate::cmd_cost::Sessions::of(store);
-    attempts_json_with(rows, &|pane, opened| sessions.reading(pane, opened))
+    let held = crate::cmd_cost::verifier_sessions(store, tasks);
+    attempts_json_held(rows, &|pane, opened| sessions.reading(pane, opened), &held)
 }
 
 fn attempts_json_with(
     rows: &[Attempt],
     read: &dyn Fn(&str, i64) -> Option<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    attempts_json_held(rows, read, &[])
+}
+
+/// `held`: the sessions a verifier pass lists, by pane. A claim in one is
+/// shared: passes are read before claims (`wsp-1148`, `wsp-1153`).
+fn attempts_json_held(
+    rows: &[Attempt],
+    read: &dyn Fn(&str, i64) -> Option<serde_json::Value>,
+    held: &[(String, serde_json::Value)],
 ) -> Vec<serde_json::Value> {
     let readings: Vec<Option<serde_json::Value>> = rows
         .iter()
@@ -277,7 +288,8 @@ fn attempts_json_with(
         .zip(&readings)
         .map(|(a, reading)| {
             // One session read by two attempts is neither's to count in full.
-            let shared = rows.iter().zip(&readings).filter(|(b, r)| b.pane == a.pane && *r == reading).count() > 1;
+            let shared = rows.iter().zip(&readings).filter(|(b, r)| b.pane == a.pane && *r == reading).count() > 1
+                || reading.as_ref().is_some_and(|r| held.iter().any(|(p, h)| *p == a.pane && h == r));
             let exact = reading.as_ref().filter(|_| !shared);
             let clause = |n: u64| (!a.spend.nothing()).then_some(n);
             let num = |k: &str| exact.and_then(|r| r.get(k)).and_then(|v| v.as_u64());
@@ -345,7 +357,7 @@ fn attempt_rows(store: &Store, tasks: &[Task]) -> Vec<Attempt> {
 
 /// The objects `--json` prints: the attempts, then each task's verifier passes.
 fn attempts_objects(store: &Store, rows: &[Attempt], tasks: &[Task]) -> Vec<serde_json::Value> {
-    let mut out = attempts_json(store, rows);
+    let mut out = attempts_json(store, rows, tasks);
     out.extend(crate::cmd_cost::verifier_rows(store, tasks));
     out
 }
@@ -1442,5 +1454,32 @@ mod tests {
         let back = crate::verification::passes(&t);
         assert_eq!(back[0].spent, p.spent);
         assert_eq!(back[0].pane, p.pane, "and the clauses before it are still its own");
+    }
+
+    /// `wsp-1153`: a rework claim and a verifier pass in one session list its
+    /// turns once, at the pass (passes are read before claims, `wsp-1148`).
+    #[test]
+    fn a_claim_and_a_pass_in_one_session_list_its_turns_once() {
+        let env = crate::util::isolated("attempts-claim-pass");
+        let store = Store::at(env.home(), env.state());
+        store.ensure_dirs().unwrap();
+        std::fs::write(env.state().join("events.jsonl"), json!({ "kind": "governor-set", "ts": "2026-11-17T09:00:00Z", "data": { "project": "other", "workspace": "cpd-9" } }).to_string() + "\n").unwrap();
+        let mut t1 = Task::new("t-1", "t-1");
+        t1.body = "## Log\n- 2026-11-17T10:00:00Z claimed by pane cpd-9\n- 2026-11-17T10:30:00Z released after 30m\n".into();
+        store.save_task(&t1).unwrap();
+        let mut t2 = Task::new("t-2", "t-2");
+        let mut p = crate::verification::Pass::opened(None, None);
+        p.at = "2026-11-17T11:00:00Z".into();
+        p.pane = Some("cpd-9".into());
+        crate::verification::write(&mut t2, &[p]);
+        store.save_task(&t2).unwrap();
+        let line = json!({ "seat": "cpd-9", "ended": "2026-11-17T12:00:00Z", "session_id": "", "transcript": "", "turns": 8, "input": 1, "output": 2, "cache_read": 3, "cache_write": 4, "cost": 900 });
+        std::fs::write(env.state().join(crate::place_super::SPENT_FILE), format!("{line}\n")).unwrap();
+        let tasks = [store.find_task("t-1").unwrap(), store.find_task("t-2").unwrap()];
+        let out = attempts_objects(&store, &attempt_rows(&store, &tasks), &tasks);
+        let seen: Vec<_> = out.iter().map(|o| (o["role"].as_str().unwrap().to_string(), o["usd_micros"].as_u64(), o["exact"] == true)).collect();
+        let total: u64 = seen.iter().filter_map(|s| s.1).sum();
+        assert_eq!(total, 900, "{seen:?}");
+        assert!(seen.iter().any(|s| s.0 == "verifier" && s.1 == Some(900) && s.2), "{seen:?}");
     }
 }

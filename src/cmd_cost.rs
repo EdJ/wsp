@@ -635,7 +635,7 @@ pub fn entries(store: &Store, slug: &str) -> Option<Vec<Entry>> {
         }
     }
     out.extend(attempts.into_iter().map(|(e, _)| e));
-    let held: Vec<(String, i64)> = out.iter().filter(|e| e.shared).filter_map(|e| Some((e.seat.clone(), counted.holding(&e.seat, e.opened)?))).collect();
+    let held: Vec<(String, i64)> = out.iter().filter(|e| e.shared).filter_map(|e| Some((e.seat.clone(), e.counted_at?))).collect();
     for e in out.iter_mut().filter(|e| !e.shared) {
         let attempt = matches!(e.role, "worker" | "rework" | "leg");
         e.held_later = held.iter().any(|(seat, from)| *seat == e.seat && *from == e.opened)
@@ -895,13 +895,17 @@ pub fn cost(store: &Store, args: &Args, slug: &str) -> i32 {
     0
 }
 
-/// The tasks' verifier passes as `attempts --json` rows, `role: "verifier"`. A
-/// session is listed once among them, at the first pass in it to open; the
-/// others are `shared` and list none of it (`wsp-1150`).
-pub fn verifier_rows(store: &Store, tasks: &[crate::model::Task]) -> Vec<Value> {
-    let sessions = Sessions::of(store);
-    let passes: Vec<(&crate::model::Task, crate::verification::Pass)> =
-        tasks.iter().flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p))).filter(|(_, p)| p.pane.is_some()).collect();
+/// The sessions the tasks' verifier passes list, by pane: what a claim in the
+/// same session must not list again (`wsp-1153`).
+pub fn verifier_sessions(store: &Store, tasks: &[crate::model::Task]) -> Vec<(String, Value)> {
+    let (passes, read) = read_passes(&Sessions::of(store), tasks);
+    passes.iter().zip(read).filter_map(|((_, p), r)| Some((p.pane.clone()?, r.ok()??))).collect()
+}
+
+type Passes<'a> = Vec<(&'a crate::model::Task, crate::verification::Pass)>;
+
+fn read_passes<'a>(sessions: &Sessions, tasks: &'a [crate::model::Task]) -> (Passes<'a>, Vec<Result<Option<Value>, i64>>) {
+    let passes: Passes = tasks.iter().flat_map(|t| crate::verification::passes(t).into_iter().map(move |p| (t, p))).filter(|(_, p)| p.pane.is_some()).collect();
     // Read in opening order, kept in listed order, as claims are (`wsp-1143`).
     let mut by_opening: Vec<usize> = (0..passes.len()).collect();
     by_opening.sort_by_key(|&i| util::epoch_of(&passes[i].1.at));
@@ -909,8 +913,17 @@ pub fn verifier_rows(store: &Store, tasks: &[crate::model::Task]) -> Vec<Value> 
     let mut read: Vec<Result<Option<Value>, i64>> = vec![Ok(None); passes.len()];
     for i in by_opening {
         let p = &passes[i].1;
-        read[i] = counted.read(&sessions, p.pane.as_deref().unwrap_or_default(), util::epoch_of(&p.at));
+        read[i] = counted.read(sessions, p.pane.as_deref().unwrap_or_default(), util::epoch_of(&p.at));
     }
+    (passes, read)
+}
+
+/// The tasks' verifier passes as `attempts --json` rows, `role: "verifier"`. A
+/// session is listed once among them, at the first pass in it to open; the
+/// others are `shared` and list none of it (`wsp-1150`).
+pub fn verifier_rows(store: &Store, tasks: &[crate::model::Task]) -> Vec<Value> {
+    let sessions = Sessions::of(store);
+    let (passes, read) = read_passes(&sessions, tasks);
     passes
         .into_iter()
         .zip(read)
@@ -1526,6 +1539,19 @@ mod tests {
             assert_eq!((rework.shared, &rework.fig), (true, &Fig::default()), "earlier {earlier}: {es:?}");
             let of_seat = Sum::of(es.iter().filter(|e| e.seat == "cpd-9"));
             assert_eq!((of_seat.turns, of_seat.usd, of_seat.seats), (8, 900, 1), "earlier {earlier}: {es:?}");
+        }
+    }
+
+    /// `wsp-1153`: the pass that holds an earlier claim's turns is marked
+    /// `held_later`, and the claim, which is shared, is not.
+    #[test]
+    fn a_pass_holding_an_earlier_claims_turns_is_held_later() {
+        for earlier in [false, true] {
+            let (_env, store) = governing_claim("cost-claim-pass-held", earlier);
+            verifier_at(&store, "m-2", "2026-11-17T11:00:00Z", "cpd-9");
+            let es = entries(&store, "run").unwrap();
+            let held = |role: &str| es.iter().filter(|e| e.role == role && e.seat == "cpd-9").map(|e| e.held_later).collect::<Vec<_>>();
+            assert_eq!((held("verifier"), held("rework")), (vec![true], vec![false]), "earlier {earlier}: {es:?}");
         }
     }
 
