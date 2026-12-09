@@ -2511,12 +2511,31 @@ fn answers_an_earlier_block(t: &Task, d: &crate::model::Decision) -> bool {
 /// move the row. `None` for a row that is not blocked, or has no decision newer
 /// than its block. An entry with no instant of its own (a bare date, or none)
 /// cannot be placed against the block, so it answers nothing.
+///
+/// **A decision that already sent the row back is spent once the row blocks
+/// again** (`wsp-1245`). The comparison is in whole seconds, so a decision made in
+/// the second a refused start re-blocked the row read as newer than that block,
+/// and wsp-1212 was reopened by the same decision for the same refusal, one start
+/// after another. The log's order is the finer clock: a [`SENT_BACK`] line naming
+/// the decision above the newest block means it has had its try.
 pub fn answer_since_block(t: &Task) -> Option<crate::model::Decision> {
     let since = blocked_since(t)?;
+    let log = t.section("Log").unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    let block = lines.iter().rposition(|l| is_block_line(l)).unwrap_or(0);
+    let spent = |d: &crate::model::Decision| {
+        let reopened = format!("{ANSWERED_BY} {} to its block", d.id);
+        lines[..block].iter().any(|l| l.contains(SENT_BACK) && l.contains(&reopened))
+    };
     crate::model::decisions_of(&t.body)
         .into_iter()
         .rev()
-        .find(|d| !d.id.is_empty() && d.at.len() == 20 && util::epoch_of(&d.at) >= since && !answers_an_earlier_block(t, d))
+        .find(|d| !d.id.is_empty() && d.at.len() == 20 && util::epoch_of(&d.at) >= since && !answers_an_earlier_block(t, d) && !spent(d))
+}
+
+/// Whether a `## Log` line is a `blocked:` one, as [`blocked_since`] reads it.
+fn is_block_line(l: &str) -> bool {
+    l.trim().strip_prefix("- ").and_then(|x| x.split_once(' ')).is_some_and(|(_, rest)| rest.starts_with("blocked:"))
 }
 
 /// A blocked member of the running group whose row has a decision made since
@@ -5465,7 +5484,20 @@ fn row_refused(store: &Store, list: Option<&str>, id: &str, part: &str, why: &st
         store.save_task(&t).ok()?;
         Some(project)
     });
-    let Some(project) = blocked else { return };
+    let Some(project) = blocked else {
+        // Not blocked: the row must not stand at `doing` with the start's own
+        // line last, which reads as a start that never claimed and is tried
+        // again (`wsp-1245`). Back to `todo`, as any other failed start is.
+        if part.is_empty() {
+            put_back_unstarted(store, id, why);
+        }
+        return;
+    };
+    // The refusal is on the row, which is no longer being started: let the
+    // start's mark go before the asks and tells, which can take a while.
+    if part.is_empty() {
+        crate::starts::ended(store, id);
+    }
     let stays = format!("If it belongs in {project}, `wsp decide {id} \"stays in {project}: why\"` starts it there.");
     store.log_event("task-blocked", serde_json::json!({ "id": id, "project": project, "status": "blocked" }));
     store.git_commit(&format!("wsp: block {id} — its start is refused"));
@@ -5489,6 +5521,21 @@ fn row_refused(store: &Store, list: Option<&str>, id: &str, part: &str, why: &st
             w.id
         ));
     }
+}
+
+/// A member whose start was refused and that could not be blocked: `doing` goes
+/// back to `todo` with the refusal on its log, and the start's mark is let go.
+fn put_back_unstarted(store: &Store, id: &str, why: &str) {
+    store.locked(|| {
+        let Some(mut t) = store.find_task(id) else { return };
+        t.log(&format!("wsp could not spawn an agent on this: {}", util::truncate(why, 300)));
+        if t.status() == Status::Doing {
+            t.set_status(Status::Todo);
+        }
+        t.touch();
+        let _ = store.save_task(&t);
+    });
+    crate::starts::ended(store, id);
 }
 
 /// The ask [`row_refused`] raised lapses once a decision says the row stays
@@ -6003,9 +6050,24 @@ fn retry_lost_start(store: &Store, row: &str, label: &str, what: &str, remedy: &
         log_line(store, &format!("{label}: the start made no claim within {WEDGED_AFTER} s — starting again, try {} of {}", m.tries + 1, crate::barrier::TRIES));
         return true;
     }
+    // What the row last said it was refused for, so the flag names it and not
+    // only that nothing arrived (`wsp-1245`).
+    let last = last_refusal(store, row).map_or_else(|| "the start never arrived".to_string(), |r| format!("the start never arrived; the last refusal was: {r}"));
     log_line(store, &format!("{label}: the last start never arrived, on try {} of {} — giving up", m.tries, crate::barrier::TRIES));
-    start_gave_up(store, None, row, what, m.tries, "the start never arrived", remedy);
+    start_gave_up(store, None, row, what, m.tries, &last, remedy);
     false
+}
+
+/// The newest refusal a start wrote on `row`'s log: the `blocked:` line of a
+/// refusal for the row's own cause ([`row_refused`]), or `wsp could not spawn …`
+/// ([`spawn`], [`leg_start_failed`]), without its stamp.
+fn last_refusal(store: &Store, row: &str) -> Option<String> {
+    let t = store.find_task(row)?;
+    t.section("Log")?.lines().rev().find_map(|l| {
+        let (_, rest) = l.trim().strip_prefix("- ")?.split_once(' ')?;
+        let refused = rest.starts_with(crate::resolve::REFUSED_IN) || rest.starts_with("wsp could not spawn");
+        refused.then(|| util::truncate(rest, 300))
+    })
 }
 
 /// A member's or a leg's tries ran out: the person is flagged on the row, and
@@ -7752,6 +7814,67 @@ pub mod tests {
         assert!(why.contains("never claimed"), "{why}");
         assert_eq!(tries(&store), 1, "the one that held the mark counted its try");
         crate::starts::ended(&store, "m-1");
+    }
+
+    const REFUSED: &str = "the files this row names are in none of wsp's roots but are in compound's — its fix is compound's source";
+
+    /// `wsp-1245`: a decision made in the second a refused start re-blocked the row
+    /// read as newer than that block, so the run reopened wsp-1212 on the same
+    /// decision for the same refusal, start after start. A decision that has sent
+    /// the row back is spent once the row blocks again.
+    #[test]
+    fn a_decision_that_already_reopened_a_refused_row_does_not_reopen_it_again() {
+        let (_env, store) = scratch("spent-decision");
+        task(&store, "m-1", Status::Blocked);
+        let mut t = store.find_task("m-1").unwrap();
+        t.log(&format!("{}wsp: {REFUSED}", crate::resolve::REFUSED_IN));
+        let id = crate::decisions::decide_task(&mut t, "go on", &[]);
+        assert_eq!(answer_since_block(&t).map(|d| d.id), Some(id.clone()), "a decision since the block answers it");
+
+        // The run sent it back on that decision, and the start was refused again
+        // in the same second: blocked once more, the decision no newer than the block.
+        t.log(&format!("{SENT_BACK} {ANSWERED_BY} {id} to its block (q): go on"));
+        t.log(&format!("{}wsp: {REFUSED}", crate::resolve::REFUSED_IN));
+        assert!(answer_since_block(&t).is_none(), "the same decision is not an answer a second time");
+
+        // A new decision still is.
+        let next = crate::decisions::decide_task(&mut t, "it stays in wsp", &[]);
+        assert_eq!(answer_since_block(&t).map(|d| d.id), Some(next));
+    }
+
+    /// `wsp-1245`: a refused start leaves the row blocked and its start's mark
+    /// let go, so nothing reads it as being started.
+    #[test]
+    fn a_refused_start_leaves_the_row_blocked_and_not_being_started() {
+        let (_env, store) = scratch("refused-not-starting");
+        task(&store, "m-1", Status::Doing);
+        let mut t = store.find_task("m-1").unwrap();
+        t.log(&format!("{STARTED_BY} run group 1"));
+        store.save_task(&t).unwrap();
+        assert!(crate::starts::begin(&store, "m-1"));
+
+        row_refused(&store, Some("run"), "m-1", "", REFUSED);
+        assert_eq!(store.find_task("m-1").unwrap().status(), Status::Blocked);
+        assert!(!crate::starts::under_way(&store, "m-1"), "a refused row is not being started");
+    }
+
+    /// `wsp-1245`: the person flagged that a start never arrived is told what the
+    /// row was last refused for.
+    #[test]
+    fn the_flag_for_a_start_that_never_arrived_names_the_last_refusal() {
+        let (_env, store) = scratch("flag-names-refusal");
+        task(&store, "m-1", Status::Doing);
+        let mut t = store.find_task("m-1").unwrap();
+        t.log(&format!("wsp could not spawn an agent on this: {REFUSED}"));
+        t.log(&format!("{STARTED_BY} run group 1"));
+        store.save_task(&t).unwrap();
+        assert_eq!(last_refusal(&store, "m-1").as_deref().map(|r| r.contains(REFUSED)), Some(true));
+
+        crate::starts::missed(&store, "m-1");
+        crate::starts::missed(&store, "m-1");
+        assert!(!retry_lost_start(&store, "m-1", "m-1", "m-1", "`wsp worklist advance run`"), "the third is the last");
+        let said = std::fs::read_to_string(store.state_file("cycle.log")).unwrap_or_default();
+        assert!(said.contains("flagged the person") && said.contains(REFUSED), "{said}");
     }
 
     /// `wsp-206`'s verifier: a pass reads the list, the running group's stop
