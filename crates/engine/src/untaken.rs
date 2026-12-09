@@ -239,7 +239,7 @@ fn replace(store: &Store, seats: &dyn Seats, w: &Worklist, at: usize, o: &Owed, 
             return;
         }
         Replace::Leg(row, name) => {
-            cycle::log_line(store, &format!("{head} — {} the leg is started again", replaced(&o.seat)));
+            cycle::log_line(store, &format!("{head} — {} the leg's start is reported failed", replaced(&o.seat)));
             cycle::leg_start_failed(store, Some(w), row, name, &format!("{} in {}: {why}", o.who, o.seat));
             return;
         }

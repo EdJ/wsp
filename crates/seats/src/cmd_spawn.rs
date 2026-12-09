@@ -10532,6 +10532,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
+    /// A backend whose `open` is where another start of the same leg seats it
+    /// first (`wsp-1191`): it writes `w1:p1` onto the entry, then opens `w9:p2`.
+    struct Raced<'a>(&'a Store, std::cell::RefCell<Vec<String>>);
+
+    impl Place for Raced<'_> {
+        fn open(&self, _: &Order) -> crate::place::Result<Seat> {
+            let stand = leg_seat::Standing { room: None, cwd: None, kind: "claude" };
+            assert!(leg_seat::attach(self.0, "t-1", "scout", "w1:p1", &stand), "the other start seats it first");
+            Ok(Seat::new("w9:p2"))
+        }
+        fn stop(&self, seat: &Seat) -> crate::place::Result<()> {
+            self.1.borrow_mut().push(seat.as_str().to_string());
+            Ok(())
+        }
+        fn start(&self, _: &Seat, _: &Agent) -> crate::place::Result<()> {
+            panic!("the second seat is not started")
+        }
+        fn tell(&self, _: &Seat, _: &str) -> crate::place::Result<Delivery> {
+            panic!("the second seat is not told")
+        }
+        fn state(&self, _: &Seat) -> crate::place::Result<State> {
+            Ok(State::Empty)
+        }
+        fn census(&self) -> crate::place::Result<crate::place::Census> {
+            panic!("spawn is about one seat")
+        }
+        fn watch(&self, _: &mut dyn FnMut(crate::place::Event) -> bool) -> crate::place::Result<()> {
+            panic!("spawn does not wait for anything")
+        }
+        fn here(&self) -> Option<Seat> {
+            None
+        }
+    }
+
+    /// `wsp-1191`/`wsp-1222`: a leg's start whose seat lost the race to another
+    /// start of the same leg ends its own terminal, starts nothing in it, and
+    /// leaves the first seat on the entry.
+    #[test]
+    fn a_leg_start_that_lost_the_race_closes_its_own_terminal_and_leaves_the_first_seat() {
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let _guard = no_backend();
+        std::env::remove_var("WSP_BACKEND_PANE_ID");
+        std::env::remove_var("WSP_BACKEND_WORKSPACE_ID");
+        let store = seat("leg-twin");
+        rooted(&store, "core");
+        let mut m = crate::model::Task::new("a staged row", "t-1");
+        m.project = Some("core".into());
+        m.status_raw = crate::model::Status::Doing.as_str().into();
+        m.body = "## Overview\nthe work\n\n## Log\n- 2026-10-18 started\n".to_string();
+        crate::legs::write(&mut m, &[crate::legs::Leg::pending("scout", "find the layers")]);
+        store.save_task(&m).unwrap();
+
+        let place = Raced(&store, Default::default());
+        let flags = [("agent", "true"), ("leg", "scout"), ("kind", "opencode"), ("no-tree", "true")];
+        assert_eq!(place_work(&place, &store, &Args::synth("spawn", &["t-1"], &flags)), 1, "the second start is refused");
+        assert_eq!(*place.1.borrow(), vec!["w9:p2".to_string()], "its own terminal, and only it, was ended");
+        let ls = crate::legs::legs(&store.find_task("t-1").unwrap());
+        assert_eq!(ls[0].pane.as_deref(), Some("w1:p1"), "the first seat stays on the entry");
+        assert_eq!(ls[0].state, crate::legs::State::Running, "and the leg is not unopened");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
     /// A backend that remembers which seats it was told to stop, and has
     /// nothing else to say.
     struct Stops(std::cell::RefCell<Vec<String>>);
