@@ -920,8 +920,10 @@ WORKLISTS
   wsp retro recorded <list>           exit 0 only when the list's retro has recorded its `done`;
                                     a read, so a barrier can re-run it as a check
   wsp retro <list> --packet|--check   its packet, or whether it gets a retro and why not
-  wsp retro start <list> [--replaces ROW]
-                                    start a retro by hand; refused while the list's retro
+  wsp retro start <list> [--replaces ROW] [--workspace private]
+                                    start a retro by hand (filed in the workspace most of
+                                    the list's members are in; `--workspace private` keeps
+                                    it, and what it files, private); refused while the list's retro
                                     row is open or at review unless ROW names it, and
                                     from a verifier seat
 
