@@ -1478,6 +1478,30 @@ fn note_landing(store: &Store, member: &str, l: &crate::cmd_checkout::Landed, re
     })
 }
 
+/// A by-merge landing of the commit the newest pass held (`tip`), as `sha` on
+/// the trunk: the pass takes the `landed` clause, so the merge commit does not
+/// read as new code nobody has read ([`crate::cycle::open_verifier`]). `false`,
+/// and nothing written, where the row has no hold or the merge carries another
+/// commit than the one it read: that one is owed a pass.
+pub fn hold_stands_for_merge(t: &mut Task, tip: &str, sha: &str) -> bool {
+    let mut ps = passes(t);
+    let Some(last) = ps.last_mut().filter(|p| p.state == State::Holds) else { return false };
+    if !last.own().is_some_and(|own| same_commit(own, tip)) {
+        return false;
+    }
+    if !same_commit(tip, sha) {
+        last.landed = Some(short(sha));
+    }
+    write(t, &ps);
+    true
+}
+
+/// Whether the newest pass holds and names `sha` as what reached the trunk
+/// ([`hold_stands_for_merge`]): the hold stands for that landing.
+pub fn hold_covers_landing(t: &Task, sha: &str) -> bool {
+    passes(t).last().is_some_and(|p| p.state == State::Holds && p.landed.as_deref().is_some_and(|l| same_commit(l, sha)))
+}
+
 /// A blocking verdict as what is owed: its prose, and the items it says did not
 /// hold, which left the prose when they became `checked` lines.
 pub fn owed(text: &str, checked: &[crate::did::Checked]) -> String {

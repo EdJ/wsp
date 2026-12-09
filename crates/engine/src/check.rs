@@ -4786,6 +4786,11 @@ pub enum Gate {
 /// the member back, so one at review again was answered by a person.
 pub fn gate(store: &Store, member: &Task) -> Gate {
     let Some(sha) = crate::repair::commit_of(member) else { return Gate::Clear };
+    // A by-merge landing of what the verifier held: the hold stands, and the
+    // merge commit is no new code to check.
+    if v::hold_covers_landing(member, &sha) && crate::lands::by_merge(store, &member.id) {
+        return Gate::Clear;
+    }
     let same = |read: &Option<String>| read.as_deref().is_some_and(|x| v::same_commit(x, &sha));
     let mine = v::runs(member).into_iter().rev().find(|r| same(&r.read));
     if mine.as_ref().is_some_and(|r| r.state == RunState::Waiting) {

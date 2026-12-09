@@ -232,6 +232,9 @@ fn land_one(store: &Store, w: &Worklist, at: usize, t: &Task, ready: &str) {
             return false;
         }
         t.log(&format!("{line} · since {} {MERGED} {}", m.base, m.tip));
+        // The hold read what the merge brought: it stands, and no new check or
+        // verifier is owed for the merge commit.
+        crate::verification::hold_stands_for_merge(&mut t, &m.tip, &m.sha);
         t.touch();
         store.save_task(&t).is_ok()
     });
@@ -591,8 +594,6 @@ mod tests {
         f.store.save_task(&t).unwrap();
         crate::cycle::step(&f.store, &list, &crate::cycle::tests::Blind);
         assert!(asks().is_empty(), "m-2 does not hold yet: {:?}", asks());
-        // The merge commit is new code, so that step opened a pass on it.
-        verdict(&f.store, "m-1", State::Holds, None);
 
         let url = "https://github.com/o/r/pull/2";
         verdict(&f.store, "m-2", State::Holds, Some(url));
@@ -665,6 +666,50 @@ mod tests {
         let after = f.log();
         f.pass();
         assert_eq!(f.log(), after, "once");
+    }
+
+    /// A row held at commit A and merged on the remote as merge commit B: the
+    /// landing is recorded with no new check and no new verifier, and the hold
+    /// stands for the group's barrier.
+    #[test]
+    fn a_merge_of_the_commit_that_held_owes_no_new_check_or_verifier() {
+        use crate::verification::{self as v, State};
+        let f = fix("held-merge", true, &["work"], "m-1");
+        verdict(&f.store, "m-1", State::Holds, None);
+        let sha = f.merge("m-1", false);
+        f.pass();
+        f.landed_as(&sha);
+
+        let t = f.store.find_task("m-1").unwrap();
+        let passes = v::passes(&t);
+        assert_eq!(passes.len(), 1, "one pass: {passes:?}");
+        assert!(passes[0].landed.as_deref().is_some_and(|l| v::same_commit(l, &sha)), "{:?}", passes[0]);
+        assert!(v::hold_covers_landing(&t, &sha));
+        assert_eq!(crate::check::gate(&f.store, &t), crate::check::Gate::Clear, "no check owed at the merge commit");
+        assert!(v::runs(&t).is_empty(), "no check run was opened: {:?}", v::runs(&t));
+
+        // The group's step opens nothing either, and the barrier reads the hold.
+        crate::cycle::step(&f.store, &f.list, &crate::cycle::tests::Blind);
+        let t = f.store.find_task("m-1").unwrap();
+        assert_eq!(v::passes(&t).len(), 1, "no second verifier after the step");
+        assert!(v::runs(&t).is_empty());
+        assert!(v::verified(&f.store.tasks_shared(), "m-1"));
+    }
+
+    /// Where the merge carries another commit than the one that held, or the
+    /// row never held, the hold does not stand for it.
+    #[test]
+    fn a_merge_of_a_commit_no_verifier_read_leaves_the_hold_unclaimed() {
+        use crate::verification::{self as v, State};
+        let f = fix("held-other", true, &["work"], "m-1");
+        let mut t = f.store.find_task("m-1").unwrap();
+        assert!(!v::hold_stands_for_merge(&mut t, &f.ready, "0123456789abcdef"), "no hold");
+        verdict(&f.store, "m-1", State::Holds, None);
+        let mut t = f.store.find_task("m-1").unwrap();
+        assert!(!v::hold_stands_for_merge(&mut t, "89abcdef01234567", "0123456789abcdef"), "another tip");
+        assert!(v::passes(&t)[0].landed.is_none());
+        assert!(v::hold_stands_for_merge(&mut t, &f.ready, "0123456789abcdef"));
+        assert!(v::hold_covers_landing(&t, "0123456789abcdef"));
     }
 
     #[test]
