@@ -361,7 +361,7 @@ pub fn dry_run(store: &Store, kind: closing::Kind, key: &str, text: &str) -> Res
             }
             c.exit.as_ref().and_then(|e| core_checks_refusal(&t, e)).map_or(Ok(()), Err)
         }
-        closing::Kind::Verifier => verifier_rules(text).map(|_| ()).map_err(|rs| printed(&rs)),
+        closing::Kind::Verifier => verifier_rules(text, &store.find_task(key).map(|t| person_items(&t)).unwrap_or_default()).map(|_| ()).map_err(|rs| printed(&rs)),
         closing::Kind::Check => check_rules_of(text).map(|_| ()).map_err(|rs| printed(&rs)),
     }
 }
@@ -714,6 +714,44 @@ fn owed_rules(text: &str, e: &Exit, c: &mut Checked) {
             });
         }
     }
+}
+
+/// What the row's log says before each item the member's exit owed to the
+/// person, written at its submit beside `owed to the person: <step>`.
+pub const PERSON_ITEM: &str = "item owed to the person: ";
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether `item` is one of `owed`, the items the member owed to the person.
+fn is_owed_item(owed: &[String], item: &str) -> bool {
+    let item = norm(item);
+    owed.iter().any(|o| norm(o) == item)
+}
+
+/// The items the exit's author owes to the person: its not-held done-when
+/// items no plain `owed:` line names, when it has a `- person:` step at all.
+fn items_owed_to_the_person(e: &Exit) -> Vec<String> {
+    if owed_to_the_person(e).is_empty() {
+        return Vec::new();
+    }
+    let plain: Vec<String> = e.owed.iter().flatten().filter(|o| !o.starts_with("person:")).map(|o| norm(o)).collect();
+    e.done_when.iter().flatten().filter(|d| !d.held && !plain.contains(&norm(&d.item))).map(|d| d.item.clone()).collect()
+}
+
+/// The items the row's latest submit owed to the person, read from its log.
+pub fn person_items(t: &Task) -> Vec<String> {
+    let log = t.section("Log").unwrap_or_default();
+    let mut items = Vec::new();
+    for l in log.lines() {
+        if let Some((_, i)) = l.split_once(PERSON_ITEM) {
+            items.push(i.trim().to_string());
+        } else if l.contains("sent back") {
+            items.clear();
+        }
+    }
+    items
 }
 
 /// The `owed:` lines that are the person's: `person: <step>`.
@@ -1073,6 +1111,9 @@ fn take(store: &Store, args: &Args, t: &Task, c: &Checked, e: &Exit, text: &str,
     for s in &person {
         said.push(format!("owed to the person: {s}"));
     }
+    for i in items_owed_to_the_person(e) {
+        said.push(format!("{PERSON_ITEM}{}", fold(&i)));
+    }
     if let (false, Some(w)) = (person.is_empty(), crate::cycle::list_of(store, t)) {
         crate::cycle::tell(
             store,
@@ -1112,7 +1153,7 @@ fn printed(rs: &[Refusal]) -> Vec<String> {
 /// The verdict and what it judged: a verifier's `holds`/`blocks`, a check's
 /// `go`/`hold`/`followup`. `structured` is an exit, whose done-when and
 /// `checked:` lines are counted; prose has only its `checked:` items.
-fn judge_rules(e: &Exit, text: &str, structured: bool) -> Vec<Refusal> {
+fn judge_rules(e: &Exit, text: &str, structured: bool, owed: &[String]) -> Vec<Refusal> {
     use crate::exit::{Cause, Verdict};
     let mut out = Vec::new();
     let Some(verdict) = e.verdict else { return out };
@@ -1134,16 +1175,17 @@ fn judge_rules(e: &Exit, text: &str, structured: bool) -> Vec<Refusal> {
         Verdict::Holds | Verdict::Go => {
             let w = verdict.word();
             let other = if verdict == Verdict::Holds { "blocks" } else { "hold" };
-            // An item the member owes the person (`owed:` `- person: <step>`) is no
-            // block: a block would send the row to a seat that cannot do the step,
-            // so the hold stands. One person step covers one item, in order.
-            let for_the_person = if verdict == Verdict::Holds { owed_to_the_person(e).len() } else { 0 };
-            for (n, d) in not_held.iter().skip(for_the_person) {
+            // An item the member's own exit owed to the person (`owed:` `- person:
+            // <step>`, see [`PERSON_ITEM`]) is no block when the verdict carries a
+            // person step too: a block would send the row to a seat that cannot do
+            // the step, so the hold stands. Any other item still refuses.
+            let step = verdict == Verdict::Holds && !owed_to_the_person(e).is_empty();
+            for (n, d) in not_held.iter().filter(|(_, d)| !(step && is_owed_item(owed, &d.item))) {
                 out.push(refuse(
                     *n,
                     "done-when",
                     format!("\"{}\" is not held, and the verdict is `{w}`", util::truncate(&d.item, 60)),
-                    &format!("`verdict: {other}` with its `cause:`, or the item as `- held: <item> — <the evidence>`; an item only the person can finish is `owed:` `- person: <step>` and the hold stands"),
+                    &format!("`verdict: {other}` with its `cause:`, or the item as `- held: <item> — <the evidence>`; an item the member owed to the person stands as a hold with `owed:` `- person: <step>`"),
                 ));
             }
             for (n, l) in &failed {
@@ -1264,19 +1306,19 @@ fn with_verdict(word: crate::exit::Verdict, text: &str) -> Result<String, Vec<St
 
 /// A verifier's exit, validated: the shape, the verdict against what it
 /// judged, the cause and what is owed on a block, the summary and the account.
-fn verifier_rules(text: &str) -> Result<Exit, Vec<Refusal>> {
+fn verifier_rules(text: &str, owed: &[String]) -> Result<Exit, Vec<Refusal>> {
     let e = Exit::parse(Kind::Verifier, text)?;
     let mut c = Checked::default();
-    c.refusals.extend(judge_rules(&e, text, true));
+    c.refusals.extend(judge_rules(&e, text, true, owed));
     account_rules(text, &e, &mut c);
     c.refusals.sort_by_key(|r| r.line);
     if c.refusals.is_empty() { Ok(e) } else { Err(c.refusals) }
 }
 
 /// `wsp verified`'s verdict written as an exit, with the word typed.
-pub fn verifier_exit(word: crate::exit::Verdict, text: &str) -> Result<crate::verification::Judged, Vec<String>> {
+pub fn verifier_exit(word: crate::exit::Verdict, text: &str, owed: &[String]) -> Result<crate::verification::Judged, Vec<String>> {
     let text = with_verdict(word, text)?;
-    verifier_rules(&text).map(|e| judged_of(&e)).map_err(|rs| printed(&rs))
+    verifier_rules(&text, owed).map(|e| judged_of(&e)).map_err(|rs| printed(&rs))
 }
 
 /// A `cause:` line at the start of a line, taken out of prose.
@@ -1327,7 +1369,7 @@ pub fn verifier_prose(word: crate::exit::Verdict, text: &str, flag: Option<&str>
         asks: Vec::new(),
         owed: None,
     };
-    let rs: Vec<Refusal> = judge_rules(&e, "", false)
+    let rs: Vec<Refusal> = judge_rules(&e, "", false, &[])
         .into_iter()
         .map(|mut r| {
             r.line = 0;
@@ -1377,7 +1419,7 @@ fn submit_verifier(store: &Store, args: &Args, t: &Task, me: Option<String>) -> 
         Ok(v) => v,
         Err(code) => return code,
     };
-    let e = match verifier_rules(&text) {
+    let e = match verifier_rules(&text, &person_items(t)) {
         Ok(e) => e,
         Err(rs) => {
             for l in printed(&rs) {
@@ -1419,7 +1461,7 @@ fn check_list(store: &Store, needle: &str) -> Option<crate::model::Worklist> {
 fn check_rules_of(text: &str) -> Result<Exit, Vec<Refusal>> {
     let e = Exit::parse(Kind::Check, text)?;
     let mut c = Checked::default();
-    c.refusals.extend(judge_rules(&e, text, true));
+    c.refusals.extend(judge_rules(&e, text, true, &[]));
     account_rules(text, &e, &mut c);
     c.refusals.sort_by_key(|r| r.line);
     if c.refusals.is_empty() { Ok(e) } else { Err(c.refusals) }
@@ -2738,25 +2780,50 @@ mod tests {
         assert!(said.ends_with(" held — It read group one. The suite is red. cause: work — a test fails"), "{said}");
     }
 
-    /// A step owed to the person does not force a verifier to block: a `holds`
-    /// with its not-held item covered by a `- person:` step stands, and a block
-    /// would only send the row to a seat that cannot do the step.
+    /// A step owed to the person does not force a verifier to block, for an item
+    /// the member's own exit owed to the person; any other item not held still
+    /// refuses a hold, with or without a person step beside it.
     #[test]
-    fn a_hold_with_an_item_owed_to_the_person_stands_and_an_uncovered_item_still_refuses() {
+    fn a_hold_with_an_item_owed_to_the_person_stands_and_an_unrelated_item_still_refuses() {
         let exit = |done: &str, owed: &str| {
             format!("verdict: holds\nsummary: the work holds\n\nRead it.\n\ndone-when:\n{done}\nowed:\n{owed}")
         };
         let step = "- not held: the release is cut — only the person can run it\n";
+        let owed = vec!["The release  is cut".to_string()];
         let covered = exit(&format!("- held: the work — a.rs:1\n{step}"), "- person: cut the release\n");
-        let e = verifier_rules(&covered).unwrap_or_else(|rs| panic!("{:?}", printed(&rs)));
+        let e = verifier_rules(&covered, &owed).unwrap_or_else(|rs| panic!("{:?}", printed(&rs)));
         assert_eq!(judged_of(&e).state, crate::verification::State::Holds);
         assert!(judged_of(&e).text.contains("- person: cut the release"));
-        // No person step: the item is still a refusal, and so is a second item with one step.
+        // No person step: the item is still a refusal.
         let bare = exit(&format!("- held: the work — a.rs:1\n{step}"), "nothing\n");
-        assert!(verifier_rules(&bare).is_err());
+        assert!(verifier_rules(&bare, &owed).is_err());
+        // A person step, but the item was not the member's to owe: it refuses.
+        let unrelated = exit("- not held: the parser is broken — a.rs:40\n", "- person: cut the release\n");
+        let rs = verifier_rules(&unrelated, &owed).unwrap_err();
+        assert_eq!(rs.len(), 1, "{:?}", printed(&rs));
+        assert!(rs[0].said.contains("the parser is broken"), "{:?}", printed(&rs));
+        assert!(verifier_rules(&unrelated, &[]).is_err(), "a member that owed nothing to the person covers nothing");
+        // The owed item holds, the unrelated one beside it does not.
         let two = exit(&format!("{step}- not held: the docs — missing\n"), "- person: cut the release\n");
-        let rs = verifier_rules(&two).unwrap_err();
+        let rs = verifier_rules(&two, &owed).unwrap_err();
         assert_eq!(rs.len(), 1, "{:?}", printed(&rs));
         assert!(rs[0].said.contains("the docs"), "{:?}", printed(&rs));
+    }
+
+    /// The member's submit logs the items it owed to the person, once, and names
+    /// the step to its governor; the verifier's order says which items, and no
+    /// second seat is taken for the row.
+    #[test]
+    fn a_submit_owing_an_item_to_the_person_logs_it_and_the_verifiers_order_names_it() {
+        let (env, store, _tree) = member("submit-owed-item", ARTEFACTS);
+        let text = "summary: all but the hands-on half\n\nThe native half needs a person at the device.\n\ndone-when:\n- not held: the native half runs — the in-app drive\n\nowed:\n- person: drive the native half in the app\n";
+        assert_eq!(run(&env, &store, text, &[]), 0);
+        let t = store.task("wsp-101").unwrap();
+        assert_eq!(person_items(&t), vec!["the native half runs".to_string()]);
+        let log = t.section("Log").unwrap();
+        assert_eq!(log.matches("owed to the person: drive the native half in the app").count(), 1, "{log}");
+        let order = crate::cycle::verifier_order(&store, &t);
+        assert!(order.contains("owed these done-when items to the person: \"the native half runs\""), "{order}");
+        assert_eq!(t.status_raw, "review");
     }
 }

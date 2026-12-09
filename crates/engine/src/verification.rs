@@ -1013,7 +1013,7 @@ pub fn verified_as(store: &Store, args: &Args, me: Option<String>) -> i32 {
     }
     let cause = args.get("cause").filter(|c| c != "true");
     let read = match exit_form {
-        true => crate::cmd_submit::verifier_exit(word, &text),
+        true => crate::cmd_submit::verifier_exit(word, &text, &crate::cmd_submit::person_items(&member)),
         false => crate::cmd_submit::verifier_prose(word, &text, cause.as_deref()),
     };
     let judged = match read {
@@ -2385,7 +2385,7 @@ pub mod tests {
     fn a_verifier_exit_that_blocks_without_a_cause_is_refused_naming_the_line() {
         let (env, store) = reading("exit-nocause");
         let text = format!("{BLOCKS}owed:\n- a test of the second caller\n");
-        let lines = crate::cmd_submit::verifier_exit(crate::exit::Verdict::Blocks, &text).unwrap_err();
+        let lines = crate::cmd_submit::verifier_exit(crate::exit::Verdict::Blocks, &text, &[]).unwrap_err();
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(lines[0].starts_with("line 1 (cause): `blocks` and no `cause:`") && lines[0].contains("cause: work | check | tree | env"), "{lines:#?}");
         assert_eq!(submit_verdict(&env, &store, &text), 1);
@@ -2400,7 +2400,7 @@ pub mod tests {
         assert_eq!(newest(&store).state, State::Running);
         // A block that names nothing not held and no failed check is refused too.
         let empty = "verdict: blocks\nsummary: s\n\nprose\n\ncause: work — it is thin\n\nowed:\n- more\n";
-        let lines = crate::cmd_submit::verifier_exit(crate::exit::Verdict::Blocks, empty).unwrap_err();
+        let lines = crate::cmd_submit::verifier_exit(crate::exit::Verdict::Blocks, empty, &[]).unwrap_err();
         assert!(lines.iter().any(|l| l.contains("no item is not held and no check failed")), "{lines:#?}");
     }
 
@@ -2445,7 +2445,7 @@ pub mod tests {
     fn a_verifier_exit_that_holds_with_a_failed_check_is_refused() {
         let (env, store) = reading("exit-holds-fail");
         let text = "verdict: holds\nsummary: it holds\n\nRead it in the tree.\n\ndone-when:\n- held: the wiring is tested — src/x.rs:30\n\nchecked:\n- unit (2m): cargo test x:: — fail\n\nowed: nothing\n";
-        let lines = crate::cmd_submit::verifier_exit(crate::exit::Verdict::Holds, text).unwrap_err();
+        let lines = crate::cmd_submit::verifier_exit(crate::exit::Verdict::Holds, text, &[]).unwrap_err();
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(lines[0].starts_with("line 10 (checked): `unit` failed, and the verdict is `holds`"), "{lines:#?}");
         assert_eq!(submit_verdict(&env, &store, text), 1);

@@ -4949,6 +4949,22 @@ pub fn full_suite_line(member: &Task) -> String {
     )
 }
 
+/// The items the member's exit owed to the person, for the verifier's order:
+/// a `holds` stands with one of them not held when its exit carries
+/// `owed:` `- person: <step>`; any other item not held refuses a hold. Empty
+/// when the member owed none.
+fn person_items_line(member: &Task) -> String {
+    let items = crate::cmd_submit::person_items(member);
+    if items.is_empty() {
+        return String::new();
+    }
+    let said = items.iter().map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join("; ");
+    format!(
+        "\n\nThe member's exit owed these done-when items to the person: {said}. Write each as `- not held: <item> — <why>` and add `owed:` `- person: <the step>`: the hold stands, and {} is not sent back for a step it cannot do. A `holds` with any other item not held is refused.",
+        member.id
+    )
+}
+
 /// The order without the packet.
 fn verifier_base(store: &Store, member: &Task) -> String {
     let running = worklist::Running::read(store);
@@ -5034,7 +5050,7 @@ fn verifier_base(store: &Store, member: &Task) -> String {
         legs = legs_line(store, member),
         pieces = pieces_block(store, member),
         whole = crate::size_check::whole_line(member),
-        ran_full = full_suite_line(member),
+        ran_full = format!("{}{}", full_suite_line(member), person_items_line(member)),
         // The run and the greens are the ready commit's, which says nothing of another.
         reuse = match elsewhere {
             true => String::new(),
