@@ -105,6 +105,10 @@ pub(crate) struct Inputs {
     /// the answer it got ([`check_asks_of`]): the stretch between them is the
     /// check waiting on a person, not the check seat's work (`wsp-1066`).
     pub check_asks: Vec<CheckAsk>,
+    /// The asks wsp put to a person to merge a by-merge group's PRs
+    /// ([`merge_asks_of`]): the group's wait from that ask to the merge is a
+    /// person's step, not nothing the logs name.
+    pub(crate) merge_asks: Vec<MergeAsk>,
     /// The rows cut from the row's group while it ran ([`left_in`]): a barrier
     /// that waited on one is waiting on its person's step, not on nothing
     /// (`wsp-1161`).
@@ -407,6 +411,46 @@ pub(crate) struct CheckAsk {
     pub item: String,
 }
 
+/// The ask wsp put to a person to merge a by-merge group's PRs
+/// ([`crate::by_merge::ask_to_merge`]), from the ask to its close.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct MergeAsk {
+    /// The group the ask is about (from 1).
+    pub group: usize,
+    pub at: i64,
+    /// When the ask was answered, acknowledged or lapsed (every row merged);
+    /// `None` where it stood open at the end of what was read.
+    pub closed: Option<i64>,
+    /// The ask's own id.
+    pub id: String,
+}
+
+/// The merge asks of `list` in an event log's `message-*` lines: a
+/// `message-raised` about one of its groups whose title opens as wsp's ask does,
+/// and the first answer, acknowledgement or abandonment of it after.
+pub(crate) fn merge_asks_of(events: &[(i64, String, Value)], list: &str) -> Vec<MergeAsk> {
+    let mut out = Vec::new();
+    for (t, kind, d) in events {
+        let group = d["about"]["group"].as_u64().filter(|g| *g >= 1);
+        let ours = kind == "message-raised"
+            && d["about"]["scope"].as_str() == Some(list)
+            && d["title"].as_str().is_some_and(|x| x.starts_with(crate::by_merge::ASK));
+        let (true, Some(group), Some(id)) = (ours, group, d["id"].as_str()) else { continue };
+        let closed = events
+            .iter()
+            .filter(|(a, k, r)| *a >= *t && matches!(k.as_str(), "message-answered" | "message-acknowledged" | "message-abandoned") && r["id"] == id)
+            .map(|(a, _, _)| *a)
+            .min();
+        out.push(MergeAsk { group: group as usize, at: *t, closed, id: id.to_string() });
+    }
+    out.sort_by_key(|a| a.at);
+    out
+}
+
+/// What a by-merge group's wait for the person's merge is named for, after
+/// [`crate::wallbuckets::BARRIER_HOLD`].
+pub(crate) const PERSON_MERGE: &str = "waiting on a person's merge";
+
 /// The first message id a question's title names other than its own: the item
 /// of the person's the check seat reports the barrier held on.
 fn named_item(title: &str, own: &str) -> Option<String> {
@@ -590,12 +634,27 @@ fn barrier_wait(i: &Inputs, label: String, from: i64, to: i64, who: &str) -> Vec
     // The wait ends at the barrier's start, which is after the cut: the cut
     // takes effect at the run's next step, and that stretch is the cut's too.
     // A stretch that ended before the cut was a reopened row's, and ends there.
-    let mut held: Vec<(i64, i64, &str)> = i
+    let held: Vec<(i64, i64, &str)> = i
         .left
         .iter()
         .flat_map(|l| l.spans.iter().map(move |(a, b, c)| (*a.max(&from), if *b >= l.cut { to } else { *b.min(&to) }, c.as_str())))
         .filter(|(a, b, _)| a < b)
         .collect();
+    // A by-merge group's merge ask, open inside the wait, is the person's step
+    // until the merge landed the rows (compound-next's group booked 69 min of
+    // it as nothing the logs name).
+    let merge: Vec<(i64, i64, String)> = crate::barrier::parse_label(who)
+        .into_iter()
+        .flat_map(|(_, at)| i.merge_asks.iter().filter(move |a| a.group == at))
+        .map(|a| {
+            let until = a.closed.map_or(to, |c| c.min(to));
+            let clock = util::iso_at(a.at).get(11..16).unwrap_or_default().to_string();
+            let end = if a.closed.is_some_and(|c| c < to) { format!("merged by {}", util::iso_at(until).get(11..16).unwrap_or_default()) } else { "unmerged at the barrier's start".to_string() };
+            (a.at.max(from), until, format!("{}{PERSON_MERGE} — the ask {} of {clock}, {end}", crate::wallbuckets::BARRIER_HOLD, a.id))
+        })
+        .filter(|(a, b, _)| a < b)
+        .collect();
+    let mut held: Vec<(i64, i64, &str)> = held.into_iter().chain(merge.iter().map(|(a, b, c)| (*a, *b, c.as_str()))).collect();
     held.sort_by_key(|h| h.0);
     let mut out = Vec::new();
     let mut at = from;
@@ -2379,6 +2438,7 @@ pub(crate) fn gather(store: &Store, id: &str) -> Inputs {
                 i.check_asks = check_asks_of(&seats, &list_events(store, &["message-raised", "message-answered"]));
             }
         }
+        i.merge_asks = merge_asks_of(&list_events(store, &["message-raised", "message-answered", "message-acknowledged", "message-abandoned"]), l);
         // Read only inside a hold ([`seat_stop`]). A check's stop is its own
         // session's: its seat id is handed out again (`wsp-932`).
         if let Some(w) = store.worklist(l).filter(|_| !i.holds.is_empty()) {
@@ -5392,6 +5452,50 @@ mod tests {
         gone[0].spans[0].1 = at(-100);
         i.left = gone;
         assert_eq!(unnamed(&i).0, started - verdict, "{:?}", i.left);
+    }
+
+    /// compound-next's by-merge group: every row held and wsp asked the person to
+    /// merge the PRs; the barrier started once the merges landed the rows. The
+    /// stretch from the ask to the merge was booked as nothing the logs name.
+    #[test]
+    fn a_by_merge_groups_wait_for_the_persons_merge_is_named_for_the_ask() {
+        let verdict = 380;
+        let at = |s: i64| verdict + s;
+        let mut i = row();
+        i.group = Some(("compound-next".into(), 1, vec!["r-1".into()]));
+        let (asked, merged, started) = (at(60), at(4200), at(4260));
+        let ask = "m-merge1";
+        let text = format!("{}1 of the compound-next run: every row holds", crate::by_merge::ASK);
+        let events = vec![
+            ev(asked, "message-raised", json!({"id": ask, "for": "person", "shape": "question", "title": text, "about": {"scope": "compound-next", "group": 1}})),
+            ev(merged, "message-abandoned", json!({"id": ask})),
+            // Another list's ask, and another group's, are not this wait.
+            ev(asked, "message-raised", json!({"id": "m-other", "title": text, "about": {"scope": "other", "group": 1}})),
+            ev(asked, "message-raised", json!({"id": "m-g2", "title": text, "about": {"scope": "compound-next", "group": 2}})),
+            ev(asked, "message-raised", json!({"id": "m-q", "title": "Which one?", "about": {"scope": "compound-next", "group": 1}})),
+        ];
+        i.cycle.push((started, "compound-next group 1: started compound-next · barrier 1".into()));
+        i.cycle.push((started + 48, "compound-next group 1: barrier run — 7 step(s), 2 reused, 5 ran, 0 failed, 48s".into()));
+        i.cycle.push((started + 49, "tell compound-next: Barrier 1 of compound-next passed".into()));
+        let waits = |i: &Inputs| wall_of(&build(i), started + 49);
+        let unnamed = |g: &crate::wallbuckets::GroupWall| g.waits.iter().filter(|((_, c), _)| c.starts_with(UNNAMED)).map(|(_, s)| *s).sum::<i64>();
+
+        assert_eq!(unnamed(&waits(&i)), started - verdict, "with no ask read, the stretch is unnamed");
+
+        i.merge_asks = merge_asks_of(&events, "compound-next");
+        assert_eq!(i.merge_asks.len(), 2, "the list's two groups, not the other list's nor the other question: {:?}", i.merge_asks);
+        assert_eq!(i.merge_asks[0], MergeAsk { group: 1, at: asked, closed: Some(merged), id: ask.into() });
+        let g = waits(&i);
+        let merge: i64 = g.waits.iter().filter(|((_, c), _)| c.starts_with(crate::wallbuckets::BARRIER_HOLD) && c.contains(PERSON_MERGE) && c.contains(ask)).map(|(_, s)| *s).sum();
+        assert_eq!(merge, merged - asked, "the ask to the merge is the person's step: {g:?}");
+        assert_eq!(unnamed(&g), (asked - verdict) + (started - merged), "the rest keeps its own name: {g:?}");
+        assert_eq!(g.by.values().sum::<i64>(), g.close - g.open, "the buckets tile the window");
+
+        // Still open at the barrier's start: the ask runs to it.
+        i.merge_asks[0].closed = None;
+        let g = waits(&i);
+        let merge: i64 = g.waits.iter().filter(|((_, c), _)| c.contains(PERSON_MERGE)).map(|(_, s)| *s).sum();
+        assert_eq!(merge, started - asked, "{g:?}");
     }
 
     /// wsp-fixes-4's group 6 (`wsp-1168`): the barrier started at 15:40:43Z, its

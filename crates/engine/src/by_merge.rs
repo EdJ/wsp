@@ -48,7 +48,7 @@ pub fn land_merged(store: &Store, w: &Worklist, at: usize, pos: &Position) {
 }
 
 /// How a merge ask opens, which is what it is known again by.
-const ASK: &str = "Merge the PRs of group ";
+pub const ASK: &str = "Merge the PRs of group ";
 
 /// A by-merge member's work order, with what the merge ask needs of it.
 pub fn member_order(store: &Store, task: &str, order: String) -> String {
