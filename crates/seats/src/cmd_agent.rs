@@ -6365,6 +6365,8 @@ pub fn doctor(store: &Store, args: &Args) -> i32 {
     let index = Index::new(store.projects());
     let tasks = store.tasks();
     notes.push(format!("{} projects, {} tasks", index.projects.len(), tasks.len()));
+    // Work derived from shared work is shared (wsp-1226).
+    warnings.extend(crate::record_workspace::private_but_derived(store, &tasks));
 
     for p in &index.projects {
         if let Some(parent) = &p.parent {

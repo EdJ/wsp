@@ -20,7 +20,7 @@ The retro row goes on a list of its own, the next `retro-N` (wsp-616): its wall 
 retro's, not the time a standing list waited for the next list to clear.
 
 - `wsp retro <list> --packet` prints what the seat reads; `--check` says whether the list
-  is eligible. `wsp retro <list>` (or `show`) reads the retro that ran and starts nothing; `wsp retro start <list> [--replaces ROW]` starts one by hand, and is refused over a retro row still open or at review unless named, and from a verifier seat.
+  is eligible. `wsp retro <list>` (or `show`) reads the retro that ran and starts nothing; `wsp retro start <list> [--replaces ROW] [--workspace private]` starts one by hand (the retro and every row it files go in the shared workspace most of the list's members are in, wsp-1226; `--workspace private` keeps them private and the row's log says so), and is refused over a retro row still open or at review unless named, and from a verifier seat.
 - `--no-retro` on a list (or `retro=off`) turns it off. One retro per clear, and only for lists big enough.
 - The seat files only through `wsp retro file|note|done`, at most 5 rows a run.
   A **defect** goes on the planned list `retro-N`; a **strategic** question goes on

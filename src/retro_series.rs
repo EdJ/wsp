@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::choices::Choices;
 use crate::message::{self, About, Kind, Party, Waiting};
-use crate::model::{Group, Status, Task, Worklist, WorklistStatus};
+use crate::model::{Group, Status, Task, WorkspaceId, Worklist, WorklistStatus};
 use crate::store::Store;
 
 pub const DEFECTS: &str = "retro";
@@ -28,11 +28,14 @@ pub fn is_series_id(id: &str) -> bool {
 /// A list of the series that nothing has started. A defect list stays open
 /// once planned; an ask list that has been answered (planned) is Ed's decision
 /// made, and the next question opens the next number.
-fn open_in(store: &Store, series: &str) -> Option<Worklist> {
+fn open_in(store: &Store, series: &str, ws: &WorkspaceId) -> Option<Worklist> {
     store
         .worklists()
         .into_iter()
         .filter(|w| number_of(series, &w.id).is_some())
+        // Shared defects gather on a list of their own workspace, so a private
+        // list never holds shared work (wsp-1226).
+        .filter(|w| &w.workspace == ws)
         .filter(|w| w.status() == WorklistStatus::Draft && !w.is_cancelled())
         .filter(|w| series == DEFECTS || !w.is_planned())
         .filter(|w| series != DEFECTS || !is_retros_list(w))
@@ -58,7 +61,7 @@ pub fn is_retros_list(w: &Worklist) -> bool {
 /// retro (`wsp-616`), so the list's wall is that retro's and not the time it
 /// stood open between clears. Returns the list's id. The run starts the row like
 /// any member; nothing is spawned here.
-pub fn place_retro(store: &Store, row: &str, project: Option<&str>) -> Result<String, String> {
+pub fn place_retro(store: &Store, row: &str, project: Option<&str>, ws: &WorkspaceId) -> Result<String, String> {
     let next = store.worklists().iter().filter_map(|w| number_of(DEFECTS, &w.id)).max().unwrap_or(0) + 1;
     let id = format!("{DEFECTS}-{next}");
     let mut w = Worklist::new(&id, &format!("Timing retro {next}"));
@@ -66,6 +69,7 @@ pub fn place_retro(store: &Store, row: &str, project: Option<&str>) -> Result<St
     w.alone = Some(false);
     w.no_retro = true;
     w.project = project.map(str::to_string);
+    w.workspace = ws.clone();
     w.set_groups(&[Group { members: vec![row.to_string()], cap: Some(2), agent: RETRO_AGENT.into(), stop: RETRO_STOP.into(), ..Group::default() }]);
     w.log(&format!("{row} → group 1 · the timing retro"));
     store.save_worklist(&w).map_err(|e| format!("cannot write {id}: {e}"))?;
@@ -74,8 +78,8 @@ pub fn place_retro(store: &Store, row: &str, project: Option<&str>) -> Result<St
 }
 
 /// The newest list of `series` that has not started, or the next number's.
-pub fn open_list(store: &Store, series: &str) -> Result<Worklist, String> {
-    if let Some(w) = open_in(store, series) {
+pub fn open_list(store: &Store, series: &str, ws: &WorkspaceId) -> Result<Worklist, String> {
+    if let Some(w) = open_in(store, series, ws) {
         return Ok(w);
     }
     let next = store.worklists().iter().filter_map(|w| number_of(series, &w.id)).max().unwrap_or(0) + 1;
@@ -83,6 +87,7 @@ pub fn open_list(store: &Store, series: &str) -> Result<Worklist, String> {
     let title = if series == DEFECTS { format!("Timing retro defects {next}") } else { format!("Timing retro questions {next}") };
     let mut w = Worklist::new(&id, &title);
     w.no_retro = true;
+    w.workspace = ws.clone();
     if series == DEFECTS {
         w.set_planned();
     }
@@ -91,10 +96,12 @@ pub fn open_list(store: &Store, series: &str) -> Result<Worklist, String> {
     Ok(w)
 }
 
-fn new_row(store: &Store, title: &str, sections: &[(&str, &str)], project: Option<&str>) -> Result<Task, String> {
-    let id = store.alloc_task_id(project).map_err(|e| format!("cannot allocate id: {e}"))?;
+fn new_row(store: &Store, title: &str, sections: &[(&str, &str)], project: Option<&str>, ws: &WorkspaceId) -> Result<Task, String> {
+    // A shared row's id is the shared side's to give, as `wsp add` takes it.
+    let id = crate::cmd_task::new_row_id(store, project, ws, None).map_err(|e| format!("cannot allocate id: {e}"))?;
     let mut t = Task::new(title.trim(), &id);
     t.project = project.map(str::to_string);
+    t.workspace = ws.clone();
     if project.is_none() {
         t.status_raw = "inbox".into();
     }
@@ -123,23 +130,23 @@ fn join(store: &Store, mut w: Worklist, row: &str, project: Option<&str>) -> Res
 
 /// A defect: a task row with its evidence, fix and done-when, a member of the
 /// open `retro-N`.
-pub fn file_defect(store: &Store, title: &str, evidence: &str, fix: &str, done_when: &str, project: Option<&str>) -> Result<String, String> {
-    let w = open_list(store, DEFECTS)?;
-    let t = new_row(store, title, &[("Evidence", evidence), ("Fix", fix), ("Done when", done_when)], project)?;
+pub fn file_defect(store: &Store, title: &str, evidence: &str, fix: &str, done_when: &str, project: Option<&str>, ws: &WorkspaceId) -> Result<String, String> {
+    let w = open_list(store, DEFECTS, ws)?;
+    let t = new_row(store, title, &[("Evidence", evidence), ("Fix", fix), ("Done when", done_when)], project, ws)?;
     join(store, w, &t.id, project)?;
     Ok(t.id)
 }
 
 /// A strategic question: a row on the open `retro-ask-N`, carrying a `wsp ask`
 /// to the person (kind ask, 2-4 options, the recommendation first).
-pub fn file_question(store: &Store, title: &str, evidence: &str, ask_json: &Value, project: Option<&str>) -> Result<String, String> {
+pub fn file_question(store: &Store, title: &str, evidence: &str, ask_json: &Value, project: Option<&str>, ws: &WorkspaceId) -> Result<String, String> {
     let choices = Choices::parse(ask_json)?;
     let options = ask_json["questions"].as_array().map(|qs| qs.iter().all(|q| q["options"].as_array().is_some_and(|o| (2..=4).contains(&o.len())))).unwrap_or(false);
     if !options {
         return Err("a retro question offers 2-4 options, the recommendation first".into());
     }
-    let w = open_list(store, QUESTIONS)?;
-    let t = new_row(store, title, &[("Evidence", evidence)], project)?;
+    let w = open_list(store, QUESTIONS, ws)?;
+    let t = new_row(store, title, &[("Evidence", evidence)], project, ws)?;
     let mut q = message::Message::question(Party::wsp(), Kind::Note, &choices.sentence(), Waiting::new("", &t.id))
         .about(About::Task(t.id.clone()))
         .for_the_person();
@@ -245,13 +252,13 @@ mod tests {
     #[test]
     fn a_second_defect_after_the_first_list_started_opens_the_next() {
         let (_env, store) = crate::testkit::isolated_store("retro-series-defects");
-        let a = file_defect(&store, "a", "e", "f", "d", None).unwrap();
+        let a = file_defect(&store, "a", "e", "f", "d", None, &WorkspaceId::Private).unwrap();
         assert!(store.worklist("retro-1").unwrap().is_planned());
-        assert_eq!(file_defect(&store, "b", "e", "f", "d", None).map(|_| ()), Ok(()));
+        assert_eq!(file_defect(&store, "b", "e", "f", "d", None, &WorkspaceId::Private).map(|_| ()), Ok(()));
         assert_eq!(store.worklist("retro-1").unwrap().groups()[0].members.len(), 2);
         start(&store, "retro-1");
         let before = store.worklist("retro-1").unwrap();
-        let c = file_defect(&store, "c", "e", "f", "d", None).unwrap();
+        let c = file_defect(&store, "c", "e", "f", "d", None, &WorkspaceId::Private).unwrap();
         assert_eq!(store.worklist("retro-1").unwrap().body, before.body);
         assert_eq!(store.worklist("retro-2").unwrap().groups()[0].members, vec![c]);
         assert!(a != "");
@@ -261,13 +268,13 @@ mod tests {
     #[test]
     fn a_question_alone_opens_only_the_ask_series_and_the_next_one_after_a_start() {
         let (_env, store) = crate::testkit::isolated_store("retro-series-asks");
-        let q = file_question(&store, "barrier?", "ev", &ask(), None).unwrap();
+        let q = file_question(&store, "barrier?", "ev", &ask(), None, &WorkspaceId::Private).unwrap();
         assert!(store.worklist("retro").is_none() && store.worklist("retro-1").is_none());
         let w = store.worklist("retro-ask-1").unwrap();
         assert!(!w.is_planned());
         assert_eq!(w.groups()[0].members, vec![q]);
         start(&store, "retro-ask-1");
-        file_question(&store, "again?", "ev", &ask(), None).unwrap();
+        file_question(&store, "again?", "ev", &ask(), None, &WorkspaceId::Private).unwrap();
         assert!(store.worklist("retro-ask-2").is_some());
         assert_eq!(store.worklist("retro-ask-1").unwrap().groups()[0].members.len(), 1);
     }
@@ -275,8 +282,8 @@ mod tests {
     #[test]
     fn answering_plans_the_list_keeps_the_approved_and_closes_the_declined() {
         let (_env, store) = crate::testkit::isolated_store("retro-series-sweep");
-        let yes = file_question(&store, "keep?", "ev", &ask(), None).unwrap();
-        let no = file_question(&store, "drop?", "ev", &ask(), None).unwrap();
+        let yes = file_question(&store, "keep?", "ev", &ask(), None, &WorkspaceId::Private).unwrap();
+        let no = file_question(&store, "drop?", "ev", &ask(), None, &WorkspaceId::Private).unwrap();
         assert!(sweep(&store).is_empty());
         answer(&store, &yes, "Yes, shorten");
         assert!(sweep(&store).is_empty(), "one ask is still open");
@@ -295,19 +302,19 @@ mod tests {
     #[test]
     fn a_list_made_by_each_creator_gets_no_retro() {
         let (_env, store) = crate::testkit::isolated_store("retro-series-no-retro");
-        place_retro(&store, "a-1", None).unwrap();
+        place_retro(&store, "a-1", None, &WorkspaceId::Private).unwrap();
         assert!(store.worklist("retro-1").unwrap().no_retro, "the retros list");
-        file_defect(&store, "d", "e", "f", "d", None).unwrap();
+        file_defect(&store, "d", "e", "f", "d", None, &WorkspaceId::Private).unwrap();
         let defects = store.worklists().into_iter().filter(|w| w.title.starts_with("Timing retro defects")).collect::<Vec<_>>();
         assert!(!defects.is_empty() && defects.iter().all(|w| w.no_retro), "the defects list");
-        file_question(&store, "q?", "ev", &ask(), None).unwrap();
+        file_question(&store, "q?", "ev", &ask(), None, &WorkspaceId::Private).unwrap();
         assert!(store.worklist("retro-ask-1").unwrap().no_retro, "the questions list");
     }
 
     #[test]
     fn a_note_goes_in_the_rows_log() {
         let (_env, store) = crate::testkit::isolated_store("retro-series-note");
-        let r = file_defect(&store, "a", "e", "f", "d", None).unwrap();
+        let r = file_defect(&store, "a", "e", "f", "d", None, &WorkspaceId::Private).unwrap();
         add_note(&store, &r, "seen again in wsp-9").unwrap();
         assert!(store.task(&r).unwrap().body.contains("seen again in wsp-9"));
         assert!(add_note(&store, "nope-1", "x").is_err());

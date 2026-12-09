@@ -8,6 +8,7 @@ use crate::cmd_report::{esc, write};
 use crate::retro_yours::{arr, state, FILE};
 use crate::model::{Status, Task, Worklist};
 use crate::retro::{self, Figures, MAX_NEW};
+use crate::record_workspace;
 use crate::retro_series as series;
 use crate::store::Store;
 use crate::util;
@@ -129,11 +130,16 @@ fn filing_project(store: &Store, w: &Worklist) -> Option<String> {
 }
 
 /// A row for the retro seat to sit on: its packet is the row's overview.
-fn seat_row(store: &Store, w: &Worklist, effort: &Value) -> Result<Task, String> {
+///
+/// It is filed where the list's members are (`wsp-1226`, [`record_workspace`]),
+/// and its log says which workspace and why.
+fn seat_row(store: &Store, w: &Worklist, effort: &Value, ws: &record_workspace::Derived) -> Result<Task, String> {
     let project = filing_project(store, w);
-    let id = store.alloc_task_id(project.as_deref()).map_err(|e| format!("cannot allocate id: {e}"))?;
+    let id = crate::cmd_task::new_row_id(store, project.as_deref(), &ws.workspace, None).map_err(|e| format!("cannot allocate id: {e}"))?;
     let mut t = Task::new(&format!("Timing retro of {}", w.id), &id);
     t.project = project.clone();
+    t.workspace = ws.workspace.clone();
+    t.log(&format!("filed in {}: {}", ws.workspace, ws.why));
     // The tag a project's `light:` can name: a retro builds nothing (`wsp-601`).
     t.tags = vec!["retro".into()];
     if project.is_none() {
@@ -158,6 +164,11 @@ fn set_wall(s: &mut Value, f: &Figures) {
 /// list of its own — which the run starts; nothing is spawned here (`wsp-558`).
 /// `by_hand` skips the guards (and the one-per-clear record) but not the evidence.
 pub fn start(store: &Store, w: &Worklist, by_hand: bool) -> Result<String, String> {
+    start_in(store, w, by_hand, None)
+}
+
+/// [`start`], with the person's `--workspace` word when they gave one.
+pub fn start_in(store: &Store, w: &Worklist, by_hand: bool, workspace: Option<&str>) -> Result<String, String> {
     // One reading for the guards, the packet, the record and the list's own
     // `effort.json`. A hand may have cleared the list with no last
     // pass to write that file after, so it is written here, retro or none
@@ -171,8 +182,9 @@ pub fn start(store: &Store, w: &Worklist, by_hand: bool) -> Result<String, Strin
     if !by_hand {
         retro::eligible_by(store, w, &effort)?;
     }
-    let t = seat_row(store, w, &effort)?;
-    let on = crate::retro_series::place_retro(store, &t.id, t.project.as_deref())?;
+    let ws = record_workspace::derived(store, w, workspace)?;
+    let t = seat_row(store, w, &effort, &ws)?;
+    let on = crate::retro_series::place_retro(store, &t.id, t.project.as_deref(), &ws.workspace)?;
     let mut w = store.worklist(&w.id).unwrap_or_else(|| w.clone());
     w.retro = Some((util::now_iso(), t.id.clone()));
     w.log(&format!("timing retro — {} on {on} {}", t.id, if by_hand { "by hand" } else { "at the clear" }));
@@ -284,7 +296,7 @@ pub fn start_by_hand(store: &Store, args: &Args) -> i32 {
     if let Some(why) = start_refusal(store, &w, replaces.as_deref(), crate::place::my_pane().as_deref()) {
         return fail(&why);
     }
-    match start(store, &w, true) {
+    match start_in(store, &w, true, args.get("workspace").as_deref()) {
         Ok(row) => {
             println!("{} retro started on {row}", w.id);
             0
@@ -460,6 +472,19 @@ pub fn file(store: &Store, args: &Args) -> i32 {
         read(&p).map_err(|e| fail(&e))
     };
     let project = filing_project(store, &w);
+    // Where the retro row is, unless the person says otherwise: a defect is
+    // derived from the retro, which is derived from the list's members.
+    let ws = match args.get("workspace") {
+        Some(_) => record_workspace::derived(store, &w, args.get("workspace").as_deref()),
+        None => Ok(match store.task(&run) {
+            Some(t) => record_workspace::Derived { why: format!("filed from the retro {run}"), workspace: t.workspace },
+            None => record_workspace::of_members(store, &w),
+        }),
+    };
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(e) => return fail(&e),
+    };
     let made = if defect {
         let (e, f, d) = match (get("evidence"), get("fix"), get("done-when")) {
             (Ok(e), Ok(f), Ok(d)) => (e, f, d),
@@ -474,7 +499,7 @@ pub fn file(store: &Store, args: &Args) -> i32 {
                 return fail(&crate::resolve::wrong_project(p, &other));
             }
         }
-        series::file_defect(store, &title, &e, &f, &d, project.as_deref()).map(|id| (id, series::DEFECTS))
+        series::file_defect(store, &title, &e, &f, &d, project.as_deref(), &ws.workspace).map(|id| (id, series::DEFECTS))
     } else {
         let (e, a) = match (get("evidence"), get("ask")) {
             (Ok(e), Ok(a)) => (e, a),
@@ -484,10 +509,11 @@ pub fn file(store: &Store, args: &Args) -> i32 {
             Ok(v) => v,
             Err(e) => return fail(&format!("--ask is not JSON: {e}")),
         };
-        series::file_question(store, &title, &e, &ask, project.as_deref()).map(|id| (id, series::QUESTIONS))
+        series::file_question(store, &title, &e, &ask, project.as_deref(), &ws.workspace).map(|id| (id, series::QUESTIONS))
     };
     match made {
         Ok((id, series_name)) => {
+            let _ = series::add_note(store, &id, &format!("filed in {}: {}", ws.workspace, ws.why));
             let list = store.worklists().into_iter().find(|l| l.groups().iter().any(|g| g.members.contains(&id))).map(|l| l.id).unwrap_or_else(|| series_name.to_string());
             let mut f = arr(&s, "filed").to_vec();
             f.push(json!({ "kind": if defect { "defect" } else { "question" }, "row": id, "list": list, "cause": title, "run": run }));
@@ -782,7 +808,7 @@ mod tests {
         assert_eq!(store.worklist("retro-1").unwrap().groups()[0].members, vec![first]);
         assert_eq!(store.worklist("retro-2").unwrap().groups()[0].members, vec![second]);
         // and a defect goes on neither of them
-        crate::retro_series::file_defect(&store, "d", "e", "f", "d", None).unwrap();
+        crate::retro_series::file_defect(&store, "d", "e", "f", "d", None, &crate::model::WorkspaceId::Private).unwrap();
         assert_eq!(store.worklist("retro-3").unwrap().title, "Timing retro defects 3");
     }
 
@@ -1121,6 +1147,100 @@ mod renumbered {
         tie.body = "## Groups\n\n- 1  wsp-hub-1 wsp-1\n".into();
         store.save_worklist(&tie).unwrap();
         assert_eq!(filing_project(&store, &tie).as_deref(), Some("wsp-hub"), "a tie goes to the first member's");
+    }
+
+    /// A list of rows in the given workspaces (`id`, workspace), as a list.
+    fn list_in(store: &Store, slug: &str, rows: &[(&str, &str)]) -> Worklist {
+        for (id, ws) in rows {
+            let mut t = Task::new("a row", id);
+            t.status_raw = "done".into();
+            t.workspace = ws.parse().unwrap();
+            store.save_task(&t).unwrap();
+        }
+        let mut w = Worklist::new(slug, "A list");
+        w.body = format!("## Groups\n\n- 1  {}\n", rows.iter().map(|(i, _)| *i).collect::<Vec<_>>().join(" "));
+        store.save_worklist(&w).unwrap();
+        w
+    }
+
+    fn file_defect_by_hand(env: &crate::util::Isolated, store: &Store, list: &str, title: &str, flags: &[(&str, &str)]) -> i32 {
+        let dir = env.home().join("scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = vec![("defect", ""), ("title", title)];
+        let paths: Vec<(String, String)> = ["evidence", "fix", "done-when"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(format!("{title}-{n}")).display().to_string();
+                std::fs::write(&p, format!("{n} of {title}")).unwrap();
+                (n.to_string(), p)
+            })
+            .collect();
+        for (n, p) in &paths {
+            f.push((n.as_str(), p.as_str()));
+        }
+        f.extend_from_slice(flags);
+        file(store, &Args::synth("retro", &["file", list], &f))
+    }
+
+    /// wsp-1226: a retro of a list whose members are all in one shared
+    /// workspace is filed there, and so is the defect it files; the retro's list
+    /// and the defects list follow.
+    #[test]
+    fn a_retro_of_an_all_shared_list_files_shared_and_so_does_its_defect() {
+        let (env, store) = crate::testkit::isolated_store("retro-shared");
+        let w = list_in(&store, "l", &[("s-1", "shared:core"), ("s-2", "shared:core")]);
+        let seat = start(&store, &w, true).unwrap();
+        let row = store.task(&seat).unwrap();
+        assert_eq!(row.workspace.to_string(), "shared:core");
+        assert!(row.body.contains("filed in shared:core: all 2 members are in shared:core"), "{}", row.body);
+        let on = state("l")["retros"].as_str().unwrap().to_string();
+        assert_eq!(store.worklist(&on).unwrap().workspace.to_string(), "shared:core");
+
+        assert_eq!(file_defect_by_hand(&env, &store, "l", "a slow wait", &[]), 0);
+        let defect = store.tasks().into_iter().find(|t| t.title == "a slow wait").unwrap();
+        assert_eq!(defect.workspace.to_string(), "shared:core");
+        let list = store.worklists().into_iter().find(|l| l.groups().iter().any(|g| g.members.contains(&defect.id))).unwrap();
+        assert_eq!(list.workspace.to_string(), "shared:core", "a shared defect never sits on a private list");
+    }
+
+    #[test]
+    fn a_retro_of_a_mixed_list_goes_to_the_workspace_most_members_are_in_and_says_why() {
+        let (_env, store) = crate::testkit::isolated_store("retro-mixed");
+        let w = list_in(&store, "l", &[("a-1", "shared:one"), ("a-2", "shared:two"), ("a-3", "shared:two"), ("a-4", "private")]);
+        let seat = start(&store, &w, true).unwrap();
+        let row = store.task(&seat).unwrap();
+        assert_eq!(row.workspace.to_string(), "shared:two");
+        assert!(row.body.contains("2 of 4 members are in shared:two, the workspace most are in"), "{}", row.body);
+    }
+
+    #[test]
+    fn a_retro_of_a_private_list_stays_private() {
+        let (env, store) = crate::testkit::isolated_store("retro-private");
+        let w = list_in(&store, "l", &[("p-1", "private"), ("p-2", "private")]);
+        let seat = start(&store, &w, true).unwrap();
+        assert!(store.task(&seat).unwrap().workspace.is_private());
+        assert_eq!(file_defect_by_hand(&env, &store, "l", "a private defect", &[]), 0);
+        assert!(store.tasks().into_iter().find(|t| t.title == "a private defect").unwrap().workspace.is_private());
+    }
+
+    #[test]
+    fn an_explicit_workspace_private_is_honoured_and_logged() {
+        let (env, store) = crate::testkit::isolated_store("retro-say-private");
+        let w = list_in(&store, "l", &[("s-1", "shared:core")]);
+        let seat = start_in(&store, &w, true, Some("private")).unwrap();
+        let row = store.task(&seat).unwrap();
+        assert!(row.workspace.is_private());
+        assert!(row.body.contains("filed in private: --workspace private said so"), "{}", row.body);
+        // The defect follows its retro row; and a shared retro's defect can be
+        // kept private by the word on the verb.
+        assert_eq!(file_defect_by_hand(&env, &store, "l", "follows the row", &[]), 0);
+        assert!(store.tasks().into_iter().find(|t| t.title == "follows the row").unwrap().workspace.is_private());
+        let w2 = list_in(&store, "m", &[("s-2", "shared:core")]);
+        start(&store, &w2, true).unwrap();
+        assert_eq!(file_defect_by_hand(&env, &store, "m", "kept back", &[("workspace", "private")]), 0);
+        let kept = store.tasks().into_iter().find(|t| t.title == "kept back").unwrap();
+        assert!(kept.workspace.is_private());
+        assert!(kept.body.contains("--workspace private said so"));
     }
 
     /// wsp-351: a retro row filed out of the inbox by `wsp mv` is the retro of

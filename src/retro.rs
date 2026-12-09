@@ -23,13 +23,13 @@ pub const BASELINE: usize = 3;
 /// The only verbs the retro seat files through, in the one place both the
 /// packet and the verbs' usage text read, so they cannot disagree.
 pub const SYNTAX: &str = "\
-wsp retro file <list> --defect|--strategic --title T --evidence FILE --fix FILE --done-when FILE [--ask FILE]
+wsp retro file <list> --defect|--strategic --title T --evidence FILE --fix FILE --done-when FILE [--ask FILE] [--workspace private]
 wsp retro note <list> <row> FILE
 wsp retro done <list> FILE
 wsp retro withdraw <list> [--notes]
 wsp retro show <list>
 wsp retro recorded <list>
-wsp retro start <list> [--replaces ROW]";
+wsp retro start <list> [--replaces ROW] [--workspace private]";
 
 /// The bucket names of the wall, as `effort.json` spells them under
 /// `totals.wall_buckets` (`<name>_seconds`).
@@ -550,8 +550,10 @@ pub const VERBS: &[crate::verbs::Verb] = &[crate::verbs::Verb {
   wsp retro recorded <list>           exit 0 only when the list's retro has recorded its `done`;
                                     a read, so a barrier can re-run it as a check
   wsp retro <list> --packet|--check   its packet, or whether it gets a retro and why not
-  wsp retro start <list> [--replaces ROW]
-                                    start a retro by hand; refused while the list's retro
+  wsp retro start <list> [--replaces ROW] [--workspace private]
+                                    start a retro by hand (filed in the workspace most of
+                                    the list's members are in; `--workspace private` keeps
+                                    it, and what it files, private); refused while the list's retro
                                     row is open or at review unless ROW names it, and
                                     from a verifier seat"##,
     }],
