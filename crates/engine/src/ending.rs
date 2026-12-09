@@ -1430,7 +1430,7 @@ pub mod tests {
     use super::*;
 
     #[test]
-    fn a_handed_over_member_left_running_is_not_logged_as_a_hold() {
+    fn a_held_verdict_keeps_the_hold_texts_and_a_handed_pass_does_not_use_them() {
         let handed = Holds { commit: "abc1234".into(), at: 0, verdict: false, handed: true };
         let held = Holds { handed: false, verdict: true, ..handed.clone() };
         assert!(!handed.left_line().contains("verification holds") && !handed.kept_line().contains("verification holds"));
@@ -1815,6 +1815,35 @@ pub mod tests {
             let said = drain(&SAID);
             assert_eq!(said.iter().any(|l| l.contains("is kept")), named, "{said:?}");
             assert_eq!(said.iter().any(|l| l.contains("left running")), !named, "{said:?}");
+        }
+    }
+
+    /// `compound-react-157`: a member handed to a pass still running, its seat
+    /// typed to, is left running with a line that says it is handed to its
+    /// verifier — not that verification holds — on the row and in `cycle.log`,
+    /// once however many passes read it. A retro the list names is kept the
+    /// same way.
+    #[test]
+    fn a_handed_over_member_left_running_is_not_logged_as_a_hold() {
+        for (named, text) in [(false, "the member is handed to its verifier and the agent is left running"), (true, "the member is handed to its verifier and the agent is kept")] {
+            let (_env, store) = verified(&format!("handed-{named}"));
+            set_pass(&store, crate::verification::State::Running);
+            if named {
+                name_retro(&store);
+            }
+            let mut m = store.find_task("m-1").unwrap();
+            crate::log::note(&store, &mut m, "review: done").unwrap();
+            let mut seats = Fake::at_rest();
+            seats.typed.insert("cpd-1".into(), true);
+            drain(&SAID);
+            pass(&store, &seats);
+            pass(&store, &seats);
+            let said = drain(&SAID);
+            let log = log_of(&store, "m-1");
+            assert_eq!(said.iter().filter(|l| l.contains(text)).count(), 1, "named {named}: {said:?}");
+            assert_eq!(log.lines().filter(|l| l.contains(text)).count(), 1, "named {named}: {log}");
+            assert!(!said.iter().any(|l| l.contains("verification holds")), "named {named}: {said:?}");
+            assert!(!log.contains("verification holds"), "named {named}: {log}");
         }
     }
 
