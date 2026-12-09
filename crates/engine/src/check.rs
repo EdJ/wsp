@@ -3321,10 +3321,10 @@ pub fn owed(ran: &[Ran], sha: &str) -> String {
 
 // ---- the record --------------------------------------------------------------
 
-/// How long a `running` entry is believed: for each step its first run's limit
-/// and a second run's [`headroom`], then the wait for the tree, and a margin.
+/// How long a `running` entry is believed: for each step its first run's limit,
+/// a second run's [`headroom`] and a cold-build rerun's [`COLD_BUILD_LIMIT`], then the wait for the tree, and a margin.
 pub fn stale_after(steps: &[Step]) -> i64 {
-    (steps.iter().map(|s| s.limit + headroom(s.limit)).sum::<Duration>() + TREE_WAIT + Duration::from_secs(300)).as_secs() as i64
+    (steps.iter().map(|s| s.limit + headroom(s.limit) + COLD_BUILD_LIMIT).sum::<Duration>() + TREE_WAIT + Duration::from_secs(300)).as_secs() as i64
 }
 
 /// Write a `running` entry for the landing, unless one is owed to nobody.
@@ -6391,7 +6391,7 @@ exit 101
         let steps = plan(&store, &t, &target(&store, &t, None).unwrap(), None).steps;
         let limit = Duration::from_secs(3600);
         assert_eq!(steps.iter().map(|s| s.limit).collect::<Vec<_>>(), [limit]);
-        let around = TREE_WAIT + Duration::from_secs(300) + limit;
+        let around = TREE_WAIT + Duration::from_secs(300) + limit + COLD_BUILD_LIMIT;
         let aged = |age: Duration| {
             let mut t = store.find_task("pj-001").unwrap();
             let at = util::iso_at(util::epoch_secs() - age.as_secs() as i64);
