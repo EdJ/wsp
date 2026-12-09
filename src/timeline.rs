@@ -219,6 +219,62 @@ pub(crate) fn list_parks(store: &Store, list: &str) -> Vec<Park> {
     parks_of(&list_events(store, &["worklist-parked", "worklist-resumed"]), list, util::epoch_secs())
 }
 
+/// What a wall stretch's words start with where the daemon was not running
+/// (`compound-047`): the machine off, or the daemon killed and not restarted.
+/// Nobody was running anything, so it is its own bucket, not a seat idle.
+pub(crate) const DAEMON_DOWN: &str = "the daemon was not running";
+
+/// The words of a stretch the daemon was not running, from its last tick to its
+/// next start.
+pub(crate) fn down_words(start: i64, end: i64) -> String {
+    let at = |t: i64| util::iso_at(t).get(..16).unwrap_or_default().replace('T', " ");
+    format!("{DAEMON_DOWN} — from {} to {} (the machine off, or the daemon stopped)", at(start), at(end))
+}
+
+/// Every stretch the daemon recorded it was not running (`daemon-down`: `from`
+/// is its last tick, `to` its next start), in time order.
+pub(crate) fn daemon_downs(store: &Store) -> Vec<(i64, i64)> {
+    let mut v: Vec<(i64, i64)> = list_events(store, &["daemon-down"])
+        .into_iter()
+        .filter_map(|(_, _, d)| Some((d["from"].as_i64()?, d["to"].as_i64()?)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// `downs` less the stretches in `parks` (a person's park of the list wins a
+/// second both name), as wall stretches carrying [`down_words`].
+pub(crate) fn down_stretches(downs: &[(i64, i64)], parks: &[(i64, i64, String)]) -> Vec<(i64, i64, String)> {
+    let mut out = Vec::new();
+    for (a, b) in downs {
+        let mut from = *a;
+        let mut ps: Vec<(i64, i64)> = parks.iter().map(|(x, y, _)| (*x, *y)).filter(|(x, y)| *y > *a && *x < *b && y > x).collect();
+        ps.sort_unstable();
+        for (x, y) in ps {
+            if x > from {
+                out.push((from, x, down_words(*a, *b)));
+            }
+            from = from.max(y);
+        }
+        if from < *b {
+            out.push((from, *b, down_words(*a, *b)));
+        }
+    }
+    out
+}
+
+/// The seconds of `spans` (`(from, to)`, a `to` of 0 meaning still open: `now`)
+/// that fall inside `downs`: what a seat was booked as seated while no daemon,
+/// and no machine, ran it.
+pub(crate) fn down_overlap(spans: &[(i64, i64)], downs: &[(i64, i64)], now: i64) -> i64 {
+    spans
+        .iter()
+        .map(|(a, b)| (*a, if *b == 0 { now } else { *b }))
+        .map(|(a, b)| downs.iter().map(|(x, y)| ((*y).min(b) - (*x).max(a)).max(0)).sum::<i64>())
+        .sum()
+}
+
 /// The events of the kinds named, off the event log, for any list.
 pub(crate) fn list_events(store: &Store, kinds: &[&str]) -> Vec<(i64, String, Value)> {
     let mut ev: Vec<(i64, String, Value)> = Vec::new();

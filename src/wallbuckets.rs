@@ -217,7 +217,7 @@ pub(crate) const PASS_WAIT_MANUAL: &str = "waiting for the pass (manual group: n
 /// group (a manual group is started by a person, not the run).
 pub(crate) const START_WAIT_MANUAL: &str = "waiting for a hand to start (manual group: the previous pass is given, no member started yet)";
 
-pub(crate) const BUCKETS: [&str; 7] = ["working", "waiting", "serialised", "barrier_run", "check_seat", "between_groups", "parked"];
+pub(crate) const BUCKETS: [&str; 8] = ["working", "waiting", "serialised", "barrier_run", "check_seat", "between_groups", "parked", "daemon_down"];
 
 /// One group's wall by bucket, and what the waiting and the barrier were.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -235,10 +235,22 @@ pub(crate) struct GroupWall {
     /// Parked seconds by what parked the list (who, when, why): the whole list
     /// stood still, so nobody's working, waiting or barrier run is in them.
     pub parked: BTreeMap<String, i64>,
+    /// Seconds the daemon was not running, by its words (`compound-047`): the
+    /// machine off or the daemon stopped, so nothing was run and no seat was
+    /// idle. Like a park, a second in one is in no other bucket.
+    pub down: BTreeMap<String, i64>,
     /// Of `waiting`, the seconds a person's hold of the list covered, by the
     /// hold's words (`wsp-925`): named as the hold, whatever the members were
     /// waiting on under it, so the wall can be read without it.
     pub held: BTreeMap<String, i64>,
+}
+
+/// Books `secs` of a stretch whose words are `why` where the whole list stood
+/// still: `daemon_down` where the daemon was not running, else `parked`.
+fn book_stood_still(g: &mut GroupWall, why: &str, secs: i64) {
+    let (bucket, by) = if why.starts_with(crate::timeline::DAEMON_DOWN) { ("daemon_down", &mut g.down) } else { ("parked", &mut g.parked) };
+    *g.by.entry(bucket).or_insert(0) += secs;
+    *by.entry(why.to_string()).or_insert(0) += secs;
 }
 
 impl GroupWall {
@@ -361,8 +373,7 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
     for (a, b, why) in parks {
         let got = ((*b).min(first) - (*a).max(open)).max(0);
         if got > 0 {
-            add(&mut g, "parked", got);
-            *g.parked.entry(why.clone()).or_insert(0) += got;
+            book_stood_still(&mut g, why, got);
             between -= got;
         }
     }
@@ -417,8 +428,7 @@ pub(crate) fn group_wall_for(members: &[MemberIn], open: Option<i64>, pass: Opti
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         if let Some((_, _, why)) = parks.iter().find(|(x, y, _)| a >= *x && a < *y) {
-            add(&mut g, "parked", b - a);
-            *g.parked.entry(why.clone()).or_insert(0) += b - a;
+            book_stood_still(&mut g, why, b - a);
             continue;
         }
         if a >= last_barrier {

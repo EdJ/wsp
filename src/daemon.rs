@@ -549,6 +549,12 @@ pub fn run(store: &Store, verbose: bool) -> i32 {
     // line and a long silence a gap.
     crate::cmd_measure::on_start(store);
 
+    // The stretch since the last tick the previous daemon wrote, where it is
+    // long: the machine was off or the daemon stopped, and a report must not
+    // book it as a seat idle (`compound-047`).
+    note_down(store, crate::util::epoch_secs());
+    let mut beat_at = crate::util::epoch_secs();
+
     // The first pass runs at once; every later one a `TICK` after the last.
     let mut first = true;
     loop {
@@ -745,6 +751,12 @@ pub fn run(store: &Store, verbose: bool) -> i32 {
             repairs(store, crate::cycle::seats(), &mut repair_pass);
         }
 
+        // The daemon's own pulse, so the next start can tell how long none ran.
+        if now - beat_at >= BEAT_EVERY {
+            beat_at = now;
+            write_beat(store, now);
+        }
+
         // Every seated agent's resident memory, on its own interval, so a
         // retro can read what a seat held over its seated time after the seat
         // is gone (`wsp-066`).
@@ -907,6 +919,39 @@ fn release_lapsed_claims(store: &Store, now: i64) -> usize {
     released
 }
 
+/// The file under the state directory holding the daemon's last tick, epoch
+/// seconds.
+const BEAT_FILE: &str = "daemon-tick";
+
+/// How often the daemon writes it, in seconds.
+const BEAT_EVERY: i64 = 30;
+
+/// A silence longer than this is a stretch the daemon was not running: well past
+/// a slow tick, an `exec` reload or an `install` swapping the binary.
+const DOWN_AFTER: i64 = 300;
+
+fn write_beat(store: &Store, now: i64) {
+    let _ = std::fs::create_dir_all(&store.state);
+    let _ = std::fs::write(store.state_file(BEAT_FILE), now.to_string());
+}
+
+/// The stretch `(last tick, now)` where `last` is further back than
+/// [`DOWN_AFTER`]; `None` where no tick was ever written (a first start) or the
+/// last was recent.
+fn down_between(last: Option<i64>, now: i64) -> Option<(i64, i64)> {
+    last.filter(|l| now - *l > DOWN_AFTER).map(|l| (l, now))
+}
+
+/// At a start: the `daemon-down` event for the stretch since the last tick, when
+/// there is one, and the first tick of this run.
+fn note_down(store: &Store, now: i64) {
+    let last = std::fs::read_to_string(store.state_file(BEAT_FILE)).ok().and_then(|t| t.trim().parse::<i64>().ok());
+    if let Some((from, to)) = down_between(last, now) {
+        store.log_event("daemon-down", serde_json::json!({ "from": from, "to": to, "host": crate::util::hostname() }));
+    }
+    write_beat(store, now);
+}
+
 /// One sample of every seated agent's resident memory into
 /// `seat-memory.json`, off the manager's `seats` replies.
 fn sample_seat_memory(store: &Store, now: i64) {
@@ -958,6 +1003,17 @@ mod tests {
 
     /// wsp-449: a machine with no daemon process and a `cycle.log` quiet for
     /// over a minute is told so; a live daemon is never called dead.
+    /// `compound-047`: a start after a silence longer than five minutes is a
+    /// stretch the daemon was not running; a quick restart or a first start is
+    /// not.
+    #[test]
+    fn a_start_long_after_the_last_tick_is_a_stretch_the_daemon_was_not_running() {
+        let t0 = 1_000_000_000;
+        assert_eq!(super::down_between(Some(t0), t0 + 32 * 3600), Some((t0, t0 + 32 * 3600)));
+        assert_eq!(super::down_between(Some(t0), t0 + super::DOWN_AFTER), None, "an exec reload or an install is not");
+        assert_eq!(super::down_between(None, t0), None, "a first start has no last tick");
+    }
+
     #[test]
     fn a_silent_cycle_log_with_no_daemon_process_is_called_dead() {
         let dir = std::env::temp_dir().join(format!("wsp-449-dead-{}", std::process::id()));

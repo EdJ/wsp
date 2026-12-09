@@ -34,7 +34,7 @@ wsp retro start <list> [--replaces ROW] [--workspace private]";
 
 /// The bucket names of the wall, as `effort.json` spells them under
 /// `totals.wall_buckets` (`<name>_seconds`).
-pub const BUCKETS: &[&str] = &["working", "waiting", "serialised", "barrier_run", "check_seat", "between_groups", "parked"];
+pub const BUCKETS: &[&str] = &["working", "waiting", "serialised", "barrier_run", "check_seat", "between_groups", "parked", "daemon_down"];
 
 /// A cleared list's wall figures: what the baseline is made of.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +46,10 @@ pub struct Figures {
     /// Of `wall`, the seconds a person parked the whole list (`compounding-464`):
     /// the list stood still.
     pub parked: i64,
+    /// Of `wall`, the seconds the daemon was not running (`compound-047`): the
+    /// machine off. Nothing ran and no seat was idle; a retro attributes the
+    /// wall without it.
+    pub down: i64,
     /// Of `wall`, the waiting seconds a person held the list (`wsp-925`), and
     /// each hold's words with its seconds. A retro attributes `attributed_wall()`.
     pub held: i64,
@@ -69,9 +73,10 @@ impl Figures {
             wall: wb.get("attributed_seconds").and_then(Value::as_i64).filter(|a| *a > 0).unwrap_or_else(|| secs(wb, "wall_seconds").max(secs(&effort["totals"], "wall_seconds"))),
             rows,
             // An older list left no `wall_buckets`: it has no figure, not zeros.
-            // `parked` is shown only where a person parked the list.
-            buckets: if wb.is_object() { BUCKETS.iter().map(|b| (b.to_string(), secs(wb, &format!("{b}_seconds")))).filter(|(b, s)| *s > 0 || *b != "parked").collect() } else { Vec::new() },
+            // `parked` is shown only where a person parked the list, `daemon_down` where the daemon was not running.
+            buckets: if wb.is_object() { BUCKETS.iter().map(|b| (b.to_string(), secs(wb, &format!("{b}_seconds")))).filter(|(b, s)| *s > 0 || (*b != "parked" && *b != "daemon_down")).collect() } else { Vec::new() },
             parked: secs(wb, "parked_seconds"),
+            down: secs(wb, "daemon_down_seconds"),
             held: secs(wb, "held_seconds"),
             held_by: wb["held_by"].as_array().into_iter().flatten().map(|h| (h["why"].as_str().unwrap_or("").to_string(), secs(h, "seconds"))).collect(),
             cut_at: effort["totals"]["cut_at"].as_str().filter(|_| effort["totals"]["still_running"] == true).map(str::to_string),
@@ -80,7 +85,7 @@ impl Figures {
 
     /// The wall without the stretches a person parked the list.
     pub fn working_wall(&self) -> i64 {
-        (self.wall - self.parked).max(0)
+        (self.wall - self.parked - self.down).max(0)
     }
 
     /// The wall without the park and the hold: what a retro attributes.
@@ -95,7 +100,7 @@ impl Figures {
         if self.wall <= 0 {
             return "missing".to_string();
         }
-        let without: Vec<String> = [(self.parked, "park"), (self.held, "hold")].iter().filter(|(s, _)| *s > 0).map(|(s, what)| format!("a {} {what}", mins(*s))).collect();
+        let without: Vec<String> = [(self.parked, "park"), (self.down, "stretch with the daemon not running"), (self.held, "hold")].iter().filter(|(s, _)| *s > 0).map(|(s, what)| format!("a {} {what}", mins(*s))).collect();
         let w = if without.is_empty() {
             mins(self.wall)
         } else {
