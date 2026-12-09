@@ -3509,15 +3509,25 @@ fn age_secs(s: &str) -> Option<i64> {
 }
 
 /// The cause a seat held for a person's answer is booked under: `waiting for a
-/// person: <the ask's id>`.
+/// person: <the ask's id> (<the command's first words>)`.
 pub(crate) const PERSON_HOLD: &str = "waiting for a person: ";
 
+/// The command's first words of an ask titled `Allow <tool>: <command>?`, up to four.
+fn ask_words(title: &str) -> Option<String> {
+    let rest = title.strip_prefix("Allow ")?;
+    let (_, cmd) = rest.split_once(": ")?;
+    let words: Vec<&str> = cmd.trim_end_matches('?').split_whitespace().take(4).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 /// When the row's seat was held for a person's answer, `(from, to, cause)`
-/// (`wsp-1246`): from the run's line that holds it (`held in a tool call for a
-/// person to answer <id>`, the first for an ask) to the answer's delivery, or
-/// to the end of the tool call it is held in, or to the seat's next move where
-/// no tool call covers the line. `active` is the seat's merged calls and tools.
-/// A tool call that runs on after the answer is the seat's own again.
+/// (`wsp-1246`): from the ask's own `message-raised` (or the run's line that holds
+/// the seat, `held in a tool call for a person to answer <id>`, where that is
+/// earlier; the first for an ask) to the answer's delivery, or to the end of the
+/// tool call it is held in, or to the seat's next move where no tool call covers
+/// the line. The cause is `waiting for a person: <ask> (<the command's first
+/// words>)`. `active` is the seat's merged calls and tools. A tool call that runs
+/// on after the answer is the seat's own again.
 pub(crate) fn person_holds(i: &Inputs, active: &[(i64, i64)]) -> Vec<(i64, i64, String)> {
     let mut out: Vec<(i64, i64, String)> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -3527,14 +3537,21 @@ pub(crate) fn person_holds(i: &Inputs, active: &[(i64, i64)]) -> Vec<(i64, i64, 
             continue;
         }
         seen.push(q);
-        let answered = i.events.iter().filter(|(at, k, d)| *at >= *t && k == "message-raised" && d["reply_to"] == q).map(|e| e.0).min();
+        let raised = i.events.iter().find(|(at, k, d)| *at <= *t && k == "message-raised" && d["id"] == q);
+        let from = raised.map_or(*t, |e| e.0.min(*t));
+        let answered = i.events.iter().filter(|(at, k, d)| *at >= from && k == "message-raised" && d["reply_to"] == q).map(|e| e.0).min();
         let call_end = match active.iter().find(|(a, b)| *a <= *t && *t < *b) {
             Some((_, b)) => Some(*b),
             None => active.iter().map(|(a, _)| *a).filter(|a| *a > *t).min(),
         };
         let Some(to) = answered.into_iter().chain(call_end).min() else { continue };
-        if to > *t {
-            out.push((*t, to, format!("{PERSON_HOLD}{q}")));
+        if to > from {
+            let words = raised.and_then(|e| e.2["title"].as_str()).and_then(ask_words);
+            let cause = match words {
+                Some(w) => format!("{PERSON_HOLD}{q} ({w})"),
+                None => format!("{PERSON_HOLD}{q}"),
+            };
+            out.push((from, to, cause));
         }
     }
     out.sort_unstable();
@@ -4429,8 +4446,8 @@ mod tests {
         assert_eq!(by.values().sum::<i64>(), at("23:10:31") - at("22:21:00"), "every idle second carries one reason");
     }
 
-    /// wsp-1246: a tool call of 600 s held for an ask answered at 540 s. The seat's tool time is
-    /// its own; the 540 s are waiting for the person, named for the ask, and out of `working`; the
+    /// wsp-1246: a tool call of 600 s held for an ask answered at 540 s, the ask raised 40 s before the run holds it. The seat's tool time is
+    /// its own; the 580 s (from the ask) are waiting for the person, named for the ask, and out of `working`; the
     /// 60 s after the answer are the tool call's own again.
     #[test]
     fn a_tool_call_held_for_a_persons_answer_is_waiting_for_the_person_not_working_or_idle() {
@@ -4438,14 +4455,21 @@ mod tests {
         let mut i = Inputs { id: "r-1".into(), ..Default::default() };
         i.cycle.push((1100, "g group 1: r-1 (cpd-1) is held in a tool call for a person to answer m-p — not told and not ended, and held for as long as it waits".into()));
         i.events.push(ev(1640, "message-raised", json!({"id": "m-a", "about": {"task": "r-1"}, "reply_to": "m-p", "shape": "notification"})));
+        i.events.push(ev(1060, "message-raised", json!({"id": "m-p", "for": "person", "shape": "question", "title": "Allow Bash: grep -n \"script\" crates/engine/src/addon.rs | head -20?", "about": {"task": "r-1"}})));
         let active = vec![(1000, 1200 + 0), (1200, 1700)];
         let active = crate::wallbuckets::merge(&active);
         let holds = person_holds(&i, &active);
-        assert_eq!(holds, vec![(1100, 1640, "waiting for a person: m-p".to_string())]);
+        // From the ask's own message-raised (1060), earlier than the run's line (1100), named for the command.
+        let cause = "waiting for a person: m-p (grep -n \"script\" crates/engine/src/addon.rs)".to_string();
+        assert_eq!(holds, vec![(1060, 1640, cause.clone())]);
         // No answer: to the end of the tool call. A line the seat is idle at: to its next move.
+        i.events.retain(|(_, _, d)| d["id"] != "m-a");
+        assert_eq!(person_holds(&i, &active), vec![(1060, 1700, cause.clone())]);
+        assert_eq!(person_holds(&i, &[(1000, 1050), (1300, 1400)]), vec![(1060, 1300, cause.clone())]);
+        // Without the ask's event the hold starts at the run's line, named for the ask alone.
         i.events.clear();
         assert_eq!(person_holds(&i, &active), vec![(1100, 1700, "waiting for a person: m-p".to_string())]);
-        assert_eq!(person_holds(&i, &[(1000, 1050), (1300, 1400)]), vec![(1100, 1300, "waiting for a person: m-p".to_string())]);
+        i.events.push(ev(1060, "message-raised", json!({"id": "m-p", "title": "Allow Bash: grep -n \"script\" crates/engine/src/addon.rs | head -20?"})));
         i.events.push(ev(1640, "message-raised", json!({"id": "m-a", "about": {"task": "r-1"}, "reply_to": "m-p", "shape": "notification"})));
         let m = MemberIn {
             id: "r-1".into(),
@@ -4456,10 +4480,10 @@ mod tests {
             ..Default::default()
         };
         let g = group_wall(&[m], None, Some(1700)).unwrap();
-        assert_eq!(g.seconds("working"), 700 - 540, "{g:?}");
-        assert_eq!(g.seconds("waiting"), 540);
+        assert_eq!(g.seconds("working"), 700 - 580, "{g:?}");
+        assert_eq!(g.seconds("waiting"), 580);
         let by: Vec<_> = g.waits.iter().collect();
-        assert_eq!(by, vec![(&("r-1".to_string(), "waiting for a person: m-p".to_string()), &540)], "{by:?}");
+        assert_eq!(by, vec![(&("r-1".to_string(), cause.clone()), &580)], "{by:?}");
     }
 
     /// The run's lines say `told`, not `tell`, for a row's own seat (`compounding-465`).
