@@ -1547,6 +1547,38 @@ fn read_half(store: &Store, half: Half) -> Vec<Entity> {
     }
 }
 
+/// Where the running mirror says which rows stamp it has applied.
+const APPLIED_FILE: &str = "mirror-applied.json";
+
+/// The rows half's stamp as one number, for [`applied_record`].
+fn stamp_digest(s: &Stamp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Record that the rows in the database are those read at `s` (`wsp-1212`).
+fn write_applied(store: &Store, s: &Stamp) {
+    let doc = serde_json::json!({ "pid": std::process::id(), "rows": stamp_digest(s) });
+    let _ = wsp_store::store::write_atomic(&store.state_file(APPLIED_FILE), &doc.to_string());
+}
+
+/// What `wsp stamp` announces for the records where a daemon serves `ls`: the
+/// stamp the daemon's mirror last applied, not the one the files carry now, so
+/// a reader never sees the stamp move while `ls` still draws the old rows.
+/// `None` where no live daemon has said (no file, or its pid is gone): the
+/// files' own stamp is the answer there.
+pub fn applied_record(store: &Store) -> Option<u64> {
+    if !store.state.join(wsp_api::LISTEN_FILE).exists() {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(store.state_file(APPLIED_FILE)).ok()?).ok()?;
+    let pid = doc.get("pid")?.as_u64()?;
+    std::path::Path::new(&format!("/proc/{pid}")).exists().then_some(())?;
+    doc.get("rows")?.as_u64()
+}
+
 /// [`stamp_of`]'s answer for a half.
 pub type Stamp = (u64, [Option<std::time::SystemTime>; 3]);
 
@@ -1677,6 +1709,9 @@ pub fn start(store: &Store, db: SharedStore) -> (std::thread::JoinHandle<()>, Ar
                     }
                     last[i] = Some(now.iter().map(|e| (subject_of(e), e.clone())).collect());
                     stamps[i] = Some(now_stamp);
+                    if half == Half::RowsEtc {
+                        write_applied(&store, &now_stamp);
+                    }
                 }
                 for _ in 0..10 {
                     if flag.load(Ordering::SeqCst) {
@@ -1754,6 +1789,25 @@ mod tests {
 
     /// `wsp-1206`: a leg held by a measure alone is ready on the feed once the
     /// ledger covers the span, though no record moves with it.
+    #[test]
+    fn the_applied_record_is_the_mirrors_and_only_a_live_daemons() {
+        let s = seed("mirror-applied-record");
+        assert_eq!(applied_record(&s), None, "no daemon, no api.json");
+        std::fs::write(s.state.join(wsp_api::LISTEN_FILE), "{}").unwrap();
+        assert_eq!(applied_record(&s), None, "the mirror has said nothing");
+        let a = stamp_of(&s, Half::RowsEtc);
+        write_applied(&s, &a);
+        assert_eq!(applied_record(&s), Some(stamp_digest(&a)));
+        let mut t = s.task("wsp-2").unwrap();
+        t.title = "renamed".into();
+        s.save_task(&t).unwrap();
+        assert_ne!(stamp_of(&s, Half::RowsEtc), a, "the files moved");
+        assert_eq!(applied_record(&s), Some(stamp_digest(&a)), "the announced stamp waits for the mirror");
+        let doc = serde_json::json!({ "pid": u32::MAX, "rows": 1 });
+        std::fs::write(s.state_file(APPLIED_FILE), doc.to_string()).unwrap();
+        assert_eq!(applied_record(&s), None, "a dead daemon's word is not read");
+    }
+
     #[test]
     fn a_ledger_that_ends_a_measures_hold_moves_the_rows_stamp() {
         use wsp_store::measure as m;

@@ -360,7 +360,10 @@ fn combined_census(store: &Store) -> Census {
 fn take(store: &Store) -> Stamps {
     Stamps {
         // A measure's ledger ends a hold and writes no record (`wsp-1215`).
-        record: store.fingerprint() ^ wsp_engine::measuring::stamp(store),
+        // Where a daemon serves `ls`, only what its mirror has applied
+        // (`wsp-1212`): the files' stamp moves up to a second before `ls` does.
+        record: wsp_engine::mirror::applied_record(store)
+            .unwrap_or_else(|| store.fingerprint() ^ wsp_engine::measuring::stamp(store)),
         attention: store.attention_stamp(),
         agents: agents_of(&combined_census(store)),
     }
