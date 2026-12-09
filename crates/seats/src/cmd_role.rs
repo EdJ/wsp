@@ -205,7 +205,10 @@ fn list_of_seat(store: &Store, seat: &str, scope: Option<&str>) -> Option<String
     }
     tasks
         .iter()
-        .filter(|t| crate::legs::legs(t).iter().any(|l| l.held_seat() == Some(seat)))
+        .filter(|t| {
+            crate::legs::legs(t).iter().any(|l| l.held_seat() == Some(seat))
+                || crate::pieces::record(t).pieces.iter().any(|p| p.held_seat() == Some(seat))
+        })
         .filter_map(|t| list_of_row(store, &t.id, scope))
         .max_by_key(|l| scope.is_some_and(|s| crate::room::covers_list(store, s, l)))
         .or_else(|| crate::barrier::seats(&store.worklists()).remove(seat).map(|(list, _)| list))
@@ -1539,6 +1542,65 @@ mod tests {
                 store.save_worklist(&w).unwrap();
             }
             assert!(despawn("cpd-961").is_ok(), "a leg seat of its own list's row");
+            assert_eq!(despawn("cpd-962"), Err(2), "not of another list's");
+            assert_eq!(despawn("cpd-963"), Err(2), "not of a row on no list");
+            assert_eq!(despawn("cpd-964"), Err(2), "not an ended leg's id, on no row");
+            store.set_binding("cpd-964", json!({ "task_id": "x-1", "pane_id": "cpd-964" }));
+            let args = Args::synth("despawn", &[], &[("pane", "cpd-964")]);
+            let reused = gate_despawn(&store, &args, (Some("cpd-958"), Some("run"), true), "cpd-964", Some("x-1"));
+            assert_eq!(reused, Err(2), "nor once it works a row on no list");
+            crate::cmd_agent::release_pane(&store, "cpd-964");
+        }
+    }
+
+    #[test]
+    fn a_governor_ends_the_released_piece_seat_of_its_own_lists_row_and_not_of_another_lists() {
+        use crate::model::{Group, Task, Worklist};
+        crate::cycle::install_seats(&crate::cmd_spawn::Fleet);
+        let (_env, store) = crate::legs::tests::scratch("released-piece-despawn");
+        for (list, row, seat) in [("run", "m-1", "cpd-961"), ("other", "m-2", "cpd-962"), ("", "x-1", "cpd-963")] {
+            let mut t = Task::new(row, row);
+            t.body = "## Overview\nthe work\n\n## Log\n".into();
+            let mut piece = crate::pieces::Piece::pending(1, "types", 1);
+            piece.state = crate::pieces::State::Done;
+            piece.pane = Some(seat.into());
+            let mut record = crate::pieces::record(&t);
+            record.pieces = vec![piece];
+            crate::pieces::write(&mut t, &record);
+            store.save_task(&t).unwrap();
+            store.set_binding(seat, json!({ "task_id": row, "pane_id": seat }));
+            crate::cmd_agent::release_pane(&store, seat);
+            assert!(!store.bindings().contains_key(seat), "{seat} has released its row");
+            if !list.is_empty() {
+                let mut w = Worklist::new(list, list);
+                w.set_groups(&[Group { members: vec![row.into()], ..Group::default() }]);
+                w.set_status(WorklistStatus::Running);
+                store.save_worklist(&w).unwrap();
+            }
+        }
+        // An ended entry keeps its id, which may be another seat's by now.
+        let mut t = store.find_task("m-1").unwrap();
+        let mut legs = crate::legs::legs(&t);
+        legs.push(crate::legs::Leg {
+            pane: Some("cpd-964".into()),
+            state: crate::legs::State::Done,
+            ending: crate::verification::Ending::Ended,
+            ..crate::legs::Leg::pending("earlier", "x")
+        });
+        crate::legs::write(&mut t, &legs);
+        store.save_task(&t).unwrap();
+        crate::cmd_govern::take(&store, "run", "cpd-958", "cpd-958").unwrap();
+        let despawn = |seat: &str| {
+            let args = Args::synth("despawn", &[], &[("pane", seat)]);
+            gate_despawn(&store, &args, (Some("cpd-958"), Some("run"), true), seat, None)
+        };
+        for status in [WorklistStatus::Running, WorklistStatus::Held] {
+            for id in ["run", "other"] {
+                let mut w = store.worklist(id).unwrap();
+                w.set_status(status);
+                store.save_worklist(&w).unwrap();
+            }
+            assert!(despawn("cpd-961").is_ok(), "a piece seat of its own list's row");
             assert_eq!(despawn("cpd-962"), Err(2), "not of another list's");
             assert_eq!(despawn("cpd-963"), Err(2), "not of a row on no list");
             assert_eq!(despawn("cpd-964"), Err(2), "not an ended leg's id, on no row");
