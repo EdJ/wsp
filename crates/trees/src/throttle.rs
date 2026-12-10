@@ -1181,13 +1181,42 @@ pub const SEAT_KIND: &str = "WSP_SEAT_KIND";
 pub const FULL_SUITE_LOGGED: &str = "full suite run in this seat:";
 
 /// Whether a command is a full-workspace run a member is asked to confirm:
-/// `cargo test` / `cargo nextest run` with no filter (see [`is_full_suite`]), or
-/// the full `npm run check` of a React tree.
+/// `cargo test` / `cargo nextest run` with no filter (see [`is_full_suite`]), the
+/// same over two or more packages (see [`is_many_packages`]), or the full
+/// `npm run check` of a React tree.
 pub fn is_gated_suite(tool: &str, args: &[String]) -> bool {
     if tool == "npm" {
         return args.len() == 2 && args[0] == "run" && args[1] == "check";
     }
-    is_full_suite(tool, args)
+    is_full_suite(tool, args) || is_many_packages(tool, args)
+}
+
+/// Whether a `cargo test` / `cargo nextest run` is narrowed by nothing but
+/// naming two or more packages (`wsp-1257`): that can be near the whole suite,
+/// so `-p` narrows only a run of one. A filter or a target flag still narrows.
+fn is_many_packages(tool: &str, args: &[String]) -> bool {
+    let mut packages = std::collections::BTreeSet::new();
+    let mut others = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        // Past `--` the words are the test binary's, not cargo's.
+        if a == "--" {
+            others.push(a.clone());
+            others.extend(it.by_ref().cloned());
+            break;
+        }
+        let name = match a.as_str() {
+            "-p" | "--package" => it.next().map(String::as_str),
+            a => a.strip_prefix("--package=").or_else(|| a.strip_prefix("-p")).map(|v| v.trim_start_matches('=')),
+        };
+        match name {
+            Some(n) => {
+                packages.insert(n);
+            }
+            None => others.push(a.clone()),
+        }
+    }
+    packages.len() > 1 && is_full_suite(tool, &others)
 }
 
 /// The full-workspace command a piece of row text requires, if it does: a
@@ -1253,7 +1282,7 @@ fn failing_tests(body: &str) -> Vec<String> {
 /// What a member is told when it asks for the whole suite without a reason.
 pub fn full_suite_refusal(body: &str) -> String {
     let mut m = format!(
-        "wsp: refused. The barrier runs the full suite once per group; run your row's checks (`wsp check <row>`). If this change needs the whole suite (it moves or renames a variable, path or env name; a shared module, a fixture every test reads, a build-wide setting), run it again with `{FULL_SUITE_WHY}=\"<why>\"`."
+        "wsp: refused. The barrier runs the full suite once per group; run your row's checks (`wsp check <row>`). Naming two or more packages with no filter counts as the full suite. If this change needs the whole suite (it moves or renames a variable, path or env name; a shared module, a fixture every test reads, a build-wide setting), run it again with `{FULL_SUITE_WHY}=\"<why>\"`."
     );
     let checks = checks_of(body);
     if !checks.is_empty() {
@@ -3282,6 +3311,33 @@ mod tests {
         assert!(!is_full_suite("cargo", &a(&["nextest", "run", "-p", "x"])));
         assert!(!is_full_suite("cargo", &a(&["nextest", "list"])));
         assert!(!is_full_suite("npm", &a(&["test"])));
+    }
+
+    #[test]
+    fn a_cargo_test_over_two_packages_is_gated_unless_a_filter_or_target_narrows_it() {
+        let gated = |c: &str| is_gated_suite("cargo", &c.split_whitespace().map(String::from).collect::<Vec<_>>());
+        for yes in [
+            "test -p a -p b",
+            "t --package a --package=b",
+            "+nightly test -pa -p=b --release",
+            "nextest run -p a -p b -p c --no-fail-fast",
+            "test -p a -p b -- --nocapture",
+        ] {
+            assert!(gated(yes), "{yes}");
+        }
+        for no in [
+            "test -p a",
+            "test -p a -p a",
+            "test -p a -p b cmd_spawn::",
+            "test -p a -p b -- cmd_spawn::",
+            "test -p a -p b --lib",
+            "test -p a -p b --test cli",
+            "nextest run -p a -p b -E test(=x)",
+            "nextest list -p a -p b",
+            "build -p a -p b",
+        ] {
+            assert!(!gated(no), "{no}");
+        }
     }
 
     #[test]
