@@ -2472,6 +2472,10 @@ pub const BLOCKED_ESCALATES_AFTER: i64 = 20 * 60;
 /// What the run writes on a member it has escalated, once per block.
 const ESCALATED: &str = "wsp: blocked and unanswered for";
 
+/// What the run writes on a block once the governor was told that nothing else
+/// holds its group, once per block.
+const HELD_ALONE: &str = "wsp: nothing else in the group is at work — the governor told";
+
 /// When the member's newest `blocked:` line was written, if it is blocked.
 pub fn blocked_since(t: &Task) -> Option<i64> {
     if t.status() != Status::Blocked {
@@ -2612,22 +2616,40 @@ fn cut_line(list: &str, id: &str) -> String {
 /// [`BLOCKED_ESCALATES_AFTER`]: a line on the row (so `wsp wip` and `wsp show`
 /// say it, and it is said once per block), a flag to the person, and the
 /// list's governor told what would unblock it.
+///
+/// **Sooner for the governor where only blocks hold the group** (`wsp-1255`).
+/// The tell at the block itself cannot say whether the rest has landed, and
+/// wsp-fixes-6's last member landed with nothing said until the flag, 15 min
+/// on. So the governor is told as soon as every other member has finished or is
+/// blocked too, and may cut then; the person's flag keeps its wait.
 fn escalate_the_blocked(store: &Store, w: &Worklist, at: usize, pos: &worklist::Position) {
     let now = util::epoch_secs();
+    let only_blocks_hold = pos.members.iter().all(|m| m.finished() || store.find_task(&m.id).is_some_and(|t| blocked_since(&t).is_some()));
     for s in &pos.members {
         let Some(mut t) = store.find_task(&s.id) else { continue };
         let Some(since) = blocked_since(&t) else { continue };
         let quiet = now - since;
-        if quiet < BLOCKED_ESCALATES_AFTER {
-            continue;
-        }
         let log = t.section("Log").unwrap_or_default().to_string();
         let lines: Vec<&str> = log.lines().collect();
         let blocked_at = lines.iter().rposition(|l| l.contains(" blocked:")).unwrap_or(0);
-        if lines[blocked_at..].iter().any(|l| l.contains(ESCALATED)) {
+        let said = |mark: &str| lines[blocked_at..].iter().any(|l| l.contains(mark));
+        if said(ESCALATED) {
             continue;
         }
         let question = t.blocked_question().unwrap_or_else(|| "a decision is owed".to_string());
+        if quiet < BLOCKED_ESCALATES_AFTER {
+            if only_blocks_hold && !said(HELD_ALONE) {
+                t.log(HELD_ALONE);
+                let _ = store.save_task(&t);
+                tell(store, w, &format!(
+                    "Nothing else in group {at} of the {} run is still at work: {} ({}) is blocked and holds it. \
+                     It is waiting on: {question} — `wsp decide {} \"…\"` answers it (the run reopens the row). \
+                     If no answer is coming, cut it now: `wsp worklist cut {} {} --why \"…\"` takes it out and the run goes on; say why in the reason and tell the person.",
+                    w.id, t.id, util::truncate(&t.title, 60), t.id, w.id, t.id
+                ));
+            }
+            continue;
+        }
         let mins = quiet / 60;
         t.log(&format!("{ESCALATED} {mins} min — the person is flagged and the governor told"));
         let _ = store.save_task(&t);
@@ -12250,13 +12272,39 @@ fn only_a_working_screen_is_ever_overruled() {
         assert!(drained(&ENDED).is_empty());
     }
 
+    /// `wsp-1255` (wsp-fixes-6): the governor is told once, with the cut, as soon
+    /// as a blocked member is all that holds its group; the person is not flagged
+    /// before the 20 minutes.
+    #[test]
+    fn a_group_held_only_by_a_blocked_member_is_told_to_the_governor_without_waiting() {
+        let (_env, store) = scratch("blocked-holds-alone");
+        task(&store, "m-1", Status::Blocked);
+        task(&store, "m-2", Status::Doing);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
+        let mut t = store.find_task("m-1").unwrap();
+        t.body = format!("## Log\n- {} blocked: which one?\n", util::iso_at(util::epoch_secs() - 60));
+        store.save_task(&t).unwrap();
+        let _ = drained(&TOLD);
+        let alone = |told: Vec<String>| told.into_iter().filter(|m| m.contains("holds it")).collect::<Vec<_>>();
+        step(&store, &w, &Blind);
+        assert!(alone(drained(&TOLD)).is_empty(), "m-2 is still at work");
+        set(&store, "m-2", Status::Done);
+        step(&store, &w, &Blind);
+        let told = alone(drained(&TOLD));
+        assert!(told.len() == 1 && told[0].contains("which one?") && told[0].contains("wsp worklist cut run m-1 --why"), "{told:?}");
+        assert!(flags_on(&store, "m-1").is_empty(), "the person's flag keeps its wait");
+        step(&store, &w, &Blind);
+        assert!(alone(drained(&TOLD)).is_empty(), "once per block");
+    }
+
     /// `wsp-471`: a member blocked for 20 minutes is flagged, told to the governor and
-    /// marked once; before that nothing is said.
+    /// marked once; before that nothing is said while another member is at work.
     #[test]
     fn a_member_blocked_for_twenty_minutes_raises_a_flag_once() {
         let (_env, store) = scratch("blocked-escalates");
         task(&store, "m-1", Status::Blocked);
-        let w = list(&store, &[(&["m-1"], "claude")]);
+        task(&store, "m-2", Status::Doing);
+        let w = list(&store, &[(&["m-1", "m-2"], "claude")]);
         let blocked_at = |ago: i64| {
             let mut t = store.find_task("m-1").unwrap();
             t.body = format!("## Log\n- {} blocked: which one?\n", util::iso_at(util::epoch_secs() - ago));
