@@ -1182,7 +1182,7 @@ pub const FULL_SUITE_LOGGED: &str = "full suite run in this seat:";
 
 /// Whether a command is a full-workspace run a member is asked to confirm:
 /// `cargo test` / `cargo nextest run` with no filter (see [`is_full_suite`]), the
-/// same over two or more packages (see [`is_many_packages`]), or the full
+/// same over many packages (see [`is_many_packages`]), or the full
 /// `npm run check` of a React tree.
 pub fn is_gated_suite(tool: &str, args: &[String]) -> bool {
     is_whole_suite(tool, args) || is_many_packages(tool, args)
@@ -1193,14 +1193,17 @@ fn is_whole_suite(tool: &str, args: &[String]) -> bool {
     if tool == "npm" {
         return args.len() == 2 && args[0] == "run" && args[1] == "check";
     }
-    is_full_suite(tool, args)
+    // `--exclude` is a run over many packages, in either spelling (`wsp-1258`).
+    is_full_suite(tool, args) && !args.iter().take_while(|a| *a != "--").any(|a| a.starts_with("--exclude="))
 }
 
-/// Whether a `cargo test` / `cargo nextest run` is narrowed by nothing but
-/// naming two or more packages (`wsp-1257`): that can be near the whole suite,
-/// so `-p` narrows only a run of one. A filter or a target flag still narrows.
+/// Whether a `cargo test` / `cargo nextest run` is narrowed by nothing but its
+/// choice of many packages: naming two or more (`wsp-1257`), a `-p` glob, or
+/// `--exclude` (`wsp-1258`). Each can be near the whole suite, so `-p` narrows
+/// only a run of one. A filter or a target flag still narrows.
 fn is_many_packages(tool: &str, args: &[String]) -> bool {
     let mut packages = std::collections::BTreeSet::new();
+    let mut excludes = false;
     let mut others = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1209,6 +1212,14 @@ fn is_many_packages(tool: &str, args: &[String]) -> bool {
             others.push(a.clone());
             others.extend(it.by_ref().cloned());
             break;
+        }
+        // The package left out is the flag's value, not a filter.
+        if a == "--exclude" || a.starts_with("--exclude=") {
+            excludes = true;
+            if a == "--exclude" {
+                it.next();
+            }
+            continue;
         }
         let name = match a.as_str() {
             "-p" | "--package" => it.next().map(String::as_str),
@@ -1221,7 +1232,8 @@ fn is_many_packages(tool: &str, args: &[String]) -> bool {
             None => others.push(a.clone()),
         }
     }
-    packages.len() > 1 && is_full_suite(tool, &others)
+    let many = excludes || packages.len() > 1 || packages.iter().any(|n| n.contains(['*', '?', '[']));
+    many && is_full_suite(tool, &others)
 }
 
 /// The full-workspace command a piece of row text requires, if it does: a
@@ -1278,7 +1290,8 @@ fn is_row_check(body: &str, tool: &str, args: &[String]) -> bool {
         let line = line.trim_start_matches("- ").trim_start_matches("* ");
         let command = line.split_once("): ").or_else(|| line.split_once(": ")).map_or(line, |(_, c)| c).trim();
         let command = command.strip_prefix('`').and_then(|c| c.split_once('`')).map_or(command, |(c, _)| c);
-        let words: Vec<&str> = command.split_whitespace().collect();
+        // A quoted glob reaches the tool without its quotes.
+        let words: Vec<&str> = command.split_whitespace().map(|w| w.trim_matches(['\'', '"'])).collect();
         words.split(|w| matches!(*w, "&&" | "||" | ";" | "|")).any(|simple| {
             // Variables set before it and redirects after it are the shell's.
             simple.iter().copied().skip_while(|w| !w.starts_with('-') && w.contains('=')).take_while(|w| !w.contains(['<', '>'])).eq(run.iter().copied())
@@ -1307,7 +1320,7 @@ fn failing_tests(body: &str) -> Vec<String> {
 /// What a member is told when it asks for the whole suite without a reason.
 pub fn full_suite_refusal(body: &str) -> String {
     let mut m = format!(
-        "wsp: refused. The barrier runs the full suite once per group; run your row's checks (`wsp check <row>`). Naming two or more packages with no filter counts as the full suite, unless the command is one of your row's check lines. If this change needs the whole suite (it moves or renames a variable, path or env name; a shared module, a fixture every test reads, a build-wide setting), run it again with `{FULL_SUITE_WHY}=\"<why>\"`."
+        "wsp: refused. The barrier runs the full suite once per group; run your row's checks (`wsp check <row>`). Naming two or more packages, a `-p` glob or `--exclude`, with no filter, counts as the full suite, unless the command is one of your row's check lines. If this change needs the whole suite (it moves or renames a variable, path or env name; a shared module, a fixture every test reads, a build-wide setting), run it again with `{FULL_SUITE_WHY}=\"<why>\"`."
     );
     let checks = checks_of(body);
     if !checks.is_empty() {
@@ -3351,6 +3364,11 @@ mod tests {
             "+nightly test -pa -p=b --release",
             "nextest run -p a -p b -p c --no-fail-fast",
             "test -p a -p b -- --nocapture",
+            "test --workspace --exclude a",
+            "nextest run --workspace --exclude=a --exclude b",
+            "test -p wsp-*",
+            "test --package=wsp-?ase",
+            "nextest run -pwsp-[bs]*",
         ] {
             assert!(gated(yes), "{yes}");
         }
@@ -3365,6 +3383,9 @@ mod tests {
             "nextest run -p a -p b -E test(=x)",
             "nextest list -p a -p b",
             "build -p a -p b",
+            "test --workspace --exclude a cmd_spawn::",
+            "test --workspace --exclude=a --lib",
+            "test -p wsp-* cmd_spawn::",
         ] {
             assert!(!gated(no), "{no}");
         }
@@ -3455,7 +3476,7 @@ mod tests {
         let logged = std::cell::RefCell::new(Vec::<String>::new());
         let log = |_: &str, l: &str| logged.borrow_mut().push(l.to_string());
         let body = |_: &str| {
-            "## Checks\n\n- both (60s): cargo test -p wsp-base -p wsp-store\n- quoted (5m): `cd . && RUST_LOG=off cargo nextest run -p wsp-base -p wsp-wire 2>&1 | tail` (a note)\n\n## Log\n\n- cargo test -p a -p b\n"
+            "## Checks\n\n- both (60s): cargo test -p wsp-base -p wsp-store\n- quoted (5m): `cd . && RUST_LOG=off cargo nextest run -p wsp-base -p wsp-wire 2>&1 | tail` (a note)\n- glob: cargo test -p 'wsp-b*'\n- most: cargo test --workspace --exclude wsp\n\n## Log\n\n- cargo test -p a -p b\n"
                 .to_string()
         };
         let why = std::cell::RefCell::new(None::<String>);
@@ -3472,6 +3493,8 @@ mod tests {
 
         assert_eq!(run(four), 2, "refused");
         assert!(said.borrow().iter().any(|m| m.contains("two or more packages")), "{:?}", said.borrow());
+        assert_eq!(run("test -p wsp-s*"), 2, "a glob no check lists");
+        assert_eq!(run("test --workspace --exclude wsp-base"), 2, "an exclude no check lists");
         // A line outside `## Checks` lists nothing.
         assert_eq!(run("test -p a -p b"), 2);
         for passes in [
@@ -3480,6 +3503,8 @@ mod tests {
             "test -p wsp-base -p wsp-store --lib",
             "test -p wsp-base -p wsp-store",
             "nextest run -p wsp-base -p wsp-wire",
+            "test -p wsp-b*",
+            "test --workspace --exclude wsp",
         ] {
             assert_eq!(run(passes), 0, "{passes}");
         }
@@ -3510,6 +3535,7 @@ mod tests {
             "`cargo test -p a -p b` passes",
             "`cargo test --package=a --package=b` passes",
             "`cargo test -pa -pb` passes",
+            "`cargo test --workspace --exclude=a` passes",
             "verify  cargo test --package=a --package=b",
             "Save prints ok.",
         ] {
