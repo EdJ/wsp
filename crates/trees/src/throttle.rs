@@ -1185,10 +1185,15 @@ pub const FULL_SUITE_LOGGED: &str = "full suite run in this seat:";
 /// same over two or more packages (see [`is_many_packages`]), or the full
 /// `npm run check` of a React tree.
 pub fn is_gated_suite(tool: &str, args: &[String]) -> bool {
+    is_whole_suite(tool, args) || is_many_packages(tool, args)
+}
+
+/// The run of everything: what [`asks_full_suite`] refuses in a row's text.
+fn is_whole_suite(tool: &str, args: &[String]) -> bool {
     if tool == "npm" {
         return args.len() == 2 && args[0] == "run" && args[1] == "check";
     }
-    is_full_suite(tool, args) || is_many_packages(tool, args)
+    is_full_suite(tool, args)
 }
 
 /// Whether a `cargo test` / `cargo nextest run` is narrowed by nothing but
@@ -1223,6 +1228,9 @@ fn is_many_packages(tool: &str, args: &[String]) -> bool {
 /// backticked span (or a line) that is `cargo test` / `cargo nextest run` with no
 /// filter, or the full `npm run check` (`wsp-538`). A done-when that says so
 /// sends the member to the one run the barrier owns.
+///
+/// A run over named packages is not one, however many (`wsp-1257`): a row may
+/// name it, and its member runs it as one of the row's `## Checks` lines.
 pub fn asks_full_suite(text: &str) -> Option<String> {
     let mut cands: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
     cands.extend(text.lines().map(|l| l.trim().trim_start_matches("$ ").trim_start_matches("verify").trim()));
@@ -1233,7 +1241,7 @@ pub fn asks_full_suite(text: &str) -> Option<String> {
         // A sentence that starts with a command's name is not a command: it
         // has to read as the command, whole (`cargo test` and its flags).
         let rest: Vec<String> = rest.iter().take_while(|w| w.starts_with('-') || matches!(w.as_str(), "run" | "nextest" | "test" | "t" | "check") || w.starts_with('+')).cloned().collect();
-        let full = rest.len() + 1 == words.len() && is_gated_suite(tool, &rest);
+        let full = rest.len() + 1 == words.len() && is_whole_suite(tool, &rest);
         full.then(|| c.to_string())
     })
 }
@@ -1261,6 +1269,23 @@ fn checks_of(body: &str) -> Vec<String> {
     out
 }
 
+/// Whether `tool args` is a command of one of the row's `## Checks` lines:
+/// `label (time): command`, the command bare or in backticks, alone or one of
+/// several joined by `&&`, `;` or a pipe.
+fn is_row_check(body: &str, tool: &str, args: &[String]) -> bool {
+    let run: Vec<&str> = std::iter::once(tool).chain(args.iter().map(String::as_str)).collect();
+    checks_of(body).iter().any(|line| {
+        let line = line.trim_start_matches("- ").trim_start_matches("* ");
+        let command = line.split_once("): ").or_else(|| line.split_once(": ")).map_or(line, |(_, c)| c).trim();
+        let command = command.strip_prefix('`').and_then(|c| c.split_once('`')).map_or(command, |(c, _)| c);
+        let words: Vec<&str> = command.split_whitespace().collect();
+        words.split(|w| matches!(*w, "&&" | "||" | ";" | "|")).any(|simple| {
+            // Variables set before it and redirects after it are the shell's.
+            simple.iter().copied().skip_while(|w| !w.starts_with('-') && w.contains('=')).take_while(|w| !w.contains(['<', '>'])).eq(run.iter().copied())
+        })
+    })
+}
+
 /// The tests a nextest run in the row's body reports failing: `FAIL [ 0.2s] crate path::name`.
 fn failing_tests(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1282,7 +1307,7 @@ fn failing_tests(body: &str) -> Vec<String> {
 /// What a member is told when it asks for the whole suite without a reason.
 pub fn full_suite_refusal(body: &str) -> String {
     let mut m = format!(
-        "wsp: refused. The barrier runs the full suite once per group; run your row's checks (`wsp check <row>`). Naming two or more packages with no filter counts as the full suite. If this change needs the whole suite (it moves or renames a variable, path or env name; a shared module, a fixture every test reads, a build-wide setting), run it again with `{FULL_SUITE_WHY}=\"<why>\"`."
+        "wsp: refused. The barrier runs the full suite once per group; run your row's checks (`wsp check <row>`). Naming two or more packages with no filter counts as the full suite, unless the command is one of your row's check lines. If this change needs the whole suite (it moves or renames a variable, path or env name; a shared module, a fixture every test reads, a build-wide setting), run it again with `{FULL_SUITE_WHY}=\"<why>\"`."
     );
     let checks = checks_of(body);
     if !checks.is_empty() {
@@ -1355,7 +1380,8 @@ pub fn is_full_suite(tool: &str, args: &[String]) -> bool {
         }
         rest = &rest[1..];
     }
-    !rest.iter().any(|a| !a.starts_with('-') || NARROW.contains(&a.split('=').next().unwrap_or("")))
+    // `-pname` is `-p name`.
+    !rest.iter().any(|a| !a.starts_with('-') || a.starts_with("-p") || NARROW.contains(&a.split('=').next().unwrap_or("")))
 }
 
 fn full_suite_dir(state: &Path) -> PathBuf {
@@ -1508,7 +1534,10 @@ pub fn run_on(ctx: &Ctx, jobs: &Jobs, tool: &str, args: &[String]) -> i32 {
         eprintln!("wsp: no `{tool}` on PATH past wsp's own shim");
         return 127;
     };
-    if !ctx.held && !ctx.task.is_empty() && is_gated_suite(tool, args) {
+    // A run over several packages that the row lists as a check is its own
+    // (`wsp-1257`): neither refused nor noted.
+    let listed = || is_many_packages(tool, args) && is_row_check(&(ctx.body)(&ctx.task), tool, args);
+    if !ctx.held && !ctx.task.is_empty() && is_gated_suite(tool, args) && !listed() {
         // A member confirms, with a reason, before the whole suite (`wsp-538`);
         // a verifier is noted as before, and a check or the barrier has no task.
         if (ctx.env)(SEAT_KIND).as_deref() == Some("member") {
@@ -3328,6 +3357,7 @@ mod tests {
         for no in [
             "test -p a",
             "test -p a -p a",
+            "test -pa",
             "test -p a -p b cmd_spawn::",
             "test -p a -p b -- cmd_spawn::",
             "test -p a -p b --lib",
@@ -3416,6 +3446,53 @@ mod tests {
     }
 
     #[test]
+    fn a_member_is_refused_a_run_over_several_packages_unless_it_is_a_check_line_of_the_row() {
+        let rig = rig("throttle-member-packages");
+        mode(&rig, Mode::Off, 1);
+        let idle = || None;
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        let say = |m: &str| said.borrow_mut().push(m.to_string());
+        let logged = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |_: &str, l: &str| logged.borrow_mut().push(l.to_string());
+        let body = |_: &str| {
+            "## Checks\n\n- both (60s): cargo test -p wsp-base -p wsp-store\n- quoted (5m): `cd . && RUST_LOG=off cargo nextest run -p wsp-base -p wsp-wire 2>&1 | tail` (a note)\n\n## Log\n\n- cargo test -p a -p b\n"
+                .to_string()
+        };
+        let why = std::cell::RefCell::new(None::<String>);
+        let env = |k: &str| match k {
+            SEAT_KIND => Some("member".to_string()),
+            FULL_SUITE_WHY => why.borrow().clone(),
+            _ => None,
+        };
+        let mut c = ctx(&rig, &idle, &say, &env);
+        c.log = &log;
+        c.body = &body;
+        let run = |command: &str| run_in(&c, "cargo", &command.split_whitespace().map(String::from).collect::<Vec<_>>());
+        let four = "test -p wsp-base -p wsp-store -p wsp-engine -p wsp";
+
+        assert_eq!(run(four), 2, "refused");
+        assert!(said.borrow().iter().any(|m| m.contains("two or more packages")), "{:?}", said.borrow());
+        // A line outside `## Checks` lists nothing.
+        assert_eq!(run("test -p a -p b"), 2);
+        for passes in [
+            "test -p wsp-base",
+            "test -p wsp-base -p wsp-store cmd_spawn::",
+            "test -p wsp-base -p wsp-store --lib",
+            "test -p wsp-base -p wsp-store",
+            "nextest run -p wsp-base -p wsp-wire",
+        ] {
+            assert_eq!(run(passes), 0, "{passes}");
+        }
+        assert_eq!(full_suite_runs(&rig.state, "wsp-9"), 0, "none of those is a full-suite run");
+        assert!(logged.borrow().is_empty(), "{:?}", logged.borrow());
+
+        *why.borrow_mut() = Some("a shared module".into());
+        assert_eq!(run(four), 0, "allowed with a reason");
+        assert_eq!(*logged.borrow(), vec![format!("{FULL_SUITE_LOGGED} a shared module")]);
+        assert_eq!(full_suite_runs(&rig.state, "wsp-9"), 1);
+    }
+
+    #[test]
     fn a_done_when_requiring_the_full_workspace_run_is_found_and_a_scoped_one_is_not() {
         for yes in [
             "`cargo nextest run --workspace` runs to its end",
@@ -3430,6 +3507,10 @@ mod tests {
             "verify  cargo test cmd_worklist::",
             "cargo test is slow, so run the one test",
             "`cargo nextest run -p wsp a::`",
+            "`cargo test -p a -p b` passes",
+            "`cargo test --package=a --package=b` passes",
+            "`cargo test -pa -pb` passes",
+            "verify  cargo test --package=a --package=b",
             "Save prints ok.",
         ] {
             assert!(asks_full_suite(no).is_none(), "{no}: {:?}", asks_full_suite(no));
